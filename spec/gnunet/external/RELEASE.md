@@ -192,9 +192,19 @@ using that candidate's exact archive and retain the separate deployment receipt
 and logs. Validate additional runtime dependencies, SDKs, official C
 interoperability and workload performance with their own profiles.
 
+For ARM management, the [Linux official executable comparison](../../../tools/reference/README.md#compare-arm-clients-and-daemons)
+exercises private Unix IPC in both C/Rust directions, including managed child
+retirement and state recovery. Qualify the applicable native listener and
+activation mechanisms on each release target.
+
 For shipped [system DNS providers](../../../adapters/resolver-std/README.md#platforms-and-entry-points),
 verify A, AAAA and PTR results through RESOLVER IPC, system search and
 split DNS, and cancellation on timeout or disconnect.
+
+The desktop workflow assembles an [unsigned macOS DNS application](../../../apps/gnunet-service-dns/macos/README.md)
+for each supported macOS architecture. Retain the archive and its receipt for
+the build record. Qualify the separately provisioned and signed application on
+macOS, including extension activation, flow handling and retirement.
 
 For deployments that grant [native NAT reversal](../../../apps/gnunet-node/README.md#nat-reversal),
 verify the approved helper identity, a peer reversal through the NAT service,

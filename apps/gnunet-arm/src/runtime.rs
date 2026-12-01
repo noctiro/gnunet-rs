@@ -11,7 +11,7 @@ use gnunet_arm_core::{
         Client, ConnectionStatus, Event, Inbound, OperationId, OperationSlot, StdioInheritance,
     },
     monitor::Monitor,
-    wire::{ArmAbi, ServiceInfo},
+    wire::ArmAbi,
 };
 use gnunet_arm_host::{
     ChildRegistry, ClientHost, Clock, LaunchLimits, Limits, LocalLauncher, MonitorEvent,
@@ -557,21 +557,17 @@ pub async fn run<const R: usize, const N: usize>(
                     Inbound::List { operation, list } => match active.take() {
                         Some((expected, Kind::List)) if expected == operation => {
                             let rows = (0..list.len())
-                                .map(|i| list.get(i))
+                                .map(|i| list.get(i)?.ok_or(gnunet_types::Error::Malformed))
                                 .collect::<std::result::Result<Vec<_>, _>>();
                             match rows {
-                                Ok(rows) => {
-                                    let rows: Vec<ServiceInfo<'_>> =
-                                        rows.into_iter().flatten().collect();
-                                    match logs.clock().sample() {
-                                        Ok(sample) => state.list(&rows, sample.now.as_micros()),
-                                        Err(error) => {
-                                            failures.clock = Some(error);
-                                            state.done = true;
-                                            state.ret = 1;
-                                        }
+                                Ok(rows) => match logs.clock().sample() {
+                                    Ok(sample) => state.list(&rows, sample.now.as_micros()),
+                                    Err(error) => {
+                                        failures.clock = Some(error);
+                                        state.done = true;
+                                        state.ret = 1;
                                     }
-                                }
+                                },
                                 Err(_) => callback_error = Some("invalid checked ARM list"),
                             }
                         }

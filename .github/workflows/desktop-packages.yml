@@ -82,6 +82,20 @@ jobs:
           archive: false
           if-no-files-found: error
           overwrite: true
+      - name: Assemble the unsigned macOS DNS application
+        if: matrix.system == 'Darwin'
+        shell: bash
+        run: python -B tools/ci/macos-dns-app.py --target "$DESKTOP_TARGET" --output target/ci/macos-dns-app
+      - name: Upload the unsigned macOS DNS application
+        if: matrix.system == 'Darwin'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-dns-unsigned-${{ matrix.name }}
+          path: |
+            target/ci/macos-dns-app/gnunet-dns-unsigned.zip
+            target/ci/macos-dns-app/unsigned-package.json
+          if-no-files-found: error
+          overwrite: true
 
   candidate:
     name: Verify desktop release candidate

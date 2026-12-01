@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import signal
 import sys
 import tarfile
@@ -16,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import bootstrap_dependencies
+from arm_daemons import ArmHarness, wait_for_manager_exit
 from build_reference import GIT_BUILD, PUBLISHED_BUILD, recorded_source_state
 import published_source
 from reference_policy import published_target
@@ -125,6 +127,32 @@ class HarnessBoundaries(unittest.TestCase):
             self.assertIsNotNone(owned["process"].poll())
             self.assertTrue(owned["stdout"].closed)
             self.assertIn("stdout_sha256", owned["row"])
+
+    @unittest.skipUnless(hasattr(os, "waitid") and hasattr(os, "WNOWAIT"), "waitid without reaping is unavailable")
+    def test_arm_cleanup_retires_child_after_unexpected_manager_exit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            harness = ArmHarness(Path(folder), dict(os.environ))
+            reader, writer = os.pipe()
+            try:
+                script = """import subprocess, sys
+subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)'], pass_fds=(int(sys.argv[1]),))
+raise SystemExit(7)
+"""
+                owned = harness.start("manager", [sys.executable, "-c", script, str(writer)], pass_fds=(writer,))
+                os.close(writer)
+                writer = None
+                self.assertEqual(wait_for_manager_exit(owned["process"]).si_status, 7)
+                self.assertFalse(select.select([reader], [], [], 0)[0])
+                harness.cleanup()
+                self.assertEqual(harness.cleanup_errors, [])
+                self.assertEqual(owned["row"]["exit_code"], 7)
+                self.assertEqual(select.select([reader], [], [], 2)[0], [reader])
+                self.assertEqual(os.read(reader, 1), b"")
+            finally:
+                harness.cleanup()
+                if writer is not None:
+                    os.close(writer)
+                os.close(reader)
 
     def test_actual_watch_stdout_must_match_in_order(self):
         with tempfile.TemporaryDirectory() as folder:

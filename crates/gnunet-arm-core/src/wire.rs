@@ -444,12 +444,22 @@ impl<'a> List<'a> {
         }
         let count = u16_at(bytes, 16)?;
         let prefix = abi.list_bytes();
-        let pool_start = prefix + usize::from(count) * 28;
+        let pool_start = prefix + usize::from(count) * INFO_BYTES;
         let pool = bytes.get(pool_start..).ok_or(Error::Malformed)?;
-        for i in 0..usize::from(count) {
-            let row = &bytes[prefix + i * 28..prefix + (i + 1) * 28];
-            pool_get(pool, usize::from(u16_at(row, 0)?))?;
-            pool_get(pool, usize::from(u16_at(row, 2)?))?;
+        if count != 0 {
+            // Every index at or before the final NUL has a terminator, even
+            // when rows share suffixes or the pool has unused trailing bytes.
+            let last_nul = pool
+                .iter()
+                .rposition(|&byte| byte == 0)
+                .ok_or(Error::Malformed)?;
+            for row in bytes[prefix..pool_start].chunks_exact(INFO_BYTES) {
+                if usize::from(u16_at(row, 0)?) > last_nul
+                    || usize::from(u16_at(row, 2)?) > last_nul
+                {
+                    return Err(Error::Malformed);
+                }
+            }
         }
         Ok(Self {
             bytes,
@@ -479,7 +489,8 @@ impl<'a> List<'a> {
         if index >= self.len() {
             return Ok(None);
         }
-        let row = &self.bytes[self.prefix + index * 28..self.prefix + (index + 1) * 28];
+        let at = self.prefix + index * INFO_BYTES;
+        let row = &self.bytes[at..at + INFO_BYTES];
         let pool = &self.bytes[self.pool_start..];
         Ok(Some(ServiceInfo {
             name: pool_get(pool, usize::from(u16_at(row, 0)?))?,
@@ -510,7 +521,7 @@ pub fn encode_list(
     let count = u16::try_from(rows.len()).map_err(|_| Error::TooLarge)?;
     let fixed = abi
         .list_bytes()
-        .checked_add(rows.len().checked_mul(28).ok_or(Error::Overflow)?)
+        .checked_add(rows.len().checked_mul(INFO_BYTES).ok_or(Error::Overflow)?)
         .ok_or(Error::Overflow)?;
     let mut size = fixed;
     for row in rows {
@@ -528,7 +539,7 @@ pub fn encode_list(
     out[18..abi.list_bytes()].fill(0);
     let mut pos = 0usize;
     for (i, row) in rows.iter().enumerate() {
-        let offset = abi.list_bytes() + i * 28;
+        let offset = abi.list_bytes() + i * INFO_BYTES;
         let name = prefix(row.name);
         let binary = prefix(row.binary);
         out[offset..offset + 2].copy_from_slice(&(pos as u16).to_be_bytes());

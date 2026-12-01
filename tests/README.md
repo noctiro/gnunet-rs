@@ -141,6 +141,9 @@ The Linux CI job exports a separate
 for the official C client against Rust STATISTICS and the standalone Rust client
 against the official C service.
 
+The same job runs the [ARM executable comparison](../tools/reference/README.md#compare-arm-clients-and-daemons)
+in both directions with a managed STATISTICS child on private Unix IPC.
+
 ## Specialized profiles
 
 | Area | Guide or harness |

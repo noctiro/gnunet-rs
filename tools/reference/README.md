@@ -137,6 +137,31 @@ Unavailable IPv6 is recorded as a skipped profile with its cause. See
 and [clock/MQ comparisons](statistics-clock/README.md) for controlled timing and
 partial-write cases.
 
+## Compare ARM clients and daemons
+
+Add `--with-arm` to the pinned Git reference build to stage the official
+`gnunet-arm` and `gnunet-service-arm` in the same prefix. The Linux official
+daemon CI job builds the Rust CLI, daemon and `gnunet-arm-spawn-helper`, then
+runs `arm_daemons.py` with those programs and the native Rust STATISTICS daemon.
+
+```sh
+python3 -B tools/reference/arm_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" \
+  --rust-arm target/debug/gnunet-arm --rust-service target/debug/gnunet-service-arm \
+  --rust-helper target/debug/gnunet-arm-spawn-helper \
+  --rust-statistics target/debug/gnunet-service-statistics \
+  --output target/arm-reference/new-run
+```
+
+Use a clean checkout and a new output directory. On private Unix sockets, each
+CLI lists, starts and stops STATISTICS under the other implementation's ARM
+daemon, and shuts down the daemon with a child still running. The runner checks
+the child executable and parent using Linux peer credentials and procfs, observes
+process retirement with pidfds, and verifies persistent STATISTICS across both
+child and ARM restarts. Results cover the pinned Git and explicit-start Linux
+profile. On-demand activation and installed service recipes have separate
+deployment checks.
+
 ## HELLO contracts
 
 `hello_owner.py` runs normal and deterministic C/Rust HELLO comparisons and

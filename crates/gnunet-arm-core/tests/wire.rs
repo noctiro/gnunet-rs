@@ -172,6 +172,16 @@ fn list_accepts_middle_string_shared_pool_unused_bytes_and_zero_count() -> Resul
     let row = l.get(0)?.ok_or(Error::NotFound)?;
     assert_eq!(row.name, b"bc");
     assert_eq!(row.binary, b"bc");
+    bytes[27] = 3;
+    let row = List::decode(ArmAbi::U64Align8, &bytes)?
+        .get(0)?
+        .ok_or(Error::NotFound)?;
+    assert!(row.binary.is_empty());
+    bytes[27] = 4;
+    assert_eq!(
+        List::decode(ArmAbi::U64Align8, &bytes),
+        Err(Error::Malformed)
+    );
     let bytes = [
         0, 26, 0, 13, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
         0xff, 0xfe,

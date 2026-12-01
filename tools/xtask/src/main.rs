@@ -18,7 +18,7 @@ mod profiles;
 mod rust_target;
 mod verify;
 
-const USAGE: &str = "usage: cargo xtask check-deps|check-features|check-noalloc|check-lints|check-external-contracts [--strict]|check-external-release [--strict] [--evidence-bundle ROOT]...|check-conformance [--strict] [--evidence-bundle ROOT]...|check-legacy-conformance [--strict]|check-api-inventory [--strict]|evidence-inputs|verify [all|source|native|format|lint|tools|profiles|portable|runtime|test|embedded|reference|daemon-reference] [--log-dir PATH]|stage-node --output PATH [--target TRIPLE] [--install-prefix PATH] [--jobs N] [--hello-dir PATH] [--locale-dir PATH] [--wfp-package DIR] [--macos-dns-app APP.app]|stage-node-image --output PATH --target TRIPLE [--profile openharmony-small-linux] [--policy PATH] [--jobs N] [--include-nat-helpers]|stage-sdk-licenses --output PATH --target TRIPLE [--target TRIPLE ...]|bundle-dns-proxy --binary PATH --output PATH --bundle-id ID --app-group GROUP [--version VERSION]|bundle-dns-app --control-binary PATH --provider-binary PATH --output APP.app --bundle-id ID --provider-id ID --app-group GROUP [--version VERSION]";
+const USAGE: &str = "usage: cargo xtask check-deps|check-features|check-noalloc|check-lints|check-external-contracts [--strict]|check-external-release [--strict] [--evidence-bundle ROOT]...|check-conformance [--strict] [--evidence-bundle ROOT]...|check-legacy-conformance [--strict]|check-api-inventory [--strict]|evidence-inputs|verify [all|source|native|format|lint|tools|profiles|portable|runtime|test|embedded|reference|daemon-reference] [--log-dir PATH]|stage-node --output PATH [--target TRIPLE] [--install-prefix PATH] [--jobs N] [--hello-dir PATH] [--locale-dir PATH] [--wfp-package DIR] [--macos-dns-app APP.app]|stage-node-image --output PATH --target TRIPLE [--profile openharmony-small-linux] [--policy PATH] [--jobs N] [--include-nat-helpers]|stage-sdk-licenses --output PATH --target TRIPLE [--target TRIPLE ...]|stage-dns-app-licenses --output PATH --target TRIPLE|bundle-dns-proxy --binary PATH --output PATH --bundle-id ID --app-group GROUP [--version VERSION]|bundle-dns-app --control-binary PATH --provider-binary PATH --output APP.app --bundle-id ID --provider-id ID --app-group GROUP [--version VERSION]";
 
 fn main() -> ExitCode {
     match run() {
@@ -48,7 +48,13 @@ fn run() -> Result<(), Box<dyn Error>> {
         .next_if(|task| task == "stage-sdk-licenses")
         .is_some()
     {
-        return licenses::run_sdk(root, native);
+        return licenses::run(root, licenses::Product::NodeSdk, native);
+    }
+    if native
+        .next_if(|task| task == "stage-dns-app-licenses")
+        .is_some()
+    {
+        return licenses::run(root, licenses::Product::DnsApp, native);
     }
     if native
         .next_if(|task| task == "check-conformance" || task == "check-external-release")

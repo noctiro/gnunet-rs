@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build the normal GNUnet STATISTICS programs from pinned Git or a signed release.
+"""Build normal GNUnet STATISTICS programs, with optional ARM from pinned Git.
 
 This is an external test reference, never a production Rust FFI backend. The
-Meson build graph is unchanged; selecting two executable targets builds their
-normal upstream library dependencies. Installation staging only copies official
-build outputs and generated default configuration files without rewriting them.
+Meson build graph is unchanged; selecting executable targets builds their normal
+upstream library dependencies. Staging copies official build outputs and
+generated default configuration files without rewriting them.
 """
 import argparse
 import hashlib
@@ -24,9 +24,13 @@ from reference_policy import POLICY, published_target, reference_target
 TAG, REVISION = reference_target()
 GIT_BUILD = "unmodified-official-c-reference-build"
 PUBLISHED_BUILD = "unmodified-signed-gnu-c-reference-build"
-TARGETS = {
+STATISTICS_TARGETS = {
     "client": "src/cli/statistics/gnunet-statistics",
     "service": "src/service/statistics/gnunet-service-statistics",
+}
+ARM_TARGETS = {
+    "client": "src/cli/arm/gnunet-arm",
+    "service": "src/service/arm/gnunet-service-arm",
 }
 
 
@@ -101,35 +105,46 @@ def run_logged(output, name, argv, env, timeout=1200):
     return row
 
 
-def stage_outputs(build, prefix):
-    prefix.mkdir(parents=True, exist_ok=False)
+def stage_executables(build, prefix, targets):
     records = {}
-    destination = {"client": prefix / "bin/gnunet-statistics",
-                   "service": prefix / "lib/gnunet/libexec/gnunet-service-statistics"}
-    for name, relative in TARGETS.items():
+    directories = {"client": "bin", "service": "lib/gnunet/libexec"}
+    for name, relative in targets.items():
         original = build / relative
         if not original.is_file() or not os.access(original, os.X_OK):
             raise ValueError("required reference binary missing: " + str(original))
-        target = destination[name]
+        target = prefix / directories[name] / original.name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, target)
-        if sha256(original) != sha256(target):
+        staged_digest = sha256(target)
+        if sha256(original) != staged_digest:
             raise ValueError("staged executable changed")
-        records[name] = {"path": str(target), "built_path": str(original), "sha256": sha256(target)}
+        records[name] = {"path": str(target), "built_path": str(original), "sha256": staged_digest}
+    return records
+
+
+def stage_libraries(build, prefix, families):
     library_files = []
-    for directory, stem in ((build / "src/lib/util", "libgnunetutil"),
-                            (build / "src/service/statistics", "libgnunetstatistics")):
-        for original in sorted(directory.glob(stem + ".*")):
+    for directory, stem in families:
+        start = len(library_files)
+        for original in sorted((build / directory).glob(stem + ".*")):
             if not original.is_file() or not (".so" in original.name or original.name.endswith(".dylib")):
                 continue
             target = prefix / "lib" / original.name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original, target, follow_symlinks=False)
             library_files.append({"path": str(target), "symlink": target.is_symlink()})
+        if len(library_files) == start:
+            raise ValueError("normal reference shared library was not built: " + stem)
     for row in library_files:
         row["sha256"] = sha256(row["path"])
-    if not any("libgnunetutil" in row["path"] for row in library_files) or not any("libgnunetstatistics" in row["path"] for row in library_files):
-        raise ValueError("normal reference shared libraries were not built")
+    return library_files
+
+
+def stage_outputs(build, prefix):
+    prefix.mkdir(parents=True, exist_ok=False)
+    records = stage_executables(build, prefix, STATISTICS_TARGETS)
+    library_files = stage_libraries(build, prefix, (("src/lib/util", "libgnunetutil"),
+                                                   ("src/service/statistics", "libgnunetstatistics")))
     defaults = prefix / "share/gnunet/config.d"
     defaults.mkdir(parents=True)
     configurations = []
@@ -139,6 +154,16 @@ def stage_outputs(build, prefix):
         shutil.copy2(original, target)
         configurations.append({"path": str(target), "sha256": sha256(target)})
     return records, library_files, configurations
+
+
+def stage_arm_outputs(build, prefix):
+    artifacts = stage_executables(build, prefix, ARM_TARGETS)
+    libraries = stage_libraries(build, prefix, (("src/service/arm", "libgnunetarm"),))
+    # The ARM harness supplies its own configuration. Keep the installed
+    # STATISTICS defaults and their runtime input set identical in both modes.
+    generated = build / "src/service/arm/arm.conf"
+    return {"artifacts": artifacts, "libraries": libraries,
+            "generated_default_configuration": {"path": str(generated), "sha256": sha256(generated)}}
 
 
 def build_reference(args):
@@ -155,6 +180,8 @@ def build_reference(args):
               "prefix": str(prefix), "build": str(build), "commands": [],
               "host": {"system": platform.system(), "machine": platform.machine()},
               "scope": "Full upstream STATISTICS executables and normal util/statistics shared libraries; other GNUnet services are not built by this target selection."}
+    if args.with_arm:
+        report["scope"] = "Full upstream STATISTICS and ARM executables and their normal shared libraries."
     try:
         policy_sha256 = sha256(POLICY)
         if published:
@@ -189,7 +216,11 @@ def build_reference(args):
             setup.append("--wrap-mode=nodownload")
         if args.ninja:
             env["NINJA"] = str(args.ninja.resolve())
-        for name, command in (("meson-setup", setup), ("meson-build", [str(args.meson), "compile", "-C", str(build), "-j", str(args.jobs), "gnunet-statistics", "gnunet-service-statistics"])):
+        compile_targets = [Path(path).name for path in STATISTICS_TARGETS.values()]
+        if args.with_arm:
+            compile_targets.extend(Path(path).name for path in ARM_TARGETS.values())
+        compile_command = [str(args.meson), "compile", "-C", str(build), "-j", str(args.jobs), *compile_targets]
+        for name, command in (("meson-setup", setup), ("meson-build", compile_command)):
             row = run_logged(output, name, command, env)
             report["commands"].append(row)
             if row["exit_code"]:
@@ -198,6 +229,8 @@ def build_reference(args):
         version = report["upstream"]["version"] if published else TAG.removeprefix("v")
         check_reference_config(generated, version)
         report["artifacts"], report["libraries"], report["default_configurations"] = stage_outputs(build, prefix)
+        if args.with_arm:
+            report["arm"] = stage_arm_outputs(build, prefix)
         report["generated_config"] = {"path": str(generated), "sha256": sha256(generated)}
         report["source_unchanged"] = recorded_source_state(report) == report["upstream"]
         if not report["source_unchanged"] or sha256(POLICY) != policy_sha256:
@@ -218,6 +251,7 @@ def main():
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--source", type=Path, help="unmodified checkout of the pinned C comparison tag")
     sources.add_argument("--published-inputs", type=Path, help="directory with the GNU archive, detached signature and release-key.asc")
+    parser.add_argument("--with-arm", action="store_true", help="also build normal ARM programs from the pinned Git source")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--deps-prefix", type=Path)
@@ -225,6 +259,8 @@ def main():
     parser.add_argument("--ninja", type=Path)
     parser.add_argument("--jobs", default=4, type=int)
     args = parser.parse_args()
+    if args.with_arm and (args.source is None or args.print_target):
+        parser.error("--with-arm requires a pinned Git source build with --source")
     if args.print_target:
         if args.print_target in ("release", "revision"):
             print(TAG if args.print_target == "release" else REVISION)

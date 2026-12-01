@@ -100,6 +100,25 @@ entitlements.
 [Installation entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.system-extension.install),
 [network-extension entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.networkextension)
 
+## Unsigned release archive
+
+The [desktop package workflow](../../../.github/workflows/desktop-packages.yml)
+builds the unsigned archive natively for Intel and Apple silicon. To produce
+the archive from a clean checkout on macOS with Python 3.11 or newer:
+
+```sh
+python3 -B tools/ci/macos-dns-app.py --target "$(rustc --print host-tuple)" \
+  --output target/ci/macos-dns-app
+```
+
+`gnunet-dns-unsigned.zip` contains the app, the two signing inputs and license
+notices. The build checks the single native slice and exact contents of each
+executable, the app and provider metadata, and the archive after extraction.
+`unsigned-package.json` records the source revision, target and archive digest.
+The archive uses example identifiers. For signing and deployment, pass its two
+extracted executables to the [bundle command](#containing-application) with the
+provisioned identifiers.
+
 ## Stage and activate a signed application
 
 On macOS, include the signed containing app when staging a matching node.

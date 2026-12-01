@@ -15,13 +15,37 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type PackageKey = (String, String);
 const BUNDLE: &str = "THIRD_PARTY_LICENSES.txt";
 
-pub(crate) fn run_sdk(root: &Path, mut args: impl Iterator<Item = OsString>) -> Result<()> {
+#[derive(Clone, Copy)]
+pub(crate) enum Product {
+    NodeSdk,
+    DnsApp,
+}
+
+impl Product {
+    const fn selection(self) -> &'static [&'static str] {
+        match self {
+            Self::NodeSdk => &["--package", "gnunet-node-sdk"],
+            // The control feature includes the provider's dependency graph.
+            Self::DnsApp => &[
+                "--package",
+                "gnunet-service-dns",
+                "--no-default-features",
+                "--features",
+                "macos-dns-control",
+            ],
+        }
+    }
+}
+
+pub(crate) fn run(
+    root: &Path,
+    product: Product,
+    mut args: impl Iterator<Item = OsString>,
+) -> Result<()> {
     let mut output = None;
-    let mut targets = BTreeSet::new();
+    let mut targets = Vec::new();
     while let Some(option) = args.next() {
-        let value = args
-            .next()
-            .ok_or("missing stage-sdk-licenses option value")?;
+        let value = args.next().ok_or("missing license staging option value")?;
         match option.to_str() {
             Some("--output") if output.is_none() => output = Some(PathBuf::from(value)),
             Some("--target") => {
@@ -35,7 +59,7 @@ pub(crate) fn run_sdk(root: &Path, mut args: impl Iterator<Item = OsString>) -> 
                 {
                     return Err("expected a Rust target triple".into());
                 }
-                targets.insert(target);
+                targets.push(target);
             }
             _ => {
                 return Err(
@@ -44,20 +68,31 @@ pub(crate) fn run_sdk(root: &Path, mut args: impl Iterator<Item = OsString>) -> 
             }
         }
     }
-    if targets.is_empty() {
-        return Err("stage-sdk-licenses requires at least one Rust target".into());
+    match (product, targets.as_slice()) {
+        (Product::NodeSdk, []) => {
+            return Err("stage-sdk-licenses requires at least one Rust target".into());
+        }
+        (Product::NodeSdk, _) => {}
+        (Product::DnsApp, [target])
+            if matches!(
+                target.as_str(),
+                "x86_64-apple-darwin" | "aarch64-apple-darwin"
+            ) => {}
+        (Product::DnsApp, _) => {
+            return Err(
+                "stage-dns-app-licenses requires one x86_64 or arm64 macOS Rust target".into(),
+            );
+        }
     }
-    let output = output.ok_or("stage-sdk-licenses requires --output")?;
+    let output = output.ok_or("license staging requires --output")?;
+    targets.sort_unstable();
+    targets.dedup();
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let selection = [
-        OsString::from("--package"),
-        OsString::from("gnunet-node-sdk"),
-    ];
     stage(
         root,
         &cargo,
         targets.iter().map(String::as_str),
-        &selection,
+        product.selection(),
         &output,
     )
 }
@@ -66,7 +101,7 @@ pub(crate) fn stage<'a>(
     root: &Path,
     cargo: &OsStr,
     targets: impl IntoIterator<Item = &'a str>,
-    selection: &[OsString],
+    selection: &[impl AsRef<OsStr>],
     output: &Path,
 ) -> Result<()> {
     let mut packages = BTreeMap::new();
@@ -146,7 +181,7 @@ fn collect(
     root: &Path,
     cargo: &OsStr,
     target: &str,
-    selection: &[OsString],
+    selection: &[impl AsRef<OsStr>],
     packages: &mut BTreeMap<PackageKey, Package>,
 ) -> Result<()> {
     // Cargo tree applies package, feature, edge and target selection. Metadata
