@@ -90,9 +90,33 @@ python3 platform/openharmony/verify_consumer.py /path/to/source-har \
 ```
 
 The verifier requires the full [ABI profile](abis.tsv). It builds an unsigned
-HAP and checks the unchanged native library for each ABI, the entry ability,
-the SDK facade and the SDK worker. See [release qualification](../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification)
-for signed application and device checks.
+release HAP and checks the unchanged native library for each ABI, the entry ability,
+the SDK facade and the SDK worker. CI publishes that HAP as
+`gnunet-openharmony-consumer-unsigned-hap`.
+
+## Signed consumer lifecycle
+
+Sign the verified HAP with a release provisioning profile accepted by the
+selected test device. The consumer uses the application context's bundle-wide
+`filesDir` and `cacheDir`, which must pass the node's private-directory check.
+Keep both HAPs. Run the lifecycle probe from the repository root with the
+device's explicit `hdc` connect key and a new results directory:
+
+```sh
+mkdir -p target/openharmony/device
+results=$(mktemp -d target/openharmony/device/lifecycle.XXXXXXXX)
+python3 tools/ci/openharmony-sdk-consumer/run-device.py \
+    hdc "$connect_key" "$unsigned_hap" "$signed_hap" "$results"
+```
+
+The runner checks that signing preserved the verified HAP contents. Use an
+exclusive test device without an existing `org.gnunet.consumer` installation
+or concurrent installer. The runner installs the signed app and launches it
+twice. Each launch checks that the node has a peer identity and bound TCP and
+UDP listeners, accepts DNS updates, and shuts down along with its worker. Both
+launches must report the same peer identity. The runner retains its logs and
+receipts and removes the test installation. VPN protection and
+descriptor retirement require separate [device qualification](../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification).
 
 ## Optional trusted bootstrap HELLOs
 
@@ -140,8 +164,12 @@ expiry and public-record checks; see the [SDK contract](../sdk/README.md).
 
 ## Lifecycle
 
-Pass existing app-private state and IPC directories. The IPC directory must be
-short enough for native Unix socket names. Set `configFile` to an optional
+Pass existing app-owned directories without group or other access. The IPC
+directory must be short enough for native Unix socket names. The application
+context's bundle-wide directories on a release install can supply these roots.
+Module context getters and debug provisioning may create group-accessible
+directories; provide distinct private paths when those roots fail validation.
+Set `configFile` to an optional
 absolute GNUnet configuration path, including optional
 [QUIC and HTTP/3 listeners](../sdk/README.md#inputs-and-capabilities). `dnsServers` accepts space-separated numeric
 IP addresses or IP:port endpoints. A zero listener port asks the OS for a port.

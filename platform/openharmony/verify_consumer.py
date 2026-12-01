@@ -112,7 +112,7 @@ def main():
         subprocess.run([ohpm, "install", "--all"], cwd=project, env=env, check=True, stdout=sys.stderr)
         subprocess.run([
             hvigor, "assembleHap", "--mode", "module", "-p", "module=entry@default",
-            "-p", "product=default", "-p", "buildMode=debug", "--no-daemon",
+            "-p", "product=default", "-p", "buildMode=release", "--no-daemon",
         ], cwd=project, env=env, check=True, stdout=sys.stderr)
         outputs = list((project / "entry/build/default/outputs/default").glob("*-unsigned.hap"))
         if len(outputs) != 1:

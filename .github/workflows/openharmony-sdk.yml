@@ -109,9 +109,18 @@ jobs:
             printf '%s/tool/node/bin\n' "$cli" >> "$GITHUB_PATH"
           fi
       - name: Build the independent OpenHarmony consumer HAP
+        id: consumer-hap
         shell: bash
         env:
           OHOS_BASE_SDK_HOME: ${{ steps.release.outputs.home }}
         run: |
-          python3 platform/openharmony/verify_consumer.py \
-            "$RUNNER_TEMP/gnunet-openharmony/source-har" --sdk-home "$OHOS_BASE_SDK_HOME"
+          hap=$(python3 platform/openharmony/verify_consumer.py \
+            "$RUNNER_TEMP/gnunet-openharmony/source-har" --sdk-home "$OHOS_BASE_SDK_HOME")
+          test -f "$hap"
+          printf 'path=%s\n' "$hap" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gnunet-openharmony-consumer-unsigned-hap
+          path: ${{ steps.consumer-hap.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7

@@ -12,7 +12,7 @@
         }
       }
     ],
-    "buildModeSet": [{ "name": "debug" }]
+    "buildModeSet": [{ "name": "release" }]
   },
   "modules": [
     {

@@ -226,9 +226,11 @@ DNS provider.
   UDP GNUnet DNS client phases, TCP DNS forwarding, upstream recursion exclusion
   and original native flow retirement.
 - Build the [OpenHarmony source HAR consumer](../../../platform/openharmony/README.md#package-checks)
-  from the distributed artifact and exercise it in a signed HAP. Verify VPN
-  protection and native descriptor retirement on each supported API profile. For
-  image deployments, verify init integration on the product image. Evaluate
+  from the distributed artifact. Sign the verified HAP and retain the
+  [device lifecycle receipts](../../../platform/openharmony/README.md#signed-consumer-lifecycle)
+  for readiness, shutdown and identity persistence. Verify VPN protection and
+  native descriptor retirement on each supported API profile. For image
+  deployments, verify init integration on the product image. Evaluate
   Huawei HarmonyOS separately with its SDK, signing and devices.
 
 For [HiSpark Taurus Linux](../../../platform/openharmony/system/small-linux/README.md),
