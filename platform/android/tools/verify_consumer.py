@@ -11,14 +11,24 @@ from pathlib import Path
 FIXTURE = Path(__file__).resolve().parents[3] / "tools/ci/android-sdk-consumer"
 
 
-def verify_apk(apk, targets, dexdump):
+def verify_apk(apk, targets, build_tools):
     with zipfile.ZipFile(apk) as archive:
-        libraries = {name for name in archive.namelist() if name.startswith("lib/") and name.endswith(".so")}
-        expected = {f"lib/{abi}/libgnunet_node_android.so" for abi in targets}
-        if libraries != expected:
-            raise SystemExit(f"Unexpected APK native libraries: {sorted(libraries)}")
+        libraries = [entry for entry in archive.infolist()
+                     if entry.filename.startswith("lib/") and entry.filename.endswith(".so")]
+        names = sorted(entry.filename for entry in libraries)
+        expected = sorted(f"lib/{abi}/libgnunet_node_android.so" for abi in targets)
+        if names != expected:
+            raise SystemExit(f"Unexpected APK native libraries: {names}")
+        # zipalign skips compressed entries; require direct mapping from the APK.
+        if compressed := sorted(entry.filename for entry in libraries if entry.compress_type != zipfile.ZIP_STORED):
+            raise SystemExit(f"Consumer APK native libraries must be uncompressed: {compressed}")
+    try:
+        subprocess.run([build_tools / "zipalign", "-c", "-P", "16", "-v", "4", apk], check=True)
+    except subprocess.CalledProcessError as error:
+        raise SystemExit("Consumer APK failed the 16 KiB native ZIP alignment check") from error
     missing = {"Lorg/gnunet/consumer/NodeLifecycle;", "Lorg/gnunet/sdk/GnunetNode;", "Lkotlin/jvm/internal/Intrinsics;"}
-    with subprocess.Popen([dexdump, "-n", apk], stdout=subprocess.PIPE, text=True, errors="replace") as process:
+    with subprocess.Popen([build_tools / "dexdump", "-n", apk], stdout=subprocess.PIPE,
+                          text=True, errors="replace") as process:
         for line in process.stdout:
             field, _, value = line.partition(":")
             if field.strip() == "Class descriptor":
@@ -40,7 +50,7 @@ def verify_runtime_results(project):
     raise SystemExit("The consumer did not report a successful node lifecycle test")
 
 
-def build_consumer(receipt_path, profile, targets, project, gradle, dexdump, jobs, mode):
+def build_consumer(receipt_path, profile, targets, project, gradle, build_tools, jobs, mode):
     project = Path(project)
     receipt = json.loads(receipt_path.read_bytes())
     publication = receipt["maven"]
@@ -68,7 +78,7 @@ def build_consumer(receipt_path, profile, targets, project, gradle, dexdump, job
     apks = list((project / "build/outputs/apk/debug").glob("*.apk"))
     if len(apks) != 1:
         raise SystemExit("Expected one consumer debug APK")
-    verify_apk(apks[0], targets, dexdump)
+    verify_apk(apks[0], targets, Path(build_tools))
     print(f"Verified Maven consumer APK: {apks[0]}")
     if mode == "runtime":
         verify_runtime_results(project)

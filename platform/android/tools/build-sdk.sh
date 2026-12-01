@@ -54,10 +54,14 @@ case "$(uname -s)/$(uname -m)" in
 esac
 ndk="$sdk/ndk/$ndk_version"
 bin="$ndk/toolchains/llvm/prebuilt/$host/bin"
+sdk_build_tools="$sdk/build-tools/$build_tools"
 test -x "$bin/llvm-ar"
 test -x "$sdk/cmake/$cmake_version/bin/cmake"
 test -f "$sdk/platforms/android-$compile_sdk/android.jar"
-test -x "$sdk/build-tools/$build_tools/aapt2"
+test -x "$sdk_build_tools/aapt2"
+if [[ -n $consumer_mode && ( ! -x "$sdk_build_tools/dexdump" || ! -x "$sdk_build_tools/zipalign" ) ]]; then
+    printf 'Android Build Tools %s must provide dexdump and zipalign\n' "$build_tools" >&2; exit 1
+fi
 if [[ $(awk '$1 == "Pkg.Revision" { print $3 }' "$ndk/source.properties") != "$ndk_version" ]]; then
     printf 'Unexpected Android NDK revision\n' >&2; exit 1
 fi
@@ -165,7 +169,7 @@ run_log aar "$gradle" --no-daemon --console plain --max-workers "$jobs" -p "$pro
 
 publish=(python3 -B "$tools_dir/verify_aar.py" "$project" "$bin/llvm-readelf" "$logs" "$output" "$version")
 if [[ -n $consumer_mode ]]; then
-    publish+=("$work/consumer" "$gradle" "$sdk/build-tools/$build_tools/dexdump" "$jobs" "$consumer_mode")
+    publish+=("$work/consumer" "$gradle" "$sdk_build_tools" "$jobs" "$consumer_mode")
 fi
 run_log package env ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" "${publish[@]}" </dev/null
 printf 'Android SDK artifacts: %s\n' "$output"

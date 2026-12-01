@@ -52,7 +52,9 @@ POM and Gradle runtime variant before producing these files.
 Use `build-sdk.sh --verify-consumer` to build a standalone Java app against
 the verified ZIP. The app resolves the SDK only from the extracted Maven
 repository. The check confirms that the debug APK contains the Kotlin runtime
-and the JNI library for each ABI in the SDK profile.
+and one uncompressed JNI library for each ABI in the SDK profile. The pinned
+Build Tools' `zipalign` verifies that the libraries start on 16 KiB boundaries
+in the final APK. [Android page size guidance](https://developer.android.com/guide/practices/page-sizes)
 
 CI uses `--verify-consumer-runtime` to also install that app on a managed
 x86_64 Android API 30 emulator. Its test waits for the Rust node to bind TCP
