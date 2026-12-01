@@ -141,7 +141,8 @@ export class DefaultNetworkObserver {
       } catch (error) {
         // A retired read cannot fail a replacement owner or close in progress.
         if (this.closed || revision !== this.revision) continue;
-        throw error;
+        const failure = error as Error;
+        throw failure;
       }
     }
   }

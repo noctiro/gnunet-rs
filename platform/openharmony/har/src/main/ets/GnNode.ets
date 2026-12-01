@@ -119,8 +119,9 @@ export class GnNode {
       owner.workerState = WorkerState.Running;
       return owner;
     } catch (error) {
-      owner.terminate(error as Error);
-      throw owner.exitError ?? error;
+      const failure = error as Error;
+      owner.terminate(failure);
+      throw owner.exitError ?? failure;
     } finally {
       clearTimeout(timer);
     }
@@ -133,9 +134,10 @@ export class GnNode {
       await owner.exchange(Command.Start, options);
       return owner;
     } catch (error) {
-      owner.terminate(error as Error);
+      const failure = error as Error;
+      owner.terminate(failure);
       await owner.workerExited;
-      throw owner.exitError ?? error;
+      throw owner.exitError ?? failure;
     }
   }
 
@@ -177,6 +179,7 @@ export class GnNode {
       });
       return node;
     } catch (cause) {
+      const failure = cause as Error;
       try {
         // A starting Worker may already own the original native handle.
         if (owner?.vpn !== undefined) {
@@ -188,9 +191,9 @@ export class GnNode {
           nativeNode.releaseVpnProcess();
         }
       } catch (retirement) {
-        throw retainFailure(cause as Error, retirement as Error);
+        throw retainFailure(failure, retirement as Error);
       }
-      throw cause;
+      throw failure;
     }
   }
 
@@ -236,11 +239,12 @@ export class GnNode {
     try {
       await observer.start();
     } catch (error) {
+      const failure = error as Error;
       if (this.defaultNetwork === observer) this.defaultNetwork = undefined;
       try { await observer.close(); } catch (cleanup) {
-        throw retainFailure(error as Error, cleanup as Error);
+        throw retainFailure(failure, cleanup as Error);
       }
-      throw error;
+      throw failure;
     }
   }
 
