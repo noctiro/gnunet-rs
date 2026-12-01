@@ -181,10 +181,11 @@ with isolated installation paths and state. Qualify startup readiness, a
 manager-issued stop through retirement and restart with the original peer
 identity using the package on the target deployment image. Observe systemd or
 SCM readiness status where applicable and collect the node's lifecycle records
-on every platform. Keep the `desktop-evidence-*` artifact for each candidate
-archive. Match its archive SHA-256 and require both probe results to pass.
-These artifacts cover package and service lifecycle; official C interoperability
-and performance require their own results.
+on every platform. Keep the `desktop-evidence-*` artifacts and the workflow's
+`desktop-candidate.json`, which requires both passing native receipts to match
+the SHA-256 of every required archive. This checks package and service lifecycle
+on the build runners. Qualification on target deployment images, official C
+interoperability and workload performance require their own results.
 
 For shipped [system DNS providers](../../../adapters/resolver-std/README.md#platforms-and-entry-points),
 verify A, AAAA and PTR results through RESOLVER IPC, system search and

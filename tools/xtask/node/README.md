@@ -39,6 +39,17 @@ or `service.json` result and available logs, including on failure. Successful
 results identify the tested archive by SHA-256. Logs cover the foreground
 node, ARM and its client commands, and the service manager check.
 
+The workflow publishes `desktop-candidate.json` after matching every required
+archive to both passing native receipts. To check downloaded artifacts locally,
+place the archive files directly in `archives/` and unpack each evidence
+artifact into `evidence/desktop-evidence-<profile>/`. From the repository root:
+
+```sh
+python3 tools/ci/desktop-package.py verify-candidate --archives archives --evidence evidence
+```
+
+Use Python 3.11 or newer.
+
 Linux, macOS and FreeBSD produce tar.gz archives; Windows produces ZIP
 archives. Extract the single `gnunet-node` directory on the corresponding
 platform.

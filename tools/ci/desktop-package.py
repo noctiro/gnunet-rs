@@ -12,6 +12,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -29,6 +30,8 @@ STATISTIC = ("-s", "desktop-package", "-n", "restart", "-q")
 VALUE = "42"
 EVIDENCE_SCHEMA = 1
 PACKAGE_PROBE = "desktop-archive-package-probe"
+SERVICE_PROBE = "desktop-archive-service-probe"
+PROFILES = Path(__file__).with_name("desktop-profiles.json")
 
 
 def evidence_directory(archive):
@@ -39,6 +42,97 @@ def archive_identity(archive):
     with archive.open("rb") as stream:
         return {"name": archive.name, "bytes": os.fstat(stream.fileno()).st_size,
                 "sha256": hashlib.file_digest(stream, "sha256").hexdigest()}
+
+
+def desktop_profiles():
+    rows = json.loads(PROFILES.read_text(encoding="utf-8"))
+    if not rows:
+        raise ValueError("desktop profile matrix is empty")
+    profiles = []
+    names = set()
+    for row in rows:
+        name = row["target"]
+        freebsd = row["system"] == "FreeBSD"
+        if freebsd:
+            release = row["release"]
+            if not re.fullmatch(r"[0-9]+\.[0-9]+", release):
+                raise ValueError(f"invalid FreeBSD release: {release!r}")
+            name += f"-{release}"
+        if name in names or not re.fullmatch(r"[a-zA-Z0-9_.-]+", name):
+            raise ValueError(f"invalid or duplicate desktop profile: {name!r}")
+        names.add(name)
+        extension = "zip" if row["system"] == "Windows" else "tar.gz"
+        archive = f"gnunet-node-{name}.{extension}"
+        base = "target/ci/freebsd/desktop" if freebsd else "target/ci/desktop"
+        profiles.append({**row, "name": name, "archive": archive, "path": f"{base}/{archive}"})
+    return profiles
+
+
+def same_entries(directory, expected):
+    actual = {path.name for path in directory.iterdir()}
+    if actual != expected:
+        raise ValueError(f"{directory}: missing {sorted(expected - actual)!r}; "
+                         f"unexpected {sorted(actual - expected)!r}")
+
+
+def require_file(path):
+    if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_size == 0:
+        raise ValueError(f"expected a nonempty regular file: {path}")
+
+
+def read_passed(path, kind, target):
+    require_file(path)
+    report = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(report, dict) or type(report.get("schema")) is not int
+            or report["schema"] != EVIDENCE_SCHEMA or report.get("kind") != kind
+            or report.get("target") != target or report.get("status") != "passed"
+            or "error" in report):
+        raise ValueError(f"{path}: no passing {kind} receipt for {target}")
+    return report
+
+
+def expect_archive(observed, expected, path):
+    if (not isinstance(observed, dict) or type(observed.get("bytes")) is not int
+            or observed != expected):
+        raise ValueError(f"{path}: receipt does not identify the supplied archive")
+
+
+def verify_candidate(archives, evidence):
+    profiles = desktop_profiles()
+    same_entries(archives, {p["archive"] for p in profiles})
+    same_entries(evidence, {f"desktop-evidence-{p['name']}" for p in profiles})
+    result = []
+    for profile in profiles:
+        archive = archives / profile["archive"]
+        require_file(archive)
+        actual = archive_identity(archive)
+        target = profile["target"]
+        directory = evidence / f"desktop-evidence-{profile['name']}"
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError(f"expected an evidence directory: {directory}")
+        package_path = directory / "package.json"
+        package = read_passed(package_path, PACKAGE_PROBE, target)
+        expect_archive(package.get("archive"), actual, package_path)
+        host = package.get("host")
+        if not isinstance(host, dict):
+            raise ValueError(f"{package_path}: missing native host")
+        machine = str(host.get("machine", "")).lower()
+        machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+        release = host.get("release")
+        if (host.get("system") != profile["system"] or machine != profile["machine"]
+                or not isinstance(release, str) or not release
+                or ("release" in profile and not re.fullmatch(
+                    rf"{re.escape(profile['release'])}-RELEASE(?:-p[0-9]+)?", release))):
+            raise ValueError(f"{package_path}: wrong native host for {profile['name']}: {host!r}")
+        service_path = directory / "service.json"
+        service = read_passed(service_path, SERVICE_PROBE, target)
+        if type(service.get("exit_code")) is not int or service["exit_code"] != 0:
+            raise ValueError(f"{service_path}: service probe did not exit successfully")
+        for field in ("archive_before", "archive_after"):
+            expect_archive(service.get(field), actual, service_path)
+        result.append({"profile": profile["name"], "host": host, "archive": actual})
+    return {"schema": EVIDENCE_SCHEMA, "kind": "desktop-candidate", "status": "passed",
+            "profiles": result}
 
 
 @contextmanager
@@ -330,7 +424,7 @@ def qualify_service(archive):
     archive = archive.absolute()
     evidence = evidence_directory(archive)
     log = evidence / "service.log"
-    with qualification(evidence / "service.json", "desktop-archive-service-probe") as report:
+    with qualification(evidence / "service.json", SERVICE_PROBE) as report:
         package = json.loads((evidence / "package.json").read_text(encoding="utf-8"))
         report["archive_before"] = archive_identity(archive)
         if (package["schema"] != EVIDENCE_SCHEMA or package["kind"] != PACKAGE_PROBE
@@ -363,11 +457,22 @@ def main():
     check.add_argument("evidence", type=Path)
     service = commands.add_parser("qualify-service")
     service.add_argument("archive", type=Path)
+    commands.add_parser("matrix")
+    candidate = commands.add_parser("verify-candidate")
+    candidate.add_argument("--archives", required=True, type=Path)
+    candidate.add_argument("--evidence", required=True, type=Path)
     options = parser.parse_args()
     if options.command == "package":
         package(options.target, options.output)
     elif options.command == "qualify-service":
         qualify_service(options.archive)
+    elif options.command == "matrix":
+        print(json.dumps({"include": desktop_profiles()}, separators=(",", ":")))
+    elif options.command == "verify-candidate":
+        try:
+            print(json.dumps(verify_candidate(options.archives, options.evidence), indent=2))
+        except (OSError, ValueError) as error:
+            parser.exit(1, f"Desktop candidate refused: {error}\n")
     else:
         verify(options.prefix, options.evidence)
 
