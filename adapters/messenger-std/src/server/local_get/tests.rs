@@ -11,7 +11,7 @@ use crate::{
         archive::CommittedRoomHistory,
         wire::{self, Response, body::Body},
     },
-    history::{History, Limits as HistoryLimits},
+    history::{History, Limits as HistoryLimits, RoomTurn},
     server::{
         Lane, Lease, LeasePhase, Limits, Listener, Ports, ServiceOptions, UnixAccess,
         fixtures::{Failure, Member, NoEntropy},
@@ -20,13 +20,10 @@ use crate::{
 };
 use gnunet_native::{DirectorySync, filesystem::Directory as NativeDirectory};
 use gnunet_pils::client as pc;
-use gnunet_service_runtime::{
-    clock::{RuntimeClock, SystemClock},
-    framing::ReadStep,
-};
+use gnunet_service_runtime::clock::{RuntimeClock, SystemClock};
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{AbsoluteTime, RelativeTime};
-use std::{future::poll_fn, io, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{future::poll_fn, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -153,14 +150,16 @@ async fn send_request(
     let mut input = [0; 512];
     let len = request.encode(&mut input)?;
     socket.write_all(&input[..len]).await?;
-    let app = server.apps[0].as_mut().ok_or(Fault::NotFound)?;
+    // Native polling binds the frame to its input deadline before dispatch.
     timeout(Duration::from_secs(2), async {
-        while app.io.frame().is_none() {
-            if matches!(poll_fn(|cx| app.io.poll_read(cx)).await?, ReadStep::Eof) {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
+        while !server.apps[0]
+            .as_ref()
+            .ok_or(Fault::NotFound)?
+            .has_complete_input()
+        {
+            poll_fn(|cx| server.app_poll(cx, 0, &mut |_| {})).await?;
         }
-        Ok::<(), io::Error>(())
+        Ok::<(), Failure>(())
     })
     .await??;
     assert!(server.process_app(0, &mut |_| {})?);
@@ -471,6 +470,12 @@ async fn get_replay_and_delete_use_selected_objects_after_restart() -> Result<()
         },
     )
     .await?;
+    let history = server.history.as_mut().ok_or(Fault::NotFound)?;
+    while matches!(
+        history.advance_room(&mut server.core, room, now.as_micros())?,
+        RoomTurn::Progress
+    ) {}
+    server.drain_events();
     flush_history(&mut server).await?;
     let history = server.history.as_ref().ok_or(Fault::NotFound)?;
     let scheduled = history
