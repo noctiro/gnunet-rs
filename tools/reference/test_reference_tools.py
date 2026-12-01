@@ -4,6 +4,7 @@ import contextlib
 import copy
 from dataclasses import replace
 import io
+from ipaddress import ip_address
 import json
 import os
 from pathlib import Path
@@ -21,11 +22,28 @@ from arm_daemons import ArmHarness, wait_for_manager_exit
 from build_reference import GIT_BUILD, PUBLISHED_BUILD, recorded_source_state
 import published_source
 from reference_policy import published_target
+from resolver_daemons import address_matches, host_queries
 from statistics_daemons import Harness, artifact, read_dump
 
 
 def frame(value=7, flags=2, names=b"s\0n\0"):
     return (16 + len(names)).to_bytes(2, "big") + b"\0\xa8" + flags.to_bytes(4, "big") + value.to_bytes(8, "big") + names
+
+
+class ResolverComparisonBoundaries(unittest.TestCase):
+    def test_real_alias_selection_excludes_local_shortcuts_and_respects_last_entry(self):
+        data = (b"127.0.0.1 localhost\t127.0.0.2\n::1 IP6-LOCALNET\n"
+                b"127.0.0.2 runner\n::1 runner v6\n127.0.0.3 runner # last record\n"
+                b"::1 earliest\0\n127.0.0.4 earlier\n")
+        self.assertEqual(host_queries(data), (("runner", ip_address("127.0.0.3")), ("v6", ip_address("::1"))))
+        with self.assertRaisesRegex(ValueError, "non-fast-path IPv4 and IPv6"):
+            host_queries(b"127.0.0.1 LOCALHOST\n127.0.0.1 127.0.0.2\n::1 only-v6\n127.0.0.5 incomplete")
+
+    def test_cli_answer_is_one_complete_address(self):
+        expected = ip_address("::1")
+        self.assertTrue(address_matches(b"0:0:0:0:0:0:0:1\n", expected))
+        for wrong in (b"", b"::1", b"::1\n::1\n", b"::2\n", b"::1\n\n"):
+            self.assertFalse(address_matches(wrong, expected))
 
 
 class PublishedSourceBoundaries(unittest.TestCase):

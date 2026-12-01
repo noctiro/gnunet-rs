@@ -16,12 +16,14 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 
 from build_reference import PUBLISHED_BUILD, check_reference_config, recorded_source_state
+from build_reference import sha256 as digest
 from linux_images import Images
 from source_fingerprint import fingerprints
 
@@ -30,14 +32,6 @@ SUBSYSTEM = "rust-c-interop"
 COUNTER = "counter"
 TRANSIENT = "transient"
 DIRECTIONS = ("C-to-Rust", "Rust-to-C")
-
-
-def digest(path):
-    value = hashlib.sha256()
-    with Path(path).open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            value.update(chunk)
-    return value.hexdigest()
 
 
 def save(path, data):
@@ -201,7 +195,7 @@ class Harness:
             previous[signum](signum, frame)
         return owned
 
-    def finish(self, owned, expected=0):
+    def finish(self, owned, expected=0, *, require_stop=False):
         process = owned["process"]
         if "ready_images" in owned["row"]:
             self.capture_images(owned, "pre_stop_images")
@@ -215,6 +209,8 @@ class Harness:
             owned["row"]["forced_kill"] = True
         self.close_logs(owned)
         self.check(owned["row"]["name"] + "-graceful-exit", code == expected and not owned["row"].get("forced_kill"), {"actual": code, "expected": expected})
+        if require_stop:
+            self.check(owned["row"]["name"] + "-stopped-on-request", owned["row"].get("stop_signal") == "SIGTERM")
 
     def cleanup_error(self, owned, phase, error):
         self.cleanup_errors.append({"name": owned["row"]["name"], "phase": phase,
@@ -375,7 +371,7 @@ class Harness:
             "failures": errors,
         }
 
-    def ready(self, owned, path, stdout_line=None):
+    def ready(self, owned, path, stdout_line=None, *, verify_owner=False):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if owned["process"].poll() is not None:
@@ -397,6 +393,12 @@ class Harness:
                     except (ConnectionRefusedError, FileNotFoundError, socket.timeout):
                         time.sleep(.02)
                         continue
+                    if verify_owner:
+                        credentials = struct.Struct("=iII")
+                        pid, uid, _ = credentials.unpack(
+                            probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, credentials.size))
+                        self.check(owned["row"]["name"] + "-owns-listener",
+                                   pid == owned["process"].pid and uid == os.geteuid(), {"pid": pid, "uid": uid})
                 if stdout_line is not None:
                     self.check(owned["row"]["name"] + "-initialized-stdout", True, {"owned_pid": owned["process"].pid, "line": stdout_line.decode().rstrip("\n")}, diagnostic=owned["row"]["diagnostic"])
                 self.check(owned["row"]["name"] + "-listening", True, diagnostic=owned["row"]["diagnostic"])
@@ -404,6 +406,9 @@ class Harness:
                 return
             time.sleep(.02)
         raise ValueError("service readiness deadline elapsed: " + owned["row"]["name"])
+
+    def ready_owned_unix(self, owned, path, stdout_line=None):
+        self.ready(owned, path, stdout_line, verify_owner=True)
 
     def watch_value(self, owned, expected):
         self.watch_line(owned, owned["row"]["name"] + "-value-" + str(expected), expected)

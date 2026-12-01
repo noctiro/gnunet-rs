@@ -6,7 +6,10 @@ Meson build graph is unchanged; selecting executable targets builds their normal
 upstream library dependencies. Staging copies official build outputs and
 generated default configuration files without rewriting them.
 """
+from __future__ import annotations
+
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -24,27 +27,54 @@ from reference_policy import POLICY, published_target, reference_target
 TAG, REVISION = reference_target()
 GIT_BUILD = "unmodified-official-c-reference-build"
 PUBLISHED_BUILD = "unmodified-signed-gnu-c-reference-build"
+
+
+@dataclass(frozen=True)
+class Executable:
+    build_path: str
+    install_dir: str
+
+
+@dataclass(frozen=True)
+class OptionalActors:
+    executables: dict[str, Executable]
+    libraries: tuple[tuple[str, str], ...] = ()
+    generated_config: str | None = None
+
+
+LIBEXEC = "lib/gnunet/libexec"
+NAT_LIBRARY = ("src/service/nat", "libgnunetnatnew")
 STATISTICS_TARGETS = {
-    "client": "src/cli/statistics/gnunet-statistics",
-    "service": "src/service/statistics/gnunet-service-statistics",
-}
-ARM_TARGETS = {
-    "client": "src/cli/arm/gnunet-arm",
-    "service": "src/service/arm/gnunet-service-arm",
-}
-NAT_TARGETS = {
-    "client": "src/cli/nat/gnunet-nat",
-    "service": "src/service/nat/gnunet-service-nat",
+    "client": Executable("src/cli/statistics/gnunet-statistics", "bin"),
+    "service": Executable("src/service/statistics/gnunet-service-statistics", LIBEXEC),
 }
 OPTIONAL_ACTORS = {
-    "arm": (ARM_TARGETS, "libgnunetarm"),
-    # The selected C Meson targets link the newer NAT library name.
-    "nat": (NAT_TARGETS, "libgnunetnatnew"),
+    "arm": OptionalActors({
+        "client": Executable("src/cli/arm/gnunet-arm", "bin"),
+        "service": Executable("src/service/arm/gnunet-service-arm", LIBEXEC),
+    }, (("src/service/arm", "libgnunetarm"),), "src/service/arm/arm.conf"),
+    "nat": OptionalActors({
+        "client": Executable("src/cli/nat/gnunet-nat", "bin"),
+        "service": Executable("src/service/nat/gnunet-service-nat", LIBEXEC),
+    }, (NAT_LIBRARY,), "src/service/nat/nat.conf"),
+    "nat_test": OptionalActors({
+        "client": Executable("src/cli/nat-auto/gnunet-nat-auto", "bin"),
+        "service": Executable("src/cli/nat-auto/gnunet-nat-server", "bin"),
+    }, (NAT_LIBRARY, ("src/service/nat-auto", "libgnunetnatauto")), "src/service/nat-auto/nat-auto.conf"),
+    # Both executables link only the util library, which is already staged.
+    "resolver": OptionalActors({
+        "client": Executable("src/cli/util/gnunet-resolver", "bin"),
+        "service": Executable("src/service/util/gnunet-service-resolver", LIBEXEC),
+    }, generated_config="src/service/util/resolver.conf"),
 }
 
 
 def sha256(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    value = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            value.update(chunk)
+    return value.hexdigest()
 
 
 def save(path, data):
@@ -116,12 +146,11 @@ def run_logged(output, name, argv, env, timeout=1200):
 
 def stage_executables(build, prefix, targets):
     records = {}
-    directories = {"client": "bin", "service": "lib/gnunet/libexec"}
-    for name, relative in targets.items():
-        original = build / relative
+    for name, executable in targets.items():
+        original = build / executable.build_path
         if not original.is_file() or not os.access(original, os.X_OK):
             raise ValueError("required reference binary missing: " + str(original))
-        target = prefix / directories[name] / original.name
+        target = prefix / executable.install_dir / original.name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(original, target)
         staged_digest = sha256(target)
@@ -140,7 +169,14 @@ def stage_libraries(build, prefix, families):
                 continue
             target = prefix / "lib" / original.name
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(original, target, follow_symlinks=False)
+            if target.is_symlink():
+                if not original.is_symlink() or target.readlink() != original.readlink():
+                    raise ValueError(f"conflicting reference library link: {target}")
+            elif target.exists():
+                if original.is_symlink() or sha256(target) != sha256(original):
+                    raise ValueError(f"conflicting reference library: {target}")
+            else:
+                shutil.copy2(original, target, follow_symlinks=False)
             library_files.append({"path": str(target), "symlink": target.is_symlink()})
         if len(library_files) == start:
             raise ValueError("normal reference shared library was not built: " + stem)
@@ -166,15 +202,14 @@ def stage_outputs(build, prefix):
 
 
 def stage_optional_outputs(build, prefix, name):
-    targets, stem = OPTIONAL_ACTORS[name]
-    service_dir = Path("src/service") / name
-    artifacts = stage_executables(build, prefix, targets)
-    libraries = stage_libraries(build, prefix, ((service_dir, stem),))
-    # The optional runners use private configuration. Leave the installed
-    # STATISTICS defaults unchanged.
-    generated = build / service_dir / f"{name}.conf"
-    return {"artifacts": artifacts, "libraries": libraries,
-            "generated_default_configuration": {"path": str(generated), "sha256": sha256(generated)}}
+    actors = OPTIONAL_ACTORS[name]
+    staged = {"artifacts": stage_executables(build, prefix, actors.executables),
+              "libraries": stage_libraries(build, prefix, actors.libraries)}
+    if actors.generated_config is not None:
+        # Optional runners use private settings without changing installed defaults.
+        generated = build / actors.generated_config
+        staged["generated_default_configuration"] = {"path": str(generated), "sha256": sha256(generated)}
+    return staged
 
 
 def build_reference(args):
@@ -193,8 +228,9 @@ def build_reference(args):
               "scope": "Full upstream STATISTICS executables and normal util/statistics shared libraries; other GNUnet services are not built by this target selection."}
     optional = [name for name in OPTIONAL_ACTORS if getattr(args, f"with_{name}")]
     if optional:
-        names = ", ".join(["STATISTICS", *(name.upper() for name in optional[:-1])])
-        report["scope"] = f"Full upstream {names} and {optional[-1].upper()} executables and their normal shared libraries."
+        names = ", ".join(name.replace("_", "-").upper() for name in ("statistics", *optional[:-1]))
+        last = optional[-1].replace("_", "-").upper()
+        report["scope"] = f"Full upstream {names} and {last} executables and their normal shared libraries."
     try:
         policy_sha256 = sha256(POLICY)
         if published:
@@ -229,9 +265,9 @@ def build_reference(args):
             setup.append("--wrap-mode=nodownload")
         if args.ninja:
             env["NINJA"] = str(args.ninja.resolve())
-        compile_targets = [Path(path).name for path in STATISTICS_TARGETS.values()]
+        compile_targets = [Path(executable.build_path).name for executable in STATISTICS_TARGETS.values()]
         for name in optional:
-            compile_targets.extend(Path(path).name for path in OPTIONAL_ACTORS[name][0].values())
+            compile_targets.extend(Path(executable.build_path).name for executable in OPTIONAL_ACTORS[name].executables.values())
         compile_command = [str(args.meson), "compile", "-C", str(build), "-j", str(args.jobs), *compile_targets]
         for name, command in (("meson-setup", setup), ("meson-build", compile_command)):
             row = run_logged(output, name, command, env)
@@ -265,8 +301,9 @@ def main():
     sources.add_argument("--source", type=Path, help="unmodified checkout of the pinned C comparison tag")
     sources.add_argument("--published-inputs", type=Path, help="directory with the GNU archive, detached signature and release-key.asc")
     for name in OPTIONAL_ACTORS:
-        parser.add_argument(f"--with-{name}", action="store_true",
-                            help=f"also build normal {name.upper()} programs from the pinned Git source")
+        profile = name.replace("_", "-")
+        parser.add_argument(f"--with-{profile}", action="store_true",
+                            help=f"also build normal {profile.upper()} programs from the pinned Git source")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--deps-prefix", type=Path)
@@ -276,7 +313,7 @@ def main():
     args = parser.parse_args()
     for name in OPTIONAL_ACTORS:
         if getattr(args, f"with_{name}") and (args.source is None or args.print_target):
-            parser.error(f"--with-{name} requires a pinned Git source build with --source")
+            parser.error(f"--with-{name.replace('_', '-')} requires a pinned Git source build with --source")
     if args.print_target:
         if args.print_target in ("release", "revision"):
             print(TAG if args.print_target == "release" else REVISION)

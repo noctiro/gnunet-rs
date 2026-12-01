@@ -2,26 +2,23 @@
 """Compare normal official C and Rust NAT registration on private Linux IPC."""
 
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
 
-from build_reference import GIT_BUILD, POLICY, check_reference_config, recorded_source_state
-from statistics_daemons import Harness, ROOT, artifact, digest, save
+from daemon_inputs import PinnedBuild
+from statistics_daemons import Harness, artifact, save
 
 SECTION = "nat-interop"
 LOCAL = "127.0.0.1:2086"
 CANDIDATE = "127.0.0.1:31086"
 # Official GNUNET_NAT_AC_GLOBAL | GNUNET_NAT_AC_MANUAL.
 MANUAL_GLOBAL = 4 | 256
-PEER_CREDENTIALS = struct.Struct("=iII")
 
 
 def write_config(path, socket_path):
@@ -52,11 +49,6 @@ def expected_notification(direction):
     }[direction]
 
 
-def stop_owned(harness, owned):
-    harness.finish(owned)
-    harness.check(owned["row"]["name"] + "-stopped-on-request", owned["row"].get("stop_signal") == "SIGTERM")
-
-
 def case(output, report, client, service, c_environment, direction):
     output.mkdir()
     with tempfile.TemporaryDirectory(prefix="gn-nat-") as temporary:
@@ -82,20 +74,13 @@ def case(output, report, client, service, c_environment, direction):
         options = ["-c", config, "-L", "ERROR"]
         try:
             daemon = harness.start("nat-service", [service, *options], env=service_env)
-            harness.ready(daemon, endpoint)
-            with socket.socket(socket.AF_UNIX) as peer:
-                peer.settimeout(0.1)
-                peer.connect(str(endpoint))
-                pid, uid, _ = PEER_CREDENTIALS.unpack(
-                    peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, PEER_CREDENTIALS.size))
-                harness.check("service-owns-listener", pid == daemon["process"].pid and uid == os.geteuid(),
-                              {"pid": pid, "uid": uid})
+            harness.ready_owned_unix(daemon, endpoint)
             # A terminal makes the official C CLI flush each callback line.
             monitor = harness.start("nat-client", [client, *options, "--section", SECTION, "--in", LOCAL, "--udp"],
                                     watch=True)
             harness.watch_line(monitor, "manual-address-added", expected_notification(direction))
-            stop_owned(harness, monitor)
-            stop_owned(harness, daemon)
+            harness.finish(monitor, require_stop=True)
+            harness.finish(daemon, require_stop=True)
             harness.check("socket-removed", not os.path.lexists(endpoint))
             harness.check("configuration-unchanged", artifact(config, output) == report["configuration"])
         finally:
@@ -105,58 +90,22 @@ def case(output, report, client, service, c_environment, direction):
             raise RuntimeError("NAT process cleanup failed")
 
 
-def source_revision():
-    subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT, check=True)
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-
-
 def run(args, report):
-    raw = args.reference.read_bytes()
-    receipt = json.loads(raw)
-    if (receipt.get("kind") != GIT_BUILD or receipt.get("status") != "passed"
-            or receipt.get("source_unchanged") is not True or "nat" not in receipt):
-        raise ValueError("expected the unmodified pinned Git C build with --with-nat")
-    upstream = recorded_source_state(receipt)
-    if upstream != receipt["upstream"]:
-        raise ValueError("reference source changed since build")
-    reference = receipt["nat"]
-    inputs = [*reference["artifacts"].values(), *reference["libraries"], *receipt["libraries"],
-              receipt["generated_config"], reference["generated_default_configuration"],
-              {"path": Path(__file__).with_name("build_reference.py"), "sha256": receipt["builder_sha256"]},
-              {"path": POLICY, "sha256": receipt["reference_policy_sha256"]}]
-    for row in reference["artifacts"].values():
-        inputs.append({"path": row["built_path"], "sha256": row["sha256"]})
-    check_reference_config(Path(receipt["generated_config"]["path"]), upstream["tag"].removeprefix("v"))
-    prefix = Path(receipt["prefix"])
-    c_env = {"GNUNET_PREFIX": str(prefix), "LD_LIBRARY_PATH": str(prefix / "lib")}
-    if receipt["runtime_environment"] != {**c_env, "DYLD_LIBRARY_PATH": str(prefix / "lib")}:
-        raise ValueError("reference loader environment does not match the staged prefix")
-    for row in inputs:
-        if digest(row["path"]) != row["sha256"]:
-            raise ValueError(f"reference artifact changed: {row['path']}")
-    c_client, c_service = (Path(reference["artifacts"][name]["path"]) for name in ("client", "service"))
+    reference = PinnedBuild.load(args.reference, "nat")
+    c_client, c_service = (reference.executables[name] for name in ("client", "service"))
     rust_client, rust_service = (path.resolve(strict=True) for path in (args.rust_client, args.rust_service))
-    actors = {"c_client": c_client, "c_service": c_service, "rust_client": rust_client, "rust_service": rust_service}
-    if any(not os.access(path, os.X_OK) for path in actors.values()):
-        raise ValueError("NAT participants must be executable")
-    participants = {name: {"path": str(path), "sha256": digest(path)} for name, path in actors.items()}
-    revision = source_revision()
-    report.update(source_revision=revision, upstream=upstream, participants=participants,
-                  reference_receipt_sha256=hashlib.sha256(raw).hexdigest())
-    (args.output / "reference-build.json").write_bytes(raw)
+    inputs = reference.bind(args.output, report, {"c_client": c_client, "c_service": c_service,
+                                                  "rust_client": rust_client, "rust_service": rust_service})
     for direction, client, service in (("C-to-Rust", c_client, rust_service), ("Rust-to-C", rust_client, c_service)):
         observation = report["directions"][direction] = {"status": "failed"}
         try:
-            case(args.output / direction, observation, client, service, c_env, direction)
+            case(args.output / direction, observation, client, service, reference.environment, direction)
             observation["status"] = "passed"
         except InterruptedError:
             raise
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
             observation["failure"] = f"{type(error).__name__}: {error}"
-    if (source_revision() != revision or recorded_source_state(receipt) != upstream
-            or args.reference.read_bytes() != raw
-            or any(digest(row["path"]) != row["sha256"] for row in (*inputs, *participants.values()))):
-        raise ValueError("a NAT comparison input changed during the run")
+    inputs.verify()
     return all(row["status"] == "passed" for row in report["directions"].values())
 
 

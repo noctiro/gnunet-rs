@@ -182,6 +182,29 @@ address class. The Linux CI run retains the observations and verifies graceful
 process and listener retirement. The configured address is a candidate; this
 profile does not test STUN, reachability, port mapping or connection reversal.
 
+## Compare direct NAT tests
+
+Add `--with-nat-test` to the pinned Git reference build to stage the C
+`gnunet-nat-auto` client and `gnunet-nat-server` challenge server. Use a clean
+Linux checkout, the three Rust programs and a new output directory:
+
+```sh
+python3 -B tools/reference/nat_test.py \
+  --reference "$gnunet_ref/build/build-result.json" \
+  --rust-client target/debug/gnunet-nat-auto \
+  --rust-service target/debug/gnunet-nat-server \
+  --rust-nat target/debug/gnunet-service-nat \
+  --output target/nat-test-reference/new-run
+```
+
+Each production client uses the opposite implementation's challenge server
+for a direct nonzero-port UDP or TCP test. Both clients register through the
+same Rust NAT service. The services use private Unix sockets, and the
+challenge goes to `127.0.0.1`. The fixture supplies both NAT server section
+names used by C.
+This profile covers direct delivery only. It does not test public addresses,
+automatic configuration, or connection reversal.
+
 ## HELLO contracts
 
 `hello_owner.py` runs normal and deterministic C/Rust HELLO comparisons and
@@ -201,6 +224,26 @@ The output must be new. `--update-ledger` explicitly records the generated
 foundation report; without it, the ledger is unchanged. Normative changes require
 reviewing the acceptance map's requirement digest. A previous report does not
 certify changed inputs.
+
+## Compare RESOLVER hosts lookups
+
+Add `--with-resolver` to the pinned Git reference build to stage the official
+`gnunet-resolver` and `gnunet-service-resolver`. Use a clean Linux checkout and
+a new output directory:
+
+```sh
+python3 -B tools/reference/resolver_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" \
+  --rust-client target/debug/gnunet-resolver --rust-service target/debug/gnunet-service-resolver \
+  --output target/resolver-reference/new-run
+```
+
+Each production CLI resolves one IPv4 and one IPv6 alias through the other
+implementation's daemon over a private Unix socket. The runner selects both
+aliases from the unmodified `/etc/hosts`, excludes numeric and built-in
+loopback lookups, and checks the exact addresses and listener retirement.
+Both alias families must be available. This profile covers forward hosts-file
+lookups; it does not cover PTR or upstream DNS.
 
 ## Other profiles
 

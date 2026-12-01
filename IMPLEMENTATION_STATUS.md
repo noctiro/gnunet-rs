@@ -35,6 +35,12 @@ the comparison.
   `[gnunet-nat-server]`. Testing with the C server currently requires
   configuring its listener at the same endpoint the client uses. Default
   deployment requires the C server to read the installed service section.
+- **NAT wildcard loopback registration (upstream C).** The `v0.29.1` C NAT
+  daemon drops IPv4 loopback candidates for wildcard registrations even with
+  `RETURN_LOCAL_ADDRESSES=YES`. This includes a configured manual candidate
+  used by a NAT-TEST client. Official loopback registration with that binding
+  requires the C daemon to honor the option for wildcard requests.
+  [C address selection](https://git.gnunet.org/gnunet/gnunet/file/src/service/nat/gnunet-service-nat.c.html#l721)
 - **NAT-TEST reversal (upstream C).** The published `0.29.0` C caller's
   `PORT=0` path registers no bound address and sends a zero reversal
   challenge, which the reversal helper rejects as a port. The C caller must

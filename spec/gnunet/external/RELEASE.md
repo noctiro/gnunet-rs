@@ -200,6 +200,12 @@ activation mechanisms on each release target.
 For shipped [system DNS providers](../../../adapters/resolver-std/README.md#platforms-and-entry-points),
 verify A, AAAA and PTR results through RESOLVER IPC, system search and
 split DNS, and cancellation on timeout or disconnect.
+The [Linux C/Rust executable comparison](../../../tools/reference/README.md#compare-resolver-hosts-lookups)
+checks forward IPv4 and IPv6 hosts-file lookups in both directions.
+The desktop archive and deployment checks query the extracted node over
+its private RESOLVER endpoint. They record whether the native provider
+returns the host's loopback records. A missing record does not establish
+positive coverage for its type.
 
 The desktop workflow assembles an [unsigned macOS DNS application](../../../apps/gnunet-service-dns/macos/README.md)
 for each supported macOS architecture. Retain the archive and its receipt for
@@ -213,6 +219,10 @@ The [Linux NAT executable comparison](../../../tools/reference/README.md#compare
 exercises registration and configured address notification on private Unix IPC.
 Native discovery, automatic configuration and reachability require their own
 profiles.
+The [NAT-TEST direct comparison](../../../tools/reference/README.md#compare-direct-nat-tests)
+exercises nonzero-port UDP and TCP challenges in both directions on loopback,
+with the Rust NAT daemon supplying local registration. It does not qualify
+router reachability or connection reversal.
 
 For [Messenger history](../../../crates/gnunet-messenger-core/ARCHIVE.md),
 qualify membership changes beyond the working session, epoch and contact
