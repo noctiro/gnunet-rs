@@ -32,6 +32,10 @@ gnunet_node_args="--tcp-dual-stack 2086 --udp4-bind 0.0.0.0:2086 --udp6-bind '[:
 `gnunet-node --help` lists the available options. Preserve the state directory
 across upgrades. Local IPC is private to the service account.
 
+To query the embedded Resolver, run `gnunet-resolver -c FILE --reverse 127.0.0.1`
+as `gnunet`. Set `UNIXPATH = /var/db/gnunet-node/ipc/resolver` in the file's
+`[resolver]` section. Use the actual IPC directory if you change the script.
+
 ## Lifecycle
 
 `service gnunet_node status` checks the supervisor using its locked,

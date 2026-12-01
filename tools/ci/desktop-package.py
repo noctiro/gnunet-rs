@@ -394,7 +394,34 @@ def native_resolver_results(family):
     return {str(address) for address in answers}
 
 
-def verify_resolver(process, ipc, log):
+def packaged_environment(prefix):
+    env = {name: value for name, value in os.environ.items()
+           if not name.upper().startswith(("GNUNET_", "XDG_"))}
+    env["PATH"] = os.pathsep.join((str(prefix / "bin"), os.defpath))
+    return env
+
+
+def verify_resolver_client(prefix, ipc, address, names, trace):
+    config = ipc.parent / "resolver.conf"
+    config.write_bytes(b"[resolver]\nUNIXPATH = " + os.fsencode(ipc / "resolver") + b"\n")
+    result = subprocess.run(
+        [prefix / "bin" / f"gnunet-resolver{EXE}", "-c", config, "--reverse", address],
+        env=packaged_environment(prefix), stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+    )
+    rows = result.stdout.decode("ascii", errors="backslashreplace").splitlines()
+    expected = names or {address}
+    success = (result.returncode == 0 and len(rows) == len(expected)
+               and {row.removesuffix(".").lower() for row in rows} == expected)
+    status = ("matched" if names else "numeric-fallback") if success else "mismatch"
+    print(json.dumps({"probe": "gnunet-resolver", "query": address, "exit": result.returncode,
+                      "stdout": rows, "stderr": result.stderr.decode("utf-8", errors="replace"),
+                      "expected": sorted(expected), "status": status}),
+          file=trace, flush=True)
+    if not success:
+        raise RuntimeError("shipped gnunet-resolver did not return the embedded service's reverse result")
+
+
+def verify_resolver(process, prefix, ipc, log):
     endpoint = ipc / "resolver"
     with log.open("x", encoding="utf-8") as trace, socket.socket(socket.AF_UNIX) as stream:
         stream.settimeout(5)
@@ -423,11 +450,14 @@ def verify_resolver(process, ipc, log):
                               "resolver": sorted(observed), "status": status}), file=trace, flush=True)
             if status == "mismatch" or record == "A" and status != "matched":
                 raise RuntimeError(f"RESOLVER {record} did not return the native loopback result; see {log}")
+            if reverse:
+                verify_resolver_client(prefix, ipc, name, observed, trace)
         if process.poll() is not None:
             raise RuntimeError("node exited during the RESOLVER checks")
 
 
-def run_node(binary, state, ipc, config, log, *, resolver_log=None):
+def run_node(prefix, state, ipc, config, log, *, resolver_log=None):
+    binary = prefix / "bin" / f"gnunet-node{EXE}"
     output = log.with_suffix(".stdout")
     errors = log.with_suffix(".stderr")
     try:
@@ -444,7 +474,7 @@ def run_node(binary, state, ipc, config, log, *, resolver_log=None):
                         or any(not 0 < int(port) < 65536 for port in match.groups()[1:])):
                     raise RuntimeError(f"invalid node readiness: {line!r}")
                 if resolver_log is not None:
-                    verify_resolver(process, ipc, resolver_log)
+                    verify_resolver(process, prefix, ipc, resolver_log)
                 if process.poll() is not None:
                     raise RuntimeError("node exited before the stop request")
             finally:
@@ -571,11 +601,9 @@ START_USER_SERVICES = YES
 [statistics]
 RUN_PER_USER = YES
 """)
-    env = {name: value for name, value in os.environ.items()
-           if not name.upper().startswith(("GNUNET_", "XDG_"))}
+    env = packaged_environment(prefix)
     env.update(GNUNET_PREFIX=str(prefix), GNUNET_BASE_CONFIG=str(data / "config.d"),
-               GNUNET_PACKAGE_STATE=str(state), GNUNET_PACKAGE_IPC=str(ipc),
-               PATH=os.pathsep.join((str(prefix / "bin"), os.defpath)))
+               GNUNET_PACKAGE_STATE=str(state), GNUNET_PACKAGE_IPC=str(ipc))
     with (logs / "arm-clients.log").open("x", encoding="utf-8") as trace:
         for phase, initial in (("start", True), ("restart", False)):
             print(f"ARM {phase}", file=trace, flush=True)
@@ -587,8 +615,10 @@ def verify(prefix, logs):
     prefix = prefix.resolve(strict=True)
     binary = prefix / "bin" / f"gnunet-node{EXE}"
     for path in (binary, prefix / "bin" / f"gnunet-arm{EXE}",
+                 prefix / "bin" / f"gnunet-resolver{EXE}",
                  prefix / "bin" / f"gnunet-statistics{EXE}",
                  prefix / "lib/gnunet/libexec" / f"gnunet-service-arm{EXE}",
+                 prefix / "lib/gnunet/libexec" / f"gnunet-service-resolver{EXE}",
                  prefix / "lib/gnunet/libexec" / f"gnunet-service-statistics{EXE}",
                  prefix / "share/gnunet/config.d/00-paths.conf",
                  prefix / "share/gnunet/service/README.md", prefix / "share/doc/gnunet/LICENSE"):
@@ -601,8 +631,8 @@ def verify(prefix, logs):
         state, ipc, config = (directory / name for name in ("state", "ipc", "probe.conf"))
         private_directories(state, ipc)
         shutil.copyfile(PROBE_CONFIG, config)
-        original = run_node(binary, state, ipc, config, logs / "start", resolver_log=logs / RESOLVER_LOG)
-        if run_node(binary, state, ipc, config, logs / "restart") != original:
+        original = run_node(prefix, state, ipc, config, logs / "start", resolver_log=logs / RESOLVER_LOG)
+        if run_node(prefix, state, ipc, config, logs / "restart") != original:
             raise RuntimeError("restarted node changed identity")
         verify_managed_statistics(prefix, directory, logs)
 

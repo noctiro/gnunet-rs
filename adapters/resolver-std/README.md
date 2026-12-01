@@ -41,6 +41,8 @@ the system name service on Linux and FreeBSD. The system owns DNS policy. The
 adapter sends A, AAAA and PTR results over normal
 RESOLVER IPC and omits IPv6 addresses that require a scope. Each question
 admits up to 32 answers. System DNS requires an unprotected socket policy.
+On macOS, intermediate DNS-SD records can end a batch but do not settle a
+lookup before a requested record or a native negative answer arrives.
 [Apple DNS-SD](https://developer.apple.com/documentation/dnssd/dnsservicequeryrecord(_:_:_:_:_:_:_:_:)) ·
 [Windows DNS Client](https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnsqueryex) ·
 [Linux getaddrinfo](https://man7.org/linux/man-pages/man3/getaddrinfo.3.html) ·

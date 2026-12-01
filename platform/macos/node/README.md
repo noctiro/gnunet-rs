@@ -28,6 +28,10 @@ upstreams. Use one array entry per argument as shown in the plist.
 `gnunet-node --help` lists the available options. Preserve the state directory
 across upgrades. Local IPC is private to the service account.
 
+To query the embedded Resolver, run `gnunet-resolver -c FILE --reverse 127.0.0.1`
+as `gnunet`. Set `UNIXPATH = /var/db/gnunet-node/ipc/resolver` in the file's
+`[resolver]` section. Use the actual IPC directory if you change the job.
+
 ## Lifecycle
 
 Use `sudo launchctl bootout system/org.gnunet.node` to unload the job and stop

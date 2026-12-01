@@ -19,19 +19,24 @@ The example enables outbound TCP peering and local IPC.
 
 ```powershell
 $account = Get-Credential "$env:COMPUTERNAME\gnunet"
-$command = '"C:\Program Files\GNUnet\bin\gnunet-node.exe" --windows-service --state-directory "C:\ProgramData\GNUnet\state" --ipc-directory "C:\ProgramData\GNUnet\run" --outbound-tcp'
+$command = '"C:\Program Files\GNUnet\bin\gnunet-node.exe" --windows-service --state-directory "C:\ProgramData\GNUnet\state" --ipc-directory "C:\ProgramData\GNUnet\run" --bootstrap-data-directory "C:\Program Files\GNUnet\share\gnunet" --outbound-tcp'
 New-Service -Name 'gnunet-node' -DisplayName 'GNUnet node' `
     -BinaryPathName $command -Credential $account -StartupType Manual
 ```
 
 Keep the executable path quoted in `ImagePath`. Use `--config` with an absolute
-path readable by the service account for explicit GNUnet configuration. Use
-`--bootstrap-data-directory` when the deployment supplies packaged `hellos` and
+path readable by the service account for explicit GNUnet configuration.
+The bootstrap data directory supplies any staged `hellos`. Use
 `--dns-server ADDRESS:PORT` to specify an upstream DNS endpoint. For a listening
 node, use `--tcp-bind ADDRESS:PORT` or `--tcp-dual-stack PORT` with
 `--udp4-bind ADDRESS:PORT` and optional `--udp6-bind ADDRESS:PORT` in place of
 `--outbound-tcp`. Configure Windows Firewall separately for the selected binds.
 [Service registration](https://learn.microsoft.com/powershell/module/microsoft.powershell.management/new-service)
+
+To query the embedded Resolver, run `gnunet-resolver.exe -c FILE --reverse 127.0.0.1`
+as the service account. Set `UNIXPATH = C:\ProgramData\GNUnet\run\resolver`
+in the file's `[resolver]` section, using the directory given to
+`--ipc-directory`.
 
 The NAT reversal helpers use the service's existing token. Enable the helper
 directory option only for a deployment with permission to open Winsock raw

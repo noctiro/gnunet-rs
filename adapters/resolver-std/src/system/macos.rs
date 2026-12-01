@@ -1,11 +1,13 @@
 //! DNS-SD one-shot queries on original serial dispatch queues.
+mod records;
+
 use super::{Answer, Question};
-use gnunet_dns::{MAX_NAME_LENGTH, MAX_WIRE_NAME_LENGTH, Name, class};
+use gnunet_dns::{MAX_NAME_LENGTH, MAX_WIRE_NAME_LENGTH, class};
+use records::{Batch, Kind, Record, Update};
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     future::Future,
     io,
-    net::Ipv4Addr,
     pin::Pin,
     ptr::{self, NonNull},
     slice,
@@ -14,21 +16,10 @@ use std::{
 };
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
-const MORE_COMING: u32 = 0x1;
-const ADD: u32 = 0x2;
-// DNS-SD reports negative records only when this flag is enabled. The daemon
-// tries its own search domains before emitting the final negative result.
+// Subscribe to intermediate and negative results. The daemon owns search.
 const RETURN_INTERMEDIATES: u32 = 0x1000;
 const TIMEOUT: u32 = 0x10000;
 const NO_SUCH_RECORD: i32 = -65554;
-
-#[derive(Clone, Copy)]
-#[repr(u16)]
-enum Kind {
-    A = 1,
-    Ptr = 12,
-    Aaaa = 28,
-}
 
 pub(crate) struct Request {
     operation: Option<Arc<Operation>>,
@@ -55,11 +46,13 @@ pub(super) fn start(
     let operation = Arc::new(Operation {
         queue: Queue::new()?,
         kind,
-        limit,
         state: Mutex::new(State {
             reference: None,
-            completion: Some(Completion { sender, permit }),
-            rows: Vec::new(),
+            completion: Some(Completion {
+                sender,
+                permit,
+                batch: Batch::new(limit),
+            }),
         }),
     });
     operation
@@ -156,19 +149,18 @@ extern "C" fn run_job(context: *mut c_void) {
 struct Operation {
     queue: Queue,
     kind: Kind,
-    limit: usize,
     state: Mutex<State>,
 }
 
 struct State {
     reference: Option<Reference>,
     completion: Option<Completion>,
-    rows: Vec<(u32, Answer)>,
 }
 
 struct Completion {
     sender: oneshot::Sender<io::Result<Vec<Answer>>>,
     permit: OwnedSemaphorePermit,
+    batch: Batch,
 }
 
 impl Operation {
@@ -200,7 +192,7 @@ impl Operation {
             (state.reference.take(), state.completion.take())
         };
         drop(reference);
-        if let Some(Completion { sender, permit }) = completion {
+        if let Some(Completion { sender, permit, .. }) = completion {
             drop(permit);
             // A caller-owned waker cannot unwind through the native queue.
             let _delivered =
@@ -208,46 +200,16 @@ impl Operation {
         }
     }
 
-    fn receive(&self, flags: u32, interface: u32, answer: io::Result<Option<Answer>>) {
-        let answer = match answer {
-            Ok(answer) => answer,
-            Err(error) => {
-                self.finish(Err(error));
-                return;
-            }
-        };
-        let result = {
-            let mut state = self.state();
-            if let Some(answer) = answer {
-                let rows = &mut state.rows;
-                let previous = rows
-                    .iter()
-                    .position(|(index, value)| *index == interface && value == &answer);
-                match (flags & ADD != 0, previous) {
-                    (true, None) if rows.len() == self.limit => {
-                        drop(state);
-                        self.finish(Err(io::ErrorKind::OutOfMemory.into()));
-                        return;
-                    }
-                    (true, None) => rows.push((interface, answer)),
-                    (false, Some(index)) => {
-                        let _removed = rows.remove(index);
-                    }
-                    (true, Some(_)) | (false, None) => {}
-                }
-            }
-            if flags & MORE_COMING != 0 {
-                return;
-            }
-            let mut distinct = Vec::new();
-            for (_, answer) in state.rows.drain(..) {
-                if !distinct.contains(&answer) {
-                    distinct.push(answer);
-                }
-            }
-            distinct
-        };
-        self.finish(Ok(result));
+    fn receive(&self, update: io::Result<Update>) {
+        let result = update.and_then(|update| match self.state().completion.as_mut() {
+            Some(active) => active.batch.receive(update),
+            None => Ok(None),
+        });
+        match result {
+            Ok(None) => {}
+            Ok(Some(answers)) => self.finish(Ok(answers)),
+            Err(error) => self.finish(Err(error)),
+        }
     }
 }
 
@@ -350,55 +312,30 @@ extern "C" fn reply(
         Arc::increment_strong_count(ptr);
         Arc::from_raw(ptr)
     };
-    if error == NO_SUCH_RECORD {
-        // DNS-SD defines the other fields only when the status is successful.
-        operation.receive(0, 0, Ok(None));
+    let update = if error == NO_SUCH_RECORD {
+        // The other callback fields are undefined when the status is nonzero.
+        Ok(Update::NoRecord)
     } else if error != 0 {
-        operation.finish(Err(dns_error(error)));
-    } else if rrtype == operation.kind as u16 && rrclass == class::INTERNET {
+        Err(dns_error(error))
+    } else if rrtype != operation.kind as u16 || rrclass != class::INTERNET {
+        Ok(Update::Record {
+            flags,
+            record: Record::Intermediate,
+        })
+    } else {
         let length = usize::from(length);
-        let answer = if data.is_null() || length == 0 || length > MAX_WIRE_NAME_LENGTH {
+        if data.is_null() || length == 0 || length > MAX_WIRE_NAME_LENGTH {
             Err(io::ErrorKind::InvalidData.into())
         } else {
             // SAFETY: on success DNS-SD lends length bytes for this callback.
             let bytes = unsafe { slice::from_raw_parts(data.cast::<u8>(), length) };
-            decode(operation.kind, bytes)
-        };
-        operation.receive(flags, interface, answer);
-    }
-}
-
-fn decode(kind: Kind, bytes: &[u8]) -> io::Result<Option<Answer>> {
-    let answer = match kind {
-        Kind::A => {
-            let octets: [u8; 4] = bytes.try_into().map_err(|_| io::ErrorKind::InvalidData)?;
-            Answer::V4(Ipv4Addr::from(octets))
-        }
-        Kind::Aaaa => {
-            let octets: [u8; 16] = bytes.try_into().map_err(|_| io::ErrorKind::InvalidData)?;
-            return Ok(Answer::unscoped_ipv6(octets));
-        }
-        Kind::Ptr => {
-            let name = Name::from_wire(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
-            let mut dotted = [0; MAX_NAME_LENGTH];
-            let count = name
-                .write_dotted(&mut dotted)
-                .map_err(|_| io::ErrorKind::InvalidData)?;
-            if name
-                .labels()
-                .any(|label| label.contains(&0) || label.contains(&b'.'))
-            {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            let text = if count == 0 {
-                "."
-            } else {
-                std::str::from_utf8(&dotted[..count]).map_err(|_| io::ErrorKind::InvalidData)?
-            };
-            Answer::Name(text.to_owned())
+            operation.kind.decode(bytes).map(|answer| Update::Record {
+                flags,
+                record: Record::Requested { interface, answer },
+            })
         }
     };
-    Ok(Some(answer))
+    operation.receive(update);
 }
 
 fn dns_error(code: i32) -> io::Error {
@@ -439,24 +376,4 @@ unsafe extern "C" {
     fn dispatch_queue_create(label: *const c_char, serial: *const c_void) -> *mut c_void;
     fn dispatch_async_f(queue: *mut c_void, context: *mut c_void, job: extern "C" fn(*mut c_void));
     fn dispatch_release(queue: *mut c_void);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::net::Ipv6Addr;
-
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Assert native PTR decoding and IPv6 scope exclusion"
-    )]
-    fn decodes_ptr_and_excludes_ipv6_scope() -> io::Result<()> {
-        let ptr = decode(Kind::Ptr, b"\x04test\x07example\x00")?;
-        assert!(matches!(ptr, Some(Answer::Name(name)) if name == "test.example"));
-        assert!(decode(Kind::Ptr, b"\x04test").is_err());
-        let scoped = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1);
-        assert!(decode(Kind::Aaaa, &scoped.octets())?.is_none());
-        Ok(())
-    }
 }

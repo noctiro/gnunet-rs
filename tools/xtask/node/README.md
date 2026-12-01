@@ -39,7 +39,9 @@ Unix stream using official request and response frames. It compares `localhost`
 A and AAAA and `127.0.0.1` PTR with the host's own lookups. The evidence records
 an unavailable AAAA when the host has no IPv6 result, and an unavailable PTR
 when the native DNS-SD or Windows DNS Client returns no reverse record. Neither
-counts as a positive result. Search and split DNS, timeout and disconnect
+counts as a positive result. The shipped `gnunet-resolver` command separately
+checks the configured socket with a reverse lookup, recording numeric fallback
+when the service returns no PTR. Search and split DNS, timeout and disconnect
 cancellation require separate native profiles.
 
 The `desktop-evidence-*` artifacts retain each attempted probe's `package.json`
@@ -136,6 +138,11 @@ to select explicit upstreams or disable DNS.
 | macOS | [launchd](../../../platform/macos/node/README.md) |
 | FreeBSD | [rc.d](../../../platform/freebsd/node/README.md) |
 | Windows | [Service Control Manager](../../../platform/windows/node/README.md) |
+
+Clients of the embedded Resolver run as the service account and use a separate
+configuration file pointing `[resolver] UNIXPATH` at the node's IPC directory
+with `resolver` appended. The staged ARM-managed configuration selects its own
+per-user socket.
 
 ## Stage a system image input
 

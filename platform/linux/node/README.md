@@ -26,6 +26,10 @@ drop-in with an empty `ExecStart=` followed by the complete replacement
 options. `gnunet-node --help` lists listening, explicit configuration and
 numeric DNS upstream options.
 
+To query the embedded Resolver, run `gnunet-resolver -c FILE --reverse 127.0.0.1`
+as `gnunet`. Set `UNIXPATH = /run/gnunet-node/resolver` in the file's
+`[resolver]` section. Use the actual IPC directory if you change the unit.
+
 ## Lifecycle
 
 `systemctl start` waits for the node's readiness barrier. For shutdown use
