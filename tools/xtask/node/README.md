@@ -69,10 +69,35 @@ at `share/applications/gnunet-uri.desktop`. For a custom prefix, add its
 directory to `PATH`. To select it as the default handler, run
 `xdg-mime default gnunet-uri.desktop x-scheme-handler/gnunet`.
 
-On Unix the included service recipe expects `/usr/local`. To use another
-managed install location, stage your own prefix with `--install-prefix`.
-See the [release criteria](../../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification)
-for service-manager, interoperability and distribution qualification.
+## Target deployment images
+
+Use a clean checkout of the same release commit on each disposable, exclusive
+deployment image. On Unix, use Python with `tarfile.data_filter` (Python 3.11.4
+or newer). Copy the original manifest, selected archive and its CI
+evidence directory in the layout above; the other archives are not needed on
+this host. Use the recorded image build or snapshot ID as the image label.
+For example, on an x86-64 Linux image:
+
+```sh
+python3 -B tools/ci/desktop-package.py qualify-deployment target/desktop-candidate \
+  --profile x86_64-unknown-linux-gnu --image-id "$image_id" \
+  --output target/desktop-deployment
+```
+
+This runs the same foreground, ARM and STATISTICS checks and the native service
+recipe from a private copy of the verified archive. It does not build anything.
+Keep `deployment.json` and its logs with the candidate manifest. The receipt
+binds the archive and CI receipts to the clean checkout, observed host version
+and declared image ID.
+
+Use an image with the intended runtime dependencies and no compiler or SDK
+added for the probe. On Unix, the manager check needs root through `sudo -n`
+when invoked as a regular user. On Windows it needs elevated PowerShell 7,
+local NTFS state, and no existing `gnunet-node` service. The probe temporarily
+registers a service. Discard the image after testing; Windows service-owned
+state is retained on it. This covers the binaries used by the lifecycle and
+activation probes. Qualify other commands, providers and interoperability
+under their own [release profiles](../../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification).
 
 ## Deploy as an operating-system service
 

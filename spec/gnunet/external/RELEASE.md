@@ -186,9 +186,11 @@ on every platform. Keep the `desktop-evidence-*` artifacts and the workflow's
 the SHA-256 of every required archive and both native probe receipts. Before
 signing or distributing the archives, [check the downloaded candidate](../../../tools/xtask/node/README.md#desktop-archives)
 against the clean release checkout and the original manifest from the same CI
-run. This checks package and service lifecycle on the build runners.
-Qualification on target deployment images, SDKs, official C interoperability
-and workload performance require their own results.
+run. Re-run the lifecycle and activation checks on each intended
+[target deployment image](../../../tools/xtask/node/README.md#target-deployment-images)
+using that candidate's exact archive and retain the separate deployment receipt
+and logs. Validate additional runtime dependencies, SDKs, official C
+interoperability and workload performance with their own profiles.
 
 For shipped [system DNS providers](../../../adapters/resolver-std/README.md#platforms-and-entry-points),
 verify A, AAAA and PTR results through RESOLVER IPC, system search and

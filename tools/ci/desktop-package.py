@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a desktop prefix and exercise the extracted native programs."""
+"""Build, verify and qualify desktop archives on native hosts."""
 
 import argparse
 from contextlib import contextmanager
@@ -31,6 +31,7 @@ VALUE = "42"
 EVIDENCE_SCHEMA = 2
 PACKAGE_PROBE = "desktop-archive-package-probe"
 SERVICE_PROBE = "desktop-archive-service-probe"
+DEPLOYMENT_PROBE = "desktop-archive-deployment-probe"
 PROFILES = Path(__file__).with_name("desktop-profiles.json")
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -120,45 +121,55 @@ def expect_archive(observed, expected, path):
         raise ValueError(f"{path}: receipt does not identify the supplied archive")
 
 
+def host_identity():
+    return {"system": platform.system(), "machine": platform.machine(), "release": platform.release()}
+
+
+def require_host(profile, host):
+    if not isinstance(host, dict):
+        raise ValueError(f"missing native host for {profile['name']}")
+    machine = str(host.get("machine", "")).lower()
+    machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    release = host.get("release")
+    if (host.get("system") != profile["system"] or machine != profile["machine"]
+            or not isinstance(release, str) or not release
+            or ("release" in profile and not re.fullmatch(
+                rf"{re.escape(profile['release'])}-RELEASE(?:-p[0-9]+)?", release))):
+        raise ValueError(f"wrong native host for {profile['name']}: {host!r}")
+
+
+def check_profile(archive, directory, revision, profile):
+    require_file(archive)
+    actual = archive_identity(archive)
+    target = profile["target"]
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"expected an evidence directory: {directory}")
+    package_path = directory / "package.json"
+    package, package_sha256 = read_passed(package_path, PACKAGE_PROBE, revision, target)
+    expect_archive(package.get("archive"), actual, package_path)
+    host = package.get("host")
+    require_host(profile, host)
+    service_path = directory / "service.json"
+    service, service_sha256 = read_passed(service_path, SERVICE_PROBE, revision, target)
+    if service.get("package_receipt_sha256") != package_sha256:
+        raise ValueError(f"{service_path}: service probe did not use the supplied package receipt")
+    if type(service.get("exit_code")) is not int or service["exit_code"] != 0:
+        raise ValueError(f"{service_path}: service probe did not exit successfully")
+    for field in ("archive_before", "archive_after"):
+        expect_archive(service.get(field), actual, service_path)
+    return {"profile": profile["name"], "host": host, "archive": actual,
+            "receipts": {"package.json": package_sha256, "service.json": service_sha256}}
+
+
 def verify_candidate(archives, evidence, revision):
     if not REVISION.fullmatch(revision):
         raise ValueError("expected a full lowercase Git commit ID")
     profiles = desktop_profiles()
     same_entries(archives, {p["archive"] for p in profiles})
     same_entries(evidence, {f"desktop-evidence-{p['name']}" for p in profiles})
-    result = []
-    for profile in profiles:
-        archive = archives / profile["archive"]
-        require_file(archive)
-        actual = archive_identity(archive)
-        target = profile["target"]
-        directory = evidence / f"desktop-evidence-{profile['name']}"
-        if directory.is_symlink() or not directory.is_dir():
-            raise ValueError(f"expected an evidence directory: {directory}")
-        package_path = directory / "package.json"
-        package, package_sha256 = read_passed(package_path, PACKAGE_PROBE, revision, target)
-        expect_archive(package.get("archive"), actual, package_path)
-        host = package.get("host")
-        if not isinstance(host, dict):
-            raise ValueError(f"{package_path}: missing native host")
-        machine = str(host.get("machine", "")).lower()
-        machine = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
-        release = host.get("release")
-        if (host.get("system") != profile["system"] or machine != profile["machine"]
-                or not isinstance(release, str) or not release
-                or ("release" in profile and not re.fullmatch(
-                    rf"{re.escape(profile['release'])}-RELEASE(?:-p[0-9]+)?", release))):
-            raise ValueError(f"{package_path}: wrong native host for {profile['name']}: {host!r}")
-        service_path = directory / "service.json"
-        service, service_sha256 = read_passed(service_path, SERVICE_PROBE, revision, target)
-        if service.get("package_receipt_sha256") != package_sha256:
-            raise ValueError(f"{service_path}: service probe did not use the supplied package receipt")
-        if type(service.get("exit_code")) is not int or service["exit_code"] != 0:
-            raise ValueError(f"{service_path}: service probe did not exit successfully")
-        for field in ("archive_before", "archive_after"):
-            expect_archive(service.get(field), actual, service_path)
-        result.append({"profile": profile["name"], "host": host, "archive": actual,
-                       "receipts": {"package.json": package_sha256, "service.json": service_sha256}})
+    result = [check_profile(archives / profile["archive"],
+                            evidence / f"desktop-evidence-{profile['name']}", revision, profile)
+              for profile in profiles]
     return {"schema": EVIDENCE_SCHEMA, "kind": "desktop-candidate", "status": "passed",
             "source_revision": revision, "profiles": result}
 
@@ -178,6 +189,70 @@ def check_candidate(root):
     if checkout_revision() != revision:
         raise ValueError("source revision changed during candidate intake")
     return revision
+
+
+def verify_deployment_inputs(candidate, archive, profile, revision):
+    manifest = candidate / "desktop-candidate.json"
+    require_file(manifest)
+    with manifest.open("rb") as stream:
+        raw = stream.read(64 * 1024 + 1)
+    if len(raw) > 64 * 1024:
+        raise ValueError(f"oversized candidate manifest: {manifest}")
+    report = json.loads(raw)
+    if (not isinstance(report, dict) or type(report.get("schema")) is not int
+            or report["schema"] != EVIDENCE_SCHEMA
+            or report.get("kind") != "desktop-candidate" or report.get("status") != "passed"
+            or report.get("source_revision") != revision or not isinstance(report.get("profiles"), list)):
+        raise ValueError(f"{manifest}: expected the frozen candidate manifest for {revision}")
+    rows = report["profiles"]
+    if ([row.get("profile") if isinstance(row, dict) else None for row in rows]
+            != [entry["name"] for entry in desktop_profiles()]):
+        raise ValueError(f"{manifest}: candidate profile matrix differs from the source")
+    directory = candidate / "evidence" / f"desktop-evidence-{profile['name']}"
+    selected = check_profile(archive, directory, revision, profile)
+    if selected not in rows:
+        raise ValueError(f"{manifest}: selected profile does not match its archive and CI receipts")
+    return {"manifest_sha256": hashlib.sha256(raw).hexdigest(), "profile": selected}
+
+
+def deployment_host(profile):
+    host = host_identity()
+    require_host(profile, host)
+    host["version"] = platform.version()
+    system = host["system"]
+    if system == "Linux":
+        release = platform.freedesktop_os_release()
+        host["os_release"] = {key: release[key] for key in ("ID", "VERSION_ID", "VARIANT_ID") if key in release}
+    elif system == "Darwin":
+        # An arm64 process is native; an x86_64 process may be translated.
+        if profile["machine"] == "x86_64":
+            arm64 = subprocess.check_output(["/usr/sbin/sysctl", "-in", "hw.optional.arm64"],
+                                            text=True, timeout=5).strip()
+            if arm64 not in ("", "0"):
+                raise ValueError("macOS deployment evidence requires a native, untranslated host profile")
+        host["macos_version"] = platform.mac_ver()[0]
+        host["macos_build"] = subprocess.check_output(["/usr/bin/sw_vers", "-buildVersion"],
+                                                      text=True, timeout=5).strip()
+    elif system == "FreeBSD":
+        host["userland_release"] = subprocess.check_output(["/bin/freebsd-version", "-u"],
+                                                           text=True, timeout=5).strip()
+        require_host(profile, {**host, "release": host["userland_release"]})
+    elif system == "Windows":
+        import ctypes
+        from ctypes import wintypes
+
+        query = ctypes.WinDLL("kernel32", use_last_error=True).IsWow64Process2
+        query.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.USHORT), ctypes.POINTER(wintypes.USHORT))
+        query.restype = wintypes.BOOL
+        process, native = wintypes.USHORT(), wintypes.USHORT()
+        if not query(wintypes.HANDLE(-1), ctypes.byref(process), ctypes.byref(native)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        # IMAGE_FILE_MACHINE_UNKNOWN for a native process, then AMD64 or ARM64.
+        if process.value != 0 or native.value != {"x86_64": 0x8664, "aarch64": 0xAA64}[profile["machine"]]:
+            raise ValueError("Windows deployment evidence requires a native, untranslated host profile")
+        host["windows_version"] = list(sys.getwindowsversion().platform_version)
+        host["windows_edition"] = platform.win32_edition()
+    return host
 
 
 @contextmanager
@@ -412,6 +487,28 @@ def archive_owner(member):
     return member
 
 
+def windows_tar():
+    return Path(os.environ["SystemRoot"]) / "System32/tar.exe"
+
+
+def verify_archive(archive, work, evidence, *, env=None, stdout=None):
+    extracted = work / "extracted"
+    extracted.mkdir(mode=0o700)
+    if WINDOWS:
+        subprocess.run([windows_tar(), "-xf", archive, "-C", extracted], env=env, check=True)
+    else:
+        if not hasattr(tarfile, "data_filter"):
+            raise RuntimeError("desktop archive extraction requires Python with tarfile.data_filter (3.11.4 or newer)")
+        with tarfile.open(archive, "r:gz") as bundle:
+            bundle.extractall(extracted, filter="data")
+    # Windows console events reach only the node's group in this private console.
+    subprocess.run(
+        [sys.executable, "-I", "-B", Path(__file__).resolve(), "verify", extracted / "gnunet-node", evidence],
+        env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT,
+        creationflags=subprocess.CREATE_NEW_CONSOLE if WINDOWS else 0, check=True,
+    )
+
+
 def package(target, output):
     extension = ".zip" if WINDOWS else ".tar.gz"
     if not output.name.endswith(extension):
@@ -422,13 +519,10 @@ def package(target, output):
         raise FileExistsError(output)
     evidence = evidence_directory(output)
     evidence.mkdir()
-    tar = Path(os.environ["SystemRoot"]) / "System32/tar.exe" if WINDOWS else "tar"
     with qualification(evidence / "package.json", PACKAGE_PROBE) as report, \
             TemporaryDirectory(prefix="package-", dir=output.parent) as temporary:
         revision = checkout_revision()
-        report.update(target=target, source_revision=revision,
-                      host={"system": platform.system(), "machine": platform.machine(),
-                            "release": platform.release()})
+        report.update(target=target, source_revision=revision, host=host_identity())
         work = Path(temporary)
         prefix = work / "gnunet-node"
         archive = work / output.name
@@ -438,22 +532,13 @@ def package(target, output):
             cwd=ROOT, check=True,
         )
         if WINDOWS:
-            subprocess.run([tar, "-caf", archive, "-C", work, prefix.name], check=True)
+            subprocess.run([windows_tar(), "-caf", archive, "-C", work, prefix.name], check=True)
         else:
             with tarfile.open(archive, "w:gz", compresslevel=6) as bundle:
                 bundle.add(prefix, arcname=prefix.name, filter=archive_owner)
         report["archive"] = archive_identity(archive)
         shutil.rmtree(prefix)
-        subprocess.run([tar, "-xf", archive, "-C", work], check=True)
-        if WINDOWS:
-            # A console event reaches only the node's group in this private console.
-            subprocess.run(
-                [sys.executable, "-B", __file__, "verify", prefix, evidence],
-                stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr,
-                creationflags=subprocess.CREATE_NEW_CONSOLE, check=True,
-            )
-        else:
-            verify(prefix, evidence)
+        verify_archive(archive, work, evidence)
         if checkout_revision() != revision:
             raise ValueError("source revision changed during archive qualification")
         os.link(archive, output)
@@ -469,6 +554,16 @@ def service_command(archive):
     return ["sudo", "-n", *command] if os.geteuid() != 0 else command
 
 
+def run_service(command, log, *, env=None):
+    with log.open("xb") as stream:
+        child = subprocess.run(command, env=env, stdin=subprocess.DEVNULL, stdout=stream,
+                               stderr=subprocess.STDOUT)
+    with log.open("rb") as stream:
+        stream.seek(max(0, log.stat().st_size - 16 * 1024))
+        print(stream.read().decode("utf-8", errors="replace"), end="", flush=True)
+    return child
+
+
 def qualify_service(archive):
     archive = archive.absolute()
     evidence = evidence_directory(archive)
@@ -482,19 +577,65 @@ def qualify_service(archive):
         command = service_command(archive)
         report.update(target=package["target"], source_revision=revision,
                       package_receipt_sha256=package_sha256, argv=[str(arg) for arg in command])
-        with log.open("xb") as stream:
-            child = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=stream,
-                                   stderr=subprocess.STDOUT)
+        child = run_service(command, log)
         report["exit_code"] = child.returncode
-        with log.open("rb") as stream:
-            stream.seek(max(0, log.stat().st_size - 16 * 1024))
-            print(stream.read().decode("utf-8", errors="replace"), end="", flush=True)
         report["archive_after"] = archive_identity(archive)
         child.check_returncode()
         if report["archive_before"] != report["archive_after"]:
             raise RuntimeError("desktop archive changed during service qualification")
         if checkout_revision() != revision:
             raise ValueError("source revision changed during service qualification")
+
+
+def qualify_deployment(candidate, profile_name, image_id, output):
+    profiles = {profile["name"]: profile for profile in desktop_profiles()}
+    if profile_name not in profiles:
+        raise ValueError(f"unknown desktop profile: {profile_name}")
+    profile = profiles[profile_name]
+    if not 0 < len(image_id) <= 256 or not image_id.isprintable() or not image_id.strip():
+        raise ValueError("expected a nonempty deployment image ID")
+    candidate = candidate.resolve(strict=True)
+    output = output.resolve()
+    if (ROOT / "target" not in output.parents or output.is_relative_to(candidate)
+            or candidate.is_relative_to(output)):
+        raise ValueError("deployment evidence requires a new directory under target/ outside the candidate")
+    revision = checkout_revision()
+    host = deployment_host(profile)
+    archive = candidate / "archives" / profile["archive"]
+    require_file(archive)
+    output.mkdir(mode=0o700)
+    logs = output / "logs"
+    logs.mkdir(mode=0o700)
+    env = {name: value for name, value in os.environ.items()
+           if not name.upper().startswith(("LD_", "DYLD_", "GNUNET_", "LISTEN_"))}
+    with qualification(output / "deployment.json", DEPLOYMENT_PROBE) as report:
+        report.update(source_revision=revision, target=profile["target"], profile=profile_name,
+                      host=host, declared_image=image_id)
+        with TemporaryDirectory(prefix="gnn-deploy-") as temporary:
+            work = Path(temporary).resolve(strict=True)
+            runtime_archive = work / archive.name
+            shutil.copyfile(archive, runtime_archive)
+            inputs = verify_deployment_inputs(candidate, runtime_archive, profile, revision)
+            report["candidate"] = inputs
+            if checkout_revision() != revision:
+                raise ValueError("source revision changed before deployment qualification")
+            with (logs / "foreground.log").open("xb") as stream:
+                verify_archive(runtime_archive, work, logs, env=env, stdout=stream)
+            report["foreground_exit_code"] = 0
+            # Do not run privileged service commands if the foreground run changed the package.
+            if archive_identity(runtime_archive) != inputs["profile"]["archive"]:
+                raise ValueError("desktop archive changed during foreground qualification")
+            service = run_service(service_command(runtime_archive), logs / "service.log", env=env)
+            report["service_exit_code"] = service.returncode
+            service.check_returncode()
+            if archive_identity(runtime_archive) != inputs["profile"]["archive"]:
+                raise ValueError("desktop archive changed during service qualification")
+        if verify_deployment_inputs(candidate, archive, profile, revision) != inputs:
+            raise ValueError("frozen candidate inputs changed during deployment qualification")
+        if checkout_revision() != revision:
+            raise ValueError("source revision changed during deployment qualification")
+        report["logs"] = {path.name: archive_identity(path)["sha256"] for path in sorted(logs.iterdir())}
+    print(f"Verified {profile_name} on deployment image {image_id}: {output}", flush=True)
 
 
 def main():
@@ -515,21 +656,30 @@ def main():
     candidate.add_argument("--evidence", required=True, type=Path)
     intake = commands.add_parser("check-candidate", help="check a downloaded candidate against clean HEAD")
     intake.add_argument("root", type=Path, help="directory with desktop-candidate.json, archives/ and evidence/")
+    deploy = commands.add_parser("qualify-deployment", help="test the exact archive on a disposable native image")
+    deploy.add_argument("root", type=Path, help="downloaded candidate with the selected archive and CI receipts")
+    deploy.add_argument("--profile", required=True, help="profile name from desktop-profiles.json / matrix")
+    deploy.add_argument("--image-id", required=True, help="owner's label for the exact disposable image under test")
+    deploy.add_argument("--output", type=Path, required=True, help="new evidence directory under target/")
     options = parser.parse_args()
+    if sys.version_info < (3, 11):
+        parser.error("desktop archive tooling requires Python 3.11 or newer")
     if options.command == "package":
         package(options.target, options.output)
     elif options.command == "qualify-service":
         qualify_service(options.archive)
     elif options.command == "matrix":
         print(json.dumps({"include": desktop_profiles()}, separators=(",", ":")))
-    elif options.command in ("verify-candidate", "check-candidate"):
+    elif options.command in ("verify-candidate", "check-candidate", "qualify-deployment"):
         try:
             if options.command == "verify-candidate":
                 sys.stdout.buffer.write(candidate_manifest(options.archives, options.evidence, options.revision))
-            else:
+            elif options.command == "check-candidate":
                 revision = check_candidate(options.root)
                 print(f"Verified desktop candidate for {revision}")
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            else:
+                qualify_deployment(options.root, options.profile, options.image_id, options.output)
+        except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
             parser.exit(1, f"Desktop candidate refused: {error}\n")
     else:
         verify(options.prefix, options.evidence)
