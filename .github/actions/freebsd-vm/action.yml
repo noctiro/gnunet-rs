@@ -40,6 +40,10 @@ runs:
             ''|*[!0-9.]*) exit 2 ;;
           esac
           source_directory=$PWD
+          if [ "$GNUNET_FREEBSD_WORKLOAD" = package ]; then
+            # The privileged probe checks the synced source, independently of the build user's copy.
+            chown -RP root:wheel "$source_directory"
+          fi
           build_directory=$(mktemp -d /tmp/gnunet-ci.XXXXXX)
           cp -R "$source_directory/." "$build_directory"
           chown -R ci:ci "$build_directory"

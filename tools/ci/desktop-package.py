@@ -28,10 +28,25 @@ PROCESS_FLAGS = subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0
 STOP_SIGNAL = signal.CTRL_BREAK_EVENT if WINDOWS else signal.SIGTERM
 STATISTIC = ("-s", "desktop-package", "-n", "restart", "-q")
 VALUE = "42"
-EVIDENCE_SCHEMA = 1
+EVIDENCE_SCHEMA = 2
 PACKAGE_PROBE = "desktop-archive-package-probe"
 SERVICE_PROBE = "desktop-archive-service-probe"
 PROFILES = Path(__file__).with_name("desktop-profiles.json")
+ROOT = Path(__file__).resolve().parents[2]
+REVISION = re.compile(r"[0-9a-f]{40}")
+
+
+def checkout_revision(root=ROOT):
+    def git(*args):
+        return subprocess.check_output(["git", "--no-optional-locks", "-C", root, *args])
+
+    prefix, _, revision = git("rev-parse", "--show-prefix", "--verify", "HEAD^{commit}").partition(b"\n")
+    revision = revision.decode("ascii").strip()
+    if prefix or not REVISION.fullmatch(revision):
+        raise ValueError(f"expected a Git checkout at {root}")
+    if git("status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"):
+        raise ValueError(f"qualification requires a clean source checkout: {root}")
+    return revision
 
 
 def evidence_directory(archive):
@@ -80,15 +95,19 @@ def require_file(path):
         raise ValueError(f"expected a nonempty regular file: {path}")
 
 
-def read_passed(path, kind, target):
+def read_passed(path, kind, revision, target=None):
     require_file(path)
-    report = json.loads(path.read_text(encoding="utf-8"))
+    raw = path.read_bytes()
+    report = json.loads(raw)
     if (not isinstance(report, dict) or type(report.get("schema")) is not int
             or report["schema"] != EVIDENCE_SCHEMA or report.get("kind") != kind
-            or report.get("target") != target or report.get("status") != "passed"
+            or not isinstance(report.get("target"), str) or not report["target"]
+            or (target is not None and report["target"] != target) or report.get("status") != "passed"
             or "error" in report):
-        raise ValueError(f"{path}: no passing {kind} receipt for {target}")
-    return report
+        raise ValueError(f"{path}: no passing {kind} receipt")
+    if report.get("source_revision") != revision:
+        raise ValueError(f"{path}: receipt source revision does not match {revision}")
+    return report, hashlib.sha256(raw).hexdigest()
 
 
 def expect_archive(observed, expected, path):
@@ -97,7 +116,9 @@ def expect_archive(observed, expected, path):
         raise ValueError(f"{path}: receipt does not identify the supplied archive")
 
 
-def verify_candidate(archives, evidence):
+def verify_candidate(archives, evidence, revision):
+    if not REVISION.fullmatch(revision):
+        raise ValueError("expected a full lowercase Git commit ID")
     profiles = desktop_profiles()
     same_entries(archives, {p["archive"] for p in profiles})
     same_entries(evidence, {f"desktop-evidence-{p['name']}" for p in profiles})
@@ -111,7 +132,7 @@ def verify_candidate(archives, evidence):
         if directory.is_symlink() or not directory.is_dir():
             raise ValueError(f"expected an evidence directory: {directory}")
         package_path = directory / "package.json"
-        package = read_passed(package_path, PACKAGE_PROBE, target)
+        package, package_sha256 = read_passed(package_path, PACKAGE_PROBE, revision, target)
         expect_archive(package.get("archive"), actual, package_path)
         host = package.get("host")
         if not isinstance(host, dict):
@@ -125,14 +146,17 @@ def verify_candidate(archives, evidence):
                     rf"{re.escape(profile['release'])}-RELEASE(?:-p[0-9]+)?", release))):
             raise ValueError(f"{package_path}: wrong native host for {profile['name']}: {host!r}")
         service_path = directory / "service.json"
-        service = read_passed(service_path, SERVICE_PROBE, target)
+        service, service_sha256 = read_passed(service_path, SERVICE_PROBE, revision, target)
+        if service.get("package_receipt_sha256") != package_sha256:
+            raise ValueError(f"{service_path}: service probe did not use the supplied package receipt")
         if type(service.get("exit_code")) is not int or service["exit_code"] != 0:
             raise ValueError(f"{service_path}: service probe did not exit successfully")
         for field in ("archive_before", "archive_after"):
             expect_archive(service.get(field), actual, service_path)
-        result.append({"profile": profile["name"], "host": host, "archive": actual})
+        result.append({"profile": profile["name"], "host": host, "archive": actual,
+                       "receipts": {"package.json": package_sha256, "service.json": service_sha256}})
     return {"schema": EVIDENCE_SCHEMA, "kind": "desktop-candidate", "status": "passed",
-            "profiles": result}
+            "source_revision": revision, "profiles": result}
 
 
 @contextmanager
@@ -380,15 +404,17 @@ def package(target, output):
     tar = Path(os.environ["SystemRoot"]) / "System32/tar.exe" if WINDOWS else "tar"
     with qualification(evidence / "package.json", PACKAGE_PROBE) as report, \
             TemporaryDirectory(prefix="package-", dir=output.parent) as temporary:
-        report.update(target=target, host={"system": platform.system(), "machine": platform.machine(),
-                                           "release": platform.release()})
+        revision = checkout_revision()
+        report.update(target=target, source_revision=revision,
+                      host={"system": platform.system(), "machine": platform.machine(),
+                            "release": platform.release()})
         work = Path(temporary)
         prefix = work / "gnunet-node"
         archive = work / output.name
         subprocess.run(
             ["cargo", "xtask", "stage-node", "--output", prefix,
              "--target", target, "--jobs", os.environ.get("CARGO_BUILD_JOBS", "1")],
-            check=True,
+            cwd=ROOT, check=True,
         )
         if WINDOWS:
             subprocess.run([tar, "-caf", archive, "-C", work, prefix.name], check=True)
@@ -407,6 +433,8 @@ def package(target, output):
             )
         else:
             verify(prefix, evidence)
+        if checkout_revision() != revision:
+            raise ValueError("source revision changed during archive qualification")
         os.link(archive, output)
     print(f"Verified desktop archive: {output}", flush=True)
 
@@ -425,14 +453,14 @@ def qualify_service(archive):
     evidence = evidence_directory(archive)
     log = evidence / "service.log"
     with qualification(evidence / "service.json", SERVICE_PROBE) as report:
-        package = json.loads((evidence / "package.json").read_text(encoding="utf-8"))
+        revision = checkout_revision()
+        package_path = evidence / "package.json"
+        package, package_sha256 = read_passed(package_path, PACKAGE_PROBE, revision)
         report["archive_before"] = archive_identity(archive)
-        if (package["schema"] != EVIDENCE_SCHEMA or package["kind"] != PACKAGE_PROBE
-                or package["status"] != "passed"
-                or package["archive"] != report["archive_before"]):
-            raise RuntimeError("service qualification requires the verified desktop archive")
+        expect_archive(package.get("archive"), report["archive_before"], package_path)
         command = service_command(archive)
-        report.update(target=package["target"], argv=[str(arg) for arg in command])
+        report.update(target=package["target"], source_revision=revision,
+                      package_receipt_sha256=package_sha256, argv=[str(arg) for arg in command])
         with log.open("xb") as stream:
             child = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=stream,
                                    stderr=subprocess.STDOUT)
@@ -444,6 +472,8 @@ def qualify_service(archive):
         child.check_returncode()
         if report["archive_before"] != report["archive_after"]:
             raise RuntimeError("desktop archive changed during service qualification")
+        if checkout_revision() != revision:
+            raise ValueError("source revision changed during service qualification")
 
 
 def main():
@@ -459,6 +489,7 @@ def main():
     service.add_argument("archive", type=Path)
     commands.add_parser("matrix")
     candidate = commands.add_parser("verify-candidate")
+    candidate.add_argument("--revision", required=True)
     candidate.add_argument("--archives", required=True, type=Path)
     candidate.add_argument("--evidence", required=True, type=Path)
     options = parser.parse_args()
@@ -470,7 +501,7 @@ def main():
         print(json.dumps({"include": desktop_profiles()}, separators=(",", ":")))
     elif options.command == "verify-candidate":
         try:
-            print(json.dumps(verify_candidate(options.archives, options.evidence), indent=2))
+            print(json.dumps(verify_candidate(options.archives, options.evidence, options.revision), indent=2))
         except (OSError, ValueError) as error:
             parser.exit(1, f"Desktop candidate refused: {error}\n")
     else:

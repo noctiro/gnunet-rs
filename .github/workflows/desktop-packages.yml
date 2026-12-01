@@ -105,7 +105,9 @@ jobs:
       - name: Match every required archive to both native receipts
         shell: bash
         run: |
+          revision=$(git rev-parse --verify HEAD)
           python3 -B tools/ci/desktop-package.py verify-candidate \
+            --revision "$revision" \
             --archives target/ci/candidate/archives \
             --evidence target/ci/candidate/evidence \
             > target/ci/candidate/desktop-candidate.json
