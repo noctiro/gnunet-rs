@@ -406,31 +406,35 @@ class Harness:
         raise ValueError("service readiness deadline elapsed: " + owned["row"]["name"])
 
     def watch_value(self, owned, expected):
+        self.watch_line(owned, owned["row"]["name"] + "-value-" + str(expected), expected)
+
+    def watch_line(self, owned, name, expected):
         deadline = time.monotonic() + 5
-        number = str(expected).encode()
+        wire = str(expected).encode("ascii")
         while time.monotonic() < deadline:
             if b"\n" in owned["pending"]:
                 line, owned["pending"] = owned["pending"].split(b"\n", 1)
-                self.check(owned["row"]["name"] + "-value-" + str(expected), line in (number, number + b"\r"),
+                self.check(name, line.removesuffix(b"\r") == wire,
                            {"actual_line": line.decode(errors="replace"), "expected": expected})
                 return
-            if not (number + b"\r").startswith(owned["pending"]):
-                raise ValueError("WATCH emitted a nonnumeric or oversized notification")
+            if not (wire + b"\r").startswith(owned["pending"]):
+                raise ValueError(f"{name}: unexpected or oversized notification")
             if owned["process"].poll() is not None:
-                raise ValueError("watch ended before notification")
+                raise ValueError(f"{name}: process ended before notification")
             readable, _, _ = select.select([owned["master"]], [], [], .05)
             if readable:
                 try:
                     chunk = os.read(owned["master"], 4096)
                 except OSError as error:
                     if error.errno == errno.EIO:
-                        raise ValueError("watch terminal closed before notification") from error
+                        raise ValueError(f"{name}: terminal closed before notification") from error
                     raise
                 if not chunk:
-                    raise ValueError("watch terminal reached EOF before notification")
-                owned["stdout"].write(chunk); owned["stdout"].flush()
+                    raise ValueError(f"{name}: terminal reached EOF before notification")
+                owned["stdout"].write(chunk)
+                owned["stdout"].flush()
                 owned["pending"] += chunk
-        raise ValueError("WATCH_VALUE deadline elapsed")
+        raise TimeoutError(f"{name}: notification deadline elapsed")
 
     def malformed(self, name, path):
         frames = {"undersized-header": b"\0\x03\0\xa9", "partial-eof": b"\0\x08\0\xa9s\0x"}

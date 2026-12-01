@@ -242,6 +242,8 @@ class BootstrapBuildTools(unittest.TestCase):
             def run(name, command, *, check):
                 self.assertFalse(check)
                 self.assertFalse(archive.exists())
+                self.assertIn("--retry-all-errors", command)
+                self.assertIn("--retry-max-time", command)
                 url = command[-1]
                 attempts.append(url)
                 archive.write_bytes(b"partial" if url == urls[0] else b"pinned bytes")

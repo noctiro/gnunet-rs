@@ -577,6 +577,7 @@ fn soft_shutdown_retires_idle_clients_and_drains_ready_output() -> TestResult {
         })
         .await?;
         assert!(matches!(Response::decode(&response)?, Response::End));
+        let already_written = response.len() as u64;
 
         let mut active = Stream::connect(directory.socket()).await?;
         active
@@ -590,19 +591,25 @@ fn soft_shutdown_retires_idle_clients_and_drains_ready_output() -> TestResult {
             let progress = service.drive(&listeners, Some(deadline), |_| {}).await;
             assert!(matches!(progress, Progress::Activity | Progress::Accepted));
         }
-        assert_eq!(service.report().written_bytes, response.len() as u64);
+        assert_eq!(service.report().written_bytes, already_written);
         service.request_shutdown(ShutdownMode::Soft);
-        let response = with_server(&mut service, &listeners, read_frame(&mut active)).await?;
+        let report = timeout(WAIT, service.shutdown(|_| {})).await?;
+        // Shutdown completes after writing the reply, independently of when
+        // the client reactor delivers readability for those buffered bytes.
+        let response = timeout(WAIT, read_frame(&mut active)).await??;
         assert!(
             matches!(Response::decode(&response)?, Response::Status(status) if status.code > 0)
         );
-
-        let report = timeout(WAIT, service.shutdown(|_| {})).await?;
+        assert_eq!(
+            report.written_bytes,
+            already_written + response.len() as u64
+        );
         assert!(report.worker_quiesced);
         assert!(report.failure.is_none());
         assert_eq!(report.accepted, 2);
         assert_eq!(report.closed, 2);
         assert_eq!(timeout(WAIT, idle.read(&mut [0])).await??, 0);
+        assert_eq!(timeout(WAIT, active.read(&mut [0])).await??, 0);
         Ok(())
     })
 }

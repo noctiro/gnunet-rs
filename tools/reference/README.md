@@ -162,6 +162,26 @@ child and ARM restarts. Results cover the pinned Git and explicit-start Linux
 profile. On-demand activation and installed service recipes have separate
 deployment checks.
 
+## Compare NAT registration
+
+Add `--with-nat` to the pinned Git reference build to stage the official
+`gnunet-nat` and `gnunet-service-nat`. Use a clean checkout, native Linux actors
+and a new output directory:
+
+```sh
+python3 -B tools/reference/nat_daemons.py \
+  --reference "$gnunet_ref/build/build-result.json" \
+  --rust-client target/debug/gnunet-nat --rust-service target/debug/gnunet-service-nat \
+  --output target/nat-reference/new-run
+```
+
+Each production client registers a loopback IPv4 binding over a private Unix
+socket with the other implementation's daemon. The daemon selects the configured
+`HOLE_EXTERNAL` for that registration and reports its exact endpoint and manual
+address class. The Linux CI run retains the observations and verifies graceful
+process and listener retirement. The configured address is a candidate; this
+profile does not test STUN, reachability, port mapping or connection reversal.
+
 ## HELLO contracts
 
 `hello_owner.py` runs normal and deterministic C/Rust HELLO comparisons and

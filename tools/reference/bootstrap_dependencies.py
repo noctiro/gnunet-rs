@@ -58,9 +58,11 @@ def unpack(path, target):
 def download(package, expected, urls, archive, run):
     for attempt, url in enumerate(urls, start=1):
         name = f"{package}-download-{attempt}"
+        # GitHub's release CDN can return HTTP 618 for a rejected redirect.
+        # curl's default transient status list does not retry that response.
         if run(name, ["curl", "--fail", "--location", "--proto", "=https",
                       "--proto-redir", "=https", "--connect-timeout", "10", "--max-time", "60",
-                      "--retry", "1", "--retry-max-time", "60",
+                      "--retry", "2", "--retry-all-errors", "--retry-max-time", "60",
                       "--output", str(archive), url], check=False):
             archive.unlink(missing_ok=True)
             continue

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build normal GNUnet STATISTICS programs, with optional ARM from pinned Git.
+"""Build normal GNUnet STATISTICS programs, with optional pinned Git actors.
 
 This is an external test reference, never a production Rust FFI backend. The
 Meson build graph is unchanged; selecting executable targets builds their normal
@@ -31,6 +31,15 @@ STATISTICS_TARGETS = {
 ARM_TARGETS = {
     "client": "src/cli/arm/gnunet-arm",
     "service": "src/service/arm/gnunet-service-arm",
+}
+NAT_TARGETS = {
+    "client": "src/cli/nat/gnunet-nat",
+    "service": "src/service/nat/gnunet-service-nat",
+}
+OPTIONAL_ACTORS = {
+    "arm": (ARM_TARGETS, "libgnunetarm"),
+    # The selected C Meson targets link the newer NAT library name.
+    "nat": (NAT_TARGETS, "libgnunetnatnew"),
 }
 
 
@@ -156,12 +165,14 @@ def stage_outputs(build, prefix):
     return records, library_files, configurations
 
 
-def stage_arm_outputs(build, prefix):
-    artifacts = stage_executables(build, prefix, ARM_TARGETS)
-    libraries = stage_libraries(build, prefix, (("src/service/arm", "libgnunetarm"),))
-    # The ARM harness supplies its own configuration. Keep the installed
-    # STATISTICS defaults and their runtime input set identical in both modes.
-    generated = build / "src/service/arm/arm.conf"
+def stage_optional_outputs(build, prefix, name):
+    targets, stem = OPTIONAL_ACTORS[name]
+    service_dir = Path("src/service") / name
+    artifacts = stage_executables(build, prefix, targets)
+    libraries = stage_libraries(build, prefix, ((service_dir, stem),))
+    # The optional runners use private configuration. Leave the installed
+    # STATISTICS defaults unchanged.
+    generated = build / service_dir / f"{name}.conf"
     return {"artifacts": artifacts, "libraries": libraries,
             "generated_default_configuration": {"path": str(generated), "sha256": sha256(generated)}}
 
@@ -180,8 +191,10 @@ def build_reference(args):
               "prefix": str(prefix), "build": str(build), "commands": [],
               "host": {"system": platform.system(), "machine": platform.machine()},
               "scope": "Full upstream STATISTICS executables and normal util/statistics shared libraries; other GNUnet services are not built by this target selection."}
-    if args.with_arm:
-        report["scope"] = "Full upstream STATISTICS and ARM executables and their normal shared libraries."
+    optional = [name for name in OPTIONAL_ACTORS if getattr(args, f"with_{name}")]
+    if optional:
+        names = ", ".join(["STATISTICS", *(name.upper() for name in optional[:-1])])
+        report["scope"] = f"Full upstream {names} and {optional[-1].upper()} executables and their normal shared libraries."
     try:
         policy_sha256 = sha256(POLICY)
         if published:
@@ -217,8 +230,8 @@ def build_reference(args):
         if args.ninja:
             env["NINJA"] = str(args.ninja.resolve())
         compile_targets = [Path(path).name for path in STATISTICS_TARGETS.values()]
-        if args.with_arm:
-            compile_targets.extend(Path(path).name for path in ARM_TARGETS.values())
+        for name in optional:
+            compile_targets.extend(Path(path).name for path in OPTIONAL_ACTORS[name][0].values())
         compile_command = [str(args.meson), "compile", "-C", str(build), "-j", str(args.jobs), *compile_targets]
         for name, command in (("meson-setup", setup), ("meson-build", compile_command)):
             row = run_logged(output, name, command, env)
@@ -229,8 +242,8 @@ def build_reference(args):
         version = report["upstream"]["version"] if published else TAG.removeprefix("v")
         check_reference_config(generated, version)
         report["artifacts"], report["libraries"], report["default_configurations"] = stage_outputs(build, prefix)
-        if args.with_arm:
-            report["arm"] = stage_arm_outputs(build, prefix)
+        for name in optional:
+            report[name] = stage_optional_outputs(build, prefix, name)
         report["generated_config"] = {"path": str(generated), "sha256": sha256(generated)}
         report["source_unchanged"] = recorded_source_state(report) == report["upstream"]
         if not report["source_unchanged"] or sha256(POLICY) != policy_sha256:
@@ -251,7 +264,9 @@ def main():
     sources = parser.add_mutually_exclusive_group()
     sources.add_argument("--source", type=Path, help="unmodified checkout of the pinned C comparison tag")
     sources.add_argument("--published-inputs", type=Path, help="directory with the GNU archive, detached signature and release-key.asc")
-    parser.add_argument("--with-arm", action="store_true", help="also build normal ARM programs from the pinned Git source")
+    for name in OPTIONAL_ACTORS:
+        parser.add_argument(f"--with-{name}", action="store_true",
+                            help=f"also build normal {name.upper()} programs from the pinned Git source")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--deps-prefix", type=Path)
@@ -259,8 +274,9 @@ def main():
     parser.add_argument("--ninja", type=Path)
     parser.add_argument("--jobs", default=4, type=int)
     args = parser.parse_args()
-    if args.with_arm and (args.source is None or args.print_target):
-        parser.error("--with-arm requires a pinned Git source build with --source")
+    for name in OPTIONAL_ACTORS:
+        if getattr(args, f"with_{name}") and (args.source is None or args.print_target):
+            parser.error(f"--with-{name} requires a pinned Git source build with --source")
     if args.print_target:
         if args.print_target in ("release", "revision"):
             print(TAG if args.print_target == "release" else REVISION)

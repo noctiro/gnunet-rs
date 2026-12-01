@@ -143,6 +143,9 @@ against the official C service.
 
 The same job runs the [ARM executable comparison](../tools/reference/README.md#compare-arm-clients-and-daemons)
 in both directions with a managed STATISTICS child on private Unix IPC.
+Its [NAT registration comparison](../tools/reference/README.md#compare-nat-registration)
+checks delivery of a configured address candidate from each NAT daemon to the
+other implementation's CLI.
 
 ## Specialized profiles
 

@@ -209,6 +209,10 @@ macOS, including extension activation, flow handling and retirement.
 For deployments that grant [native NAT reversal](../../../apps/gnunet-node/README.md#nat-reversal),
 verify the approved helper identity, a peer reversal through the NAT service,
 and child retirement when its interface is removed or the node stops.
+The [Linux NAT executable comparison](../../../tools/reference/README.md#compare-nat-registration)
+exercises registration and configured address notification on private Unix IPC.
+Native discovery, automatic configuration and reachability require their own
+profiles.
 
 For [Messenger history](../../../crates/gnunet-messenger-core/ARCHIVE.md),
 qualify membership changes beyond the working session, epoch and contact

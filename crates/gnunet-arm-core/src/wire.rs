@@ -453,9 +453,10 @@ impl<'a> List<'a> {
                 .iter()
                 .rposition(|&byte| byte == 0)
                 .ok_or(Error::Malformed)?;
-            for row in bytes[prefix..pool_start].chunks_exact(INFO_BYTES) {
-                if usize::from(u16_at(row, 0)?) > last_nul
-                    || usize::from(u16_at(row, 2)?) > last_nul
+            let (rows, _) = bytes[prefix..pool_start].as_chunks::<INFO_BYTES>();
+            for &[name_hi, name_lo, binary_hi, binary_lo, ..] in rows {
+                if usize::from(u16::from_be_bytes([name_hi, name_lo])) > last_nul
+                    || usize::from(u16::from_be_bytes([binary_hi, binary_lo])) > last_nul
                 {
                     return Err(Error::Malformed);
                 }
