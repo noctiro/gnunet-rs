@@ -34,10 +34,19 @@ manager starts the node under an unprivileged account. A local profile exercises
 ARM on-demand activation and persistent STATISTICS across an orderly restart
 using the shipped commands and service binaries.
 
+The foreground check queries the embedded system Resolver over its private
+Unix stream using official request and response frames. It compares `localhost`
+A and AAAA and `127.0.0.1` PTR with the host's own lookups. The evidence records
+an unavailable AAAA when the host has no IPv6 result, and an unavailable PTR
+when the native DNS-SD or Windows DNS Client returns no reverse record. Neither
+counts as a positive result. Search and split DNS, timeout and disconnect
+cancellation require separate native profiles.
+
 The `desktop-evidence-*` artifacts retain each attempted probe's `package.json`
 or `service.json` result and available logs, including on failure. Successful
 results identify the tested archive by SHA-256. Logs cover the foreground
-node, ARM and its client commands, and the service manager check.
+node, Resolver, ARM and its client commands, and the service manager check.
+The package receipt binds `resolver.jsonl` by SHA-256.
 
 The workflow publishes `desktop-candidate.json` after matching every required
 archive to both passing native receipts from the candidate commit. It records
@@ -84,8 +93,8 @@ python3 -B tools/ci/desktop-package.py qualify-deployment target/desktop-candida
   --output target/desktop-deployment
 ```
 
-This runs the same foreground, ARM and STATISTICS checks and the native service
-recipe from a private copy of the verified archive. It does not build anything.
+This runs the same foreground, Resolver, ARM and STATISTICS checks and the native
+service recipe from a private copy of the verified archive. It does not build anything.
 Keep `deployment.json` and its logs with the candidate manifest. The receipt
 binds the archive and CI receipts to the clean checkout, observed host version
 and declared image ID.

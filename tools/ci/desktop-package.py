@@ -4,6 +4,7 @@
 import argparse
 from contextlib import contextmanager
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,9 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -32,9 +35,14 @@ EVIDENCE_SCHEMA = 2
 PACKAGE_PROBE = "desktop-archive-package-probe"
 SERVICE_PROBE = "desktop-archive-service-probe"
 DEPLOYMENT_PROBE = "desktop-archive-deployment-probe"
+RESOLVER_LOG = "resolver.jsonl"
 PROFILES = Path(__file__).with_name("desktop-profiles.json")
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = re.compile(r"[0-9a-f]{40}")
+RESOLVER_REQUEST = struct.Struct("!HHii4s")
+RESOLVER_RESPONSE = struct.Struct("!HH4s")
+RESOLVER_MAX_ANSWERS = 32
+RESOLVER_MAX_NAME = 253
 
 
 def checkout_revision(root=ROOT):
@@ -147,6 +155,10 @@ def check_profile(archive, directory, revision, profile):
     package_path = directory / "package.json"
     package, package_sha256 = read_passed(package_path, PACKAGE_PROBE, revision, target)
     expect_archive(package.get("archive"), actual, package_path)
+    resolver = directory / RESOLVER_LOG
+    require_file(resolver)
+    if package.get("resolver_sha256") != archive_identity(resolver)["sha256"]:
+        raise ValueError(f"{package_path}: RESOLVER evidence does not match the package receipt")
     host = package.get("host")
     require_host(profile, host)
     service_path = directory / "service.json"
@@ -308,14 +320,121 @@ def ready_line(process, output):
     raise RuntimeError("node did not report readiness")
 
 
-def run_node(binary, state, ipc, config, log):
+def resolver_receive(stream, size, deadline):
+    data = bytearray()
+    while len(data) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("RESOLVER response deadline elapsed")
+        stream.settimeout(remaining)
+        block = stream.recv(size - len(data))
+        if not block:
+            raise RuntimeError("RESOLVER closed before the complete response")
+        data.extend(block)
+    return bytes(data)
+
+
+def resolver_query(stream, wire_id, family, query, *, reverse=False):
+    # Use the official frames directly: the public CLI can resolve localhost
+    # without IPC and can supply a numeric fallback for an empty reverse reply.
+    length = RESOLVER_REQUEST.size + len(query)
+    request = RESOLVER_REQUEST.pack(length, 4, int(reverse), family, wire_id) + query
+    stream.settimeout(5)
+    stream.sendall(request)
+    deadline = time.monotonic() + 8
+    maximum = RESOLVER_MAX_NAME + 1 if reverse else (4 if family == socket.AF_INET else 16)
+    answers = set()
+    for _ in range(RESOLVER_MAX_ANSWERS + 1):
+        header = resolver_receive(stream, RESOLVER_RESPONSE.size, deadline)
+        length, message, echoed = RESOLVER_RESPONSE.unpack(header)
+        size = length - RESOLVER_RESPONSE.size
+        if message != 5 or echoed != wire_id or not 0 <= size <= maximum:
+            raise RuntimeError(f"invalid RESOLVER response header: {header.hex()}")
+        if size == 0:
+            return answers
+        if len(answers) == RESOLVER_MAX_ANSWERS:
+            break
+        data = resolver_receive(stream, size, deadline)
+        if reverse:
+            if not data.endswith(b"\0") or b"\0" in data[:-1] or size <= 1:
+                raise RuntimeError("invalid RESOLVER PTR payload")
+            answer = data[:-1].decode("ascii").removesuffix(".").lower()
+            # ip_address also rejects IPv6 numeric answers masquerading as names.
+            try:
+                ipaddress.ip_address(answer)
+            except ValueError:
+                if not answer:
+                    raise RuntimeError("empty RESOLVER PTR name")
+            else:
+                raise RuntimeError(f"numeric RESOLVER PTR payload: {answer}")
+        else:
+            if size != maximum:
+                raise RuntimeError("wrong RESOLVER address family or payload width")
+            answer = str(ipaddress.ip_address(data))
+        if answer in answers:
+            raise RuntimeError(f"duplicate RESOLVER answer: {answer}")
+        answers.add(answer)
+    raise RuntimeError("RESOLVER answer count exceeded the native result limit")
+
+
+def native_resolver_results(family):
+    try:
+        if family is None:
+            name, _ = socket.getnameinfo(("127.0.0.1", 0), socket.NI_NAMEREQD | socket.NI_NUMERICSERV)
+            return {name.removesuffix(".").lower()}
+        rows = socket.getaddrinfo("localhost", None, family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        answers = {ipaddress.ip_address(address[0]) for _, _, _, _, address in rows}
+    except socket.gaierror as error:
+        if any(error.errno == getattr(socket, name) for name in ("EAI_NONAME", "EAI_NODATA", "EAI_ADDRFAMILY")
+               if hasattr(socket, name)):
+            return set()
+        raise
+    if any(not address.is_loopback for address in answers):
+        raise RuntimeError("host localhost resolves outside loopback")
+    return {str(address) for address in answers}
+
+
+def verify_resolver(process, ipc, log):
+    endpoint = ipc / "resolver"
+    with log.open("x", encoding="utf-8") as trace, socket.socket(socket.AF_UNIX) as stream:
+        stream.settimeout(5)
+        stream.connect(str(endpoint))
+        if Path(os.fsdecode(stream.getpeername())) != endpoint or process.poll() is not None:
+            raise RuntimeError("RESOLVER connection did not target the live node's private listener")
+        if sys.platform == "linux":
+            peer = struct.Struct("=iII")
+            pid, uid, _ = peer.unpack(stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, peer.size))
+            if pid != process.pid or uid != os.geteuid():
+                raise RuntimeError("wrong RESOLVER listener process or owner")
+        for index, (record, family) in enumerate((("A", socket.AF_INET), ("AAAA", socket.AF_INET6), ("PTR", None))):
+            expected = native_resolver_results(family)
+            reverse = family is None
+            name = "127.0.0.1" if reverse else "localhost"
+            observed = resolver_query(stream, bytes((0, 0xff, 0x80, index)), socket.AF_INET if reverse else family,
+                                      ipaddress.ip_address(name).packed if reverse else b"localhost\0", reverse=reverse)
+            # DNS-SD and DNS Client use queries for actual DNS records. Their
+            # host's getnameinfo may supply a local alias without a DNS PTR.
+            missing_dns_ptr = reverse and not observed and (WINDOWS or sys.platform == "darwin")
+            if observed != expected and not missing_dns_ptr:
+                status = "mismatch"
+            else:
+                status = "matched" if observed else "unavailable"
+            print(json.dumps({"record": record, "query": name, "native": sorted(expected),
+                              "resolver": sorted(observed), "status": status}), file=trace, flush=True)
+            if status == "mismatch" or record == "A" and status != "matched":
+                raise RuntimeError(f"RESOLVER {record} did not return the native loopback result; see {log}")
+        if process.poll() is not None:
+            raise RuntimeError("node exited during the RESOLVER checks")
+
+
+def run_node(binary, state, ipc, config, log, *, resolver_log=None):
     output = log.with_suffix(".stdout")
     errors = log.with_suffix(".stderr")
     try:
         with output.open("wb") as stdout, errors.open("wb") as stderr:
             process = subprocess.Popen(
                 [binary, "--state-directory", state, "--ipc-directory", ipc,
-                 "--config", config, "--tcp-bind", "127.0.0.1:0", "--udp4-bind", "127.0.0.1:0"],
+                 "--config", config, "--system-dns", "--tcp-bind", "127.0.0.1:0", "--udp4-bind", "127.0.0.1:0"],
                 stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, creationflags=PROCESS_FLAGS,
             )
             try:
@@ -324,13 +443,21 @@ def run_node(binary, state, ipc, config, log):
                 if (match is None or match[1] == b"0" * 64
                         or any(not 0 < int(port) < 65536 for port in match.groups()[1:])):
                     raise RuntimeError(f"invalid node readiness: {line!r}")
-                process.send_signal(STOP_SIGNAL)
-                if process.wait(timeout=20) != 0:
-                    raise RuntimeError(f"node did not retire cleanly: {process.returncode}")
+                if resolver_log is not None:
+                    verify_resolver(process, ipc, resolver_log)
+                if process.poll() is not None:
+                    raise RuntimeError("node exited before the stop request")
             finally:
                 if process.poll() is None:
-                    process.kill()
-                    process.wait(timeout=10)
+                    try:
+                        process.send_signal(STOP_SIGNAL)
+                        process.wait(timeout=20)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait(timeout=10)
+            if process.returncode != 0:
+                raise RuntimeError(f"node did not retire cleanly: {process.returncode}")
         with output.open("rb") as stream:
             lines = stream.read(256).splitlines()
         if lines != [line, b"STOPPED"] or any(ipc.iterdir()):
@@ -474,7 +601,7 @@ def verify(prefix, logs):
         state, ipc, config = (directory / name for name in ("state", "ipc", "probe.conf"))
         private_directories(state, ipc)
         shutil.copyfile(PROBE_CONFIG, config)
-        original = run_node(binary, state, ipc, config, logs / "start")
+        original = run_node(binary, state, ipc, config, logs / "start", resolver_log=logs / RESOLVER_LOG)
         if run_node(binary, state, ipc, config, logs / "restart") != original:
             raise RuntimeError("restarted node changed identity")
         verify_managed_statistics(prefix, directory, logs)
@@ -539,6 +666,7 @@ def package(target, output):
         report["archive"] = archive_identity(archive)
         shutil.rmtree(prefix)
         verify_archive(archive, work, evidence)
+        report["resolver_sha256"] = archive_identity(evidence / RESOLVER_LOG)["sha256"]
         if checkout_revision() != revision:
             raise ValueError("source revision changed during archive qualification")
         os.link(archive, output)

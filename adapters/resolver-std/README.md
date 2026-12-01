@@ -63,8 +63,10 @@ lookup deadlines while other native queries can still finish.
 Unix startup additionally supports activation. Windows uses the shared real
 AF_UNIX transport and native endpoint ACL/cleanup owner. Standard Windows
 foreground startup connects the private parent byte channel and console events.
-Detached startup, remaining system configuration coverage and native execution
-qualification remain in [implementation status](../../IMPLEMENTATION_STATUS.md).
+Windows activation and detached startup use the shared native launcher and
+retain listener and parent-control ownership across startup. See the
+[standalone service](../../apps/gnunet-service-resolver/README.md#windows-process-startup)
+and [native release qualification](../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification).
 
 `serve_standalone` uses live system DNS on macOS and Windows and the UDP pipeline
 with machine files elsewhere. The `foreground_listening_with_async_ready` and
