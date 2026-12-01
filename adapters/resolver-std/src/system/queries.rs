@@ -55,6 +55,10 @@ impl Completed<'_> {
     pub(crate) fn answers(&self) -> impl Iterator<Item = SystemAnswer<'_>> {
         self.answers.iter().flatten().map(Answer::as_core)
     }
+
+    pub(crate) fn answer_count(&self) -> usize {
+        self.answers.iter().map(Vec::len).sum()
+    }
 }
 
 impl Queries {

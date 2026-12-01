@@ -479,7 +479,7 @@ fn actual_stub_eviction_detaches_old_owner_and_later_request_survives() -> Resul
     })
 }
 #[test]
-fn genuine_socket_backpressure_retains_effect_ticket_across_canceled_drive() -> Result<(), E> {
+fn genuine_socket_backpressure_retains_queued_replies_across_canceled_drive() -> Result<(), E> {
     rt().block_on(async {
         let p = path("backpressure");
         let listener = local::bind(&p)?;
@@ -524,11 +524,11 @@ fn genuine_socket_backpressure_retains_effect_ticket_across_canceled_drive() -> 
         }
         s.write_all(&submitted).await?;
         let pressure_deadline = Instant::now() + Duration::from_secs(2);
-        while host.current_effect().is_none() || host.pending_tx_bytes() == 0 {
+        while host.pending_effects() == 0 || host.pending_tx_bytes() == 0 {
             if Instant::now() >= pressure_deadline {
                 return Err(format!(
-                    "native socket did not reach backpressure: send={send_buffer}, receive={receive_buffer}, connections={}, queued={}, effect={:?}, report={:?}",
-                    host.connections(), host.pending_tx_bytes(), host.current_effect(), host.report()
+                    "native socket did not reach backpressure: send={send_buffer}, receive={receive_buffer}, connections={}, queued={}, effects={}, report={:?}",
+                    host.connections(), host.pending_tx_bytes(), host.pending_effects(), host.report()
                 ).into());
             }
             host.drive(
@@ -538,14 +538,14 @@ fn genuine_socket_backpressure_retains_effect_ticket_across_canceled_drive() -> 
             )
             .await?;
         }
-        let original = host.current_effect();
         let canceled = tokio::time::timeout(
             Duration::from_millis(40),
             host.drive(&listeners, None, |_| {}),
         )
         .await;
         assert!(canceled.is_err());
-        assert_eq!(host.current_effect(), original);
+        assert!(host.pending_effects() > 0);
+        assert!(host.current_effect().is_none());
         assert!(host.pending_tx_bytes() > 0);
         assert!(host.pending_tx_bytes() <= 8192);
         let before = host.report().requests;
@@ -564,7 +564,7 @@ fn genuine_socket_backpressure_retains_effect_ticket_across_canceled_drive() -> 
         assert!(host.report().requests >= before);
         assert_eq!(host.report().requests, 30);
         assert_eq!(host.report().udp_sends, 1);
-        assert_eq!(host.current_effect(), None);
+        assert_eq!(host.pending_effects(), 0);
         host.shutdown(ShutdownMode::Immediate)?;
         drop(listener);
         std::fs::remove_file(p)?;
@@ -783,10 +783,9 @@ fn actual_wall_clock_timer_wakes_no_upstream_lookup_after_thirty_seconds() -> Re
     })
 }
 #[test]
-fn queued_start_never_mints_after_deadline_and_unrelated_buffered_eof_is_cleaned() -> Result<(), E>
-{
+fn blocked_output_does_not_delay_unrelated_stub_cancellation_or_cached_reply() -> Result<(), E> {
     rt().block_on(async {
-        let p = path("expired-start");
+        let p = path("isolated-backpressure");
         let listener = local::bind(&p)?;
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         setup!(
@@ -796,9 +795,10 @@ fn queued_start_never_mints_after_deadline_and_unrelated_buffered_eof_is_cleaned
                 ..Limits::default()
             },
             4,
-            b""
+            b"192.0.2.67 known.example\n"
         );
         host.add_dns_endpoint(udp.local_addr()?)?;
+        host.set_dns_retry(gnunet_types::Duration(100_000_000))?;
         let mut slow = UnixStream::connect(&p).await?;
         socket2::SockRef::from(&slow).set_recv_buffer_size(4096)?;
         slow.write_all(&req(1, Family::V4, b"large.example"))
@@ -818,52 +818,78 @@ fn queued_start_never_mints_after_deadline_and_unrelated_buffered_eof_is_cleaned
             Ok::<_, E>(())
         })
         .await??;
-        tokio::time::pause();
+        let mut victim = UnixStream::connect(&p).await?;
+        victim
+            .write_all(&req(888, Family::V4, b"must-be-canceled.example"))
+            .await?;
+        driven(
+            &mut host,
+            &[Listener::Unix(&listener)],
+            udp.recv_from(&mut q),
+        )
+        .await??;
+        assert_eq!(host.pending_stub_requests(), 1);
+
         let mut submitted = Vec::new();
         for id in 2..=31 {
             submitted.extend_from_slice(&req(id, Family::V4, b"large.example"));
         }
         slow.write_all(&submitted).await?;
-        host.drive(
-            &[Listener::Unix(&listener)],
-            Some(Instant::now() + Duration::from_millis(5)),
-            |_| {},
-        )
-        .await?;
-        assert!(host.current_effect().is_some());
-        let mut waiting = UnixStream::connect(&p).await?;
-        let mut eof = UnixStream::connect(&p).await?;
-        waiting
-            .write_all(&req(777, Family::V4, b"must-expire.example"))
+        let listeners = [Listener::Unix(&listener)];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.pending_effects() == 0 || host.pending_tx_bytes() == 0 {
+            if Instant::now() >= deadline {
+                return Err("slow Resolver client did not reach backpressure".into());
+            }
+            host.drive(
+                &listeners,
+                Some(Instant::now() + Duration::from_millis(5)),
+                |_| {},
+            )
             .await?;
-        eof.write_all(&req(888, Family::V4, b"must-be-canceled.example"))
+        }
+        assert!(host.current_effect().is_none());
+        assert_eq!(host.pending_stub_requests(), 1);
+
+        drop(victim);
+        while host.connections() != 1 && Instant::now() < deadline {
+            host.drive(
+                &listeners,
+                Some(Instant::now() + Duration::from_millis(5)),
+                |_| {},
+            )
             .await?;
-        drop(eof);
-        host.drive(
-            &[Listener::Unix(&listener)],
-            Some(Instant::now() + Duration::from_millis(5)),
-            |_| {},
-        )
-        .await?;
-        assert_eq!(host.connections(), 2);
-        assert_eq!(host.pending_lookups(), 1);
+        }
+        assert_eq!(host.connections(), 1);
+        assert_eq!(host.pending_lookups(), 0);
         assert_eq!(host.pending_stub_requests(), 0);
-        assert!(host.current_effect().is_some());
-        tokio::time::advance(Duration::from_secs(31)).await;
-        driven(&mut host, &[Listener::Unix(&listener)], async {
+        assert!(host.pending_effects() > 0);
+
+        let mut ready = UnixStream::connect(&p).await?;
+        ready
+            .write_all(&req(777, Family::V4, b"known.example"))
+            .await?;
+        driven(&mut host, &listeners, async {
+            let reply = frame(&mut ready).await?;
+            assert_eq!(&reply[4..8], &777u32.to_ne_bytes());
+            assert_eq!(data(&reply), [192, 0, 2, 67]);
+            assert!(data(&frame(&mut ready).await?).is_empty());
+            Ok::<_, E>(())
+        })
+        .await??;
+        assert!(host.pending_effects() > 0);
+
+        driven(&mut host, &listeners, async {
             for id in 2u32..=31 {
                 let b = frame(&mut slow).await?;
                 assert_eq!(&b[4..8], &id.to_ne_bytes());
                 assert_eq!(data(&b), payload);
                 assert!(data(&frame(&mut slow).await?).is_empty());
             }
-            let end = frame(&mut waiting).await?;
-            assert_eq!(&end[4..8], &777u32.to_ne_bytes());
-            assert!(data(&end).is_empty());
             Ok::<_, E>(())
         })
         .await??;
-        assert_eq!(host.report().udp_sends, 1);
+        assert_eq!(host.report().udp_sends, 2);
         assert_eq!(host.pending_lookups(), 0);
         assert_eq!(host.pending_stub_requests(), 0);
         assert!(
@@ -930,7 +956,8 @@ fn consumed_datagram_waits_behind_real_tx_pressure_then_recovers_on_drive() -> R
             |_| {},
         )
         .await?;
-        assert!(host.current_effect().is_some());
+        assert!(host.pending_effects() > 0);
+        assert!(host.current_effect().is_none());
         assert!(!host.has_pending_dns_datagram());
         udp.send_to(&answer(&q[..n], 1, &[192, 0, 2, 67]), peer)
             .await?;

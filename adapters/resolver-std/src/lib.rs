@@ -396,6 +396,11 @@ enum Settlement {
     TxBlocked,
     BudgetRemaining,
 }
+enum PulseSettlement {
+    Pending,
+    Settled,
+    OutputBlocked,
+}
 enum NetEvent {
     Accept(AcceptedConnection),
     AcceptFailure(AcceptError),
@@ -692,9 +697,13 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
     pub fn report(&self) -> Report {
         self.report
     }
-    /// Recover the exact leased core effect after cancellation or TX backpressure.
+    /// Recover a core effect still leased after an error during settlement.
     pub fn current_effect(&self) -> Option<EffectTicket> {
         self.core.current_effect()
+    }
+    /// Count original core work awaiting settlement, including queued replies.
+    pub fn pending_effects(&self) -> usize {
+        self.core.effect_count()
     }
     /// Number of original logical service lookups, including evicted/no-server waits.
     pub fn pending_lookups(&self) -> usize {
@@ -768,7 +777,13 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
     }
     fn settle(&mut self) -> Result<Settlement, HostError> {
         for _ in 0..64 {
-            let Some(ticket) = self.core.take_effect()? else {
+            let Some(ticket) = self.core.take_effect_with_output(|client| {
+                self.sessions.has_output_credit(client, self.limits)
+            })?
+            else {
+                if self.core.effect_count() != 0 {
+                    return Ok(Settlement::TxBlocked);
+                }
                 if let Upstream::Datagram(dns) = &mut self.upstream
                     && dns.resume_lookups
                 {
@@ -793,7 +808,6 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                             inc(&mut self.report.queued_frames);
                             self.core.release_effect(ticket)?;
                         }
-                        Err(Error::WouldBlock) => return Ok(Settlement::TxBlocked),
                         Err(Error::Capacity | Error::TooLarge) => {
                             self.disconnect(client)?;
                         }
@@ -1017,24 +1031,37 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             Err(e) => Err(e.into()),
         }
     }
-    fn pulse(&mut self) -> Result<(), HostError> {
+    fn pulse(&mut self, queued_output: bool) -> Result<PulseSettlement, HostError> {
         if let Upstream::System { queries, .. } = &mut self.upstream {
-            if let Some(result) = queries.completed() {
-                self.core
-                    .system_result(&mut self.stage, result.lookup(), result.answers())?;
-                if result.failed() {
-                    inc(&mut self.report.system_failures);
-                }
-                inc(&mut self.report.system_results);
-                queries.release_completed();
+            let Some(result) = queries.completed() else {
+                return Ok(PulseSettlement::Pending);
+            };
+            // A native completion publishes all answers plus END atomically.
+            // Keep the original completion while another client uses those slots.
+            if queued_output && result.answer_count() >= self.core.ordinary_effects_remaining() {
+                return Ok(PulseSettlement::OutputBlocked);
             }
-            return Ok(());
+            self.core
+                .system_result(&mut self.stage, result.lookup(), result.answers())?;
+            if result.failed() {
+                inc(&mut self.report.system_failures);
+            }
+            inc(&mut self.report.system_results);
+            queries.release_completed();
+            return Ok(PulseSettlement::Settled);
+        }
+        match &self.upstream.datagrams()?.pending {
+            None => return Ok(PulseSettlement::Pending),
+            Some(Pulse::Datagram { .. }) if queued_output => {
+                return Ok(PulseSettlement::OutputBlocked);
+            }
+            _ => {}
         }
         let result = self.process_datagram();
         if result.is_ok() || matches!(result, Err(HostError::Clock(_))) {
             self.upstream.datagrams()?.pending = None;
         }
-        result
+        result.map(|()| PulseSettlement::Settled)
     }
     fn process_datagram(&mut self) -> Result<(), HostError> {
         let dns = self.upstream.datagrams()?;
@@ -1125,7 +1152,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         Ok(())
     }
     /// Drive actual OS I/O until a wait deadline or stop. Cancellation retains
-    /// current_effect, RX/TX cursors, the pending DNS datagram, token maps and deadlines.
+    /// queued effects, RX/TX cursors, pending DNS work, token maps and deadlines.
     pub async fn drive(
         &mut self,
         listeners: &[Listener<'_>],
@@ -1135,8 +1162,8 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         self.source_started = true;
         let mut alarm = pin!(None::<Sleep>);
         loop {
-            // Native queries can retire while an IPC writer holds a core
-            // output lease. The core emits its END once that queue can advance.
+            // Native queries release their original operation even if the
+            // core cannot yet enqueue the logical timeout's END.
             if let Upstream::System { queries, .. } = &mut self.upstream {
                 queries.expire(self.ports.mono()?);
             }
@@ -1148,40 +1175,26 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                 tokio::task::yield_now().await;
                 continue;
             }
-            let mut blocked = settlement == Settlement::TxBlocked;
             if self.stopped {
                 return Ok(Progress::Stopped);
             }
+            let queued_output = settlement == Settlement::TxBlocked;
+            let can_tick = !queued_output || self.core.ordinary_effects_remaining() != 0;
             let now = self.ports.mono()?;
-            if !blocked && self.core.next_wakeup().is_some_and(|at| at <= now) {
+            if can_tick && self.core.next_wakeup().is_some_and(|at| at <= now) {
                 self.core.tick(&mut self.stage, now)?;
                 continue;
             }
-            if !blocked {
-                self.pulse()?;
-                let settlement = self.settle()?;
-                if settlement == Settlement::BudgetRemaining {
-                    if deadline.is_some_and(|at| Instant::now() >= at) {
-                        return Ok(Progress::WaitDeadline);
-                    }
-                    tokio::task::yield_now().await;
-                    continue;
-                }
-                blocked = settlement == Settlement::TxBlocked;
-            }
-            if self.stopped {
-                return Ok(Progress::Stopped);
-            }
-            let now = self.ports.mono()?;
-            if !blocked && self.core.next_wakeup().is_some_and(|at| at <= now) {
-                self.core.tick(&mut self.stage, now)?;
-                continue;
-            }
+            let delivery_blocked = match self.pulse(queued_output)? {
+                PulseSettlement::Pending => false,
+                PulseSettlement::Settled => continue,
+                PulseSettlement::OutputBlocked => true,
+            };
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return Ok(Progress::WaitDeadline);
             }
             let mut wake = deadline;
-            if !blocked && let Some(due) = self.core.next_wakeup() {
+            if can_tick && let Some(due) = self.core.next_wakeup() {
                 let at = self.ports.at(due)?;
                 wake = Some(wake.map_or(at, |w| w.min(at)));
             }
@@ -1210,7 +1223,11 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             let source_clock = self.runtime_clock.as_ref().map(|port| port.source.clone());
             let runtime_clock = &mut self.runtime_clock;
             let event = {
-                let mut upstream = pin!(self.upstream.drive(utc, source_clock.as_deref(), blocked));
+                let mut upstream = pin!(self.upstream.drive(
+                    utc,
+                    source_clock.as_deref(),
+                    delivery_blocked
+                ));
                 let sessions = &mut self.sessions;
                 let listener_round = &mut self.listener_round;
                 poll_fn(|cx| {

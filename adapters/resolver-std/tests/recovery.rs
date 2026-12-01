@@ -319,7 +319,7 @@ fn rx_clock_failure_discards_only_undated_packet_then_new_response_recovers() ->
 }
 
 #[test]
-fn expired_queued_start_cannot_deadlock_full_effects_with_older_timeouts() -> Result<(), E> {
+fn timeouts_recover_when_slow_output_holds_shared_effect_slots() -> Result<(), E> {
     rt()?.block_on(async {
         let path = std::env::temp_dir().join(format!(
             "gnunet-review-expired-full-{}.sock",
@@ -422,11 +422,11 @@ fn expired_queued_start_cannot_deadlock_full_effects_with_older_timeouts() -> Re
                 |_| {},
             )
             .await?;
-            if host.current_effect().is_some() {
+            if host.pending_effects() != 0 {
                 break;
             }
         }
-        assert!(host.current_effect().is_some());
+        assert!(host.pending_effects() > 0);
         let mut queued = UnixStream::connect(&path).await?;
         queued.write_all(&request(103)?).await?;
         host.drive(
@@ -436,6 +436,7 @@ fn expired_queued_start_cannot_deadlock_full_effects_with_older_timeouts() -> Re
         )
         .await?;
         assert_eq!(host.pending_lookups(), 3);
+        assert_eq!(host.pending_stub_requests(), 3);
         let mut fill = UnixStream::connect(&path).await?;
         fill.write_all(&request(1)?).await?;
         host.drive(
@@ -466,8 +467,8 @@ fn expired_queued_start_cannot_deadlock_full_effects_with_older_timeouts() -> Re
         .await??;
         assert_eq!(host.pending_lookups(), 0);
         assert_eq!(host.pending_stub_requests(), 0);
-        assert!(host.current_effect().is_none());
-        assert_eq!(host.report().udp_sends, 3);
+        assert_eq!(host.pending_effects(), 0);
+        assert_eq!(host.report().udp_sends, 4);
         assert_eq!(host.report().unavailable_queries, 0);
         host.shutdown(ShutdownMode::Immediate)?;
         drop(listener);

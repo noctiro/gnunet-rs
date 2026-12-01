@@ -1082,6 +1082,10 @@ impl<'a> Resolver<'a> {
     pub const fn pending_cleanups(&self) -> usize {
         self.state.cleanups.len()
     }
+    /// Room for ordinary effects, independent of cleanup and close obligations.
+    pub fn ordinary_effects_remaining(&self) -> usize {
+        self.state.effects.capacity() - self.state.effects.len()
+    }
     /// Total pending logical obligations; closing and in-flight close count once.
     pub fn effect_count(&self) -> usize {
         self.state.effects.len()

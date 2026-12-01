@@ -98,6 +98,14 @@ impl Sessions {
         Some(&mut self.rows.get_mut(self.slot(client)?)?.io)
     }
 
+    pub(super) fn has_output_credit(&self, client: ClientId, limits: Limits) -> bool {
+        // Offer all frames the session could ever accept. The same answer
+        // for every output in this pass keeps the client's FIFO intact.
+        let max_frame = limits.max_frame_bytes.min(limits.max_pending_bytes);
+        self.get(client)
+            .is_none_or(|io| io.pending() <= limits.max_pending_bytes - max_frame)
+    }
+
     pub(super) fn queue(&mut self, output: &Output<'_>, limits: Limits) -> Result<(), Error> {
         let slot = self.slot(output.client).ok_or(Error::StaleGeneration)?;
         let io = &mut self.rows.get_mut(slot).ok_or(Error::StaleGeneration)?.io;

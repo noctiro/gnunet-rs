@@ -89,13 +89,17 @@ Optional idle expiry uses the earliest deadline and renews only after bytes
 move on the stream.
 Each stream allocates receive storage after validating a frame header. Its
 send queue grows on demand and holds at most `Limits::max_pending_bytes` unsent
-bytes, including partial frames. A response enters the queue in wire order
-before its `EffectTicket` is released. A full queue retains `current_effect`;
-subsequent drives continue stream writes and bounded request dispatch. Other
-clients can reach EOF while an unrelated output is blocked. EOF retires only
-the departing client's requests and effects, leaving the cache available to
-other clients. Core admission capacity closes only the responsible physical
-client.
+bytes, including partial frames. The host leases a response only when its
+destination has room for a complete supported frame. It copies the response
+into the stream queue in wire order before releasing its `EffectTicket`.
+Blocked replies stay queued in the core while other clients and backend
+cancellations can proceed. Native system results wait for enough shared
+effect slots to publish their answers and END together. A timeout can enqueue
+its END while an unrelated reply is blocked if an ordinary slot is free. An
+expired native system operation releases its resources even when its END must
+wait for a slot. EOF retires only the departing client's requests and effects,
+leaving the cache available to other clients. Core admission capacity closes
+only the responsible physical client.
 
 `Host::admit` consumes a shared runtime `AcceptedConnection` for embedding with
 caller-owned acceptance. It uses the same ACL, Unix credential, capacity and
@@ -111,13 +115,15 @@ DNS datagram is processed.
 
 A DNS callback moves the original receive buffer and request token into one
 pending slot along with its callback UTC. No second packet buffer is needed.
-Resource refusal retains that exact datagram
-and returns an observable error with the original core state intact. Another
-receive cannot overwrite it. Transient TX/effect pressure is drained before
-processing it; a permanent pool/metadata limit remains an explicit repeatable
-error. Its TTL UTC is fixed across capacity retry; current cache evaluation uses current
-UTC. A callback with unavailable UTC is explicitly rejected and discarded without
-changing the original lookup deadline; a later fresh response can recover.
+Send and socket events can settle while IPC replies are blocked. A retained
+datagram waits for queued IPC replies to advance before processing; until then,
+the host does not poll for another stub event.
+Resource refusal retains that exact datagram and returns an observable error
+with the original core state intact. Another receive cannot overwrite it. A
+permanent pool or metadata limit remains an explicit repeatable error. Its TTL
+UTC is fixed across capacity retry; cache evaluation uses current UTC. A
+callback with unavailable UTC is rejected and discarded without changing the
+original lookup deadline; a later fresh response can recover.
 A complete IPC frame survives a clock error during dispatch and is retried
 on the next drive without reading the request again.
 Cleanup that exceeds one work budget yields and continues before another UDP
