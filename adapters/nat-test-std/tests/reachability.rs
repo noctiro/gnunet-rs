@@ -142,9 +142,13 @@ fn sources(
     })
 }
 
-fn udp_request(clock: &dyn RuntimeClock, port: u16) -> Result<Request<'static>, Failure> {
+fn request(
+    clock: &dyn RuntimeClock,
+    transport: Transport,
+    port: u16,
+) -> Result<Request<'static>, Failure> {
     Ok(Request {
-        transport: Transport::Udp,
+        transport,
         port,
         section: SECTION,
         profiles: Profiles::same(native_profile()?),
@@ -171,15 +175,24 @@ struct Fixture<'id> {
 }
 
 impl<'id> Fixture<'id> {
-    async fn start(instance: &'id Instance, server_port: Option<u16>) -> Result<Self, Failure> {
+    async fn start(
+        instance: &'id Instance,
+        server_port: u16,
+        transport: Transport,
+        limits: Limits,
+    ) -> Result<Self, Failure> {
         let listener = TcpListener::bind((LOOPBACK, 0)).await?;
         let resolution = Arc::new(LoopbackResolution::new());
-        let request = udp_request(&*resolution.clock, 0)?;
+        let request = request(&*resolution.clock, transport, 0)?;
         let mut test = Test::start(
             instance,
-            sources(&resolution, listener.local_addr()?.port(), server_port)?,
+            sources(
+                &resolution,
+                listener.local_addr()?.port(),
+                Some(server_port),
+            )?,
             request,
-            Limits::default(),
+            limits,
         )
         .await?;
 
@@ -202,7 +215,11 @@ impl<'id> Fixture<'id> {
             return Err("expected an official NAT_REGISTER".into());
         };
         assert_eq!(flags, nat::ADDRESSES, "registration notification flags");
-        assert_eq!(protocol, 17, "registration IP protocol");
+        assert_eq!(
+            protocol,
+            if transport == Transport::Tcp { 6 } else { 17 },
+            "registration IP protocol"
+        );
         assert_eq!(section.strip_suffix(&[0]), Some(SECTION));
         assert_eq!(addresses.len(), 1, "one challenge socket binding");
         assert_eq!(
@@ -274,10 +291,9 @@ impl<'id> Fixture<'id> {
                 Progress::Ended(end) => {
                     return match end.outcome {
                         Outcome::Received(observation) => Ok((observation, end.targets)),
-                        outcome => Err(format!(
-                            "expected a matching UDP challenge, got {outcome:?}"
-                        )
-                        .into()),
+                        outcome => {
+                            Err(format!("expected a matching challenge, got {outcome:?}").into())
+                        }
                     };
                 }
                 progress => activity(progress)?,
@@ -286,7 +302,11 @@ impl<'id> Fixture<'id> {
     }
 }
 
-async fn test_request(listener: &TcpListener, to: SocketAddr) -> Result<TestRequest, Failure> {
+async fn test_request(
+    listener: &TcpListener,
+    to: SocketAddr,
+    transport: Transport,
+) -> Result<TestRequest, Failure> {
     let (mut stream, _) = listener.accept().await?;
     let mut bytes = [0; TestRequest::LEN];
     stream.read_exact(&mut bytes).await?;
@@ -294,8 +314,9 @@ async fn test_request(listener: &TcpListener, to: SocketAddr) -> Result<TestRequ
     assert_eq!(request.destination, LOOPBACK.octets());
     assert_eq!(request.port, to.port());
     assert_eq!(
-        request.is_tcp, 0,
-        "UDP challenges use the official selector"
+        request.is_tcp,
+        i32::from(transport == Transport::Tcp),
+        "challenge transport selector"
     );
     assert_ne!(request.data, [0; 2], "a target has a nonzero challenge");
     assert_eq!(
@@ -325,7 +346,8 @@ fn retries_the_same_target_while_receiving_unrelated_udp() -> Result<(), Failure
             .ok_or("test-server did not bind an IP address")?
             .port();
         let instance = Instance::new();
-        let mut fixture = Fixture::start(&instance, Some(server_port)).await?;
+        let mut fixture =
+            Fixture::start(&instance, server_port, Transport::Udp, Limits::default()).await?;
         fixture.notify(AddressChange::Add).await?;
         fixture.wait_for_retry().await?;
         socket.listen(8)?;
@@ -339,7 +361,7 @@ fn retries_the_same_target_while_receiving_unrelated_udp() -> Result<(), Failure
             assert_eq!(sender.send_to(&[0; 64], to).await?, 64);
         }
         let (target, address) = fixture.written().await?;
-        let request = test_request(&server, to).await?;
+        let request = test_request(&server, to, Transport::Udp).await?;
         assert_eq!(sender.send_to(&request.data, to).await?, request.data.len());
         let (observed, receipts) = fixture.observed().await?;
         assert_eq!(observed.target(), target);
@@ -365,11 +387,17 @@ fn removed_address_cannot_authorize_a_late_challenge() -> Result<(), Failure> {
     run(async {
         let server = TcpListener::bind((LOOPBACK, 0)).await?;
         let instance = Instance::new();
-        let mut fixture = Fixture::start(&instance, Some(server.local_addr()?.port())).await?;
+        let mut fixture = Fixture::start(
+            &instance,
+            server.local_addr()?.port(),
+            Transport::Udp,
+            Limits::default(),
+        )
+        .await?;
         let to = fixture.local_addr();
         fixture.notify(AddressChange::Add).await?;
         let (old_target, old_address) = fixture.written().await?;
-        let old_request = test_request(&server, to).await?;
+        let old_request = test_request(&server, to, Transport::Udp).await?;
 
         fixture.notify(AddressChange::Remove).await?;
         while fixture.test.registration().address(old_address).is_ok() {
@@ -381,7 +409,7 @@ fn removed_address_cannot_authorize_a_late_challenge() -> Result<(), Failure> {
 
         fixture.notify(AddressChange::Add).await?;
         let (target, address) = fixture.written().await?;
-        let request = test_request(&server, to).await?;
+        let request = test_request(&server, to, Transport::Udp).await?;
         assert_ne!(
             request.data, old_request.data,
             "retired nonce is not reused"
@@ -403,6 +431,52 @@ fn removed_address_cannot_authorize_a_late_challenge() -> Result<(), Failure> {
 }
 
 #[test]
+fn tcp_challenge_waits_for_an_incoming_slot() -> Result<(), Failure> {
+    run(async {
+        let server = TcpListener::bind((LOOPBACK, 0)).await?;
+        let instance = Instance::new();
+        let limits = Limits {
+            incoming: 1,
+            network_events: 2,
+            ..Limits::default()
+        };
+        let mut fixture = Fixture::start(
+            &instance,
+            server.local_addr()?.port(),
+            Transport::Tcp,
+            limits,
+        )
+        .await?;
+        let to = fixture.local_addr();
+        fixture.notify(AddressChange::Add).await?;
+        let (target, _) = fixture.written().await?;
+        let request = test_request(&server, to, Transport::Tcp).await?;
+
+        let mut partial = TcpStream::connect(to).await?;
+        activity(fixture.test.drive(None).await?)?;
+        partial.write_all(&[0]).await?;
+        activity(fixture.test.drive(None).await?)?;
+
+        let mut next = TcpStream::connect(to).await?;
+        next.write_all(&request.data).await?;
+        let until = tokio::time::Instant::now() + Duration::from_millis(50);
+        assert!(
+            matches!(
+                fixture.test.drive(Some(until)).await?,
+                Progress::WaitDeadline
+            ),
+            "a full receive table must leave the next connection queued"
+        );
+        partial.shutdown().await?;
+
+        let (observed, _) = fixture.observed().await?;
+        assert_eq!(observed.target(), target);
+        assert_eq!(observed.remote(), next.local_addr()?);
+        Ok(())
+    })
+}
+
+#[test]
 fn missing_test_server_is_rejected_before_socket_binding() -> Result<(), Failure> {
     run(async {
         let listener = TcpListener::bind((LOOPBACK, 0)).await?;
@@ -412,7 +486,11 @@ fn missing_test_server_is_rejected_before_socket_binding() -> Result<(), Failure
         let Err(error) = Test::start(
             &instance,
             sources(&resolution, listener.local_addr()?.port(), None)?,
-            udp_request(&*resolution.clock, occupied.local_addr()?.port())?,
+            request(
+                &*resolution.clock,
+                Transport::Udp,
+                occupied.local_addr()?.port(),
+            )?,
             Limits::default(),
         )
         .await

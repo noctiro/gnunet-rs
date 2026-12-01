@@ -44,6 +44,7 @@ class OptionalActors:
 
 LIBEXEC = "lib/gnunet/libexec"
 NAT_LIBRARY = ("src/service/nat", "libgnunetnatnew")
+NAT_AUTO_LIBRARIES = (NAT_LIBRARY, ("src/service/nat-auto", "libgnunetnatauto"))
 STATISTICS_TARGETS = {
     "client": Executable("src/cli/statistics/gnunet-statistics", "bin"),
     "service": Executable("src/service/statistics/gnunet-service-statistics", LIBEXEC),
@@ -60,7 +61,10 @@ OPTIONAL_ACTORS = {
     "nat_test": OptionalActors({
         "client": Executable("src/cli/nat-auto/gnunet-nat-auto", "bin"),
         "service": Executable("src/cli/nat-auto/gnunet-nat-server", "bin"),
-    }, (NAT_LIBRARY, ("src/service/nat-auto", "libgnunetnatauto")), "src/service/nat-auto/nat-auto.conf"),
+    }, NAT_AUTO_LIBRARIES, "src/service/nat-auto/nat-auto.conf"),
+    "nat_auto": OptionalActors({
+        "service": Executable("src/service/nat-auto/gnunet-service-nat-auto", LIBEXEC),
+    }, NAT_AUTO_LIBRARIES, "src/service/nat-auto/nat-auto.conf"),
     # Both executables link only the util library, which is already staged.
     "resolver": OptionalActors({
         "client": Executable("src/cli/util/gnunet-resolver", "bin"),

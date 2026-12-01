@@ -42,6 +42,20 @@ def artifact(path, output):
     return {"path": path.relative_to(output).as_posix(), "sha256": digest(path)}
 
 
+def private_command_environment(runtime):
+    """Use an isolated GNUnet home/defaults and an empty executable search path."""
+    env = {key: value for key, value in os.environ.items()
+           if not key.startswith(("GNUNET_", "XDG_", "LD_", "DYLD_", "LISTEN_"))}
+    for key, name in (("HOME", "home"), ("GNUNET_BASE_CONFIG", "config"),
+                      ("XDG_CONFIG_HOME", "xdg-config"), ("XDG_DATA_HOME", "xdg-data"),
+                      ("XDG_CACHE_HOME", "xdg-cache"), ("XDG_RUNTIME_DIR", "xdg-run"),
+                      ("PATH", "empty-bin")):
+        folder = runtime / name
+        folder.mkdir(mode=0o700)
+        env[key] = str(folder)
+    return {**env, "LC_ALL": "C"}
+
+
 def signal_owned(process, signum):
     try:
         os.killpg(process.pid, signum)

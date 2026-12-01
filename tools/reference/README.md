@@ -182,6 +182,24 @@ address class. The Linux CI run retains the observations and verifies graceful
 process and listener retirement. The configured address is a candidate; this
 profile does not test STUN, reachability, port mapping or connection reversal.
 
+## Compare NAT autoconfiguration
+
+Add `--with-nat-auto` to the pinned Git reference build. On Linux, run the Rust
+client against the official C service with an empty executable search path so
+that the service cannot find `upnpc`:
+
+```sh
+python3 -B tools/reference/nat_auto.py \
+  --reference "$gnunet_ref/build/build-result.json" \
+  --rust-client target/debug/gnunet-nat-auto \
+  --output target/nat-auto-reference/new-run
+```
+
+The runner checks that preview proposes `ENABLE_UPNP = NO` without changing the
+file, `--write` applies just that change, and a second `--write` leaves the file
+untouched. The [C client's endpoint selection](../../IMPLEMENTATION_STATUS.md#known-limits)
+blocks the opposite direction.
+
 ## Compare direct NAT tests
 
 Add `--with-nat-test` to the pinned Git reference build to stage the C

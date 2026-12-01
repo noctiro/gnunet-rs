@@ -13,7 +13,7 @@ import sys
 import tempfile
 
 from daemon_inputs import PinnedBuild
-from statistics_daemons import Harness, artifact, save
+from statistics_daemons import Harness, artifact, private_command_environment, save
 
 SECTION = "nat-test-interop"
 LOOPBACK = "127.0.0.1"
@@ -50,19 +50,6 @@ USE_STUN = NO
     path.write_text(data, encoding="utf-8")
 
 
-def isolated_environment(runtime):
-    env = {key: value for key, value in os.environ.items()
-           if not key.startswith(("GNUNET_", "XDG_", "LD_", "DYLD_", "LISTEN_"))}
-    for key, name in (("HOME", "home"), ("GNUNET_BASE_CONFIG", "config"),
-                      ("XDG_CONFIG_HOME", "xdg-config"), ("XDG_DATA_HOME", "xdg-data"),
-                      ("XDG_CACHE_HOME", "xdg-cache"), ("XDG_RUNTIME_DIR", "xdg-run"),
-                      ("PATH", "empty-bin")):
-        folder = runtime / name
-        folder.mkdir(mode=0o700)
-        env[key] = str(folder)
-    return {**env, "LC_ALL": "C"}
-
-
 def challenge_received(stdout, c_client, protocol):
     lines = stdout.splitlines()
     if c_client:
@@ -86,7 +73,7 @@ def case(output, report, actors, c_environment, direction, protocol):
         runtime = Path(temporary)
         reserved.bind(("0.0.0.0", 0))
         port = reserved.getsockname()[1]
-        env = isolated_environment(runtime)
+        env = private_command_environment(runtime)
         c_env = {**env, **c_environment}
         harness = Harness(output, c_env if c_client else env)
         report.update(protocol=protocol, target=f"{LOOPBACK}:{port}", commands=harness.commands,

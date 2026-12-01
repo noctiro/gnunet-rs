@@ -25,7 +25,8 @@ local port as its target.
 A received result requires a complete local request write, a matching two-byte
 challenge, the original live registration epoch and address allocation, and
 input from the original listener or reversal callback. TCP retains partial
-reads; UDP rejects oversized challenge payloads. Registration, writes and
+reads and accepts new connections when a read slot is free. UDP rejects
+oversized challenge payloads. Registration, writes and
 challenge reads take turns so that ready input cannot starve writes. Removing
 an address closes its pending connection and retires its challenge. A bounded
 receipt remains in the original test, and the challenge is never reused within
@@ -66,6 +67,8 @@ disconnect and diagnostic failures remain independently reportable.
   leases and preserves every queued write's original bounds.
 - `gnunet-nat-auto` accepts `--auto/-a`, `--section/-S`, `--tcp/-t`, `--udp/-u`
   and `--write/-w`. It prints actual status/type and proposed configuration.
+  When both `--auto` and `--section` are selected, failure of one action does
+  not cancel the other. The command reports failures from either action.
   `--write` publishes only a successful proposal's NAT values through the shared
   configuration writer. A proposal does not establish connectivity or reconfigure
   a running service.

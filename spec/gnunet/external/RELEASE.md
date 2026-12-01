@@ -203,9 +203,8 @@ split DNS, and cancellation on timeout or disconnect.
 The [Linux C/Rust executable comparison](../../../tools/reference/README.md#compare-resolver-hosts-lookups)
 checks forward IPv4 and IPv6 hosts-file lookups in both directions.
 The desktop archive and deployment checks query the extracted node over
-its private RESOLVER endpoint. They record whether the native provider
-returns the host's loopback records. A missing record does not establish
-positive coverage for its type.
+its private RESOLVER endpoint and compare the packaged client's reverse lookup
+with the IPC result. Record numeric fallback separately from a positive PTR.
 
 The desktop workflow assembles an [unsigned macOS DNS application](../../../apps/gnunet-service-dns/macos/README.md)
 for each supported macOS architecture. Retain the archive and its receipt for
@@ -217,8 +216,10 @@ verify the approved helper identity, a peer reversal through the NAT service,
 and child retirement when its interface is removed or the node stops.
 The [Linux NAT executable comparison](../../../tools/reference/README.md#compare-nat-registration)
 exercises registration and configured address notification on private Unix IPC.
-Native discovery, automatic configuration and reachability require their own
-profiles.
+The [NAT-AUTO comparison](../../../tools/reference/README.md#compare-nat-autoconfiguration)
+checks a Rust client's preview and persistence against the official C service
+with no `upnpc` executable. Native discovery and router configuration require
+separate qualification.
 The [NAT-TEST direct comparison](../../../tools/reference/README.md#compare-direct-nat-tests)
 exercises nonzero-port UDP and TCP challenges in both directions on loopback,
 with the Rust NAT daemon supplying local registration. It does not qualify

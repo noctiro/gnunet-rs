@@ -440,7 +440,9 @@ impl Configuration {
             Ok(self.installation.clone())
         }
     }
-    pub(crate) fn fresh(&self) -> Result<Self, Error> {
+    /// Create a configuration without copying loaded values. Retains the project
+    /// identity, installation policy, limits, observer and case context.
+    pub fn fresh(&self) -> Result<Self, Error> {
         let mut result = if self.native_installation {
             Self::create(Arc::clone(&self.project), self.limits)
         } else if self.bootstrap {

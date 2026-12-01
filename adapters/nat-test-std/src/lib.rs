@@ -629,30 +629,30 @@ impl<'id> Test<'id> {
                 }
             }
         }
-        if let Some(Listener::Tcp(listener)) = &self.listener {
+        if self.incoming.len() < self.limits.incoming
+            && let Some(Listener::Tcp(listener)) = &self.listener
+        {
             match listener.poll_accept(cx) {
                 Poll::Pending => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
                 Poll::Ready(Ok((stream, peer))) => {
                     self.record_network_event()?;
-                    if self.incoming.len() < self.limits.incoming {
-                        gnunet_resources::try_reserve_bounded(
-                            &mut self.incoming,
-                            self.limits.incoming,
-                            1,
-                        )?;
-                        let until = Instant::now()
-                            .checked_add(self.limits.incoming_lifetime)
-                            .ok_or(Fault::Overflow)?
-                            .min(self.gate.bounds().hard());
-                        self.incoming.push(Incoming {
-                            stream,
-                            peer,
-                            bytes: [0; 2],
-                            used: 0,
-                            until,
-                        });
-                    }
+                    gnunet_resources::try_reserve_bounded(
+                        &mut self.incoming,
+                        self.limits.incoming,
+                        1,
+                    )?;
+                    let until = Instant::now()
+                        .checked_add(self.limits.incoming_lifetime)
+                        .ok_or(Fault::Overflow)?
+                        .min(self.gate.bounds().hard());
+                    self.incoming.push(Incoming {
+                        stream,
+                        peer,
+                        bytes: [0; 2],
+                        used: 0,
+                        until,
+                    });
                     return Poll::Ready(Ok(Progress::Activity));
                 }
             }

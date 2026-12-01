@@ -147,7 +147,9 @@ The [RESOLVER comparison](../tools/reference/README.md#compare-resolver-hosts-lo
 checks IPv4 and IPv6 hosts-file answers on private Unix IPC in both directions.
 The [NAT registration comparison](../tools/reference/README.md#compare-nat-registration)
 checks delivery of a configured address candidate from each NAT daemon to the
-other implementation's CLI. The [direct NAT-TEST comparison](../tools/reference/README.md#compare-direct-nat-tests)
+other implementation's CLI. The [NAT-AUTO comparison](../tools/reference/README.md#compare-nat-autoconfiguration)
+checks preview, write and repeat with the Rust client and official C service.
+The [direct NAT-TEST comparison](../tools/reference/README.md#compare-direct-nat-tests)
 checks UDP and TCP challenges on IPv4 loopback in both directions.
 
 ## Specialized profiles
