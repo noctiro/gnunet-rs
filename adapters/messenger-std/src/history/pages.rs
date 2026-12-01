@@ -49,15 +49,44 @@ pub(super) struct Extension {
 
 pub(super) struct PageEdit {
     identity: GraphPageIdentity,
-    previous: Option<GraphPageIdentity>,
+    placement: Placement,
     reserved: usize,
     rows: Counts,
+}
+
+enum Placement {
+    NewRoom { at: usize, room: SelectedRoom },
+    Append { room: usize },
+    Replace { room: usize, prior: usize },
+}
+
+struct SelectedRoom {
+    key: Hash,
+    pages: Vec<SelectedPage>,
+}
+
+impl SelectedRoom {
+    fn new(key: Hash) -> Self {
+        Self {
+            key,
+            pages: Vec::new(),
+        }
+    }
+
+    fn at(&self, page: GraphPageIdentity) -> Option<usize> {
+        let at = self
+            .pages
+            .binary_search_by_key(&page.emission(), |selected| selected.object.emission())
+            .ok()?;
+        (self.pages[at].identity == page).then_some(at)
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Pages {
     index: Option<GraphIndex>,
-    selected: Vec<SelectedPage>,
+    selected: Vec<SelectedRoom>,
+    count: usize,
     reading: Option<GraphPageIdentity>,
     cached: Option<CachedGraphPage>,
     reserved: u64,
@@ -74,12 +103,28 @@ impl Pages {
         if reserved > OBJECT_LIMITS.total_bytes {
             return Err(Fault::Capacity.into());
         }
-        Ok(Self {
+        let mut pages = Self {
             index: Some(index),
-            selected,
+            count: selected.len(),
             reserved,
             ..Self::default()
-        })
+        };
+        for page in selected {
+            let key = page.identity.room();
+            let at = match pages.room_position(key) {
+                Ok(at) => at,
+                Err(at) => {
+                    pages.selected.try_reserve(1).map_err(|_| Fault::Capacity)?;
+                    pages.selected.insert(at, SelectedRoom::new(*key));
+                    at
+                }
+            };
+            // Recovery supplies pages in increasing storage emission order.
+            let room = &mut pages.selected[at];
+            room.pages.try_reserve(1).map_err(|_| Fault::Capacity)?;
+            room.pages.push(page);
+        }
+        Ok(pages)
     }
 
     pub(super) fn checkpoint(&mut self, generation: NonZeroU64, peer: Option<[u8; 32]>) {
@@ -93,15 +138,16 @@ impl Pages {
     }
 
     pub(super) fn object(&self, page: GraphPageIdentity) -> Option<&ObjectId> {
-        self.at(page).map(|at| &self.selected[at].object)
+        self.page(page).map(|page| &page.object)
     }
 
-    fn at(&self, page: GraphPageIdentity) -> Option<usize> {
-        let at = self
-            .selected
-            .binary_search_by_key(&page.emission(), |selected| selected.object.emission())
-            .ok()?;
-        (self.selected[at].identity == page).then_some(at)
+    fn page(&self, page: GraphPageIdentity) -> Option<&SelectedPage> {
+        let room = &self.selected[self.room_position(page.room()).ok()?];
+        room.pages.get(room.at(page)?)
+    }
+
+    fn room_position(&self, key: &Hash) -> Result<usize, usize> {
+        self.selected.binary_search_by(|room| room.key.cmp(key))
     }
 
     pub(super) fn expires(&self) -> Option<u64> {
@@ -118,7 +164,7 @@ impl Pages {
     }
 
     pub(super) fn append_capacity(&self) -> usize {
-        if self.index.is_none() || self.selected.len() >= usize::from(OBJECT_LIMITS.count) {
+        if self.index.is_none() || self.count >= usize::from(OBJECT_LIMITS.count) {
             return 0;
         }
         self.append_bytes().min(u64::from(OBJECT_LIMITS.bytes)) as usize
@@ -139,10 +185,8 @@ impl Pages {
         wanted: Counts,
         allow_partial: bool,
     ) -> Option<Extension> {
-        self.selected.iter().rev().find_map(|page| {
-            if page.identity.room() != key {
-                return None;
-            }
+        let room = &self.selected[self.room_position(key).ok()?];
+        room.pages.iter().rev().find_map(|page| {
             let rows = Counts {
                 messages: wanted.messages.min(
                     target_rows
@@ -166,7 +210,7 @@ impl Pages {
     }
 
     pub(super) fn reserved(&self, page: GraphPageIdentity) -> Option<usize> {
-        self.at(page).map(|at| self.selected[at].reserved)
+        self.page(page).map(|page| page.reserved)
     }
 
     pub(super) fn stage(
@@ -176,19 +220,39 @@ impl Pages {
         previous: Option<GraphPageIdentity>,
         limits: core::Limits,
     ) -> Result<PageEdit, Error> {
-        let (capacity, old) = if let Some(previous) = previous {
-            let at = self.at(previous).ok_or(Fault::StaleGeneration)?;
-            let page = self.cached.as_ref().ok_or(Fault::NotReady)?.borrow();
-            if *page.identity() != previous {
-                return Err(Fault::StaleGeneration.into());
+        let (placement, capacity, old) = match (self.room_position(identity.room()), previous) {
+            (Ok(room), Some(previous)) => {
+                let selected = &self.selected[room];
+                let prior = selected.at(previous).ok_or(Fault::StaleGeneration)?;
+                let page = self.cached.as_ref().ok_or(Fault::NotReady)?.borrow();
+                if *page.identity() != previous {
+                    return Err(Fault::StaleGeneration.into());
+                }
+                (
+                    Placement::Replace { room, prior },
+                    self.replacement_capacity(&selected.pages[prior]),
+                    Some(page),
+                )
             }
-            (self.replacement_capacity(&self.selected[at]), Some(page))
-        } else {
-            (self.append_capacity(), None)
+            (Ok(room), None) => {
+                self.selected[room]
+                    .pages
+                    .try_reserve(1)
+                    .map_err(|_| Fault::Capacity)?;
+                (Placement::Append { room }, self.append_capacity(), None)
+            }
+            (Err(at), None) => {
+                self.selected.try_reserve(1).map_err(|_| Fault::Capacity)?;
+                let mut room = SelectedRoom::new(*identity.room());
+                room.pages.try_reserve(1).map_err(|_| Fault::Capacity)?;
+                (
+                    Placement::NewRoom { at, room },
+                    self.append_capacity(),
+                    None,
+                )
+            }
+            (Err(_), Some(_)) => return Err(Fault::StaleGeneration.into()),
         };
-        if previous.is_none() {
-            self.selected.try_reserve(1).map_err(|_| Fault::Capacity)?;
-        }
         let usage = self.index.as_mut().ok_or(Fault::NotReady)?.stage_page(
             encoded,
             identity,
@@ -198,7 +262,7 @@ impl Pages {
         )?;
         Ok(PageEdit {
             identity,
-            previous,
+            placement,
             reserved: usage.reserved_bytes(),
             rows: Counts {
                 messages: usage.message_count(),
@@ -231,32 +295,41 @@ impl Pages {
             (Some(edit), Some(object))
                 if object.emission() == generation && edit.identity.emission() == generation =>
             {
-                let prior = edit
-                    .previous
-                    .map(|prior| self.at(prior).ok_or(Fault::StaleGeneration))
-                    .transpose()?;
                 self.index
                     .as_mut()
                     .ok_or(Fault::Conflict)?
                     .settle_page(edit.identity, peer)?;
-                if let Some(at) = prior {
-                    let retired = self.selected.remove(at);
-                    self.reserved -= retired.reserved as u64;
-                    if self
-                        .cached
-                        .as_ref()
-                        .is_some_and(|page| *page.borrow().identity() == retired.identity)
-                    {
-                        self.cached = None;
-                    }
-                }
                 self.reserved += edit.reserved as u64;
-                self.selected.push(SelectedPage {
+                let selected = SelectedPage {
                     identity: edit.identity,
                     object,
                     reserved: edit.reserved,
                     rows: edit.rows,
-                });
+                };
+                match edit.placement {
+                    Placement::NewRoom { at, mut room } => {
+                        room.pages.push(selected);
+                        self.selected.insert(at, room);
+                        self.count += 1;
+                    }
+                    Placement::Append { room } => {
+                        self.selected[room].pages.push(selected);
+                        self.count += 1;
+                    }
+                    Placement::Replace { room, prior } => {
+                        let pages = &mut self.selected[room].pages;
+                        let retired = pages.remove(prior);
+                        pages.push(selected);
+                        self.reserved -= retired.reserved as u64;
+                        if self
+                            .cached
+                            .as_ref()
+                            .is_some_and(|page| *page.borrow().identity() == retired.identity)
+                        {
+                            self.cached = None;
+                        }
+                    }
+                }
             }
             _ => return Err(Fault::StaleGeneration.into()),
         }

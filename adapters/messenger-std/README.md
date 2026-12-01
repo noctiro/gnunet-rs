@@ -185,7 +185,10 @@ originals and epochs, completed sessions and their unreferenced contact rows
 free working slots only after the worker confirms that root. In-flight
 deliveries pin originals until they are framed or canceled. GET, REQUEST and
 bootstrap share one verified page cache and recheck their delivery scope after
-a pending read. Application replay sets `SENT`
+a pending read. Selected page metadata is indexed by room and ordered by
+storage emission within the room. Detachment checks only the room's pages
+when choosing a replacement and reserves space before submitting a cut.
+Application replay sets `SENT`
 only when the recipient's current session signed the original. Replacing a
 page for DELETE invalidates its old cached bytes. New page selection requires directory sync;
 a fresh store without that barrier keeps originals in its working checkpoint.
