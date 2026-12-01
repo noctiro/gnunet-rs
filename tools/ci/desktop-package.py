@@ -40,10 +40,12 @@ def checkout_revision(root=ROOT):
     def git(*args):
         return subprocess.check_output(["git", "--no-optional-locks", "-C", root, *args])
 
-    prefix, _, revision = git("rev-parse", "--show-prefix", "--verify", "HEAD^{commit}").partition(b"\n")
-    revision = revision.decode("ascii").strip()
-    if prefix or not REVISION.fullmatch(revision):
+    fields = git("rev-parse", "--show-prefix", "--verify", "HEAD^{commit}").splitlines()
+    if len(fields) != 2 or fields[0]:
         raise ValueError(f"expected a Git checkout at {root}")
+    revision = fields[1].decode("ascii")
+    if not REVISION.fullmatch(revision):
+        raise ValueError(f"invalid Git commit in {root}")
     if git("status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"):
         raise ValueError(f"qualification requires a clean source checkout: {root}")
     return revision
@@ -84,6 +86,8 @@ def desktop_profiles():
 
 
 def same_entries(directory, expected):
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"expected a candidate directory: {directory}")
     actual = {path.name for path in directory.iterdir()}
     if actual != expected:
         raise ValueError(f"{directory}: missing {sorted(expected - actual)!r}; "
@@ -157,6 +161,23 @@ def verify_candidate(archives, evidence, revision):
                        "receipts": {"package.json": package_sha256, "service.json": service_sha256}})
     return {"schema": EVIDENCE_SCHEMA, "kind": "desktop-candidate", "status": "passed",
             "source_revision": revision, "profiles": result}
+
+
+def candidate_manifest(archives, evidence, revision):
+    return (json.dumps(verify_candidate(archives, evidence, revision), indent=2) + "\n").encode("utf-8")
+
+
+def check_candidate(root):
+    revision = checkout_revision()
+    manifest = root / "desktop-candidate.json"
+    require_file(manifest)
+    actual = candidate_manifest(root / "archives", root / "evidence", revision)
+    with manifest.open("rb") as stream:
+        if stream.read(len(actual) + 1) != actual:
+            raise ValueError(f"{manifest}: frozen manifest does not match the supplied archives and receipts")
+    if checkout_revision() != revision:
+        raise ValueError("source revision changed during candidate intake")
+    return revision
 
 
 @contextmanager
@@ -492,6 +513,8 @@ def main():
     candidate.add_argument("--revision", required=True)
     candidate.add_argument("--archives", required=True, type=Path)
     candidate.add_argument("--evidence", required=True, type=Path)
+    intake = commands.add_parser("check-candidate", help="check a downloaded candidate against clean HEAD")
+    intake.add_argument("root", type=Path, help="directory with desktop-candidate.json, archives/ and evidence/")
     options = parser.parse_args()
     if options.command == "package":
         package(options.target, options.output)
@@ -499,10 +522,14 @@ def main():
         qualify_service(options.archive)
     elif options.command == "matrix":
         print(json.dumps({"include": desktop_profiles()}, separators=(",", ":")))
-    elif options.command == "verify-candidate":
+    elif options.command in ("verify-candidate", "check-candidate"):
         try:
-            print(json.dumps(verify_candidate(options.archives, options.evidence, options.revision), indent=2))
-        except (OSError, ValueError) as error:
+            if options.command == "verify-candidate":
+                sys.stdout.buffer.write(candidate_manifest(options.archives, options.evidence, options.revision))
+            else:
+                revision = check_candidate(options.root)
+                print(f"Verified desktop candidate for {revision}")
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
             parser.exit(1, f"Desktop candidate refused: {error}\n")
     else:
         verify(options.prefix, options.evidence)

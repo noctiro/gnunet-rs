@@ -41,18 +41,23 @@ node, ARM and its client commands, and the service manager check.
 
 The workflow publishes `desktop-candidate.json` after matching every required
 archive to both passing native receipts from the candidate commit. It records
-the SHA-256 of each archive and receipt. To check downloaded artifacts, check
-out the candidate commit, place archive files directly in
-`target/desktop-candidate/archives/`, and unpack each evidence artifact into
-`target/desktop-candidate/evidence/desktop-evidence-<profile>/`. Run from the
-repository root with Python 3.11 or newer:
+the SHA-256 of each archive and receipt. Before signing or distributing the
+archives, use a clean checkout of the release commit and download all three
+inputs from the same workflow run:
+
+- Place the original `desktop-candidate.json` in `target/desktop-candidate/`.
+- Place the archive files directly in `target/desktop-candidate/archives/`.
+- Unpack each evidence artifact into
+  `target/desktop-candidate/evidence/desktop-evidence-<profile>/`.
+
+Run from the repository root with Python 3.11 or newer:
 
 ```sh
-python3 tools/ci/desktop-package.py verify-candidate \
-  --revision "$(git rev-parse --verify HEAD)" \
-  --archives target/desktop-candidate/archives \
-  --evidence target/desktop-candidate/evidence
+python3 tools/ci/desktop-package.py check-candidate target/desktop-candidate
 ```
+
+The check recomputes the manifest from the downloaded archives and receipts and
+requires an exact match with the workflow's original manifest.
 
 Linux, macOS and FreeBSD produce tar.gz archives; Windows produces ZIP
 archives. Extract the single `gnunet-node` directory on the corresponding

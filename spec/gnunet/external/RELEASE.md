@@ -183,10 +183,12 @@ identity using the package on the target deployment image. Observe systemd or
 SCM readiness status where applicable and collect the node's lifecycle records
 on every platform. Keep the `desktop-evidence-*` artifacts and the workflow's
 `desktop-candidate.json`. The manifest binds the candidate's Git revision and
-the SHA-256 of every required archive and both native probe receipts. This checks
-package and service lifecycle on the build runners. Qualification on target
-deployment images, official C interoperability and workload performance require
-their own results.
+the SHA-256 of every required archive and both native probe receipts. Before
+signing or distributing the archives, [check the downloaded candidate](../../../tools/xtask/node/README.md#desktop-archives)
+against the clean release checkout and the original manifest from the same CI
+run. This checks package and service lifecycle on the build runners.
+Qualification on target deployment images, SDKs, official C interoperability
+and workload performance require their own results.
 
 For shipped [system DNS providers](../../../adapters/resolver-std/README.md#platforms-and-entry-points),
 verify A, AAAA and PTR results through RESOLVER IPC, system search and
