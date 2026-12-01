@@ -58,11 +58,20 @@ impl<'a, 'c> ApplicationFrame<'a, 'c> {
         }))
     }
 
-    pub(in crate::server) fn archived(message: ServiceLocalOriginal<'a, 'c>) -> Result<Self, Error> {
+    pub(in crate::server) fn archived(
+        message: ServiceLocalOriginal<'a, 'c>,
+    ) -> Result<Self, Error> {
         let bytes = message.bytes();
         let envelope = Envelope::decode(bytes)?;
-        let padding = padding::split(envelope.raw_body(), message.layout().padding, message.padding())?;
-        let end = bytes.len().checked_sub(padding.padding.len()).ok_or(Fault::Conflict)?;
+        let padding = padding::split(
+            envelope.raw_body(),
+            message.layout().padding,
+            message.padding(),
+        )?;
+        let end = bytes
+            .len()
+            .checked_sub(padding.padding.len())
+            .ok_or(Fault::Conflict)?;
         Ok(Self {
             hash: *message.hash(),
             raw: &bytes[..end],

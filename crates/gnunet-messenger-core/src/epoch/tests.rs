@@ -100,7 +100,10 @@ fn late_epoch_spends_member_credit_only_when_its_parents_are_ready() -> Result<(
     let before = core.charged_bytes();
     core.limits.total_bytes = before;
     assert!(core.has_work(room)?);
-    assert_eq!(core.refresh_epoch(room.slot, ArchivedEpochs::Empty), Err(Fault::Capacity.into()));
+    assert_eq!(
+        core.refresh_epoch(room.slot, ArchivedEpochs::Empty),
+        Err(Fault::Capacity.into())
+    );
     assert_eq!(core.charged_bytes(), before);
     assert!(
         !core

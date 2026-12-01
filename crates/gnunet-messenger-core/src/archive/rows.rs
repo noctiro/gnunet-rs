@@ -146,9 +146,7 @@ impl SessionRecord {
         let first_bound = r.array()?;
         let last_bound = r.array()?;
         let transition = if r.bool()? {
-            Some(SessionTransition {
-                anchor: r.array()?,
-            })
+            Some(SessionTransition { anchor: r.array()? })
         } else {
             None
         };
@@ -595,18 +593,31 @@ impl<B> MessageRow<B> {
 
 impl<'a> MessageRecord<'a> {
     pub(super) fn decode_original(&self) -> Result<Option<wire::message::Message<'a>>, Error> {
-        self.frame.map(|(_, raw)| {
-            wire::message::Message::decode_with_profiles(
-                raw, self.layout.body_profile(self.kind)?, self.layout.padding, self.padding,
-            ).map_err(Into::into)
-        }).transpose()
+        self.frame
+            .map(|(_, raw)| {
+                wire::message::Message::decode_with_profiles(
+                    raw,
+                    self.layout.body_profile(self.kind)?,
+                    self.layout.padding,
+                    self.padding,
+                )
+                .map_err(Into::into)
+            })
+            .transpose()
     }
 
-    pub(super) fn transition_proof(&self) -> Result<Option<super::sessions::TransitionProof>, Error> {
-        if !matches!(self.kind, wire::envelope::Kind::KEY | wire::envelope::Kind::ID) {
+    pub(super) fn transition_proof(
+        &self,
+    ) -> Result<Option<super::sessions::TransitionProof>, Error> {
+        if !matches!(
+            self.kind,
+            wire::envelope::Kind::KEY | wire::envelope::Kind::ID
+        ) {
             return Ok(None);
         }
-        Ok(self.decode_original()?.and_then(super::sessions::TransitionProof::from_message))
+        Ok(self
+            .decode_original()?
+            .and_then(super::sessions::TransitionProof::from_message))
     }
 }
 

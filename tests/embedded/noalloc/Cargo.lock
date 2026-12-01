@@ -520,7 +520,6 @@ dependencies = [
 name = "gnunet-hostlist"
 version = "0.1.0"
 dependencies = [
- "gnunet-hello",
  "gnunet-types",
  "gnunet-wire",
 ]

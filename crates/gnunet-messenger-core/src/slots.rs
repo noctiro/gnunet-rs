@@ -132,13 +132,13 @@ where
     }
 
     pub(crate) fn insert_with_generation(mut self, generation: NonZeroU64, value: T) -> Slot {
-        let key = Slot { index: self.index, generation: generation.get() };
+        let key = Slot {
+            index: self.index,
+            generation: generation.get(),
+        };
         let (prefix, added) = self.storage.as_mut().split_at_mut(self.index);
         // extended_slot checked that the suffix has at least one slot.
-        added[0].entry_mut().0 = EntryState::Live {
-            generation,
-            value,
-        };
+        added[0].entry_mut().0 = EntryState::Live { generation, value };
         let free = link_vacancies::<T, C>(added, self.index);
         prefix.swap_with_slice(self.table.entries.as_mut());
         self.table.entries = self.storage;
@@ -173,12 +173,12 @@ impl<T> VacantSlot<'_, T> {
     }
 
     pub fn insert_with_generation(self, generation: NonZeroU64, value: T) -> Slot {
-        let key = Slot { index: self.index, generation: generation.get() };
-        *self.allocation = Allocation::Ready(self.next);
-        *self.entry = EntryState::Live {
-            generation,
-            value,
+        let key = Slot {
+            index: self.index,
+            generation: generation.get(),
         };
+        *self.allocation = Allocation::Ready(self.next);
+        *self.entry = EntryState::Live { generation, value };
         *self.live += 1;
         key
     }

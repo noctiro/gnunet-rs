@@ -12,7 +12,10 @@ pub(super) struct ContactCut {
 
 impl ContactCut {
     pub(super) fn new() -> Self {
-        Self { keys: [None; MAX_SESSIONS], len: 0 }
+        Self {
+            keys: [None; MAX_SESSIONS],
+            len: 0,
+        }
     }
 
     pub(super) fn add(&mut self, key: ContactKey) -> Result<(), Error> {

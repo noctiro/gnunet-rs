@@ -48,7 +48,10 @@ pub(super) fn structural_core<'id>(instance: &'id mut Instance) -> Result<Core<'
     })
 }
 
-pub(super) fn insert_contact_fixture(core: &mut Core<'_>, row: ContactRow) -> Result<ContactKey, Error> {
+pub(super) fn insert_contact_fixture(
+    core: &mut Core<'_>,
+    row: ContactRow,
+) -> Result<ContactKey, Error> {
     let mut budget = crate::storage::RetainedBudget::new(&mut core.used, core.limits.total_bytes);
     let admission = core.contacts.prepare_admission(budget.remaining())?;
     budget.charge(admission.bytes())?;
@@ -460,9 +463,7 @@ fn bounded_original_state_model() -> Result<(), Error> {
     let mut previous = session(1, 1)?;
     previous.public = old_public;
     previous.phase = SessionPhase::Closing;
-    previous.transition = Some(crate::state::SessionTransition {
-        anchor: [2; 64],
-    });
+    previous.transition = Some(crate::state::SessionTransition { anchor: [2; 64] });
     insert_session_fixture(&mut core, room.slot, previous)?;
     // An actual KEY successor retains ID2; its predecessor is history, not a
     // different current principal that can block the new public key's reopen.

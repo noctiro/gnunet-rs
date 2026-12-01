@@ -308,12 +308,7 @@ impl<'page, 'index> CommittedGraphPage<'page, 'index> {
 
     pub(super) fn session(&self, key: SessionKey) -> Result<Option<SettledSession>, Error> {
         self.session_position(key)
-            .map(|at| {
-                SettledSession::read(
-                    &self.session_bytes()[at],
-                    self.accepted_through,
-                )
-            })
+            .map(|at| SettledSession::read(&self.session_bytes()[at], self.accepted_through))
             .transpose()
     }
 

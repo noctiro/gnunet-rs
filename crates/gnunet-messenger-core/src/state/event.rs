@@ -1,7 +1,7 @@
 use super::{Event, OperationBinding, OperationPhase};
 use crate::{
-    Brand, ContactId, ContactKey, Error, Hash, KeyPhase, MessagePhase, Room, RoomPhase, SessionPhase, ShortHash,
-    Slot,
+    Brand, ContactId, ContactKey, Error, Hash, KeyPhase, MessagePhase, Room, RoomPhase,
+    SessionPhase, ShortHash, Slot,
 };
 use gnunet_types::Error as Fault;
 
@@ -59,9 +59,7 @@ impl QueuedEvent {
         };
         let room =
             |handle: Room<'id>| local(handle == brand.room_id(handle.slot)).map(|()| handle.slot);
-        let contact = |handle: ContactId<'id>| {
-            local(handle.core == brand).map(|()| handle.key)
-        };
+        let contact = |handle: ContactId<'id>| local(handle.core == brand).map(|()| handle.key);
         Ok(match event {
             Event::SourceAttached(s) => {
                 local(s.core == brand)?;

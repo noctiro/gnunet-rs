@@ -16,9 +16,12 @@ Rust workspace rather than duplicate its Cargo configuration.
 
 ## Dependency updates
 
-Run `cargo update` from the repository root. Also run it with `--manifest-path`
-for the independent workspaces under `tests/embedded/noalloc`,
-`tests/features/fs-extraction` and `tools/wdk-bindgen`.
+After changing a dependency declaration or workspace dependency, run the same
+locked input check as CI: `sh tools/ci/fetch-locked.sh`. Add `--offline` when
+the dependencies are cached. If a lockfile is out of date, refresh it with
+`cargo fetch --manifest-path <manifest>` for the reported manifest and rerun
+the check. This includes the independent consumer and tool workspaces.
+Use `cargo update` for intentional registry version upgrades.
 [Cargo configuration](../.cargo/config.toml) sets a three-day minimum publish
 age for newly resolved registry versions. Existing lockfile entries remain
 eligible, and CI uses `--locked` to build the reviewed versions.

@@ -788,6 +788,8 @@ dependencies = [
  "gnunet-messenger",
  "gnunet-types",
  "gnunet-wire",
+ "hashbrown",
+ "rustc-hash",
  "subtle",
  "triomphe",
  "zeroize",
@@ -922,6 +924,7 @@ dependencies = [
  "gnunet-crypto",
  "gnunet-hello",
  "gnunet-nat",
+ "gnunet-resources",
  "gnunet-types",
  "gnunet-wire",
  "zeroize",
@@ -991,6 +994,12 @@ dependencies = [
  "digest",
  "elliptic-curve",
 ]
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hkdf"
@@ -1437,6 +1446,12 @@ dependencies = [
  "spki",
  "zeroize",
 ]
+
+[[package]]
+name = "rustc-hash"
+version = "2.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
 
 [[package]]
 name = "rustc_version"

@@ -309,7 +309,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         &self,
         room: Room<'id>,
         hash: &Hash,
-    ) -> Result<impl ExactSizeIterator<Item = ContactId<'id>> + DoubleEndedIterator + '_, Error> {
+    ) -> Result<impl ExactSizeIterator<Item = ContactId<'id>> + DoubleEndedIterator + '_, Error>
+    {
         self.epoch_contacts(room, hash, ArchivedEpochs::Empty)
     }
 

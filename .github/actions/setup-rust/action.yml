@@ -28,7 +28,4 @@ runs:
         restore-keys: cargo-inputs-v1-${{ runner.os }}-${{ runner.arch }}-
     - name: Fetch locked dependency inputs
       shell: bash
-      run: |
-        git ls-files -z -- Cargo.lock '**/Cargo.lock' | while IFS= read -r -d '' lockfile; do
-          cargo fetch --locked --manifest-path "${lockfile%Cargo.lock}Cargo.toml"
-        done
+      run: sh tools/ci/fetch-locked.sh

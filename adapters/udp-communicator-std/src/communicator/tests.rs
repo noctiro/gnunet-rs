@@ -370,10 +370,7 @@ async fn retiring_endpoint_input_is_consumed_without_replay_commit_then_can_be_r
         check(journal.latest(remote.peer())?.is_none() && owner.peers() == 0)?;
         check(owner.endpoints() == 1)?;
         owner.restoring = true;
-        check(matches!(
-            owner.maintenance()?,
-            Some(Activity::Retired)
-        ))?;
+        check(matches!(owner.maintenance()?, Some(Activity::Retired)))?;
         check(
             owner.restore_fence == owner.next_effect && owner.restore_fence > owner.written_effect,
         )?;

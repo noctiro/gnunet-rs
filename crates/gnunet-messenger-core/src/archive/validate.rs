@@ -7,8 +7,7 @@ mod sessions;
 
 use super::{MessageRecord, has_client_message_state, sessions::TransitionProof};
 use crate::{
-    Core, Error, Hash, MessagePhase, OriginalLayout, Slot, SourceObservation,
-    SourceRole, crypto,
+    Core, Error, Hash, MessagePhase, OriginalLayout, Slot, SourceObservation, SourceRole, crypto,
     epoch::{EpochMutation, members::MemberSet},
     state::{Authentication, PeerRow, RoomRow},
     wire,
@@ -233,18 +232,31 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     }
                 }
                 if let Some(members) = &e.members {
-                    room.validate_epoch_members(e.parents, e.mutation, MemberSet::Cells(room.member_arena.cells(members)), self.limits.sessions_per_room, history.epochs())?;
+                    room.validate_epoch_members(
+                        e.parents,
+                        e.mutation,
+                        MemberSet::Cells(room.member_arena.cells(members)),
+                        self.limits.sessions_per_room,
+                        history.epochs(),
+                    )?;
                 }
             }
             for epoch in history.epochs().facts() {
                 let epoch = epoch?;
-                if let EpochMutation::Join(contact) | EpochMutation::Leave(contact) = epoch.mutation {
+                if let EpochMutation::Join(contact) | EpochMutation::Leave(contact) = epoch.mutation
+                {
                     self.contacts.check_issued(contact)?;
                 }
                 for contact in epoch.members.contacts() {
                     self.contacts.check_issued(contact)?;
                 }
-                room.validate_epoch_members(epoch.parents, epoch.mutation, epoch.members, self.limits.sessions_per_room, history.epochs())?;
+                room.validate_epoch_members(
+                    epoch.parents,
+                    epoch.mutation,
+                    epoch.members,
+                    self.limits.sessions_per_room,
+                    history.epochs(),
+                )?;
             }
             if room.subscriptions.len() != 0 {
                 return Err(Fault::Malformed.into());

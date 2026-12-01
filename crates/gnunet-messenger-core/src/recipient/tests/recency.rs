@@ -78,8 +78,14 @@ fn nonrecent_signed_epoch_history_cannot_change_the_live_cursor_or_sync_roots() 
     assert_eq!(members.len(), 2);
     let first = members.next().ok_or(Fault::NotFound)?;
     let last = members.next_back().ok_or(Fault::NotFound)?;
-    assert_eq!(core.contact_public(core.resolve_contact(first)?.ok_or(Fault::NotFound)?)?, &local.public_key()?);
-    assert_eq!(core.contact_public(core.resolve_contact(last)?.ok_or(Fault::NotFound)?)?, &public);
+    assert_eq!(
+        core.contact_public(core.resolve_contact(first)?.ok_or(Fault::NotFound)?)?,
+        &local.public_key()?
+    );
+    assert_eq!(
+        core.contact_public(core.resolve_contact(last)?.ok_or(Fault::NotFound)?)?,
+        &public
+    );
     assert!(!core.frontier_sync_required(address.0)?);
     Ok(())
 }

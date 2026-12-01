@@ -149,7 +149,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let role = self.check_request_source(source)?;
         let row = self.rooms.get(source.room)?;
         self.check_service_history(source.room, archive)?;
-        let sessions = archive.as_ref().map(CommittedRoomHistory::sessions).unwrap_or_default();
+        let sessions = archive
+            .as_ref()
+            .map(CommittedRoomHistory::sessions)
+            .unwrap_or_default();
         if let Some(at) = row.find_node(authority.hash()) {
             let node = row.history.get(at)?;
             if self.service_request_authority(source, authority.hash())? != Some(authority) {

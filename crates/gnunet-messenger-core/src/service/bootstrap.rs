@@ -140,7 +140,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 if node.has_original()
                     && node.phase != MessagePhase::Rejected
                     && select(node.kind, original)
-                    && self.service_attribution(cursor.room, &node.hash, archive).is_ok()
+                    && self
+                        .service_attribution(cursor.room, &node.hash, archive)
+                        .is_ok()
                 {
                     return Ok(((!cursor.is_empty()).then_some(cursor), Some(original)));
                 }

@@ -75,9 +75,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         selection: Option<Selection<'_>>,
     ) -> Result<(), Error> {
         w.u64(self.contacts.issued())?;
-        let contacts = self.contacts.iter().filter(|(key, _)| {
-            !selection.is_some_and(|selection| selection.retires_contact(*key))
-        });
+        let contacts = self
+            .contacts
+            .iter()
+            .filter(|(key, _)| !selection.is_some_and(|selection| selection.retires_contact(*key)));
         w.counted_rows(contacts, |w, (key, c)| {
             w.contact(key)?;
             w.raw(&c.key)?;
@@ -99,27 +100,30 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             w.raw(&room.last_message)?;
             w.u64(room.sequence)?;
             w.u64(room.lineage)?;
-            w.counted_rows(room.sessions.iter().filter(|(_, row)| {
-                !selection.is_some_and(|selection| selection.contains_session(slot, row.key))
-            }), |w, (member, s)| {
-                w.slot(member)?;
-                w.contact(s.contact)?;
-                w.raw(&s.id)?;
-                w.raw(&s.public)?;
-                w.raw(&s.hpke)?;
-                w.raw(&s.entry_hpke)?;
-                w.u64(s.key.lineage())?;
-                w.u64(s.key.generation())?;
-                w.u64(s.known_from)?;
-                w.u8(session_phase(s.original_phase()))?;
-                w.raw(&s.first_bound)?;
-                w.raw(&s.last_bound)?;
-                w.bool(s.transition.is_some())?;
-                if let Some(transition) = s.transition {
-                    w.raw(&transition.anchor)?;
-                }
-                w.opt_u64(s.completed_at)
-            })?;
+            w.counted_rows(
+                room.sessions.iter().filter(|(_, row)| {
+                    !selection.is_some_and(|selection| selection.contains_session(slot, row.key))
+                }),
+                |w, (member, s)| {
+                    w.slot(member)?;
+                    w.contact(s.contact)?;
+                    w.raw(&s.id)?;
+                    w.raw(&s.public)?;
+                    w.raw(&s.hpke)?;
+                    w.raw(&s.entry_hpke)?;
+                    w.u64(s.key.lineage())?;
+                    w.u64(s.key.generation())?;
+                    w.u64(s.known_from)?;
+                    w.u8(session_phase(s.original_phase()))?;
+                    w.raw(&s.first_bound)?;
+                    w.raw(&s.last_bound)?;
+                    w.bool(s.transition.is_some())?;
+                    if let Some(transition) = s.transition {
+                        w.raw(&transition.anchor)?;
+                    }
+                    w.opt_u64(s.completed_at)
+                },
+            )?;
             let messages = room
                 .history
                 .iter()
@@ -147,27 +151,32 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 w.raw(&alias.key)?;
                 w.raw(&alias.epoch)
             })?;
-            w.counted_rows(room.epochs.iter().filter(|(_, epoch)| !detached(&epoch.hash)), |w, (slot, e)| {
-                if e.has_client_secrets() {
-                    return Err(Error::Permission);
-                }
-                w.slot(slot)?;
-                w.raw(&e.hash)?;
-                for p in &e.parents {
-                    w.raw(p)?
-                }
-                super::epochs::write_mutation(w, e.mutation)?;
-                let members = room.epoch_members(e);
-                w.size(members.len())?;
-                for c in members {
-                    w.contact(c)?
-                }
-                w.bool(e.is_complete())?;
-                w.u64(e.revision)?;
-                // Reserved counts for client replay and group key state.
-                w.u64(0)?;
-                w.u64(0)
-            })?;
+            w.counted_rows(
+                room.epochs
+                    .iter()
+                    .filter(|(_, epoch)| !detached(&epoch.hash)),
+                |w, (slot, e)| {
+                    if e.has_client_secrets() {
+                        return Err(Error::Permission);
+                    }
+                    w.slot(slot)?;
+                    w.raw(&e.hash)?;
+                    for p in &e.parents {
+                        w.raw(p)?
+                    }
+                    super::epochs::write_mutation(w, e.mutation)?;
+                    let members = room.epoch_members(e);
+                    w.size(members.len())?;
+                    for c in members {
+                        w.contact(c)?
+                    }
+                    w.bool(e.is_complete())?;
+                    w.u64(e.revision)?;
+                    // Reserved counts for client replay and group key state.
+                    w.u64(0)?;
+                    w.u64(0)
+                },
+            )?;
             // Discourse subscriptions are live/temporary intervals. Recovering
             // old intervals would silently restore audience/renewal authority.
             w.size(0)?;

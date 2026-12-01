@@ -86,20 +86,18 @@ fn colliding_keys_preserve_exact_ranks_and_failed_insertions_leave_no_member() -
     let beta = [2; 64];
     let missing = [3; 64];
     let limits = Limits::default();
-    let row = |uid, key| {
-        Stored {
-            meta: Meta {
-                uid,
-                key,
-                kind: 7,
-                priority: 0,
-                replication: 0,
-                anonymity: 0,
-                expiration: AbsoluteTime::from_micros(1),
-            },
-            len: 1,
-            digest: [0; 32],
-        }
+    let row = |uid, key| Stored {
+        meta: Meta {
+            uid,
+            key,
+            kind: 7,
+            priority: 0,
+            replication: 0,
+            anonymity: 0,
+            expiration: AbsoluteTime::from_micros(1),
+        },
+        len: 1,
+        digest: [0; 32],
     };
     let insert = |index: &mut Index, uid, key| -> Result<(), Error> {
         let candidate = row(uid, key);

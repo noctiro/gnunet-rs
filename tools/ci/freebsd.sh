@@ -49,6 +49,6 @@ mkdir -p target/ci/native
     platform_probe rustc -Vv
 } > target/ci/native/platform.log 2>&1
 cat target/ci/native/platform.log
-git ls-files -z -- Cargo.lock '**/Cargo.lock' | xargs -0 -n 1 sh -ec 'cargo fetch --locked --manifest-path "${1%Cargo.lock}Cargo.toml"' sh
+sh tools/ci/fetch-locked.sh
 python3 -B tools/check_tools.py
 cargo xtask verify native --log-dir target/ci/native

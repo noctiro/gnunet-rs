@@ -2,7 +2,8 @@
 //! encoder; signed body/profile attribution belongs to its original signer/hash.
 //! This module never falls back by trying host byte orders or modifies signatures.
 use crate::core::{
-    self, BodyLayout, OriginalLayout, OriginalSigner, archive::CommittedRoomHistory,
+    self, BodyLayout, OriginalLayout, OriginalSigner,
+    archive::CommittedRoomHistory,
     wire::{self, padding, profile::Profile},
 };
 use gnunet_types::Error as Fault;

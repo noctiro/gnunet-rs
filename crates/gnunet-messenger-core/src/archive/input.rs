@@ -1,8 +1,8 @@
 //! Common archive decoder for borrowed spans and sequential original readback.
 
 use crate::{
-    BodyLayout, ContactKey, Error, OriginalLayout, OriginalSigner, Slot, SourceObservation, SourceRole,
-    state::IncomingFrame, wire,
+    BodyLayout, ContactKey, Error, OriginalLayout, OriginalSigner, Slot, SourceObservation,
+    SourceRole, state::IncomingFrame, wire,
 };
 use core::ops::Range;
 use gnunet_types::Error as Fault;

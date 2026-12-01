@@ -1401,8 +1401,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         if identity.core != self.instance {
             return Err(Fault::StaleGeneration.into());
         }
-        Ok((self.contacts.slot_at(identity.key.index) == Some(identity.key))
-            .then(|| self.instance.contact(identity.key)))
+        Ok(
+            (self.contacts.slot_at(identity.key.index) == Some(identity.key))
+                .then(|| self.instance.contact(identity.key)),
+        )
     }
 
     /// Number of contacts occupying working slots across all rooms.
@@ -1436,7 +1438,11 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             .transpose()
     }
 
-    pub(crate) fn replace_contact_name(&mut self, contact: ContactKey, content: &[u8]) -> Result<(), Error> {
+    pub(crate) fn replace_contact_name(
+        &mut self,
+        contact: ContactKey,
+        content: &[u8],
+    ) -> Result<(), Error> {
         if content.len() > self.limits.name_bytes {
             return Err(Fault::TooLarge.into());
         }

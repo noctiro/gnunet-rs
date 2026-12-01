@@ -24,7 +24,9 @@ impl<'a> MemberSet<'a> {
         }
     }
 
-    pub(crate) fn cells(self) -> impl ExactSizeIterator<Item = EpochMemberCell> + DoubleEndedIterator + 'a {
+    pub(crate) fn cells(
+        self,
+    ) -> impl ExactSizeIterator<Item = EpochMemberCell> + DoubleEndedIterator + 'a {
         (0..self.len()).map(move |index| match self {
             Self::Cells(cells) => cells[index],
             Self::Encoded(cells) => {
@@ -40,7 +42,9 @@ impl<'a> MemberSet<'a> {
         })
     }
 
-    pub(crate) fn contacts(self) -> impl ExactSizeIterator<Item = ContactKey> + DoubleEndedIterator + 'a {
+    pub(crate) fn contacts(
+        self,
+    ) -> impl ExactSizeIterator<Item = ContactKey> + DoubleEndedIterator + 'a {
         self.cells().map(EpochMemberCell::contact)
     }
 

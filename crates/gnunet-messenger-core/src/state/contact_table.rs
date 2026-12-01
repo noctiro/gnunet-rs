@@ -78,11 +78,17 @@ impl ContactAdmission<'_, '_> {
 impl<'id> ContactTable<'id> {
     #[cfg(feature = "alloc")]
     pub fn owned(maximum: usize) -> Self {
-        Self { slots: BoundedTable::owned(maximum), issued: 0 }
+        Self {
+            slots: BoundedTable::owned(maximum),
+            issued: 0,
+        }
     }
 
     pub fn fixed(cells: &'id mut [ContactCell]) -> Self {
-        Self { slots: BoundedTable::fixed(cells), issued: 0 }
+        Self {
+            slots: BoundedTable::fixed(cells),
+            issued: 0,
+        }
     }
 
     pub fn required_bytes(count: usize) -> Result<usize, Error> {
@@ -102,7 +108,9 @@ impl<'id> ContactTable<'id> {
     }
 
     pub fn slot_at(&self, index: usize) -> Option<ContactKey> {
-        self.slots.slot_at(index).and_then(|slot| ContactKey::from_slot(slot).ok())
+        self.slots
+            .slot_at(index)
+            .and_then(|slot| ContactKey::from_slot(slot).ok())
     }
 
     pub fn get(&self, key: ContactKey) -> Result<&ContactRow, Error> {
@@ -114,7 +122,9 @@ impl<'id> ContactTable<'id> {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (ContactKey, &ContactRow)> {
-        self.slots.iter().filter_map(|(slot, row)| Some((ContactKey::from_slot(slot).ok()?, row)))
+        self.slots
+            .iter()
+            .filter_map(|(slot, row)| Some((ContactKey::from_slot(slot).ok()?, row)))
     }
 
     #[cfg(feature = "alloc")]
@@ -127,13 +137,19 @@ impl<'id> ContactTable<'id> {
     }
 
     fn next_generation(&self) -> Result<NonZeroU64, Error> {
-        self.issued.checked_add(1).and_then(NonZeroU64::new).ok_or_else(|| Fault::Overflow.into())
+        self.issued
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or_else(|| Fault::Overflow.into())
     }
 
     pub fn plan_slot(&self) -> Result<ContactPlan, Error> {
         let SlotPlan { key, minimum_bytes } = self.slots.plan_slot()?;
         Ok(ContactPlan {
-            key: ContactKey { index: key.index, generation: self.next_generation()? },
+            key: ContactKey {
+                index: key.index,
+                generation: self.next_generation()?,
+            },
             minimum_bytes,
         })
     }
@@ -142,7 +158,10 @@ impl<'id> ContactTable<'id> {
         let generation = self.next_generation()?;
         let slot = self.slots.prepare_admission(budget)?;
         Ok(ContactAdmission {
-            key: ContactKey { index: slot.key().index, generation },
+            key: ContactKey {
+                index: slot.key().index,
+                generation,
+            },
             slot,
             issued: &mut self.issued,
         })
@@ -169,7 +188,8 @@ impl<'id> ContactTable<'id> {
 
     pub fn restore_entry(&mut self, key: ContactKey, row: ContactRow) -> Result<(), Error> {
         self.check_issued(key)?;
-        self.slots.restore_entry(key.index, key.generation.get(), row)
+        self.slots
+            .restore_entry(key.index, key.generation.get(), row)
     }
 
     pub fn finish_restore(&mut self) {
