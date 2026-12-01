@@ -129,6 +129,7 @@ fn nonempty_hello_and_recorded_path_use_selected_signature_profile() -> Result<(
             truncated_peer: None,
             payload: update.block,
         };
+        let mut workspace = Workspace::default();
         let candidate = validate(
             result,
             expected,
@@ -136,7 +137,7 @@ fn nonempty_hello_and_recorded_path_use_selected_signature_profile() -> Result<(
             now,
             16,
             profile.hello(),
-            &mut scratch,
+            &mut workspace,
         )?;
         assert_eq!(candidate.path, [local, expected]);
         assert_eq!(candidate.expires, expiration);
@@ -145,7 +146,7 @@ fn nonempty_hello_and_recorded_path_use_selected_signature_profile() -> Result<(
             _ => SignatureProfile::Gnunet029,
         };
         assert_eq!(
-            validate(result, expected, local, now, 16, wrong, &mut scratch).err(),
+            validate(result, expected, local, now, 16, wrong, &mut workspace).err(),
             Some(Fault::Authentication)
         );
         let mut changed_recipient = local;
@@ -158,7 +159,7 @@ fn nonempty_hello_and_recorded_path_use_selected_signature_profile() -> Result<(
                 now,
                 16,
                 profile.hello(),
-                &mut scratch
+                &mut workspace
             )
             .err(),
             Some(Fault::Authentication)

@@ -54,6 +54,46 @@ impl Source {
         self.serial
     }
 }
+
+/// Issues original connection identities without allocating registration state.
+#[derive(Debug)]
+pub struct SourceIds {
+    instance: u64,
+    next: u64,
+}
+
+impl SourceIds {
+    /// Create a distinct owner for connection identities.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Overflow`] if the process has exhausted owner identities.
+    pub fn new() -> Result<Self, Error> {
+        let instance = NEXT_INSTANCE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map_err(|_| Error::Overflow)?;
+        Ok(Self { instance, next: 1 })
+    }
+
+    /// Issue a fresh identity. It is never reused by this owner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Overflow`] if the owner has exhausted its serials.
+    pub fn issue(&mut self) -> Result<Source, Error> {
+        Ok(Source {
+            instance: self.instance,
+            serial: self.serial()?,
+        })
+    }
+
+    fn serial(&mut self) -> Result<u64, Error> {
+        let n = self.next;
+        self.next = n.checked_add(1).ok_or(Error::Overflow)?;
+        Ok(n)
+    }
+}
+
 /// One original address-discovery or mapping provider generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Provider {
@@ -198,8 +238,7 @@ enum Override<'a> {
 /// stop original resources on clock failure, and call expire before
 /// draining events. This type neither opens sockets nor claims external IO.
 pub struct Core {
-    instance: u64,
-    next: u64,
+    ids: SourceIds,
     limits: Limits,
     sources: Vec<SourceRow>,
     providers: Vec<ProviderRow>,
@@ -224,25 +263,16 @@ impl Core {
         {
             return Err(Error::InvalidInput);
         }
-        let instance = NEXT_INSTANCE
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| Error::Overflow)?;
         Ok(Self {
-            instance,
-            next: 1,
+            ids: SourceIds::new()?,
             limits,
             sources: Vec::new(),
             providers: Vec::new(),
             events: VecDeque::new(),
         })
     }
-    fn serial(&mut self) -> Result<u64, Error> {
-        let n = self.next;
-        self.next = n.checked_add(1).ok_or(Error::Overflow)?;
-        Ok(n)
-    }
     fn source_index(&self, s: Source) -> Result<usize, Error> {
-        if s.instance != self.instance {
+        if s.instance != self.ids.instance {
             return Err(Error::StaleGeneration);
         }
         self.sources
@@ -251,7 +281,7 @@ impl Core {
             .ok_or(Error::StaleGeneration)
     }
     fn provider_index(&self, p: Provider) -> Result<usize, Error> {
-        if p.instance != self.instance {
+        if p.instance != self.ids.instance {
             return Err(Error::StaleGeneration);
         }
         self.providers
@@ -265,10 +295,7 @@ impl Core {
             return Err(Error::Capacity);
         }
         reserve(&mut self.sources, 1)?;
-        let source = Source {
-            instance: self.instance,
-            serial: self.serial()?,
-        };
+        let source = self.ids.issue()?;
         self.sources.push(SourceRow {
             source,
             registration: None,
@@ -368,8 +395,8 @@ impl Core {
         }
         reserve(&mut self.providers, 1)?;
         let provider = Provider {
-            instance: self.instance,
-            serial: self.serial()?,
+            instance: self.ids.instance,
+            serial: self.ids.serial()?,
         };
         self.providers.push(ProviderRow {
             provider,

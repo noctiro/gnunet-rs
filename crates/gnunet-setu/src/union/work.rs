@@ -1,6 +1,16 @@
 //! Bounded incremental estimator/filter/full-set work and validated peer input.
-use super::*;
+use super::{ElementSource, FullTransfer, Phase, Union, Work, cells, insert_hash, vector};
+use crate::{
+    Codec,
+    ibf::Key,
+    strata::{self, Strata},
+    wire::{Peer, Status},
+};
+use alloc::{rc::Rc, vec::Vec};
+use gnunet_types::Error;
+
 pub use crate::mode::{Choice, choose};
+
 impl Union {
     pub(super) fn receive_inner(
         &mut self,
@@ -22,20 +32,23 @@ impl Union {
                 self.remote_size_known = true;
                 self.check_bounds()?;
                 let raw_len = Strata::wire_len(count)?;
-                let mut raw = super::bytes(raw_len)?;
-                if compressed {
+                let raw = if compressed {
+                    let mut raw = super::bytes(raw_len)?;
                     if codec.decompress(data, &mut raw)? != raw_len {
                         return Err(Error::Malformed);
                     }
+                    raw
                 } else {
                     if data.len() != raw_len {
                         return Err(Error::Malformed);
                     }
-                    raw.copy_from_slice(data)
-                }
+                    let mut raw = vector(raw_len)?;
+                    raw.extend_from_slice(data);
+                    raw
+                };
                 self.phase = Phase::Estimating;
                 self.work = Some(Work::Strata {
-                    cells: cells(strata::ALL_CELLS)?,
+                    cells: cells(Strata::cell_count(count)?)?,
                     cursor: 0,
                     remote: Some((count, raw)),
                 });
@@ -46,60 +59,13 @@ impl Union {
                 salt_field,
                 counter_bits,
                 data,
-            } => {
-                if self.options.force_full == 1 {
-                    return Err(Error::Unsupported);
-                }
-                if !matches!(
-                    self.phase,
-                    Phase::ExpectIbf | Phase::Passive | Phase::ReceivingIbf
-                ) || self.work.is_some()
-                {
-                    return Err(Error::Malformed);
-                }
-                let size = size as usize;
-                let offset = offset as usize;
-                let count = data.len() / 20;
-                if size < 37
-                    || size > self.limits.ibf_buckets
-                    || size < self.options.hashes as usize
-                    || counter_bits == 0
-                    || counter_bits > 64
-                {
-                    return Err(Error::Capacity);
-                }
-                let salt = self.abi.effective_salt(salt_field);
-                let bits = counter_bits as u8;
-                if self.receiving.is_none() {
-                    if offset != 0 {
-                        return Err(Error::Malformed);
-                    }
-                    self.receiving = Some(Receiving {
-                        cells: cells(size)?,
-                        received: 0,
-                        salt,
-                        bits,
-                    });
-                    self.phase = Phase::ReceivingIbf;
-                }
-                let incoming = self.receiving.as_mut().ok_or(Error::Stale)?;
-                if incoming.cells.len() != size
-                    || incoming.received != offset
-                    || incoming.salt != salt
-                    || incoming.bits != bits
-                    || offset.checked_add(count).is_none_or(|end| end > size)
-                {
-                    return Err(Error::Malformed);
-                }
-                Ibf::view(&mut incoming.cells, self.options.hashes as u8, self.order)?
-                    .read_slice(offset, count, bits, data)?;
-                incoming.received += count;
-                if incoming.received == size {
-                    let incoming = self.receiving.take().ok_or(Error::Stale)?;
-                    self.phase = Phase::Active;
-                    self.begin_ibf(size, Some(incoming.cells), salt)?;
-                }
-            }
+            } => self.receive_filter(
+                size as usize,
+                offset as usize,
+                salt_field,
+                counter_bits,
+                data,
+            )?,
             Peer::Full {
                 request,
                 remote_difference,
@@ -122,7 +88,7 @@ impl Union {
                     self.phase = Phase::FullSending;
                     self.work = Some(Work::Full {
                         cursor: 0,
-                        missing_only: false,
+                        leg: FullTransfer::Initial,
                     })
                 } else {
                     self.phase = Phase::FullReceiving
@@ -136,12 +102,9 @@ impl Union {
                 let mut offers = Vec::new();
                 for raw in keys.as_chunks::<8>().0 {
                     let key = Key(self.order.read_u64(*raw)).unsalted(salt);
-                    for known in &self.known {
-                        let hash = *known.element.hash();
-                        if known.element.key() == key
-                            && !self.offered.contains(&hash)
-                            && !offers.contains(&hash)
-                        {
+                    for element in self.members.by_key(key) {
+                        let hash = *element.hash();
+                        if self.offered.binary_search(&hash).is_err() && !offers.contains(&hash) {
                             offers.try_reserve(1).map_err(|_| Error::Capacity)?;
                             offers.push(hash)
                         }
@@ -166,8 +129,8 @@ impl Union {
                 let mut requests = Vec::new();
                 for raw in hashes.as_chunks::<64>().0 {
                     let hash: [u8; 64] = *raw;
-                    if self.find(&hash).is_err()
-                        && !self.demands.contains(&hash)
+                    if self.members.find(&hash).is_none()
+                        && self.demands.binary_search(&hash).is_err()
                         && !requests.contains(&hash)
                     {
                         requests.try_reserve(1).map_err(|_| Error::Capacity)?;
@@ -198,42 +161,37 @@ impl Union {
                 if !matches!(self.phase, Phase::Active | Phase::Passive | Phase::WaitDone) {
                     return Err(Error::Malformed);
                 }
-                let mut indexes = Vec::new();
+                let mut elements = Vec::new();
                 let mut total = 0usize;
                 for raw in hashes.as_chunks::<64>().0 {
                     let hash: [u8; 64] = *raw;
-                    if self.sent.contains(&hash) || !self.offered.contains(&hash) {
+                    if self.sent.binary_search(&hash).is_ok()
+                        || self.offered.binary_search(&hash).is_err()
+                    {
                         return Err(Error::Replay);
                     }
-                    let index = self.find(&hash).map_err(|_| Error::NotFound)?;
-                    if indexes.contains(&index) {
+                    let element = self.members.find(&hash).ok_or(Error::NotFound)?;
+                    if elements.iter().any(|pending| Rc::ptr_eq(pending, element)) {
                         return Err(Error::Replay);
                     }
                     total = total
-                        .checked_add(8 + self.known[index].element.borrowed().data.len())
+                        .checked_add(Peer::Element(element.borrowed()).encoded_len()?)
                         .ok_or(Error::Capacity)?;
-                    indexes.try_reserve(1).map_err(|_| Error::Capacity)?;
-                    indexes.push(index)
+                    elements.try_reserve(1).map_err(|_| Error::Capacity)?;
+                    elements.push(element.clone())
                 }
-                self.reserve_output(indexes.len(), total)?;
-                if self.options.symmetric != 0
-                    && self
-                        .results
-                        .len()
-                        .checked_add(indexes.len())
-                        .is_none_or(|count| count > self.limits.results)
-                {
-                    return Err(Error::Capacity);
+                self.reserve_output(elements.len(), total)?;
+                if self.options.symmetric != 0 {
+                    self.reserve_results(elements.len())?;
                 }
                 self.sent
-                    .try_reserve(indexes.len())
+                    .try_reserve(elements.len())
                     .map_err(|_| Error::Capacity)?;
-                for index in indexes {
-                    let element = self.known[index].element.clone();
+                for element in elements {
                     self.queue(Peer::Element(element.borrowed()))?;
                     insert_hash(&mut self.sent, *element.hash(), self.limits.elements)?;
                     if self.options.symmetric != 0 {
-                        self.result(Status::AddRemote, element)?;
+                        self.push_result(Status::AddRemote, element);
                     }
                 }
             }
@@ -244,13 +202,13 @@ impl Union {
                 ) {
                     return Err(Error::Malformed);
                 }
-                self.received_element(element, false)?;
+                self.received_element(element, ElementSource::Demand)?;
             }
             Peer::FullElement(element) => {
                 if !matches!(self.phase, Phase::FullReceiving | Phase::FullSending) {
                     return Err(Error::Malformed);
                 }
-                self.received_element(element, true)?;
+                self.received_element(element, ElementSource::Full)?;
             }
             Peer::Done => match self.phase {
                 Phase::Passive => self.phase = Phase::WaitDone,
@@ -266,7 +224,7 @@ impl Union {
                     self.phase = Phase::WaitOver;
                     self.work = Some(Work::Full {
                         cursor: 0,
-                        missing_only: true,
+                        leg: FullTransfer::Return,
                     })
                 }
                 Phase::FullSending if self.work.is_none() => self.phase = Phase::Closing,
@@ -296,38 +254,34 @@ impl Union {
                 cursor,
                 remote,
             } => {
-                if *cursor < self.snapshot.elements.len() {
-                    Strata::view(storage, 8, self.order)?
-                        .insert(self.snapshot.elements[*cursor].key())?;
+                let count = remote.as_ref().map_or(1, |(count, _)| *count);
+                let original = self.members.original();
+                if let Some(element) = original.elements().get(*cursor) {
+                    Strata::view(storage, count, self.order)?.insert(element.key())?;
                     *cursor += 1;
                     return Ok(false);
                 }
-                if let Some((count, raw)) = remote {
-                    let mut remote_cells = cells(Strata::cell_count(*count)?)?;
-                    let mut other = Strata::view(&mut remote_cells, *count, self.order)?;
-                    other.read_raw(*count, raw)?;
+                let local_size = original.len() as u64;
+                let local_bytes = original.bytes() as u64;
+                if let Some((_, raw)) = remote {
                     let mut scratch = cells(strata::BUCKETS)?;
-                    let local = Strata::view(storage, 8, self.order)?;
-                    let estimate = other.estimate_difference(&local, *count, &mut scratch)?;
+                    let local = Strata::view(storage, count, self.order)?;
+                    let estimate = local.estimate_remote_raw(count, raw, &mut scratch)?;
                     self.remote_diff = estimate.positive;
                     self.local_diff = estimate.negative;
                     if self.remote_size == 0 {
                         self.remote_diff = 0;
-                        self.local_diff = self.snapshot.len() as u64
+                        self.local_diff = local_size
                     }
-                    if self.snapshot.is_empty() {
+                    if local_size == 0 {
                         self.local_diff = 0;
                         self.remote_diff = self.remote_size
                     }
                     self.check_bounds()?;
-                    let average = if self.snapshot.is_empty() {
-                        0
-                    } else {
-                        self.snapshot.bytes as u64 / self.snapshot.len() as u64
-                    };
+                    let average = local_bytes.checked_div(local_size).unwrap_or(0);
                     let choice = choose(
                         average,
-                        self.snapshot.len() as u64,
+                        local_size,
                         self.remote_size,
                         self.remote_diff,
                         self.local_diff,
@@ -340,8 +294,7 @@ impl Union {
                                 self.local_diff,
                                 self.options.bucket_factor,
                             )?;
-                            self.phase = Phase::Passive;
-                            self.begin_ibf(size, None, 0)?;
+                            self.begin_ibf(size)?;
                         }
                         Choice::SendFull | Choice::RequestFull => {
                             let remote_difference =
@@ -349,7 +302,7 @@ impl Union {
                             let local_difference =
                                 u32::try_from(self.remote_diff).map_err(|_| Error::TooLarge)?;
                             let remote_size =
-                                u32::try_from(self.snapshot.len()).map_err(|_| Error::TooLarge)?;
+                                u32::try_from(local_size).map_err(|_| Error::TooLarge)?;
                             self.queue(Peer::Full {
                                 request: choice == Choice::RequestFull,
                                 remote_difference,
@@ -361,7 +314,7 @@ impl Union {
                                 self.phase = Phase::FullSending;
                                 self.work = Some(Work::Full {
                                     cursor: 0,
-                                    missing_only: false,
+                                    leg: FullTransfer::Initial,
                                 })
                             } else {
                                 self.phase = Phase::FullReceiving
@@ -371,206 +324,45 @@ impl Union {
                     Ok(true)
                 } else {
                     let mut raw = super::bytes(Strata::wire_len(1)?)?;
-                    Strata::view(storage, 8, self.order)?.write_raw(1, &mut raw)?;
+                    Strata::view(storage, 1, self.order)?.write_raw(1, &mut raw)?;
                     let mut compressed = super::bytes(65535 - 13)?;
                     let len = codec.compress(&raw, &mut compressed)?;
                     compressed.truncate(len);
                     self.queue(Peer::Strata {
                         compressed: true,
                         count: 1,
-                        set_size: self.snapshot.len() as u64,
+                        set_size: local_size,
                         data: &compressed,
                     })?;
                     Ok(true)
                 }
             }
-            Work::Ibf {
-                cells: storage,
-                keys,
-                cursor,
-                offset,
-                salt,
-                stage,
-                remote,
-                decoded,
-                last,
-                pending,
-            } => match stage {
-                IbfStage::Build => {
-                    if *cursor < keys.len() {
-                        Ibf::view(storage, self.options.hashes as u8, self.order)?
-                            .insert(keys[*cursor])?;
-                        *cursor += 1;
-                        return Ok(false);
-                    }
-                    keys.clear();
-                    if let Some(other) = remote.take() {
-                        Ibf::view(storage, self.options.hashes as u8, self.order)?
-                            .subtract_cells(&other)?;
-                        *stage = IbfStage::Peel;
-                    } else {
-                        *stage = IbfStage::Send;
-                    }
-                    Ok(false)
-                }
-                IbfStage::Send => {
-                    if *offset == storage.len() {
-                        return Ok(true);
-                    }
-                    let count = (storage.len() - *offset).min(
-                        (gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE - 16) / 20,
-                    );
-                    let mut data = super::bytes(count * 20)?;
-                    let filter = Ibf::view(storage, self.options.hashes as u8, self.order)?;
-                    let bits = filter.max_counter_bits()?;
-                    filter.encode_slice(*offset, count, bits, &mut data)?;
-                    self.queue(Peer::Ibf {
-                        size: storage.len() as u32,
-                        offset: *offset as u32,
-                        salt_field: self.abi.salt_field(*salt),
-                        counter_bits: u16::from(bits),
-                        data: &data,
-                    })?;
-                    *offset += count;
-                    Ok(*offset == storage.len())
-                }
-                IbfStage::Peel => {
-                    let fresh = pending.is_none();
-                    let outcome = if let Some((key, side)) = *pending {
-                        Decode::Item { key, side }
-                    } else {
-                        Ibf::view(storage, self.options.hashes as u8, self.order)?.peel()?
-                    };
-                    match outcome {
-                        Decode::Empty => {
-                            self.queue(Peer::Done)?;
-                            Ok(true)
-                        }
-                        Decode::Item { key, side } => {
-                            if fresh {
-                                *decoded += 1;
-                            }
-                            if fresh
-                                && (*decoded > storage.len()
-                                    || (*decoded > 1 && *last == Some(key)))
-                            {
-                                return self.retry_work(
-                                    storage, keys, cursor, offset, salt, stage, remote, decoded,
-                                    last, pending,
-                                );
-                            }
-                            *last = Some(key);
-                            *pending = Some((key, side));
-                            if side == 1 {
-                                self.offer_key(key.unsalted(*salt))?;
-                            } else if side == -1 {
-                                let key = self.order.u64(key.0);
-                                self.queue(Peer::Inquiry {
-                                    salt: *salt,
-                                    keys: &key,
-                                })?;
-                            } else {
-                                return Err(Error::Malformed);
-                            }
-                            *pending = None;
-                            Ok(false)
-                        }
-                        Decode::Stalled => self.retry_work(
-                            storage, keys, cursor, offset, salt, stage, remote, decoded, last,
-                            pending,
-                        ),
-                    }
-                }
-            },
-            Work::Full {
-                cursor,
-                missing_only,
-            } => {
-                if *cursor < self.snapshot.elements.len() {
-                    let element = self.snapshot.elements[*cursor].clone();
-                    let remote_seen = if *missing_only {
-                        self.find(element.hash())
-                            .ok()
-                            .map(|index| self.known[index].remote_seen)
-                    } else {
-                        None
-                    };
-                    if remote_seen == Some(true) {
-                        *cursor += 1;
-                        return Ok(false);
-                    }
-                    // Only the return leg proves this local element is missing
-                    // remotely. Initial full transmission also includes common
-                    // elements and cannot make that claim from this protocol.
-                    let notify = remote_seen == Some(false) && self.options.symmetric != 0;
-                    if notify {
-                        self.reserve_output(
-                            1,
-                            Peer::FullElement(element.borrowed()).encoded_len()?,
-                        )?;
-                        if self.results.len() == self.limits.results {
-                            return Err(Error::Capacity);
-                        }
-                        self.results.try_reserve(1).map_err(|_| Error::Capacity)?;
-                    }
-                    self.queue(Peer::FullElement(element.borrowed()))?;
-                    if notify {
-                        self.result(Status::AddRemote, element)?;
-                    }
+            Work::Ibf(filter) => self.step_filter(filter),
+            Work::Full { cursor, leg } => {
+                let Some(element) = self.members.original().elements().get(*cursor) else {
+                    self.queue(Peer::FullDone)?;
+                    return Ok(true);
+                };
+                let returning = matches!(leg, FullTransfer::Return);
+                if returning && self.members.local_seen(*cursor) {
                     *cursor += 1;
                     return Ok(false);
                 }
-                self.queue(Peer::FullDone)?;
-                Ok(true)
+                let element = element.clone();
+                let frame = Peer::FullElement(element.borrowed());
+                // Only the return leg proves this local element is missing remotely.
+                let notify = returning && self.options.symmetric != 0;
+                if notify {
+                    self.reserve_output(1, frame.encoded_len()?)?;
+                    self.reserve_results(1)?;
+                }
+                self.queue(frame)?;
+                if notify {
+                    self.push_result(Status::AddRemote, element);
+                }
+                *cursor += 1;
+                Ok(false)
             }
         }
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "All original incremental IBF fields move together without reallocating another maximum-sized state"
-    )]
-    fn retry_work(
-        &mut self,
-        storage: &mut Vec<Cell>,
-        keys: &mut Vec<Key>,
-        cursor: &mut usize,
-        offset: &mut usize,
-        salt: &mut u32,
-        stage: &mut IbfStage,
-        remote: &mut Option<Vec<Cell>>,
-        decoded: &mut usize,
-        last: &mut Option<Key>,
-        pending: &mut Option<(Key, i8)>,
-    ) -> Result<bool, Error> {
-        let next = crate::mode::retry_buckets(storage.len(), *decoded, self.options.bucket_factor)?;
-        if next > self.limits.ibf_buckets {
-            return Err(Error::Capacity);
-        }
-        self.retries = self.retries.checked_add(1).ok_or(Error::Overflow)?;
-        if self.retries > self.limits.rounds {
-            return Err(Error::Capacity);
-        }
-        storage.clear();
-        storage
-            .try_reserve_exact(next)
-            .map_err(|_| Error::Capacity)?;
-        storage.resize(next, Cell::default());
-        keys.clear();
-        keys.try_reserve_exact(self.known.len())
-            .map_err(|_| Error::Capacity)?;
-        // Source little-endian salt truncation cannot communicate small nonzero
-        // salts. Keep actual effective salt0 and make checked bucket progress;
-        // this is still the official IBF exchange, not an invented wire field.
-        *salt = 0;
-        keys.extend(self.known.iter().map(|known| known.element.key()));
-        *cursor = 0;
-        *offset = 0;
-        *decoded = 0;
-        *last = None;
-        *pending = None;
-        *remote = None;
-        *stage = IbfStage::Build;
-        self.phase = Phase::Passive;
-        Ok(false)
     }
 }

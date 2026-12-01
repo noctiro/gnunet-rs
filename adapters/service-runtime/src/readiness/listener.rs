@@ -1,5 +1,6 @@
 //! Listener ownership without accepting or consuming its queued connections.
 use super::Readiness;
+use crate::{CreatedPath, local_listener::PreparedLocalListener};
 use socket2::Socket;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
@@ -10,7 +11,7 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Original listening socket registered only for nonconsuming read observations.
+/// Original listening socket and its cleanup, registered for nonconsuming reads.
 /// Construction transfers ownership; failure drops the supplied socket. Polling
 /// never accepts a connection, and canceled waits leave the owner registered.
 #[derive(Debug)]
@@ -23,6 +24,8 @@ pub struct RegisteredListener {
     inner: tokio::net::TcpStream,
     #[cfg(windows)]
     protection: Option<gnunet_native::local_path::EndpointProtection>,
+    // Close the socket and its protection handle before removing its local path.
+    _path: Option<CreatedPath>,
 }
 impl RegisteredListener {
     /// Register this owned nonblocking stream socket on the caller's runtime.
@@ -52,7 +55,7 @@ impl RegisteredListener {
         #[cfg(unix)]
         {
             super::RegisteredReadiness::new(socket.into())
-                .map(|inner| Self { inner })
+                .map(|inner| Self { inner, _path: None })
                 .map_err(|failure| failure.error)
         }
         #[cfg(windows)]
@@ -61,20 +64,33 @@ impl RegisteredListener {
             tokio::net::TcpStream::from_std(original).map(|inner| Self {
                 inner,
                 protection: None,
+                _path: None,
             })
         }
     }
 
-    /// Register this prepared local socket for nonconsuming managed readiness.
-    /// Retain pre-listen ACL evidence and return the creator's path owner.
-    #[cfg(windows)]
+    /// Register a prepared local socket and return its native diagnostics.
+    /// The registration retains creator path cleanup and Windows pre-listen ACL evidence.
+    ///
+    /// # Errors
+    /// Returns the runtime, listening socket or native registration error.
+    ///
+    /// # Panics
+    /// Panics if the entered runtime has no enabled I/O driver.
     pub fn from_prepared_local(
-        prepared: crate::local_listener::PreparedLocalListener,
-    ) -> io::Result<(Self, crate::CreatedPath, Vec<io::Error>)> {
+        prepared: PreparedLocalListener,
+    ) -> io::Result<(Self, Vec<io::Error>)> {
+        #[cfg(unix)]
+        let (socket, path, warnings) = prepared.into_parts();
+        #[cfg(windows)]
         let (socket, path, warnings, protection) = prepared.into_protected_parts();
         let mut listener = Self::new(socket)?;
-        listener.protection = Some(protection);
-        Ok((listener, path, warnings))
+        #[cfg(windows)]
+        {
+            listener.protection = Some(protection);
+        }
+        listener._path = Some(path);
+        Ok((listener, warnings))
     }
 
     /// Register an original activated local listener without adopting its path.
@@ -88,8 +104,10 @@ impl RegisteredListener {
         Ok(listener)
     }
 
-    /// Preserve this original registered listener's pre-listen ACL evidence
-    /// when preparing a managed child launch.
+    /// Borrow this original listener and its pre-listen ACL evidence for launch.
+    /// Windows Mio watches it through a separate AFD polling handle, leaving the
+    /// listener itself free of IOCP and Winsock event selection. Keep this
+    /// owner through import or failed-child retirement.
     #[cfg(windows)]
     pub fn launch_source(&self) -> gnunet_native::socket_activation::Source<'_> {
         let source = gnunet_native::socket_activation::Source::new(self.as_socket());

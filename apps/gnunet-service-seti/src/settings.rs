@@ -118,7 +118,7 @@ impl Settings {
             .element_slots
             .checked_add(settings.large_slots)
             .ok_or("element slots overflow")?;
-        let bitmap = elements.checked_add(7).ok_or("bitmap overflow")? / 8;
+        let membership_bytes = core::OperationSlot::membership_bytes(elements);
         let pools = settings
             .element_slots
             .checked_mul(settings.element_bytes)
@@ -129,9 +129,8 @@ impl Settings {
                     .and_then(|m| n.checked_add(m))
             })
             .and_then(|n| {
-                bitmap
-                    .checked_mul(3)
-                    .and_then(|b| b.checked_add(settings.core.bloom_bytes))
+                membership_bytes
+                    .checked_add(settings.core.bloom_bytes)
                     .and_then(|b| b.checked_add(settings.context_bytes))
                     .and_then(|b| b.checked_mul(native.operations))
                     .and_then(|m| n.checked_add(m))
@@ -150,7 +149,4 @@ pub(super) fn filled<T>(n: usize, mut make: impl FnMut() -> T) -> Result<Vec<T>,
         v.push(make());
     }
     Ok(v)
-}
-pub(super) fn bytes(n: usize) -> Result<Vec<u8>, Box<dyn Error>> {
-    filled(n, || 0)
 }

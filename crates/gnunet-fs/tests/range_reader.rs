@@ -20,17 +20,15 @@ fn selected_multilevel_tail_authenticates_only_its_real_ancestors_and_clipped_le
     // the unselected 8 MiB plaintext as a fixture or authenticating it as a range.
     let tail = [0x93; 317];
     let mut wire = vec![0; BLOCK_BYTES + TAG_BYTES];
-    let mut scratch = vec![0; BLOCK_BYTES];
     let first_leaf = content::encode_data(&vec![0x29; BLOCK_BYTES], &mut wire)?.key();
-    let first_index =
-        content::encode_index(&vec![first_leaf; MAX_CHILDREN], &mut scratch, &mut wire)?.key();
+    let first_index = content::encode_index(&vec![first_leaf; MAX_CHILDREN], &mut wire)?.key();
     let encoded = content::encode_data(&tail, &mut wire)?;
     let tail_key = encoded.key();
     let tail_wire = encoded.bytes().to_vec();
-    let encoded = content::encode_index(&[tail_key], &mut scratch, &mut wire)?;
+    let encoded = content::encode_index(&[tail_key], &mut wire)?;
     let tail_index = encoded.key();
     let tail_index_wire = encoded.bytes().to_vec();
-    let encoded = content::encode_index(&[first_index, tail_index], &mut scratch, &mut wire)?;
+    let encoded = content::encode_index(&[first_index, tail_index], &mut wire)?;
     let root_wire = encoded.bytes().to_vec();
     let size = BLOCK_BYTES as u64 * MAX_CHILDREN as u64 + tail.len() as u64;
     let source = encoded.key().content(size);
@@ -56,9 +54,16 @@ fn selected_multilevel_tail_authenticates_only_its_real_ancestors_and_clipped_le
         };
         if requested.is_empty() {
             let mut wrong = actual.clone();
+            let short = wrong.len() - 1;
+            assert!(matches!(
+                reader.open_next_in_place(&mut wrong[..short]),
+                Err(Error::Malformed)
+            ));
+            assert_eq!(&wrong, actual);
+            assert_eq!(reader.next(), Some(request));
             wrong[0] ^= 1;
             assert!(matches!(
-                reader.open_next(&wrong, &mut plain),
+                reader.open_next_in_place(&mut wrong),
                 Err(Error::Authentication)
             ));
             assert_eq!(reader.next(), Some(request));
@@ -70,7 +75,8 @@ fn selected_multilevel_tail_authenticates_only_its_real_ancestors_and_clipped_le
             assert_eq!(reader.next(), Some(request));
         }
         requested.push(position);
-        if let Some(chunk) = reader.open_next(actual, &mut plain)? {
+        let mut owned = actual.clone();
+        if let Some(chunk) = reader.open_next_in_place(&mut owned)? {
             assert_eq!(chunk.content(), source);
             assert_eq!(chunk.range(), selected);
             selected_bytes.extend_from_slice(chunk.bytes());

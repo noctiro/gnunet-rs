@@ -105,9 +105,58 @@ impl<'a> Data<'a> {
         let length = DATA_LEN
             .checked_add(self.value.len())
             .ok_or(Error::Overflow)?;
+        DataHeader {
+            reservation: self.reservation,
+            kind: self.kind,
+            priority: self.priority,
+            anonymity: self.anonymity,
+            replication: self.replication,
+            uid: self.uid,
+            expiration: self.expiration,
+            key: self.key,
+        }
+        .encode(kind, length, output)?;
+        output[DATA_LEN..length].copy_from_slice(self.value);
+        Ok(length)
+    }
+}
+
+/// Fixed DATA fields for writing a reply whose payload has its own producer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DataHeader<'a> {
+    /// Reservation number (zero in a reply).
+    pub reservation: u32,
+    /// Open GNUNET_BLOCK_Type.
+    pub kind: u32,
+    /// Retained priority.
+    pub priority: u32,
+    /// Retained anonymity.
+    pub anonymity: u32,
+    /// Original replication score before any decrement.
+    pub replication: u32,
+    /// Backend unique identifier.
+    pub uid: u64,
+    /// Public expiration timestamp.
+    pub expiration: AbsoluteTime,
+    /// Retained datastore key.
+    pub key: &'a [u8; 64],
+}
+
+impl DataHeader<'_> {
+    /// Write only the DATA header, declaring all of `frame` as the complete
+    /// frame. The payload after [`DATA_LEN`] is left untouched.
+    ///
+    /// # Errors
+    /// An illegal frame size is rejected before changing any bytes.
+    pub fn encode_response(self, frame: &mut [u8]) -> Result<(), Error> {
+        self.encode(mt::DATASTORE_DATA, frame.len(), frame)
+    }
+
+    fn encode(self, kind: MessageType, length: usize, output: &mut [u8]) -> Result<(), Error> {
+        let value_len = length.checked_sub(DATA_LEN).ok_or(Error::Capacity)?;
         header(kind, length, output)?;
         output[4..8].copy_from_slice(&self.reservation.to_be_bytes());
-        output[8..12].copy_from_slice(&(self.value.len() as u32).to_be_bytes());
+        output[8..12].copy_from_slice(&(value_len as u32).to_be_bytes());
         output[12..16].copy_from_slice(&self.kind.to_be_bytes());
         output[16..20].copy_from_slice(&self.priority.to_be_bytes());
         output[20..24].copy_from_slice(&self.anonymity.to_be_bytes());
@@ -116,8 +165,7 @@ impl<'a> Data<'a> {
         output[32..40].copy_from_slice(&self.uid.to_be_bytes());
         output[40..48].copy_from_slice(&self.expiration.as_micros().to_be_bytes());
         output[48..112].copy_from_slice(self.key);
-        output[112..length].copy_from_slice(self.value);
-        Ok(length)
+        Ok(())
     }
 }
 

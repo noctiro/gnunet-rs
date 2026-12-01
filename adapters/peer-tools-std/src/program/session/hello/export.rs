@@ -124,24 +124,20 @@ pub(crate) async fn observe_pils<'id>(
                     continue;
                 }
                 let client = owners.pils.as_mut().ok_or("PILS owner absent")?;
-                if client.identity() != Some(identity) {
-                    return Err("PILS identity event is not the current original source".into());
-                }
-                let bytes = client
+                let announced = client
                     .announcement()
                     .ok_or("current PILS announcement missing")?;
-                let announced = gnunet_wire::official::pils::PeerUpdate::decode(bytes)?;
-                let hello = Hello::parse_block(announced.block, &mut scratch, hello_limits())?;
-                if hello.peer() != identity.peer() {
-                    return Err("public HELLO/PILS identity mismatch".into());
+                if *announced.identity() != identity {
+                    return Err("PILS identity event is not the current original source".into());
                 }
+                let hello = Hello::parse_block(announced.block(), &mut scratch, hello_limits())?;
                 if let Some(relative) = settings.expiry {
                     let expiration = AbsoluteTime::from_micros(
                         clock.sample()?.now.as_micros().saturating_add(relative),
                     );
                     // Fallible retention precedes original SIGN admission.
                     let announcement =
-                        gnunet_service_runtime::framing::OwnedFrame::copy_from(bytes)?;
+                        gnunet_service_runtime::framing::OwnedFrame::copy_from(announced.frame())?;
                     let builder = hello.to_builder(&mut builder_bytes, hello_limits())?;
                     let operation =
                         client.sign_hello(&builder, expiration, KeyTarget::Exact(identity))?;

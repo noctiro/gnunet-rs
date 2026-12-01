@@ -10,20 +10,20 @@ impl<'id, 'slots> Server<'id, 'slots> {
             _ => None,
         }
     }
-    fn mark_channel(&mut self, index: usize) -> Result<(), Error> {
+    fn mark_channel(&mut self, index: Slot) -> Result<(), Error> {
         let hard = self.hard()?;
-        let channel = self.channels[index].as_mut().ok_or(Fault::Stale)?;
-        channel.closing = true;
-        channel.hard.get_or_insert(hard);
+        self.channels
+            .edit(index, |channel| channel.revoke(hard))
+            .ok_or(Fault::Stale)?;
         Ok(())
     }
     fn reject_peer(
         &mut self,
-        index: usize,
+        index: Slot,
         error: Fault,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Error> {
-        let channel = self.channels[index].as_ref().ok_or(Fault::Stale)?;
+        let channel = self.channels.get(index).ok_or(Fault::Stale)?;
         observe(Event::PeerRefused {
             group: channel.group,
             peer: channel.peer,
@@ -33,20 +33,20 @@ impl<'id, 'slots> Server<'id, 'slots> {
     }
     pub(super) fn finish_channel(
         &mut self,
-        index: usize,
+        index: Slot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Error> {
-        let channel = self.channels[index].as_ref().ok_or(Fault::Stale)?;
+        let channel = self.channels.get(index).ok_or(Fault::Stale)?;
         let (original, group, peer, qualification_retired) = (
-            channel.channel,
+            channel.original,
             channel.group,
             channel.peer,
-            channel.qualification_retired,
+            channel.state.qualification_retired(),
         );
         let mut at = 0;
-        while at < self.sends.len() {
-            if self.sends[at].channel == original {
-                let id = self.sends[at].id;
+        while let Some(send) = self.sends.get(at) {
+            if send.channel == original {
+                let id = send.id;
                 self.terminal(id, Completion::Unsent(Fault::Closed), true, observe)?;
                 let _removed = self.sends.remove(at);
             } else {
@@ -57,50 +57,56 @@ impl<'id, 'slots> Server<'id, 'slots> {
         // that scope until its qualification actually retires, even if physical
         // Destroyed already arrived; retired old owners cannot block a fresh one.
         if !qualification_retired
-            && !self.channels.iter().enumerate().any(|(i, c)| {
-                i != index
-                    && c.as_ref().is_some_and(|c| {
-                        c.group == group && c.peer == peer && !c.qualification_retired
-                    })
-            })
+            && !self
+                .channels
+                .peers(group, &peer)
+                .any(|(i, channel)| i != index && !channel.state.qualification_retired())
         {
             match self.core.peer_lost(group, peer) {
                 Ok(()) | Err(Fault::StaleGeneration) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        self.channels[index] = None;
+        drop(self.channels.remove(index).ok_or(Fault::Stale)?);
+        self.close_ready |=
+            !self.closing.is_empty() && self.channels.peers(group, &peer).next().is_none();
         Ok(())
     }
-    fn input(&mut self, index: usize, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Error> {
-        let channel = self.channels[index].as_ref().ok_or(Fault::Stale)?;
-        if channel.closing || channel.qualification_retired {
-            if channel.input.is_some() {
+    fn input(&mut self, index: Slot, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Error> {
+        let channel = self.channels.get(index).ok_or(Fault::Stale)?;
+        if channel.state.revoked() || channel.state.qualification_retired() {
+            if channel.state.input.is_some() {
                 // Local revocation or completed qualification retirement makes
                 // all this old owner's remaining input ineligible. It cannot
                 // match a fresh same-peer pull after the old source retired.
-                self.channels[index].as_mut().ok_or(Fault::Stale)?.input = None;
+                self.channels
+                    .edit(index, |state| state.input = None)
+                    .ok_or(Fault::Stale)?;
                 return Ok(true);
             }
             return Ok(false);
         }
-        let Some(input) = &channel.input else {
+        let Some(input) = &channel.state.input else {
             return Ok(false);
         };
         if input.at == input.packet.messages().len() {
-            if channel.remote_closed {
-                self.channels[index].as_mut().ok_or(Fault::Stale)?.input = None;
+            if channel.state.remote_closed() {
+                self.channels
+                    .edit(index, |state| state.input = None)
+                    .ok_or(Fault::Stale)?;
                 return Ok(true);
             }
             if self.cadet.pending_transmit().is_some() {
                 return Ok(false);
             }
-            let (delivery, original) = (input.packet.delivery(), channel.channel);
+            let (delivery, original) = (input.packet.delivery(), channel.original);
             let hard = self.hard()?;
             return match self.cadet.receive_done(delivery) {
                 Ok(transmit) => {
                     self.pending(transmit, None, PendingKind::Ack(original), hard)?;
-                    self.channels[index].as_mut().ok_or(Fault::Stale)?.input = None;
+                    self.channels
+                        .edit(index, |state| state.input = None)
+                        .ok_or(Fault::Stale)?;
                     Ok(true)
                 }
                 Err(error) if retry(&error) => Ok(false),
@@ -126,16 +132,8 @@ impl<'id, 'slots> Server<'id, 'slots> {
             }
         };
         let (group, peer) = (channel.group, channel.peer);
-        let last_source_gone = channel.remote_closed
-            && !self.channels.iter().enumerate().any(|(i, source)| {
-                i != index
-                    && source.as_ref().is_some_and(|source| {
-                        source.group == group
-                            && source.peer == peer
-                            && !source.closing
-                            && !source.remote_closed
-                    })
-            });
+        let last_source_gone =
+            channel.state.remote_closed() && self.peer_channel(group, peer).is_none();
         let retires_sender = last_source_gone && matches!(message, PeerMessage::PullReply { .. });
         let now = self.now()?;
         let result = if last_source_gone {
@@ -157,17 +155,15 @@ impl<'id, 'slots> Server<'id, 'slots> {
                     // The atomic core transition already removed qualification.
                     // Only these original native owners retire here; their late
                     // callbacks must not erase a subsequent fresh peer probe.
-                    for source in self.channels.iter_mut().flatten() {
-                        if source.group == group && source.peer == peer {
-                            source.qualification_retired = true;
-                        }
-                    }
+                    self.channels.retire_qualification(group, &peer);
                 }
-                let input = self.channels[index]
-                    .as_mut()
-                    .and_then(|c| c.input.as_mut())
-                    .ok_or(Fault::Stale)?;
-                input.at = input.at.checked_add(n).ok_or(Fault::Overflow)?;
+                self.channels
+                    .edit(index, |state| {
+                        let input = state.input.as_mut().ok_or(Fault::Stale)?;
+                        input.at = input.at.checked_add(n).ok_or(Fault::Overflow)?;
+                        Ok::<(), Fault>(())
+                    })
+                    .ok_or(Fault::Stale)??;
                 Ok(true)
             }
             Err(Error::Protocol(Fault::WouldBlock | Fault::NotReady)) => Ok(false),
@@ -179,13 +175,16 @@ impl<'id, 'slots> Server<'id, 'slots> {
         }
     }
     fn settle_closing(&mut self, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Error> {
+        if !self.close_ready {
+            return Ok(false);
+        }
         for i in 0..self.closing.len() {
             let close = &self.closing[i];
             if self
                 .channels
-                .iter()
-                .flatten()
-                .any(|c| c.group == close.group && c.peer == close.peer)
+                .peers(close.group, &close.peer)
+                .next()
+                .is_some()
             {
                 continue;
             }
@@ -199,15 +198,23 @@ impl<'id, 'slots> Server<'id, 'slots> {
             );
             self.terminal(id, outcome, true, observe)?;
             self.closing.remove(i);
+            if self.closing.is_empty() {
+                self.close_ready = false;
+                if self.closing.capacity() > 4 {
+                    self.closing = Vec::new();
+                }
+            }
             self.seed_cursor = Some(0);
             return Ok(true);
         }
+        self.close_ready = false;
         Ok(false)
     }
     pub(super) fn settle_all_closing(
         &mut self,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Error> {
+        self.close_ready = !self.closing.is_empty();
         let count = self.closing.len();
         for _ in 0..count {
             if !self.settle_closing(observe)? {
@@ -224,35 +231,29 @@ impl<'id, 'slots> Server<'id, 'slots> {
         if self.cadet.epoch().is_some() {
             return Ok(false);
         }
-        for index in 0..self.ports.len() {
-            let Some(bound) = &self.ports[index] else {
-                continue;
-            };
-            if !bound.closing
-                || self
-                    .channels
-                    .iter()
-                    .flatten()
-                    .any(|c| c.group == bound.group)
-            {
-                continue;
+        let Some((index, bound)) = self.retiring_port_from(0) else {
+            return Ok(false);
+        };
+        let (port, effect) = (bound.port, bound.close_effect());
+        if self.cadet.port_hash(port).is_ok() {
+            match self.cadet.close_port(port) {
+                Ok(None) => {}
+                Ok(Some(_)) => return Err(Fault::Conflict.into()),
+                Err(cadet::Error::Protocol(Fault::Closed)) => {}
+                Err(error) => return Err(error.into()),
             }
-            let (port, effect) = (bound.port, bound.close);
-            if self.cadet.port_hash(port).is_ok() {
-                match self.cadet.close_port(port) {
-                    Ok(None) => {}
-                    Ok(Some(_)) => return Err(Fault::Conflict.into()),
-                    Err(cadet::Error::Protocol(Fault::Closed)) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            if let Some(id) = effect {
-                self.terminal(id, Completion::Unsent(reason), true, observe)?;
-            }
-            self.ports[index] = None;
-            return Ok(true);
         }
-        Ok(false)
+        if let Some(id) = effect {
+            self.terminal(id, Completion::Unsent(reason), true, observe)?;
+        }
+        let _removed = self.ports.remove(index);
+        Ok(true)
+    }
+    fn retiring_port_from(&self, from: usize) -> Option<(Slot, &Bound<'id>)> {
+        self.ports.first(0)?;
+        self.ports
+            .ordered_from(from)
+            .find(|(_, port)| port.retirement.is_some() && !self.channels.has_group(port.group))
     }
     pub(super) fn peer_work(
         &mut self,
@@ -261,46 +262,43 @@ impl<'id, 'slots> Server<'id, 'slots> {
         if self.settle_closing(observe)? {
             return Ok(true);
         }
-        for offset in 0..self.channels.len() {
-            let index = (self.peer_cursor + offset) % self.channels.len();
-            let Some(channel) = &self.channels[index] else {
-                continue;
-            };
-            if channel.remote_closed {
-                let original = channel.channel;
+        let mut from = self.peer_cursor;
+        for _ in 0..self.channels.work_len() {
+            let index = self.channels.work_from(from).ok_or(Fault::Stale)?;
+            from = index.after();
+            let channel = self.channels.get(index).ok_or(Fault::Stale)?;
+            if channel.state.remote_closed() {
+                let original = channel.original;
                 if self.input(index, observe)? {
-                    self.peer_cursor = (index + 1) % self.channels.len();
+                    self.peer_cursor = from;
                     return Ok(true);
                 }
-                if self.channels[index]
-                    .as_ref()
-                    .is_some_and(|c| c.input.is_some())
+                if self
+                    .channels
+                    .get(index)
+                    .is_some_and(|c| c.state.input.is_some())
                 {
                     continue;
                 }
                 if self.pending_channel() != Some(original) {
                     self.finish_channel(index, observe)?;
-                    self.peer_cursor = (index + 1) % self.channels.len();
+                    self.peer_cursor = from;
                     return Ok(true);
                 }
                 continue;
             }
             if self.input(index, observe)? {
-                self.peer_cursor = (index + 1) % self.channels.len();
+                self.peer_cursor = from;
                 return Ok(true);
             }
         }
         if self.cadet.pending_transmit().is_some() {
             return Ok(false);
         }
-        for index in 0..self.channels.len() {
-            let Some(channel) = &self.channels[index] else {
-                continue;
-            };
-            if !channel.closing || channel.remote_closed {
-                continue;
-            }
-            let original = channel.channel;
+        let mut position = 0;
+        while let Some(index) = self.channels.destroy_at(position) {
+            position += 1;
+            let original = self.channels.get(index).ok_or(Fault::Stale)?.original;
             let hard = self.hard()?;
             match self.cadet.destroy(original) {
                 Ok(transmit) => {
@@ -315,25 +313,15 @@ impl<'id, 'slots> Server<'id, 'slots> {
                 Err(error) => return Err(error.into()),
             }
         }
-        for index in 0..self.ports.len() {
-            let Some(bound) = &self.ports[index] else {
-                continue;
-            };
-            if !bound.closing
-                || self
-                    .channels
-                    .iter()
-                    .flatten()
-                    .any(|c| c.group == bound.group)
-            {
-                continue;
-            }
-            let (group, port, id) = (bound.group, bound.port, bound.close);
+        let mut from = 0;
+        while let Some((index, bound)) = self.retiring_port_from(from) {
+            from = index.after();
+            let (group, port, id) = (bound.group, bound.port, bound.close_effect());
             if self.cadet.port_hash(port).is_err() {
                 if let Some(id) = id {
                     self.terminal(id, Completion::Unsent(Fault::Closed), true, observe)?;
                 }
-                self.ports[index] = None;
+                let _removed = self.ports.remove(index);
                 return Ok(true);
             }
             let hard = self.hard()?;
@@ -349,32 +337,39 @@ impl<'id, 'slots> Server<'id, 'slots> {
                         hard,
                         completion: None,
                     });
-                    self.ports[index].as_mut().ok_or(Fault::Stale)?.close = None;
+                    let _moved = self
+                        .ports
+                        .edit(index, Bound::take_close_effect)
+                        .ok_or(Fault::Stale)?;
                     return Ok(true);
                 }
                 Ok(None) => {
                     if let Some(id) = id {
                         self.terminal(id, Completion::Unsent(Fault::Closed), true, observe)?;
                     }
-                    self.ports[index] = None;
+                    let _removed = self.ports.remove(index);
                     return Ok(true);
                 }
                 Err(error) if retry(&error) => {}
                 Err(error) => return Err(error.into()),
             }
         }
+        if self.sends.is_empty() {
+            return Ok(false);
+        }
+        let pass = self.channels.start_send_pass();
         for i in 0..self.sends.len() {
-            let send = &self.sends[i];
+            let send = self.sends.get(i).ok_or(Fault::Stale)?;
             let Some(index) = self.channel_index(send.channel) else {
                 let id = send.id;
                 self.terminal(id, Completion::Unsent(Fault::Closed), true, observe)?;
                 let _removed = self.sends.remove(i);
                 return Ok(true);
             };
-            let channel = self.channels[index].as_ref().ok_or(Fault::Stale)?;
-            if channel.closing || channel.remote_closed {
+            let channel = self.channels.get(index).ok_or(Fault::Stale)?;
+            if channel.state.revoked() || channel.state.remote_closed() {
                 let id = send.id;
-                let cause = if channel.remote_closed {
+                let cause = if channel.state.remote_closed() {
                     Fault::Closed
                 } else {
                     Fault::Cancelled
@@ -383,9 +378,12 @@ impl<'id, 'slots> Server<'id, 'slots> {
                 let _removed = self.sends.remove(i);
                 return Ok(true);
             }
-            if channel.opening || self.sends.iter().take(i).any(|s| s.channel == send.channel) {
+            if channel.state.opening || channel.state.send_pass == pass {
                 continue;
             }
+            self.channels
+                .edit(index, |state| state.send_pass = pass)
+                .ok_or(Fault::Stale)?;
             let (id, original, hard) = (send.id, send.channel, send.hard);
             match self.cadet.send(original, 0, send.frame.bytes()) {
                 Ok(transmit) => {
@@ -456,10 +454,10 @@ impl<'id, 'slots> Server<'id, 'slots> {
         for close in &mut self.closing {
             close.outcome.get_or_insert(Completion::Lost(reason));
         }
-        for i in 0..self.channels.len() {
-            if self.channels[i].is_some() {
-                self.finish_channel(i, observe)?;
-            }
+        let mut from = 0;
+        while let Some(slot) = self.channels.next(from) {
+            from = slot.after();
+            self.finish_channel(slot, observe)?;
         }
         Ok(())
     }
@@ -472,18 +470,17 @@ impl<'id, 'slots> Server<'id, 'slots> {
             cadet::Step::Written(written) => self.written(written, observe)?,
             cadet::Step::Incoming { channel, port } => {
                 self.read_hard = None;
-                let Some(index) = self.channels.iter().position(Option::is_none) else {
+                if self.channels.is_full() {
                     observe(Event::AdmissionFailed(Fault::Capacity.into()));
                     self.forced_loss = Some(Fault::Capacity);
                     let event = self.cadet.reconnect()?;
                     self.native_event(event, observe)?;
                     return Ok(true);
-                };
+                }
                 let info = self.cadet.channel_info(channel)?;
                 let Some(bound) = self
                     .ports
-                    .iter()
-                    .flatten()
+                    .values()
                     .find(|p| p.port == port && p.hash == info.port)
                 else {
                     observe(Event::AdmissionFailed(Fault::StaleGeneration.into()));
@@ -493,19 +490,19 @@ impl<'id, 'slots> Server<'id, 'slots> {
                     return Ok(true);
                 };
                 let group = bound.group;
-                let closing = bound.closing;
+                let closing = bound.retirement.is_some();
                 let peer = info.peer;
-                self.channels[index] = Some(Channel {
-                    group,
-                    peer,
-                    channel,
-                    opening: false,
-                    closing: false,
-                    remote_closed: false,
-                    qualification_retired: false,
-                    input: None,
-                    hard: None,
-                });
+                let entry = match self.channels.reserve(group, peer) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        observe(Event::AdmissionFailed(error.into()));
+                        self.forced_loss = Some(error);
+                        let event = self.cadet.reconnect()?;
+                        self.native_event(event, observe)?;
+                        return Ok(true);
+                    }
+                };
+                let index = entry.insert(channel, false);
                 if closing || self.core.group_hash(group).is_err() {
                     self.mark_channel(index)?;
                     return Ok(true);
@@ -529,25 +526,29 @@ impl<'id, 'slots> Server<'id, 'slots> {
                 let Some(index) = self.channel_index(channel) else {
                     return Err(Fault::Stale.into());
                 };
-                let source = self.channels[index].as_mut().ok_or(Fault::Stale)?;
-                if source.input.is_some() {
-                    return Err(Fault::Conflict.into());
-                }
-                source.input = Some(Input {
-                    packet,
-                    at: 0,
-                    hard,
-                });
+                self.channels
+                    .edit(index, |source| {
+                        if source.input.is_some() {
+                            return Err(Fault::Conflict);
+                        }
+                        source.input = Some(Input {
+                            packet,
+                            at: 0,
+                            hard,
+                        });
+                        Ok::<(), Fault>(())
+                    })
+                    .ok_or(Fault::Stale)??;
             }
             cadet::Step::Destroyed(channel) => {
                 self.read_hard = None;
                 let hard = self.hard()?;
                 if let Some(index) = self.channel_index(channel) {
-                    let source = self.channels[index].as_mut().ok_or(Fault::Stale)?;
                     // Physical remote close is distinct from local revocation:
                     // preserve earlier input without permitting new peer IO.
-                    source.remote_closed = true;
-                    source.hard.get_or_insert(hard);
+                    self.channels
+                        .edit(index, |source| source.destroyed(hard))
+                        .ok_or(Fault::Stale)?;
                 }
             }
             cadet::Step::Lost { report, cause, .. } => self.lost(report, cause, observe)?,

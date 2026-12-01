@@ -551,6 +551,7 @@ impl<'id> Capture<'id> {
                 active.receive = None;
                 match result {
                     Ok(Completion::Received { packet, address }) => {
+                        let received_at = Instant::now();
                         let mut packet = zeroize::Zeroizing::new(packet);
                         let parsed = match gnunet_vpn::packet::Packet::parse(&packet) {
                             Ok(parsed) => parsed,
@@ -597,6 +598,7 @@ impl<'id> Capture<'id> {
                         Poll::Ready(SourceEvent::Input(raw::captured(
                             std::mem::take(&mut *packet),
                             route,
+                            received_at,
                         )))
                     }
                     Ok(_) => Poll::Ready(SourceEvent::Failed(io::Error::other(

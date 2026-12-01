@@ -5,14 +5,17 @@ use crate::SessionId;
 use gnunet_crypto::EddsaPublicKey;
 use gnunet_tcp_communicator_core::session::ReplayKind;
 use gnunet_types::Error;
-use std::task::{Context, Poll};
+use std::{
+    num::NonZeroU32,
+    task::{Context, Poll},
+};
 /// Immutable original scan/store identity. Only the actual Manager can mint it
 /// from an admitted verified ReplayStart and original session/MQ generation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ReplayTask {
     session: SessionId,
     epoch: u64,
-    scan: u32,
+    scan: NonZeroU32,
     peer: EddsaPublicKey,
     kind: ReplayKind,
     stamp: u64,
@@ -21,7 +24,7 @@ impl ReplayTask {
     pub(crate) fn new(
         session: SessionId,
         epoch: u64,
-        scan: u32,
+        scan: NonZeroU32,
         peer: EddsaPublicKey,
         kind: ReplayKind,
         stamp: u64,
@@ -63,6 +66,9 @@ impl ReplayTask {
     /// Original scan's actual RID, not a reusable request constructor.
     #[must_use]
     pub const fn scan(&self) -> u32 {
+        self.scan.get()
+    }
+    pub(crate) const fn scan_id(&self) -> NonZeroU32 {
         self.scan
     }
     /// Same actual manager allocation, independently of peer/session equality.

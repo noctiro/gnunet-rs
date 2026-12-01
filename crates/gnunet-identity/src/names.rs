@@ -2,7 +2,7 @@
 //! GNUNET_STRINGS_utf8_tolower through libunistring1.5 u8_tolower(NULL,NFD).
 use crate::tables;
 #[cfg(feature = "alloc")]
-use alloc::vec::Vec;
+use alloc::{borrow::Cow, vec::Vec};
 use gnunet_idna::{NativeProfile, normalize_nfd_scalars};
 use gnunet_types::Error;
 
@@ -112,8 +112,22 @@ fn scalars(len: usize) -> Result<Vec<u32>, Error> {
 }
 
 #[cfg(feature = "alloc")]
-pub(crate) fn normalize(input: &[u8], maximum: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn normalize(input: &[u8], maximum: usize) -> Result<Cow<'_, [u8]>, Error> {
     let text = text(input)?;
+    if input.is_ascii() {
+        if input.len() > maximum {
+            return Err(Error::TooLarge);
+        }
+        if !input.iter().any(u8::is_ascii_uppercase) {
+            return Ok(Cow::Borrowed(input));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(input.len())
+            .map_err(|_| Error::Capacity)?;
+        out.extend_from_slice(input);
+        out.make_ascii_lowercase();
+        return Ok(Cow::Owned(out));
+    }
     let mut count = 0_usize;
     for c in text.chars() {
         count = count
@@ -138,7 +152,7 @@ pub(crate) fn normalize(input: &[u8], maximum: usize) -> Result<Vec<u8>, Error> 
     out.try_reserve_exact(count).map_err(|_| Error::Capacity)?;
     out.resize(count, 0);
     write_utf8(scalars, &mut out)?;
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
 pub(crate) fn normalize_into(

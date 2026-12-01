@@ -52,7 +52,9 @@ after the node and its native subscriptions have retired. Windows can enforce
 its own limit during system shutdown. Use `--startup-timeout-ms` and
 `--drain-timeout-ms` to set the startup and TRANSPORT drain budgets.
 
-For failures, check the System log for the SCM result and the Application log
-for `gnunet-node` event details. After stopping the service, unregister it with
+Check the System log for the SCM result. The Application log source
+`gnunet-node` records the node's public readiness (event 2), retirement
+(event 3), and failures (event 1). The first event property contains the
+message. After stopping the service, unregister it with
 `sc.exe delete gnunet-node`. Persistent state remains in the selected directory.
 [SCM status values](https://learn.microsoft.com/windows/win32/api/winsvc/ns-winsvc-service_status)

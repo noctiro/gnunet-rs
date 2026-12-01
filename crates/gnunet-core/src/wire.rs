@@ -1,6 +1,7 @@
 //! v0.29.1 CORE framing, including the reference 64-bit ABI's handshake padding.
 //! The padding participates in the transcript. It is not a Rust object layout.
 use gnunet_types::Error;
+use gnunet_wire::official::MessageSequence;
 
 /// Fixed unencrypted InitiatorHello prefix in the normal 64-bit reference build.
 pub const INITIATOR_PREFIX: usize = 144;
@@ -84,19 +85,6 @@ pub(crate) fn array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; 
 }
 
 /// Validate a nonempty complete sequence of application messages without truncation.
-pub fn messages(mut bytes: &[u8]) -> Result<(), Error> {
-    if bytes.is_empty() {
-        return Err(Error::InvalidInput);
-    }
-    while !bytes.is_empty() {
-        if bytes.len() < 4 {
-            return Err(Error::Truncated);
-        }
-        let size = usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
-        if size < 4 {
-            return Err(Error::InvalidInput);
-        }
-        bytes = bytes.get(size..).ok_or(Error::Truncated)?;
-    }
-    Ok(())
+pub fn messages(bytes: &[u8]) -> Result<(), Error> {
+    MessageSequence::decode(bytes).map(|_| ())
 }

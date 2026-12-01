@@ -27,7 +27,9 @@ use gnunet_fs::{
     Content, Location,
     content::{BlockKey, FileReader, NodeRef, TAG_BYTES, VerifiedChunk},
 };
-use gnunet_service_runtime::framing::{Accounting, Budget, Class, Limits as FrameLimits, ReadStep};
+use gnunet_service_runtime::framing::{
+    Accounting, Budget, Class, Limits as FrameLimits, ReadStep, ReceiveStorage,
+};
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 use gnunet_wire::official::fs::{
     BlockType, CLIENT_PUT_PREFIX, Request, Response, SEARCH_LOOPBACK_ONLY, SEARCH_PREFIX, Search,
@@ -291,7 +293,12 @@ impl Lookup {
         if self.connected {
             return Poll::Ready(Ok(()));
         }
-        match self.channel.poll_connect(cx) {
+        let receive = if self.options.request_parallelism.get() > 1 {
+            ReceiveStorage::TransferLarge
+        } else {
+            ReceiveStorage::Reuse
+        };
+        match self.channel.poll_connect_with_receive_storage(cx, receive) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) | Poll::Ready(Ok(ConnectionStep::Unavailable(error))) => {
                 Poll::Ready(Err(error.into()))
@@ -486,8 +493,7 @@ async fn controlled<T>(
 // Lookup remains the sole owner of MQ, reconnect, query and deadline semantics.
 struct Download<'buffers, 'cache> {
     reader: FileReader<'buffers>,
-    plain: &'buffers mut [u8],
-    encoded: &'buffers mut [u8],
+    block: &'buffers mut [u8],
     lookup: Lookup,
     window: window::Window,
     cache: Option<&'cache mut Repository>,
@@ -504,8 +510,7 @@ trait DownloadSink {
     async fn local_node(
         &mut self,
         _node: NodeRef,
-        _plaintext: &mut [u8],
-        _encoded: &mut [u8],
+        _block: &mut [u8],
     ) -> Result<Option<LocalNode>, Error> {
         Ok(None)
     }
@@ -522,17 +527,9 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
         cache: Option<&'cache mut Repository>,
         options: DownloadOptions,
         keys: &'buffers mut [BlockKey],
-        plain: &'buffers mut [u8],
-        encoded: &'buffers mut [u8],
+        block: &'buffers mut [u8],
     ) -> Result<Self, Error> {
-        Self::with_lookup(
-            Lookup::new(source, options)?,
-            content,
-            cache,
-            keys,
-            plain,
-            encoded,
-        )
+        Self::with_lookup(Lookup::new(source, options)?, content, cache, keys, block)
     }
 
     fn with_lookup(
@@ -540,15 +537,13 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
         content: Content,
         cache: Option<&'cache mut Repository>,
         keys: &'buffers mut [BlockKey],
-        plain: &'buffers mut [u8],
-        encoded: &'buffers mut [u8],
+        block: &'buffers mut [u8],
     ) -> Result<Self, Error> {
         Ok(Self {
             lookup,
             window: window::Window::default(),
             reader: FileReader::new(content, keys)?,
-            plain,
-            encoded,
+            block,
             cache,
             progress: Progress::default(),
         })
@@ -565,8 +560,7 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
             }
             let local = if sink.retains_nodes() && !self.window.has_pending() {
                 controlled(
-                    self.lookup
-                        .during(sink.local_node(request, self.plain, self.encoded)),
+                    self.lookup.during(sink.local_node(request, self.block)),
                     self.progress,
                     &mut control,
                 )
@@ -578,7 +572,7 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
             let cached = if let Some(local) = local {
                 Some(local.length)
             } else if let Some(store) = self.cache.as_deref_mut() {
-                match store.read_block(request, self.encoded) {
+                match store.read_block(request, self.block) {
                     Ok(length) => Some(length),
                     Err(crate::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => None,
                     Err(error) => return Err(error.into()),
@@ -587,8 +581,11 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
                 None
             };
             let (length, chunk) = if let Some(length) = cached {
-                let bytes = self.encoded.get(..length).ok_or(ProtocolError::Malformed)?;
-                (length, self.reader.open_next(bytes, self.plain)?)
+                let bytes = self
+                    .block
+                    .get_mut(..length)
+                    .ok_or(ProtocolError::Malformed)?;
+                (length, self.reader.open_next_in_place(bytes)?)
             } else {
                 let buffered = self.cache.is_none()
                     && self
@@ -614,13 +611,13 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
                 } else {
                     self.lookup.block()?
                 };
-                let chunk = self.reader.open_next(bytes, self.plain)?;
+                let chunk = self.reader.open_next(bytes, self.block)?;
                 if let Some(store) = self.cache.as_deref_mut() {
                     store.cache(request.key().query, bytes)?;
                 }
                 let length = bytes.len();
                 if buffered {
-                    self.window.release();
+                    self.window.release()?;
                 } else {
                     self.lookup.release();
                 }
@@ -640,7 +637,7 @@ impl<'buffers, 'cache> Download<'buffers, 'cache> {
                 self.progress.plaintext_bytes += length as u64;
             } else if !reused && sink.retains_nodes() {
                 let plaintext = self
-                    .plain
+                    .block
                     .get(..request.node().plaintext_bytes())
                     .ok_or(ProtocolError::Malformed)?;
                 controlled(
@@ -704,15 +701,14 @@ impl Buffers {
         options: DownloadOptions,
         control: impl FnMut(Progress) -> Control,
     ) -> Result<ReadFile, Error> {
-        self.prepare(content, options.limits)?;
+        self.prepare(content.size, options.limits)?;
         Download::new(
             source,
             content,
             cache,
             options,
             &mut self.keys,
-            &mut self.plain,
-            &mut self.encoded,
+            &mut self.block,
         )?
         .run(&mut Writer { output }, control)
         .await

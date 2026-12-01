@@ -29,7 +29,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         let original = |event: &Hash| {
             let node = room
-                .nodes
+                .history
                 .get(room.find_node(event).ok_or(Fault::NotReady)?)?;
             if node.epoch != *epoch || node.phase == MessagePhase::Deleted {
                 return Err(Error::AttributionConflict);

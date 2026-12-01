@@ -4,12 +4,107 @@
     reason = "Fallible model tests assert bounded protocol transitions and stale-source refusal"
 )]
 use gnunet_cadet::client::{
-    ChannelSlot, Client, Direction, Ignored, Inbound, Instance, Limits, PortSlot, TransmitKind,
+    Channel, ChannelSlot, Client, Direction, Epoch, Ignored, Inbound, Instance, Limits, PortSlot,
+    TransmitKind,
 };
 use gnunet_types::Error;
-use gnunet_wire::official::cadet::{CLIENT_CHANNEL_BOUNDARY, Request, Response};
+use gnunet_wire::official::cadet::{CLIENT_CHANNEL_BOUNDARY, DATA_PREFIX, Request, Response};
 
 const MESSAGE: [u8; 4] = [0, 4, 0x12, 0x34];
+
+#[test]
+fn replacing_an_index_root_keeps_receipts_bound_to_their_original_slots() -> Result<(), Error> {
+    const PORT: [u8; 64] = [5; 64];
+
+    fn incoming<'id>(
+        client: &mut Client<'id, '_>,
+        source: Epoch<'id>,
+        wire: u32,
+    ) -> Result<Channel<'id>, Error> {
+        match client.on_response(
+            source,
+            Response::ChannelCreate {
+                channel: wire,
+                peer: [7; 32],
+                port: PORT,
+                options: 0,
+            },
+        )? {
+            Inbound::Incoming { channel, .. } => Ok(channel),
+            _ => Err(Error::Conflict),
+        }
+    }
+
+    let mut instance = Instance::new();
+    let mut ports = [PortSlot::new()];
+    let mut channels = [ChannelSlot::new(); 34];
+    let mut client = Client::new(&mut instance, &mut ports, &mut channels, Limits::default())?;
+    let source = client.connected()?;
+    let mut output = [0; 128];
+    let (_, announce) = client.prepare_port_open(PORT, &mut output)?;
+    client.written(announce.transmit())?;
+
+    // Zero and the first outbound number share 31 low bits. Keep the
+    // intervening positions and both branches of the original root live.
+    let powers = (0..u32::BITS - 1)
+        .map(|bit| incoming(&mut client, source, 1 << bit))
+        .collect::<Result<Vec<_>, _>>()?;
+    let (outbound, created) = client.prepare_channel([8; 32], PORT, &mut output)?;
+    client.written(created.transmit())?;
+    let zero = incoming(&mut client, source, 0)?;
+    let right = incoming(&mut client, source, 3)?;
+    let Inbound::Data { delivery, .. } = client.on_response(
+        source,
+        Response::Data {
+            channel: zero.wire_id(),
+            priority: 0,
+            messages: &MESSAGE,
+        },
+    )?
+    else {
+        return Err(Error::Conflict);
+    };
+
+    let original = powers[0];
+    let closing = client.prepare_destroy(original, &mut output)?.transmit();
+    assert!(matches!(
+        client.on_response(source, Response::ChannelDestroy { channel: original.wire_id() })?,
+        Inbound::Destroyed(retired) if retired == original
+    ));
+    let reused = incoming(&mut client, source, original.wire_id())?;
+    assert_ne!(reused, original);
+    client.written(closing)?;
+    assert_eq!(client.channel_info(original), Err(Error::StaleGeneration));
+
+    for channel in powers
+        .into_iter()
+        .skip(1)
+        .chain([reused, outbound, zero, right])
+    {
+        assert!(matches!(
+            client.on_response(source, Response::Ack { channel: channel.wire_id() })?,
+            Inbound::Credit { channel: matched, available: 1 } if matched == channel
+        ));
+    }
+    assert!(client.channel_info(zero)?.receive_pending);
+    let credit = client
+        .prepare_receive_done(delivery, &mut output)?
+        .transmit();
+    client.written(credit)?;
+    assert!(!client.channel_info(zero)?.receive_pending);
+    assert_eq!(client.lost(source)?.channels, 34);
+    let replacement = client.connected()?;
+    assert!(matches!(
+        client.on_response(
+            replacement,
+            Response::Ack {
+                channel: reused.wire_id()
+            }
+        )?,
+        Inbound::Ignored(Ignored::UnknownChannel)
+    ));
+    Ok(())
+}
 
 #[test]
 fn actual_ack_owns_send_credit_and_exposed_data_cannot_be_retried() -> Result<(), Error> {
@@ -55,9 +150,21 @@ fn actual_ack_owns_send_credit_and_exposed_data_cannot_be_retried() -> Result<()
         client.prepare_send(channel, 0, &concatenated, &mut output),
         Err(Error::Malformed)
     ));
+    let mut malformed = [0xa5; DATA_PREFIX + 8];
+    malformed[DATA_PREFIX..].copy_from_slice(&concatenated);
+    let before = malformed;
+    assert!(matches!(
+        client.prepare_send_in_place(channel, 0, &mut malformed),
+        Err(Error::Malformed)
+    ));
+    assert_eq!(malformed, before);
     assert_eq!(client.channel_info(channel)?.send_credit, 1);
     assert!(client.pending_transmit().is_none());
-    let frame = client.prepare_send(channel, 0xdead_beef, &MESSAGE, &mut output)?;
+    let mut in_place = [0xa5; DATA_PREFIX + MESSAGE.len()];
+    in_place[DATA_PREFIX..].copy_from_slice(&MESSAGE);
+    let payload = in_place[DATA_PREFIX..].as_ptr();
+    let frame = client.prepare_send_in_place(channel, 0xdead_beef, &mut in_place)?;
+    assert_eq!(frame.bytes()[DATA_PREFIX..].as_ptr(), payload);
     assert_eq!(
         Request::decode(frame.bytes())?,
         Request::Data {

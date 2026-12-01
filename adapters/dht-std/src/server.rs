@@ -1,35 +1,38 @@
 //! Caller-driven native underlays, PILS signing and local IPC ownership.
 //! Direct IP binds its configured UDP sockets; all work remains caller-driven.
 use crate::{
-    budget::{Anchor, Bound},
+    budget::{Anchor, Bound, Targets},
     discovery::{self, Discovery},
     neighbours,
     signer::{self, Signer},
     *,
 };
 use application::Application;
-use gnunet_block::plugins::{Context as BlockContext, Plugin, Work as BlockWork};
 use gnunet_core_client_host as core;
 use gnunet_crypto::{EddsaPublicKey, Entropy};
 use gnunet_dht::{
     network::{self, Job, JobKind, NetworkOwner, PutId, Work},
-    service::{BuiltinBlocks, ClientId, LocalOwner, Output},
+    service::{ClientId, LocalOwner},
 };
 use gnunet_nse_client_host as nse;
 use gnunet_peerstore_client_host as ps;
 use gnunet_pils_host::client as pils;
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection},
     clock::{ClockSubscription, RuntimeClock},
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{
+        Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep,
+        ReceiveLayout, ReceiveStorage,
+    },
     network::SocketPolicy,
     service::Listener,
 };
 use gnunet_transport_application_host as application;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{
-    AbsoluteTime, Frame,
-    dht::{CoreEnvelope, ipc},
+    AbsoluteTime, Frame, HEADER_LEN,
+    dht::{CoreEnvelope, RouteOptions, ipc},
     message_type as mt,
 };
 use std::{
@@ -40,26 +43,34 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
+mod block_work;
+use block_work::BlockWork;
 mod core_source;
 use core_source::{CorePhase, CoreSource};
+mod deadlines;
+use deadlines::{Ledger, NativeJob, NativePut};
+mod hello;
 mod identity;
+mod local_output;
+use local_output::LocalOutput;
+mod locals;
+#[cfg(test)]
+use locals::Local;
+use locals::LocalClients;
 mod outgoing;
 #[cfg(test)]
 mod tests;
 mod transport_preferences;
 mod underlays;
 static TYPES: [u16; 1] = [158];
+const LOCAL_RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
+    message_type: mt::DHT_CLIENT_PUT,
+    headroom: 0,
+}]);
+
 #[derive(Clone, Copy)]
 struct Origin<'id> {
     client: ClientId<'id>,
-}
-struct Local<'id> {
-    token: ClientId<'id>,
-    io: Framed<Origin<'id>>,
-    input: Option<Bound>,
-    output: Option<Bound>,
-    first: Option<Bound>,
-    read_first: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NativePeer<'id> {
@@ -91,27 +102,6 @@ struct Peer<'id> {
     hello_pending: bool,
     ip_preferred: bool,
 }
-struct NativeJob<'id> {
-    job: Job<'id>,
-    bound: Bound,
-    cancelled: bool,
-    target: Option<NativePeer<'id>>,
-}
-fn native_job_index<'id>(jobs: &[NativeJob<'id>], job: Job<'id>) -> Result<usize, Error> {
-    let index = jobs
-        .binary_search_by_key(&job.diagnostic(), |row| row.job.diagnostic())
-        .map_err(|_| Fault::Stale)?;
-    // Diagnostic serials locate metadata; the original branded token alone
-    // authorizes access to its fixed target, deadline and cancellation state.
-    if jobs[index].job != job {
-        return Err(Fault::InvalidInput.into());
-    }
-    Ok(index)
-}
-struct NativePut<'id> {
-    put: PutId<'id>,
-    bound: Bound,
-}
 struct Send<'id> {
     id: NativeSend<'id>,
     peer: NativePeer<'id>,
@@ -131,6 +121,7 @@ pub struct Server<'id> {
     ip_input: Option<crate::ip::Packet<'id>>,
     hello_refresh: bool,
     own_hello: crate::own_hello::OwnHello<'id>,
+    pils_hello: Option<hello::PilsHello<'id>>,
     core_estimate: Option<f64>,
     ip_addresses_observed: Option<(u64, bool)>,
     signer: Signer<'id>,
@@ -145,17 +136,14 @@ pub struct Server<'id> {
     unix: gnunet_service_runtime::credentials::UnixAccess,
     limits: Limits,
     blocks: Blocks,
-    hello_scratch: Vec<u8>,
-    pow: Vec<gnunet_crypto::pow::Block>,
+    block_work: BlockWork,
     peers: Vec<Peer<'id>>,
-    locals: Vec<Option<Local<'id>>>,
-    // Sorted by original serial; every hit also compares the complete token.
-    jobs: Vec<NativeJob<'id>>,
-    // Sorted by original serial; every hit also compares the complete token.
-    puts: Vec<NativePut<'id>>,
+    locals: LocalClients<'id>,
+    jobs: Ledger<NativeJob<'id>>,
+    puts: Ledger<NativePut<'id>>,
     sends: Vec<Send<'id>>,
     preferences: transport_preferences::Preferences,
-    output: Option<Output<'id>>,
+    output: LocalOutput<'id>,
     events: VecDeque<Event>,
     initial: Option<Bound>,
     routing_identity: Option<[u8; 32]>,
@@ -165,7 +153,6 @@ pub struct Server<'id> {
     closed: bool,
     accept: AcceptState,
     cursor: usize,
-    local_cursor: usize,
     listener_cursor: usize,
     yield_due: bool,
     timer: Pin<Box<Sleep>>,
@@ -251,6 +238,7 @@ impl<'id> Server<'id> {
             .transpose()?;
         let subscription = ports.clock.subscribe()?;
         let revision = ports.clock.sample()?.revision;
+        let locals = LocalClients::new(limits.local.clients)?;
         let local = LocalOwner::new(&mut instances.dht, limits.local)?;
         let core_result = if limits.underlays.gnunet {
             core::Client::new(
@@ -364,17 +352,7 @@ impl<'id> Server<'id> {
         } else {
             None
         };
-        let hello_scratch = discovery::buffer(limits.hello.maximum_address_bytes)?;
-        let mut pow = Vec::new();
-        if blocks
-            .plugins
-            .iter()
-            .any(|p| matches!(p, Plugin::Revocation(_)))
-        {
-            pow.try_reserve_exact(gnunet_crypto::pow::MEMORY_BLOCKS)
-                .map_err(|_| Fault::Capacity)?;
-            pow.resize_with(gnunet_crypto::pow::MEMORY_BLOCKS, Default::default);
-        }
+        let block_work = BlockWork::default();
         let core_capacity = core.as_ref().map_or(0, |_| limits.network.peers);
         let ip_capacity = ip.as_ref().map_or(0, |_| {
             limits.underlays.ip.map_or(0, |config| config.targets)
@@ -384,14 +362,12 @@ impl<'id> Server<'id> {
                 .checked_add(ip_capacity)
                 .ok_or(Fault::Overflow)?,
         )?;
-        let jobs = reserve(limits.network.output_frames)?;
+        let jobs = Ledger::new(limits.network.output_frames)?;
         // Fixed metadata only, never 1024 maximum payload allocations. Actual
         // queue payloads are fallibly allocated before local frame acceptance.
-        let puts = reserve(limits.network.unrouted_puts)?;
+        let puts = Ledger::new(limits.network.unrouted_puts)?;
         let sends = reserve(limits.native_sends)?;
         let preferences = transport_preferences::Preferences::new(core_capacity)?;
-        let mut locals = reserve(limits.local.clients)?;
-        locals.resize_with(limits.local.clients, || None);
         Ok(Self {
             owner: None,
             local: Some(local),
@@ -400,6 +376,7 @@ impl<'id> Server<'id> {
             ip_input: None,
             hello_refresh: false,
             own_hello,
+            pils_hello: None,
             core_estimate: None,
             ip_addresses_observed: None,
             signer,
@@ -414,15 +391,14 @@ impl<'id> Server<'id> {
             unix: ports.unix,
             limits,
             blocks,
-            hello_scratch,
-            pow,
+            block_work,
             peers,
             locals,
             jobs,
             puts,
             sends,
             preferences,
-            output: None,
+            output: LocalOutput::default(),
             events: VecDeque::new(),
             initial: Some(initial),
             routing_identity: None,
@@ -431,7 +407,6 @@ impl<'id> Server<'id> {
             closed: false,
             accept: AcceptState::default(),
             cursor: 0,
-            local_cursor: 0,
             listener_cursor: 0,
             yield_due: false,
             timer: Box::pin(tokio::time::sleep(std::time::Duration::ZERO)),
@@ -486,82 +461,37 @@ impl<'id> Server<'id> {
         let Some(owner) = self.owner.as_ref() else {
             return Ok(());
         };
-        self.jobs.retain(|j| owner.owns_job(j.job));
-        self.puts
-            .retain(|native| owner.owns_unrouted_put(native.put));
-        for info in owner.unrouted_puts() {
-            match self
-                .puts
-                .binary_search_by_key(&info.put.diagnostic(), |p| p.put.diagnostic())
-            {
-                Ok(index) => {
-                    // The serial locates metadata, never creates or replaces
-                    // an original intent from another service instance.
-                    if self.puts[index].put != info.put {
-                        return Err(Fault::InvalidInput.into());
-                    }
-                }
-                Err(index) => {
-                    if self.puts.len() == self.limits.network.unrouted_puts {
-                        return Err(Fault::Capacity.into());
-                    }
-                    let remaining = info.until.checked_sub(anchor.now).ok_or(Fault::Deadline)?;
-                    let hard = anchor
-                        .native
-                        .checked_add(std::time::Duration::from_micros(remaining))
-                        .ok_or(Fault::Overflow)?;
-                    self.puts.insert(
-                        index,
-                        NativePut {
-                            put: info.put,
-                            bound: Bound::targets(info.until, hard),
-                        },
-                    );
-                }
-            }
-        }
+        self.puts.sync(
+            owner.unrouted_puts(),
+            |info| info.put,
+            |info| {
+                Ok(NativePut {
+                    put: info.put,
+                    bound: Targets::for_put(info.until, anchor)?,
+                })
+            },
+        )?;
         self.report.unrouted_puts = owner.put_stats();
-        for info in owner.jobs() {
-            match self
-                .jobs
-                .binary_search_by_key(&info.job.diagnostic(), |row| row.job.diagnostic())
-            {
-                Ok(index) => {
-                    if self.jobs[index].job != info.job {
-                        return Err(Fault::InvalidInput.into());
-                    }
+        let puts = &self.puts;
+        self.jobs.sync(
+            owner.jobs(),
+            |info| info.job,
+            |info| {
+                let mut bound = Targets::for_job(info.until, anchor)?;
+                if let Some(put) = info.put {
+                    // A new attempt may start after a clock rollback. It still
+                    // expires no later than the hard target of its original PUT.
+                    let original = puts.get(put).map_err(|_| Fault::Stale)?;
+                    bound.hard = bound.hard.min(original.bound.hard);
                 }
-                Err(index) => {
-                    if self.jobs.len() == self.limits.network.output_frames {
-                        return Err(Fault::Capacity.into());
-                    }
-                    let mut bound = Bound::for_job(info.until, anchor)?;
-                    if let Some(put) = info.put {
-                        let index = self
-                            .puts
-                            .binary_search_by_key(&put.diagnostic(), |p| p.put.diagnostic())
-                            .map_err(|_| Fault::Stale)?;
-                        let original = &self.puts[index];
-                        if original.put != put {
-                            return Err(Fault::Stale.into());
-                        }
-                        // A rollback/new retry must not extend the original PUT's
-                        // native hard even though this is a new unsubmitted frame.
-                        bound = Bound::targets(info.until, bound.hard.min(original.bound.hard));
-                    }
-                    self.jobs.insert(
-                        index,
-                        NativeJob {
-                            job: info.job,
-                            bound,
-                            cancelled: false,
-                            target: None,
-                        },
-                    );
-                }
-            }
-        }
-        Ok(())
+                Ok(NativeJob {
+                    job: info.job,
+                    bound,
+                    cancelled: false,
+                    target: None,
+                })
+            },
+        )
     }
     fn ready(&mut self) -> Result<Option<Event>, Error> {
         if self.owner.is_some()
@@ -794,10 +724,11 @@ impl<'id> Server<'id> {
         }
         self.closing = true;
         self.ip_input = None;
+        self.pils_hello = None;
         self.neighbours.empty();
         // Retire original local tokens before closing the business owner.
-        for i in 0..self.locals.len() {
-            self.close_local(i);
+        while let Some(slot) = self.locals.last() {
+            self.close_local(slot);
         }
         if let Some(owner) = self.owner.as_mut() {
             owner.close();
@@ -867,7 +798,7 @@ impl<'id> Server<'id> {
                 self.events.push_back(e);
             }
         }
-        self.output = None;
+        self.output = LocalOutput::default();
         self.jobs.clear();
     }
     fn close_core_event(&mut self, event: core::Progress<'id>) {
@@ -991,12 +922,15 @@ impl<'id> Server<'id> {
         }
         std::mem::take(&mut self.report)
     }
-    fn close_local(&mut self, i: usize) {
-        if let Some(p) = self.locals[i].take() {
-            if let Some(owner) = self.owner.as_mut()
-                && let Err(e) = owner.disconnect_client(p.token)
-            {
-                self.report.record(Cause::Protocol(e));
+    fn close_local(&mut self, slot: PackedSlot) {
+        if let Some(p) = self.locals.remove(slot) {
+            if let Some(owner) = self.owner.as_mut() {
+                match owner.disconnect_client(p.token) {
+                    Ok(()) => self.output.prune(owner, Some(p.token)),
+                    Err(e) => {
+                        self.report.record(Cause::Protocol(e));
+                    }
+                }
             }
             drop(p);
             self.accept.client_closed();
@@ -1021,29 +955,16 @@ impl<'id> Server<'id> {
         if !allowed {
             return Err(Fault::PermissionDenied.into());
         }
-        let i = self
-            .locals
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::Capacity)?;
-        let first = Bound::new(self.clock.as_ref(), self.limits.input_lifetime)?;
-        let io = Framed::new(connection, self.framing())?;
+        if self.locals.is_full() {
+            return Err(Fault::Capacity.into());
+        }
+        let first = Targets::after(self.clock.as_ref(), self.limits.input_lifetime)?;
+        let io = Framed::with_receive_storage(connection, self.framing(), LOCAL_RECEIVE_STORAGE)?;
         if Instant::now() >= first.hard {
             return Err(Fault::Deadline.into());
         }
-        let token = self
-            .owner
-            .as_mut()
-            .ok_or(Fault::NotReady)?
-            .connect_client()?;
-        self.locals[i] = Some(Local {
-            token,
-            io,
-            input: None,
-            output: None,
-            first: Some(first),
-            read_first: false,
-        });
+        let owner = self.owner.as_mut().ok_or(Fault::NotReady)?;
+        let (_, token) = self.locals.attach(owner, io, Some(first))?;
         self.report.clients = self.report.clients.saturating_add(1);
         Ok(Event::Client {
             client: token.diagnostic(),
@@ -1080,91 +1001,35 @@ impl<'id> Server<'id> {
         Poll::Pending
     }
 
-    fn hello_frame(&mut self, url: bool, now: u64) -> Result<Vec<u8>, Error> {
-        let block = if self.ip.is_some() {
-            if self.ip.as_ref().is_some_and(|ip| ip.addresses_current()) {
-                self.own_hello.block()
-            } else {
-                None
-            }
-        } else {
-            self.signer
-                .announcement()
-                .map(gnunet_wire::official::pils::PeerUpdate::decode)
-                .transpose()?
-                .map(|update| update.block)
-        };
-        let Some(block) = block else {
-            if url {
-                let mut frame = discovery::buffer(4)?;
-                ipc::encode_hello(None, false, &mut frame)?;
-                return Ok(frame);
-            }
-            return Err(Fault::NotReady.into());
-        };
-        let hello =
-            gnunet_hello::Hello::parse_block(block, &mut self.hello_scratch, self.limits.hello)?;
-        if Some(*hello.peer().as_bytes()) != self.routing_identity {
-            return Err(Error(Arc::new(Cause::Identity)));
-        }
-        match hello.verify_at(self.blocks.hello_profile, AbsoluteTime::from_micros(now)) {
-            Ok(_) => {}
-            Err(Fault::Deadline) => {
-                if url {
-                    let mut frame = discovery::buffer(4)?;
-                    ipc::encode_hello(None, false, &mut frame)?;
-                    return Ok(frame);
-                }
-                return Err(Fault::NotReady.into());
-            }
-            Err(e) => return Err(e.into()),
-        }
-        if url {
-            let mut text = discovery::buffer(hello.url_len()?)?;
-            hello.write_url(&mut text)?;
-            let mut frame = discovery::buffer(text.len().checked_add(5).ok_or(Fault::Overflow)?)?;
-            ipc::encode_hello(Some(&text), false, &mut frame)?;
-            Ok(frame)
-        } else if self.ip.is_some() {
-            self.own_hello
-                .message()?
-                .ok_or_else(|| Fault::NotReady.into())
-        } else {
-            let mut frame = discovery::buffer(hello.dht_message_len()?)?;
-            hello.encode_dht_message(&mut frame)?;
-            Ok(frame)
-        }
-    }
     fn process_local(
         &mut self,
-        i: usize,
+        slot: PackedSlot,
         anchor: Anchor,
         entropy: &mut impl Entropy,
     ) -> Result<bool, Error> {
-        let Some(p) = self.locals[i].as_mut() else {
+        let Some(p) = self.locals.get_mut(slot) else {
             return Ok(false);
         };
         let Some(frame) = p.io.frame() else {
             return Ok(false);
         };
-        if p.input.as_ref().is_some_and(|b| Instant::now() >= b.hard) {
+        if p.input().is_some_and(|bound| Instant::now() >= bound.hard) {
             return Err(Fault::Deadline.into());
         }
-        match ipc::Request::decode(frame)? {
+        let request = ipc::Request::decode(frame)?;
+        let reply_bound = match request {
             ipc::Request::HelloGet => {
-                let reply = self.hello_frame(true, anchor.now)?;
-                let p = self.locals[i].as_mut().ok_or(Fault::Stale)?;
-                if !p.io.capacity(reply.len(), Class::Ordinary) {
+                if !p.io.capacity(HEADER_LEN, Class::Ordinary) {
+                    self.locals.block(slot);
                     return Ok(false);
                 }
-                let bound = if p.output.is_none() {
-                    Some(Bound::new(
-                        self.clock.as_ref(),
-                        self.limits.output_lifetime,
-                    )?)
-                } else {
-                    None
-                };
+                let reply = self.local_hello_reply(anchor.now)?;
+                let p = self.locals.get_mut(slot).ok_or(Fault::Stale)?;
+                if !p.io.capacity(reply.len(), Class::Ordinary) {
+                    self.locals.block(slot);
+                    return Ok(false);
+                }
+                let bound = p.output_start(self.clock.as_ref(), self.limits.output_lifetime)?;
                 p.io.reserve(reply.len(), Class::Ordinary)?;
                 p.io.enqueue_owned(
                     OwnedFrame::new(reply),
@@ -1172,55 +1037,47 @@ impl<'id> Server<'id> {
                     Class::Ordinary,
                 )
                 .map_err(|e| e.reason)?;
-                if let Some(bound) = bound {
-                    p.output = Some(bound);
-                }
+                bound
             }
             ipc::Request::HelloUrl(Some(url)) => {
-                let hello = gnunet_hello::Hello::parse_url(
-                    url,
-                    &mut self.hello_scratch,
-                    self.limits.hello,
-                )?;
-                hello.verify_at(
-                    self.blocks.hello_profile,
-                    AbsoluteTime::from_micros(anchor.now),
-                )?;
-                let mut bytes = discovery::buffer(hello.message_len()?)?;
-                hello.encode_message(&mut bytes)?;
-                self.discovery.observe(&bytes, None, anchor.now, true)?;
+                self.discovery.offer_url(url, anchor.now)?;
                 self.report.hello_observations = self.report.hello_observations.saturating_add(1);
+                None
             }
             ipc::Request::HelloUrl(None) => return Err(Fault::InvalidInput.into()),
             _ => {
-                let p = self.locals[i].as_ref().ok_or(Fault::Stale)?;
-                let mut blocks = BuiltinBlocks {
-                    context: BlockContext::new(&self.blocks.plugins, self.blocks.group_profile),
-                    work: BlockWork {
-                        hello: &mut self.hello_scratch,
-                        hello_limits: self.limits.hello,
-                        hello_profile: self.blocks.hello_profile,
-                        pow: &mut self.pow,
-                    },
+                let stop = match request {
+                    ipc::Request::Stop(stop) => Some((*stop.key, stop.id)),
+                    _ => None,
                 };
-                match self.owner.as_mut().ok_or(Fault::NotReady)?.ingest_client(
-                    p.token,
-                    p.io.frame().ok_or(Fault::NotReady)?,
-                    anchor.now,
-                    &mut blocks,
-                    entropy,
-                ) {
+                let monitor_stop = matches!(request, ipc::Request::MonitorStop(_));
+                let mut blocks = self.block_work.plugins(&self.blocks, self.limits.hello);
+                let owner = self.owner.as_mut().ok_or(Fault::NotReady)?;
+                let result =
+                    p.io.with_frame_input(|input| {
+                        owner.ingest_client_frame(p.token, input, anchor.now, &mut blocks, entropy)
+                    })
+                    .ok_or(Fault::Stale)?;
+                match result {
                     Ok(_) => {}
-                    Err(Fault::Capacity | Fault::WouldBlock) => return Ok(false),
+                    Err(Fault::Capacity | Fault::WouldBlock) => {
+                        self.locals.block(slot);
+                        return Ok(false);
+                    }
                     Err(e) => return Err(e.into()),
                 }
+                if monitor_stop {
+                    self.output.prune(owner, None);
+                }
+                if let Some((key, id)) = stop {
+                    self.output
+                        .cancel_query(p.token, ipc::Stop { key: &key, id });
+                }
                 self.sync_jobs(anchor)?;
+                None
             }
-        }
-        let p = self.locals[i].as_mut().ok_or(Fault::Stale)?;
-        p.io.release_frame();
-        p.input = None;
-        p.first = None;
+        };
+        self.locals.request_processed(slot, reply_bound)?;
         self.report.requests = self.report.requests.saturating_add(1);
         Ok(true)
     }
@@ -1230,18 +1087,17 @@ impl<'id> Server<'id> {
         anchor: Anchor,
         entropy: &mut impl Entropy,
     ) -> Poll<Result<Event, Error>> {
-        for n in 0..self.locals.len() {
-            let i = (self.local_cursor + n) % self.locals.len();
-            if self.locals[i].is_none() {
+        self.locals.begin(cx.waker());
+        while let Some(slot) = self.locals.pop() {
+            if self.locals.get(slot).is_none() {
                 continue;
             }
-            match self.process_local(i, anchor, entropy) {
+            match self.process_local(slot, anchor, entropy) {
                 Ok(true) => {
-                    self.local_cursor = (i + 1) % self.locals.len();
                     return Poll::Ready(Ok(Event::Activity(Provider::Local)));
                 }
                 Err(e) => {
-                    self.close_local(i);
+                    self.close_local(slot);
                     return Poll::Ready(Ok(Event::Error {
                         provider: Provider::Local,
                         cause: self.record_error(e),
@@ -1250,25 +1106,25 @@ impl<'id> Server<'id> {
                 Ok(false) => {}
             }
             for offset in 0..2 {
-                let p = self.locals[i].as_mut().ok_or(Fault::Stale)?;
+                let p = self.locals.get_mut(slot).ok_or(Fault::Stale)?;
                 let read = (offset == 0) == p.read_first;
                 if read {
                     if p.io.frame().is_some() {
                         continue;
                     }
                     let started = Instant::now();
-                    match p.io.poll_read(cx) {
+                    match p.poll_read() {
                         Poll::Pending => {}
                         Poll::Ready(Ok(ReadStep::Eof)) => {
-                            self.close_local(i);
+                            self.close_local(slot);
                             return Poll::Ready(Ok(Event::Activity(Provider::Local)));
                         }
                         Poll::Ready(Err(e)) => {
-                            self.close_local(i);
+                            self.close_local(slot);
                             return Poll::Ready(Ok(self.error(Provider::Local, Cause::Io(e))));
                         }
                         Poll::Ready(Ok(ReadStep::Progress { bytes, .. })) => {
-                            if bytes > 0 && p.input.is_none() {
+                            let start = if bytes > 0 && p.input().is_none() {
                                 let hard = started
                                     .checked_add(self.limits.input_lifetime)
                                     .ok_or(Fault::Overflow)?;
@@ -1279,18 +1135,19 @@ impl<'id> Server<'id> {
                                     )?)
                                     .filter(|n| *n != u64::MAX)
                                     .ok_or(Fault::Overflow)?;
-                                p.input = Some(Bound::targets(until, hard));
-                            }
-                            p.read_first = false;
-                            self.local_cursor = (i + 1) % self.locals.len();
+                                Some(Targets { until, hard })
+                            } else {
+                                None
+                            };
+                            self.locals.read_progress(slot, start)?;
                             return Poll::Ready(Ok(Event::Activity(Provider::Local)));
                         }
                     }
                 } else if p.io.queued_frames() > 0 {
-                    match p.io.poll_write(cx) {
+                    match p.poll_write() {
                         Poll::Pending => {}
                         Poll::Ready(Err(e)) => {
-                            self.close_local(i);
+                            self.close_local(slot);
                             return Poll::Ready(Ok(self.error(Provider::Local, Cause::Io(e))));
                         }
                         Poll::Ready(Ok(progress)) => {
@@ -1301,16 +1158,15 @@ impl<'id> Server<'id> {
                                 .report
                                 .local_written
                                 .saturating_add(progress.bytes as u64);
-                            if p.io.queued_frames() == 0 {
-                                p.output = None;
-                            }
-                            p.read_first = true;
-                            self.local_cursor = (i + 1) % self.locals.len();
+                            self.locals.write_progress(slot)?;
                             return Poll::Ready(Ok(Event::Activity(Provider::Local)));
                         }
                     }
                 }
             }
+        }
+        if self.locals.pending() {
+            cx.waker().wake_by_ref();
         }
         Poll::Pending
     }
@@ -1324,47 +1180,23 @@ impl<'id> Server<'id> {
         cause
     }
     fn local_output(&mut self) -> Result<bool, Error> {
-        if self.output.is_none() {
-            self.output = self.owner.as_mut().and_then(NetworkOwner::take_output);
-        }
-        let Some(output) = self.output.as_ref() else {
+        let Some(owner) = self.owner.as_mut() else {
             return Ok(false);
         };
-        let Some(i) = self
-            .locals
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.token == output.client()))
-        else {
-            self.output = None;
-            return Ok(true);
-        };
-        let p = self.locals[i].as_mut().ok_or(Fault::Stale)?;
-        if !p.io.capacity(output.bytes().len(), Class::Ordinary) {
-            return Ok(false);
-        }
-        let bound = if p.output.is_none() {
-            Some(Bound::new(
-                self.clock.as_ref(),
-                self.limits.output_lifetime,
-            )?)
-        } else {
-            None
-        };
-        p.io.reserve(output.bytes().len(), Class::Ordinary)?;
-        let (client, _, bytes) = self.output.take().ok_or(Fault::Stale)?.into_parts();
-        p.io.enqueue_owned(OwnedFrame::new(bytes), Origin { client }, Class::Ordinary)
-            .map_err(|e| e.reason)?;
-        if let Some(bound) = bound {
-            p.output = Some(bound);
-        }
-        Ok(true)
+        self.output.advance(
+            owner,
+            &mut self.locals,
+            self.clock.as_ref(),
+            self.limits.output_lifetime,
+        )
     }
+    #[cfg(test)]
     fn send_frame(
         &mut self,
         native: NativePeer<'id>,
         job: Option<(Job<'id>, JobKind)>,
         frame: &[u8],
-        bound: Bound,
+        targets: Targets,
     ) -> Result<bool, Error> {
         outgoing::Outgoing::new(
             &mut self.core,
@@ -1374,11 +1206,16 @@ impl<'id> Server<'id> {
             &mut self.report,
             self.limits.native_sends,
         )
-        .send(native, job, frame, bound)
+        .send(
+            native,
+            job,
+            gnunet_wire::official::FrameParts::new(frame, &[])?,
+            outgoing::Deadline::Original(targets),
+        )
     }
     fn work(&mut self) -> Result<bool, Error> {
         enum Selected<'id> {
-            Sign(Job<'id>, [u8; 144]),
+            Sign(Job<'id>),
             Admitted(Job<'id>, network::Peer<'id>),
             Expired(Job<'id>),
         }
@@ -1399,8 +1236,7 @@ impl<'id> Server<'id> {
                     };
                     // Freeze the exact matching carrier before asking PILS to
                     // sign its successor. A mismatched CORE must not hide IP.
-                    let index = native_job_index(&self.jobs, *job)?;
-                    self.jobs[index].target = Some(target);
+                    self.jobs.bind(*job, target)?;
                     if !self.signer.idle() {
                         continue;
                     }
@@ -1412,25 +1248,29 @@ impl<'id> Server<'id> {
                     if self.sends.len() == self.send_limit() {
                         continue;
                     }
-                    let Some(target) =
-                        self.target_for(*job, *peer, frame.len(), identity::tracked(frame)?)?
+                    let Some(target) = self.target_for(
+                        *job,
+                        *peer,
+                        frame.encoded_len(),
+                        frame.options().contains(RouteOptions::RECORD_ROUTE),
+                    )?
                     else {
                         continue;
                     };
                     // Freeze this original endpoint before waiting for its credit.
-                    let index = native_job_index(&self.jobs, *job)?;
-                    self.jobs[index].target = Some(target);
-                    if !self.request_available(target, frame.len())? {
+                    self.jobs.bind(*job, target)?;
+                    if !self.request_available(target, frame.encoded_len())? {
                         continue;
                     }
                     *job
                 }
                 Work::Retire { job, .. } => {
                     self.signer.cancel(signer::Target::Path(*job))?;
+                    self.jobs.disarm(*job);
                     continue;
                 }
             };
-            let original = &self.jobs[native_job_index(&self.jobs, job)?];
+            let original = self.jobs.get(job)?;
             if Instant::now() >= original.bound.hard
                 || self.clock.sample()?.now.as_micros() >= original.bound.until
             {
@@ -1438,7 +1278,7 @@ impl<'id> Server<'id> {
                 break;
             }
             selected = Some(match work {
-                Work::Sign { job, material, .. } => Selected::Sign(job, *material),
+                Work::Sign { job, .. } => Selected::Sign(job),
                 Work::Send {
                     job,
                     peer,
@@ -1447,7 +1287,6 @@ impl<'id> Server<'id> {
                     ..
                 } => {
                     let target = original.target.ok_or(Fault::Stale)?;
-                    let bound = Bound::targets(original.bound.until, original.bound.hard);
                     // Split only carrier fields away from the borrowed pure
                     // owner. Its original frame is copied directly into the
                     // actual native FIFO, never an intermediate payload owner.
@@ -1459,8 +1298,12 @@ impl<'id> Server<'id> {
                         &mut self.report,
                         self.limits.native_sends,
                     )
-                    .send(target, Some((job, kind)), frame, bound)?
-                    {
+                    .send(
+                        target,
+                        Some((job, kind)),
+                        frame.wire()?,
+                        outgoing::Deadline::Original(original.bound),
+                    )? {
                         return Ok(false);
                     }
                     Selected::Admitted(job, peer)
@@ -1474,19 +1317,20 @@ impl<'id> Server<'id> {
         };
         match work {
             Selected::Expired(job) => {
-                self.owner
-                    .as_mut()
-                    .ok_or(Fault::NotReady)?
-                    .cancel_job(job)?;
-                self.jobs.retain(|original| original.job != job);
+                self.expire_job(job)?;
                 self.report.record(Cause::Protocol(Fault::Deadline));
                 Ok(true)
             }
-            Selected::Sign(job, material) => {
-                let original = &self.jobs[native_job_index(&self.jobs, job)?];
+            Selected::Sign(job) => {
+                let original = self.jobs.get(job)?;
                 original.bound.check(self.clock.as_ref())?;
                 let peer =
                     EddsaPublicKey::from_bytes(self.routing_identity.ok_or(Fault::NotReady)?);
+                let material = self
+                    .owner
+                    .as_ref()
+                    .ok_or(Fault::NotReady)?
+                    .signing_material(job)?;
                 self.signer
                     .start(job, peer, &material, original.bound.hard)?;
                 self.owner
@@ -1496,18 +1340,20 @@ impl<'id> Server<'id> {
                 Ok(true)
             }
             Selected::Admitted(job, peer) => {
-                self.owner
-                    .as_mut()
-                    .ok_or(Fault::NotReady)?
-                    .admitted(job, peer)?;
-                self.jobs.retain(|original| original.job != job);
-                if let Some(owner) = self.owner.as_ref() {
-                    self.puts.retain(|put| owner.owns_unrouted_put(put.put));
-                    self.report.unrouted_puts = owner.put_stats();
-                }
+                self.finish_admission(job, peer)?;
                 Ok(true)
             }
         }
+    }
+    fn finish_admission(&mut self, job: Job<'id>, peer: network::Peer<'id>) -> Result<(), Error> {
+        let owner = self.owner.as_mut().ok_or(Fault::NotReady)?;
+        let submitted = owner.admitted(job, peer)?;
+        self.jobs.remove(job);
+        if let Some(put) = submitted {
+            self.puts.remove(put);
+            self.report.unrouted_puts = owner.put_stats();
+        }
+        Ok(())
     }
     fn hints(&mut self, anchor: Anchor) -> Result<bool, Error> {
         let desired = self.peers.iter().filter_map(|peer| match peer.native {
@@ -1567,12 +1413,12 @@ impl<'id> Server<'id> {
                     }
                 }
             } else {
-                for index in 0..self.discovery.records.len() {
-                    let expires = self.discovery.records[index].expiration;
+                for record in &mut self.discovery.records {
+                    let expires = record.expiration;
                     if expires <= anchor.now {
                         continue;
                     }
-                    if let Some((peer, address)) = self.discovery.address(index)? {
+                    if record.try_address(|peer, address| {
                         let until = anchor
                             .now
                             .checked_add(crate::budget::duration(self.limits.output_lifetime)?)
@@ -1580,145 +1426,19 @@ impl<'id> Server<'id> {
                             .ok_or(Fault::Overflow)?
                             .min(expires);
                         let bound = Bound::for_job(until, anchor)?;
-                        if underlays::hint(
+                        underlays::hint(
                             &mut self.ip,
                             &mut self.transport,
                             &mut self.report,
                             peer,
                             address,
                             bound,
-                        )? {
-                            self.discovery.records[index].next_address += 1;
-                            self.discovery.hint_first = true;
-                            return Ok(true);
-                        }
+                        )
+                    })? {
+                        self.discovery.hint_first = true;
+                        return Ok(true);
                     }
                 }
-            }
-        }
-        Ok(false)
-    }
-    fn local_hello_work(&mut self, anchor: Anchor) -> Result<bool, Error> {
-        if !self.own_hello_pending {
-            return Ok(false);
-        }
-        let block = if self.ip.is_some() {
-            if self.signer.idle() && self.ip.as_ref().is_some_and(|ip| ip.addresses_current()) {
-                let bound = Bound::new(self.clock.as_ref(), self.limits.output_lifetime)?;
-                if let Some(request) = self.own_hello.request(
-                    &mut self.hello_scratch,
-                    AbsoluteTime::from_micros(anchor.now),
-                )? {
-                    bound.check(self.clock.as_ref())?;
-                    self.signer.start_hello(
-                        request.revision,
-                        request.identity,
-                        &request.builder,
-                        request.expiration,
-                        bound.hard,
-                    )?;
-                    self.own_hello.started(request.revision)?;
-                    return Ok(true);
-                }
-            }
-            let Some(block) = self.own_hello.block() else {
-                return Ok(false);
-            };
-            block
-        } else {
-            // The actual PILS observation remains the source for CORE-only HELLO.
-            let bytes = self.signer.announcement().ok_or(Fault::NotReady)?;
-            gnunet_wire::official::pils::PeerUpdate::decode(bytes)?.block
-        };
-        let hello =
-            gnunet_hello::Hello::parse_block(block, &mut self.hello_scratch, self.limits.hello)?;
-        if Some(*hello.peer().as_bytes()) != self.routing_identity {
-            return Err(Error(Arc::new(Cause::Identity)));
-        }
-        hello.verify_at(
-            self.blocks.hello_profile,
-            AbsoluteTime::from_micros(anchor.now),
-        )?;
-        let mut block = discovery::buffer(hello.block_len()?)?;
-        hello.encode_block(&mut block)?;
-        let mut blocks = BuiltinBlocks {
-            context: BlockContext::new(&self.blocks.plugins, self.blocks.group_profile),
-            work: BlockWork {
-                hello: &mut self.hello_scratch,
-                hello_limits: self.limits.hello,
-                hello_profile: self.blocks.hello_profile,
-                pow: &mut self.pow,
-            },
-        };
-        match self
-            .owner
-            .as_mut()
-            .ok_or(Fault::NotReady)?
-            .observe_local_hello(&block, anchor.now, &mut blocks)
-        {
-            Ok(()) => self.own_hello_pending = false,
-            Err(Fault::Capacity | Fault::WouldBlock) => return Ok(false),
-            Err(e) => return Err(e.into()),
-        }
-        Ok(true)
-    }
-    fn hello_work(&mut self, anchor: Anchor) -> Result<bool, Error> {
-        // Cache actual complete verified remote HELLOs without a synthetic PUT
-        // client. Failure/backpressure leaves the original candidate pending.
-        if let Some(i) = self.discovery.records.iter().position(|r| r.cache_pending) {
-            let r = &self.discovery.records[i];
-            let mut blocks = BuiltinBlocks {
-                context: BlockContext::new(&self.blocks.plugins, self.blocks.group_profile),
-                work: BlockWork {
-                    hello: &mut self.hello_scratch,
-                    hello_limits: self.limits.hello,
-                    hello_profile: self.blocks.hello_profile,
-                    pow: &mut self.pow,
-                },
-            };
-            match self.owner.as_mut().ok_or(Fault::NotReady)?.observe_hello(
-                &r.block,
-                anchor.now,
-                &mut blocks,
-            ) {
-                Ok(()) => self.discovery.records[i].cache_pending = false,
-                Err(Fault::Capacity | Fault::WouldBlock) => return Ok(false),
-                Err(e) => return Err(e.into()),
-            }
-            return Ok(true);
-        }
-        let mut frame = None;
-        for index in 0..self.peers.len() {
-            if !self.peers[index].hello_pending {
-                continue;
-            }
-            if frame.is_none() {
-                frame = Some(match self.hello_frame(false, anchor.now) {
-                    Ok(frame) => frame,
-                    Err(Error(cause))
-                        if matches!(cause.as_ref(), Cause::Protocol(Fault::NotReady)) =>
-                    {
-                        return Ok(false);
-                    }
-                    Err(error) => return Err(error),
-                });
-            }
-            let bytes = frame.as_ref().ok_or(Fault::Stale)?;
-            let native = self.peers[index].native;
-            // P2P HELLO omits its public key: the receiver supplies the
-            // actual carrier sender identity when verifying purpose7.
-            if !self.native_identity_matches(native) {
-                continue;
-            }
-            if !self.frame_fits(native, bytes.len())? {
-                self.peers[index].hello_pending = false;
-                self.report.record(Cause::Protocol(Fault::TooLarge));
-                return Ok(true);
-            }
-            let bound = Bound::new(self.clock.as_ref(), self.limits.output_lifetime)?;
-            if self.send_frame(native, None, bytes, bound)? {
-                self.peers[index].hello_pending = false;
-                return Ok(true);
             }
         }
         Ok(false)
@@ -1740,24 +1460,36 @@ impl<'id> Server<'id> {
         let Some(owner) = self.owner.as_mut() else {
             return Ok(false);
         };
-        self.puts.retain(|p| owner.owns_unrouted_put(p.put));
-        let Some(index) = self.puts.iter_mut().position(|p| p.bound.poll_native(cx)) else {
+        self.puts
+            .retain_live(owner.unrouted_puts().map(|info| info.put));
+        let Some(put) = self.puts.poll_due(cx) else {
             return Ok(false);
         };
-        let original = self.puts.remove(index);
-        owner.expire_unrouted_put(original.put)?;
-        for native in &mut self.jobs {
-            if !native.cancelled
-                && owner.job_info(native.job).is_some_and(|info| {
-                    info.put == Some(original.put) && info.issued && info.retiring
-                })
-            {
-                self.signer.cancel(signer::Target::Path(native.job))?;
-                native.cancelled = true;
-            }
+        owner.expire_unrouted_put(put)?;
+        self.puts.remove(put);
+        self.jobs.retain_live(owner.jobs().map(|info| info.job));
+        // Only the single actual PILS operation can retain issued path debt.
+        if let Some(job) = self.signer.path_job()
+            && owner
+                .job_info(job)
+                .is_some_and(|info| info.put == Some(put) && info.issued && info.retiring)
+        {
+            self.signer.cancel(signer::Target::Path(job))?;
+            self.jobs.disarm(job);
         }
         self.report.unrouted_puts = owner.put_stats();
         Ok(true)
+    }
+    fn expire_job(&mut self, job: Job<'id>) -> Result<(), Error> {
+        let owner = self.owner.as_mut().ok_or(Fault::NotReady)?;
+        owner.cancel_job(job)?;
+        if owner.owns_job(job) {
+            self.signer.cancel(signer::Target::Path(job))?;
+            self.jobs.disarm(job);
+        } else {
+            self.jobs.remove(job);
+        }
+        Ok(())
     }
     /// Register and enforce original native budgets before any canonical sample
     /// or provider poll. Native expiry fences the same operation/source only.
@@ -1766,7 +1498,7 @@ impl<'id> Server<'id> {
             return Ok(None);
         }
         if let Some(owner) = self.owner.as_ref() {
-            self.jobs.retain(|j| owner.owns_job(j.job));
+            self.jobs.retain_live(owner.jobs().map(|info| info.job));
         }
         if self.expire_put_native(cx)? {
             return Ok(Some(
@@ -1797,40 +1529,17 @@ impl<'id> Server<'id> {
                 self.error(Provider::Core, Cause::Protocol(Fault::Deadline)),
             ));
         }
-        for i in 0..self.jobs.len() {
-            if !self.jobs[i].cancelled && self.jobs[i].bound.poll_native(cx) {
-                let job = self.jobs[i].job;
-                self.owner
-                    .as_mut()
-                    .ok_or(Fault::NotReady)?
-                    .cancel_job(job)?;
-                if self
-                    .owner
-                    .as_ref()
-                    .and_then(|o| o.job_info(job))
-                    .is_some_and(|info| info.issued)
-                {
-                    self.signer.cancel(signer::Target::Path(job))?;
-                }
-                self.jobs[i].cancelled = true;
-                return Ok(Some(
-                    self.error(Provider::Core, Cause::Protocol(Fault::Deadline)),
-                ));
-            }
+        if let Some(job) = self.jobs.poll_due(cx) {
+            self.expire_job(job)?;
+            return Ok(Some(
+                self.error(Provider::Core, Cause::Protocol(Fault::Deadline)),
+            ));
         }
         if let Some(guard) = self.signer.poll_native_guard(cx) {
             match guard {
                 signer::Guard::Cancel(target) => {
                     self.cancel_sign_target(target, false)?;
                     self.signer.cancel(target)?;
-                    if let signer::Target::Path(job) = target
-                        && let Ok(index) = self
-                            .jobs
-                            .binary_search_by_key(&job.diagnostic(), |row| row.job.diagnostic())
-                        && self.jobs[index].job == job
-                    {
-                        self.jobs[index].cancelled = true;
-                    }
                     return Ok(Some(
                         self.error(Provider::Pils, Cause::Protocol(Fault::Deadline)),
                     ));
@@ -1910,18 +1619,11 @@ impl<'id> Server<'id> {
                 ));
             }
         }
-        for i in 0..self.locals.len() {
-            let expired = self.locals[i].as_mut().is_some_and(|p| {
-                p.first.as_mut().is_some_and(|b| b.poll_native(cx))
-                    || p.input.as_mut().is_some_and(|b| b.poll_native(cx))
-                    || p.output.as_mut().is_some_and(|b| b.poll_native(cx))
-            });
-            if expired {
-                self.close_local(i);
-                return Ok(Some(
-                    self.error(Provider::Local, Cause::Protocol(Fault::Deadline)),
-                ));
-            }
+        if let Some(slot) = self.locals.native_expired(cx) {
+            self.close_local(slot);
+            return Ok(Some(
+                self.error(Provider::Local, Cause::Protocol(Fault::Deadline)),
+            ));
         }
         if self.discovery.poll_native_guard(cx)? {
             return Ok(Some(
@@ -2016,17 +1718,10 @@ impl<'id> Server<'id> {
         if let Some(bound) = self.core.as_ref().and_then(|source| source.phase.bound()) {
             bound.check(self.clock.as_ref())?;
         }
-        for i in 0..self.locals.len() {
-            let expired = self.locals[i].as_ref().is_some_and(|p| {
-                p.first.as_ref().is_some_and(|b| anchor.now >= b.until)
-                    || p.input.as_ref().is_some_and(|b| anchor.now >= b.until)
-                    || p.output.as_ref().is_some_and(|b| anchor.now >= b.until)
-            });
-            if expired {
-                self.close_local(i);
-                observe(self.error(Provider::Local, Cause::Protocol(Fault::Deadline)));
-                return Poll::Ready(Ok(Progress::Activity));
-            }
+        if let Some(slot) = self.locals.canonical_expired(anchor.now) {
+            self.close_local(slot);
+            observe(self.error(Provider::Local, Cause::Protocol(Fault::Deadline)));
+            return Poll::Ready(Ok(Progress::Activity));
         }
         self.discovery.expire(anchor.now);
         if let Some(event) = self.discovery.canonical_guard(anchor.now)? {
@@ -2035,15 +1730,7 @@ impl<'id> Server<'id> {
             return Poll::Ready(Ok(Progress::Activity));
         }
         if let Some(owner) = self.owner.as_mut() {
-            let mut blocks = BuiltinBlocks {
-                context: BlockContext::new(&self.blocks.plugins, self.blocks.group_profile),
-                work: BlockWork {
-                    hello: &mut self.hello_scratch,
-                    hello_limits: self.limits.hello,
-                    hello_profile: self.blocks.hello_profile,
-                    pow: &mut self.pow,
-                },
-            };
+            let mut blocks = self.block_work.plugins(&self.blocks, self.limits.hello);
             owner.tick(anchor.now, &mut blocks, entropy)?;
             self.sync_jobs(anchor)?;
         }
@@ -2084,18 +1771,7 @@ impl<'id> Server<'id> {
                     Poll::Ready(Ok(event)) => {
                         let event = match event {
                             signer::Event::Identity { identity } => {
-                                self.observe_identity(*identity.peer().as_bytes(), anchor)?;
-                                if self.signer.announcement().is_some() {
-                                    self.hello_refresh = self.ip.is_some();
-                                    self.prepare_ip_addresses(anchor.now)?;
-                                    for peer in &mut self.peers {
-                                        peer.hello_pending = true;
-                                    }
-                                    self.own_hello_pending = true;
-                                    self.report.hello_observations =
-                                        self.report.hello_observations.saturating_add(1);
-                                }
-                                self.ready()?.unwrap_or(Event::Activity(Provider::Pils))
+                                self.pils_identity(identity, anchor)?
                             }
                             signer::Event::Complete {
                                 target,
@@ -2268,15 +1944,7 @@ impl<'id> Server<'id> {
                     }
                 }
                 10 if self.owner.is_some() => {
-                    let mut blocks = BuiltinBlocks {
-                        context: BlockContext::new(&self.blocks.plugins, self.blocks.group_profile),
-                        work: BlockWork {
-                            hello: &mut self.hello_scratch,
-                            hello_limits: self.limits.hello,
-                            hello_profile: self.blocks.hello_profile,
-                            pow: &mut self.pow,
-                        },
-                    };
+                    let mut blocks = self.block_work.plugins(&self.blocks, self.limits.hello);
                     let step = self.neighbours.step(
                         self.owner.as_mut().ok_or(Fault::NotReady)?,
                         self.clock.as_ref(),
@@ -2346,6 +2014,10 @@ impl<'id> Server<'id> {
                 cx.waker().wake_by_ref();
             }
         }
+        // Canonical tick can add earlier native targets after the first guard.
+        // Register them before suspending, even when all providers are pending.
+        self.puts.register_wake(cx);
+        self.jobs.register_wake(cx);
         Poll::Pending
     }
     /// One fair bounded turn; an observable event ends the turn so a permanent

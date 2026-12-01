@@ -36,7 +36,7 @@ fn ipv6_endpoint_uses_one_native_family_and_refuses_unusable_dials() -> Test {
                     "[ff02::1]:1234",
                 ] {
                     if !matches!(
-                        endpoint.dial(address.parse()?).err(),
+                        endpoint.dial(address.parse()?, || Ok(())).err(),
                         Some(Failure::Protocol(
                             Protocol::InvalidInput | Protocol::Unsupported
                         ))
@@ -47,10 +47,10 @@ fn ipv6_endpoint_uses_one_native_family_and_refuses_unusable_dials() -> Test {
                     }
                 }
                 let connecting = endpoint
-                    .dial(peer.local_addr()?)
+                    .dial(peer.local_addr()?, || Ok(()))
                     .map_err(crate::Fault::from)?;
                 drop(connecting);
-                endpoint.close().map_err(crate::Fault::from)?;
+                let _closed = endpoint.close();
             }
             Ok(())
         })
@@ -72,8 +72,15 @@ fn canceling_original_connection_driver_preserves_endpoint_and_rejects_old_ticke
             .map_err(|e| format!("{e:?}"))?;
             let bound = endpoint.local_addr();
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+            if !matches!(
+                endpoint.dial(peer.local_addr()?, || Err(Protocol::Capacity)),
+                Err(Failure::Protocol(Protocol::Capacity))
+            ) || endpoint.drivers.retained() != 1
+            {
+                return Err("refused connection admission retained a backend driver".into());
+            }
             let original = endpoint
-                .dial(peer.local_addr()?)
+                .dial(peer.local_addr()?, || Ok(()))
                 .map_err(|e| format!("{e:?}"))?;
             let id = original.driver.clone();
             drop(original);
@@ -90,7 +97,7 @@ fn canceling_original_connection_driver_preserves_endpoint_and_rejects_old_ticke
             }
             endpoint.release_driver(&id).map_err(|e| format!("{e:?}"))?;
             let fresh = endpoint
-                .dial(peer.local_addr()?)
+                .dial(peer.local_addr()?, || Ok(()))
                 .map_err(|e| format!("{e:?}"))?;
             let next = fresh.driver.clone();
             drop(fresh);
@@ -103,7 +110,7 @@ fn canceling_original_connection_driver_preserves_endpoint_and_rejects_old_ticke
             endpoint
                 .release_driver(&next)
                 .map_err(|e| format!("{e:?}"))?;
-            endpoint.close().map_err(|e| format!("{e:?}"))?;
+            let _closed = endpoint.close();
             Ok(())
         })
 }
@@ -128,7 +135,7 @@ fn expired_connection_driver_keeps_original_endpoint_and_fresh_driver_eligible()
             let bound = endpoint.local_addr();
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
             let original = endpoint
-                .dial(peer.local_addr()?)
+                .dial(peer.local_addr()?, || Ok(()))
                 .map_err(|error| format!("{error:?}"))?;
             let old = original.driver.clone();
             drop(original);
@@ -157,7 +164,7 @@ fn expired_connection_driver_keeps_original_endpoint_and_fresh_driver_eligible()
                 .release_driver(&old)
                 .map_err(|error| format!("{error:?}"))?;
             let fresh = endpoint
-                .dial(peer.local_addr()?)
+                .dial(peer.local_addr()?, || Ok(()))
                 .map_err(|error| format!("{error:?}"))?;
             let next = fresh.driver.clone();
             if next == old
@@ -184,7 +191,7 @@ fn expired_connection_driver_keeps_original_endpoint_and_fresh_driver_eligible()
             endpoint
                 .release_driver(&next)
                 .map_err(|error| format!("{error:?}"))?;
-            endpoint.close().map_err(|error| format!("{error:?}"))?;
+            let _closed = endpoint.close();
             Ok(())
         })
 }

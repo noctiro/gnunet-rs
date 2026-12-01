@@ -91,9 +91,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let room = self.rooms.get(source.room)?;
         let group_keys = self.group_keys_for_message(room, &position.epoch, body)?;
         if historical {
-            if room
-                .operations
-                .limit()
+            if self
+                .limits
+                .operations_per_room
                 .saturating_sub(room.operations.len())
                 < 2
             {
@@ -226,7 +226,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             return Err(Error::Permission);
         }
         if let Body::Deletion { hash, .. } = body {
-            let target = row.nodes.get(row.find_node(hash).ok_or(Fault::NotFound)?)?;
+            let target = row
+                .history
+                .get(row.find_node(hash).ok_or(Fault::NotFound)?)?;
             if epoch_kind(target.kind) || !owns(session, target) {
                 return Err(Error::Permission);
             }
@@ -326,7 +328,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         // raw SYNC/ENTRY cursor or an unavailable branch chosen by the caller.
         let (previous, epoch) = if self.frontier_sync_required(self.event_room(source.room))? {
             let node = room
-                .nodes
+                .history
                 .get(room.find_node(&session.last_bound).ok_or(Fault::NotReady)?)?;
             if !node.semantic_applied || !node.epoch_indexed || !owns(session, node) {
                 return Err(Fault::NotReady.into());

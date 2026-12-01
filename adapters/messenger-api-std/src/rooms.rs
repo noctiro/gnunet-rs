@@ -686,12 +686,21 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     /// Actual completed private recipient, resolved from the successful key's
     /// original association or accepted own target intent. Missing historical
     /// member evidence remains None rather than using the selected identity.
-    pub fn recipient(
-        &self,
-        room: Room<'a>,
-        hash: &Hash,
-    ) -> Result<Option<domain::Contact<'a>>, Error> {
+    pub fn recipient(&self, room: Room<'a>, hash: &Hash) -> Result<Option<ContactId<'a>>, Error> {
         Ok(self.core.recipient(room, hash)?)
+    }
+    /// Resolve a message's attribution to its current working contact, if any.
+    /// The identity alone grants no membership or access to older messages.
+    pub fn resolve_contact(&self, identity: ContactId<'a>) -> Result<Option<Contact<'a>>, Error> {
+        Ok(self.core.resolve_contact(identity)?)
+    }
+    /// Borrow the current public key of a working contact.
+    pub fn contact_public(&self, contact: Contact<'a>) -> Result<&PublicKey, Error> {
+        Ok(self.core.contact_public(contact)?)
+    }
+    /// Borrow the current name of a working contact, if it has one.
+    pub fn contact_name(&self, contact: Contact<'a>) -> Result<Option<&[u8]>, Error> {
+        Ok(self.core.contact_name(contact)?)
     }
     /// Borrow actual member-authorized cached history. Use History::try_next;
     /// missing original data can be requested explicitly with request_message.

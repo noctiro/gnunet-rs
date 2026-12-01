@@ -1,10 +1,10 @@
 //! Private per-query ciphertext files and the sole writer lease.
-use gnunet_namecache::{Block, Cache, Limits};
+use gnunet_namecache::{Cache, Change, Limits, OwnedBlock};
 use gnunet_native::filesystem::{
     Directory, ExclusiveFile, FileIdentity, private_single_file_identity, publication,
 };
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::{AbsoluteTime, namecache::Request};
+use gnunet_wire::official::AbsoluteTime;
 use std::{
     ffi::{OsStr, OsString},
     fs,
@@ -20,12 +20,6 @@ pub(super) struct Files {
     directory: Directory,
     directory_id: FileIdentity,
     lock: ExclusiveFile,
-    block_bytes: usize,
-}
-
-pub(super) enum Mutation {
-    Upsert { query: [u8; 64], block: Vec<u8> },
-    Delete([u8; 64]),
 }
 
 fn filename(query: &[u8; 64]) -> String {
@@ -48,36 +42,6 @@ fn is_stage(name: &str) -> bool {
         return false;
     };
     pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok()
-}
-
-impl Mutation {
-    fn prepare(cache: &Cache, input: &[u8], max_block_bytes: usize) -> Result<Option<Self>, Fault> {
-        match Request::decode(input)? {
-            Request::Cache { block, .. } if block.len() <= max_block_bytes => {
-                let incoming = Block::decode(block)?;
-                let query = incoming.query()?;
-                if let Some(retained) = cache.lookup(&query)?
-                    && (retained.expiration()? > incoming.expiration()?
-                        || retained.as_bytes() == block)
-                {
-                    return Ok(None);
-                }
-                let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(block.len())
-                    .map_err(|_| Fault::Capacity)?;
-                owned.extend_from_slice(block);
-                Ok(Some(Self::Upsert {
-                    query,
-                    block: owned,
-                }))
-            }
-            Request::Delete { query, .. } if cache.lookup(query)?.is_some() => {
-                Ok(Some(Self::Delete(*query)))
-            }
-            _ => Ok(None),
-        }
-    }
 }
 
 impl Files {
@@ -107,16 +71,11 @@ impl Files {
             directory,
             directory_id,
             lock,
-            block_bytes: limits.block_bytes,
         };
         files.verify()?;
         let mut blocks = 0;
         let mut stage = None;
         let mut expired = Vec::new();
-        let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(limits.block_bytes)
-            .map_err(|_| Fault::Capacity)?;
         for entry in files.directory.entries()? {
             let name = entry?;
             if name == lock_name {
@@ -141,22 +100,25 @@ impl Files {
             if length > limits.block_bytes {
                 return Err(Fault::TooLarge.into());
             }
+            let mut buffer = Vec::new();
+            buffer
+                .try_reserve_exact(length)
+                .map_err(|_| Fault::Capacity)?;
             buffer.resize(length, 0);
             let mut reader = &file;
             reader.read_exact(&mut buffer)?;
             if reader.read(&mut [0])? != 0 || !files.directory.same_file(name, &file)? {
                 return Err(Fault::Stale.into());
             }
-            let block = Block::decode(&buffer)?;
-            let query = block.query()?;
-            if OsStr::new(&filename(&query)) != name {
+            let block = OwnedBlock::decode(buffer)?;
+            if OsStr::new(&filename(block.query())) != name {
                 return Err(Fault::Malformed.into());
             }
-            if block.expiration()? < now.as_micros() {
+            if block.expiration() < now {
                 expired.try_reserve(1).map_err(|_| Fault::Capacity)?;
-                expired.push(query);
+                expired.push(*block.query());
             } else {
-                cache.insert(&buffer)?;
+                cache.insert_owned(block)?;
             }
         }
         if let Some(stage) = stage {
@@ -190,17 +152,16 @@ impl Files {
         self.directory.remove_file(name, &file)
     }
 
-    pub(super) fn prepare(&self, cache: &Cache, input: &[u8]) -> Result<Option<Mutation>, Fault> {
-        Mutation::prepare(cache, input, self.block_bytes)
-    }
-
-    pub(super) fn commit(&self, change: &Mutation) -> io::Result<()> {
+    pub(super) fn commit(&self, cache: &Cache, change: Change) -> io::Result<()> {
         match change {
-            Mutation::Upsert { query, block } => {
+            Change::Upsert(query) => {
+                let block = cache
+                    .retained_bytes(&query)
+                    .ok_or_else(|| io::Error::other("NAMECACHE commit lost its stored block"))?;
                 self.verify()?;
                 publication::publish(
                     &self.directory,
-                    OsStr::new(&filename(query)),
+                    OsStr::new(&filename(&query)),
                     block,
                     publication::Destination::Replace,
                     || self.verify(),
@@ -208,7 +169,7 @@ impl Files {
                 .map_err(io::Error::other)?;
                 self.verify()
             }
-            Mutation::Delete(query) => self.remove_queries(std::slice::from_ref(query)),
+            Change::Delete(query) => self.remove_queries(std::slice::from_ref(&query)),
         }
     }
 
@@ -225,62 +186,49 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{EDKEY, PKEY, PrivateDirectory};
+    use gnunet_namecache::Block;
+    use gnunet_wire::official::namecache::Request;
 
-    const BLOCK: &[u8] =
-        include_bytes!("../../../crates/gnunet-gnscrypto/tests/fixtures/pkey_ascii-block.bin");
-    const ED_BLOCK: &[u8] =
-        include_bytes!("../../../crates/gnunet-gnscrypto/tests/fixtures/edkey_ascii-block.bin");
-
-    struct TemporaryDirectory(PathBuf);
-
-    impl Drop for TemporaryDirectory {
-        fn drop(&mut self) {
-            let _cleanup = fs::remove_dir_all(&self.0);
-        }
+    fn store(files: &Files, cache: &mut Cache, block: &[u8]) -> Result<(), crate::server::Error> {
+        let (_, change) = cache.apply(Request::Cache {
+            rid: 1,
+            expiration: AbsoluteTime::UNIX_EPOCH,
+            block,
+        })?;
+        files.commit(cache, change.ok_or(Fault::NotReady)?)?;
+        Ok(())
     }
 
     #[test]
     fn file_recovery_keeps_current_queries_and_retires_expired_files()
     -> Result<(), crate::server::Error> {
-        let parent = fs::canonicalize(std::env::temp_dir())?;
-        let mut nonce = [0; 8];
-        gnunet_native::entropy::fill(&mut nonce)?;
-        let name = format!("nc-files-{:016x}", u64::from_ne_bytes(nonce));
-        Directory::open(&parent)?.create_private_directory(OsStr::new(&name))?;
-        let directory = TemporaryDirectory(parent.join(name));
+        let directory = PrivateDirectory::new()?;
         let limits = Limits::default();
-        let (files, _) = Files::open(&directory.0, limits, AbsoluteTime::UNIX_EPOCH)?;
-        if Files::open(&directory.0, limits, AbsoluteTime::UNIX_EPOCH).is_ok() {
+        let (files, mut cache) = Files::open(directory.path(), limits, AbsoluteTime::UNIX_EPOCH)?;
+        if Files::open(directory.path(), limits, AbsoluteTime::UNIX_EPOCH).is_ok() {
             return Err(
                 io::Error::other("second NAMECACHE writer acquired the same directory").into(),
             );
         }
 
-        let query = Block::decode(BLOCK)?.query()?;
-        files.commit(&Mutation::Upsert {
-            query,
-            block: BLOCK.to_vec(),
-        })?;
-        let replacement_expiry = Block::decode(BLOCK)?.expiration()? + 1;
-        let mut replacement = BLOCK.to_vec();
+        let query = Block::decode(PKEY)?.query()?;
+        store(&files, &mut cache, PKEY)?;
+        let replacement_expiry = Block::decode(PKEY)?.expiration()? + 1;
+        let mut replacement = PKEY.to_vec();
         replacement[104..112].copy_from_slice(&replacement_expiry.to_be_bytes());
-        files.commit(&Mutation::Upsert {
-            query,
-            block: replacement.clone(),
-        })?;
+        store(&files, &mut cache, &replacement)?;
 
-        let mut expired = ED_BLOCK.to_vec();
+        let mut expired = EDKEY.to_vec();
         expired[104..112].copy_from_slice(&1_u64.to_be_bytes());
         let expired_query = Block::decode(&expired)?.query()?;
-        files.commit(&Mutation::Upsert {
-            query: expired_query,
-            block: expired,
-        })?;
+        store(&files, &mut cache, &expired)?;
         let stage = OsStr::new(".gnunet-file-1-2.new");
         files.directory.create_private_file(stage)?;
         drop(files);
 
-        let (files, cache) = Files::open(&directory.0, limits, AbsoluteTime::from_micros(2))?;
+        let (files, mut cache) =
+            Files::open(directory.path(), limits, AbsoluteTime::from_micros(2))?;
         if cache.lookup(&query)?.map(|block| block.as_bytes()) != Some(replacement.as_slice()) {
             return Err(io::Error::other("replacement ciphertext did not survive restart").into());
         }
@@ -291,10 +239,14 @@ mod tests {
         if names.len() != 2 {
             return Err(io::Error::other("unexpected files remained after cache recovery").into());
         }
-        files.commit(&Mutation::Delete(query))?;
+        let (_, change) = cache.apply(Request::Delete {
+            rid: 2,
+            query: &query,
+        })?;
+        files.commit(&cache, change.ok_or(Fault::NotReady)?)?;
         drop(files);
 
-        let (_files, cache) = Files::open(&directory.0, limits, AbsoluteTime::from_micros(2))?;
+        let (_files, cache) = Files::open(directory.path(), limits, AbsoluteTime::from_micros(2))?;
         if cache.stats().entries != 0 {
             return Err(io::Error::other("deleted cache records returned after restart").into());
         }

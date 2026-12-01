@@ -1,0 +1,6 @@
+{
+  "modelVersion": "5.1.0",
+  "name": "gnunet_consumer",
+  "version": "1.0.0",
+  "dependencies": {}
+}

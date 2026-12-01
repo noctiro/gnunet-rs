@@ -3,9 +3,11 @@
 //! The two Book/CORE links are an explicit in-process authorization model.
 //! This does not start C CADET or demonstrate encrypted cross-peer CORE IO.
 use gnunet_cadet::{
-    connection::{self, Authentication, Book, FrameSlot, Neighbor, NeighborSlot, RouteSlot},
+    connection::{
+        self, Authentication, Book, FrameSlot, Neighbor, NeighborSlot, RouteSlot, RouteStorage,
+    },
     tunnel::{
-        self, Context, Identity, Role, SkippedSlot, Storage, context,
+        self, Context, Identity, Role, SkippedChainSlot, SkippedSlot, Storage, context,
         controller::{Controller, Event, Kind, Stores},
         identity_dh,
     },
@@ -183,31 +185,25 @@ fn counterpart(
 }
 
 struct Crypto {
-    a: [SkippedSlot; 4],
-    b: [SkippedSlot; 4],
-    c: [SkippedSlot; 4],
-    d: [SkippedSlot; 4],
+    first_messages: [SkippedSlot; 4],
+    first_chains: [SkippedChainSlot; 4],
+    second_messages: [SkippedSlot; 4],
+    second_chains: [SkippedChainSlot; 4],
 }
 impl Crypto {
     fn new() -> Self {
         Self {
-            a: [const { SkippedSlot::new() }; 4],
-            b: [const { SkippedSlot::new() }; 4],
-            c: [const { SkippedSlot::new() }; 4],
-            d: [const { SkippedSlot::new() }; 4],
+            first_messages: [const { SkippedSlot::new() }; 4],
+            first_chains: [const { SkippedChainSlot::new() }; 4],
+            second_messages: [const { SkippedSlot::new() }; 4],
+            second_chains: [const { SkippedChainSlot::new() }; 4],
         }
     }
-    fn stores(&mut self) -> Stores<'_> {
-        Stores {
-            first: Storage {
-                skipped: &mut self.a,
-                staging: &mut self.b,
-            },
-            second: Storage {
-                skipped: &mut self.c,
-                staging: &mut self.d,
-            },
-        }
+    fn stores(&mut self) -> Result<Stores<'_>, Error> {
+        Ok(Stores {
+            first: Storage::borrowed(&mut self.first_messages, &mut self.first_chains)?,
+            second: Storage::borrowed(&mut self.second_messages, &mut self.second_chains)?,
+        })
     }
 }
 
@@ -414,7 +410,13 @@ async fn scenario<'id>(
     let mut cn = [NeighborSlot::new(); 1];
     let mut rn = [NeighborSlot::new(); 1];
     let mut cr = [RouteSlot::<2>::new(); 1];
+    let mut cr_cid_order = [0; 1];
+    let mut cr_endpoint_order = [0; 1];
+    let mut cr_route_work = [Default::default(); 1];
     let mut rr = [RouteSlot::<2>::new(); 1];
+    let mut rr_cid_order = [0; 1];
+    let mut rr_endpoint_order = [0; 1];
+    let mut rr_route_work = [Default::default(); 1];
     let mut co = [];
     let mut ro = [];
     let mut cb = [0; CAPACITY];
@@ -427,10 +429,34 @@ async fn scenario<'id>(
         ..connection::Limits::default()
     };
     let mut c_book = Book::new(
-        &mut ci, c_peer, &mut cn, &mut cr, &mut co, &mut cf, now, limits,
+        &mut ci,
+        c_peer,
+        &mut cn,
+        RouteStorage::new(
+            &mut cr,
+            &mut cr_cid_order,
+            &mut cr_endpoint_order,
+            &mut cr_route_work,
+        )?,
+        &mut co,
+        &mut cf,
+        now,
+        limits,
     )?;
     let mut r_book = Book::new(
-        &mut ri, r_peer, &mut rn, &mut rr, &mut ro, &mut rf, now, limits,
+        &mut ri,
+        r_peer,
+        &mut rn,
+        RouteStorage::new(
+            &mut rr,
+            &mut rr_cid_order,
+            &mut rr_endpoint_order,
+            &mut rr_route_work,
+        )?,
+        &mut ro,
+        &mut rf,
+        now,
+        limits,
     )?;
     let c_neighbor = c_book.neighbor_up(r_peer)?;
     let r_neighbor = r_book.neighbor_up(c_peer)?;
@@ -467,7 +493,7 @@ async fn scenario<'id>(
         c_context,
         port.source(),
         c_book.reset_authority(),
-        cs.stores(),
+        cs.stores()?,
         limits,
         now,
     )?;
@@ -475,7 +501,7 @@ async fn scenario<'id>(
         r_context,
         rust_identity,
         r_book.reset_authority(),
-        rs.stores(),
+        rs.stores()?,
         limits,
         now,
     )?;

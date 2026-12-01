@@ -12,5 +12,8 @@ gnunet-native.workspace = true
 zeroize = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["sync"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }
+
 [lints]
 workspace = true

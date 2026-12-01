@@ -24,7 +24,10 @@ Provider integration remains in the
 ## Native storage
 
 `Repository`, input opening and buffered file/directory encoding and reading
-share their content logic on Unix and Windows. The repository separates
+share their content logic on Unix and Windows. `Buffers::new()` allocates no
+storage. A file operation grows one block buffer to the required size (up to
+32 KiB plus the authentication tag) and reserves its CHK frontier. Directory
+parsing allocates record and metadata scratch as needed. The repository separates
 [shared admission](src/store/repository.rs) from [native operations](src/store/native.rs).
 `Insert` distinguishes new and existing objects and carries `Retention`:
 volatile backing or a synchronized file with a `DirectorySync` observation.
@@ -82,6 +85,11 @@ Operations retain their source, deadline, partial effects and cleanup outcome.
 Unknown storage mutations are not automatically replayed. Output uses held
 parent descriptors and no-clobber commits. A verified range does not certify
 unselected content; a local write does not certify remote delivery.
+
+FS replies reuse their block allocation when the local PUT prefix fits and the
+retained allocation stays within the output bound. Otherwise the block is
+copied into a compact frame. Rejected candidates do not allocate a local reply
+buffer.
 
 The [index queue](src/server/index_worker/queue.rs) serializes admission and
 closure without retaining senders in capacity waiters. Stopping or losing a

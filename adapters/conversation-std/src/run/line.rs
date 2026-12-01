@@ -288,7 +288,7 @@ impl<'s, 'p, 'c, 'slots> State<'s, 'p, 'c, 'slots> {
             .and_then(|n| n.checked_add(256 * 1024))
             .ok_or(Fault::Overflow)?;
         let events = self.events.retained()?;
-        core.checked_add(self.io.retained_storage_bytes()?)
+        core.checked_add(self.io.storage_commitment_bytes()?)
             .and_then(|n| n.checked_add(call_table))
             .and_then(|n| n.checked_add(reject_table))
             .and_then(|n| n.checked_add(packets))

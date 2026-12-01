@@ -1,52 +1,28 @@
 use super::*;
+use super::{delivery::frame::ApplicationFrame, peer_request::Decision, replay::ReplayTarget};
 #[cfg(test)]
 #[path = "relay/recovery_tests.rs"]
 mod recovery_tests;
+
+pub(super) enum LiveStep {
+    Idle,
+    Progress,
+    Backpressured,
+}
+
+enum PeerDelivery<'raw, 'c> {
+    Discard(TaskId),
+    Read(TaskId, core::archive::GraphPageIdentity),
+    Send {
+        id: TaskId,
+        channel: cadet::Channel<'c>,
+        sequence: u64,
+        until: Instant,
+        frame: core::carrier::Prepared<'raw>,
+    },
+}
+
 impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
-    pub(super) fn add_task(
-        &mut self,
-        room: Room<'c>,
-        hash: Hash,
-        destination: Destination<'c>,
-        recent: bool,
-        requested: bool,
-    ) -> Result<(), Error> {
-        if self
-            .tasks
-            .iter()
-            .flatten()
-            .any(|t| t.room == room && t.hash == hash && t.destination == destination)
-        {
-            return Ok(());
-        }
-        let row = self
-            .tasks
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::Capacity)?;
-        let sequence = self.sequence()?;
-        let until = self.until()?;
-        self.tasks[row] = Some(Task {
-            sequence,
-            room,
-            hash,
-            destination,
-            recent,
-            requested,
-            queued: false,
-            until,
-        });
-        Ok(())
-    }
-    pub(super) fn finish_task(&mut self, sequence: u64) {
-        if let Some(row) = self
-            .tasks
-            .iter()
-            .position(|t| t.as_ref().is_some_and(|t| t.sequence == sequence))
-        {
-            self.tasks[row] = None
-        }
-    }
     pub(super) fn queue_peer_control(
         &mut self,
         room: Room<'c>,
@@ -116,363 +92,502 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         });
         Ok(())
     }
-    pub(super) fn deliver_messages(&mut self) -> Result<bool, Error> {
-        for i in 0..self.messages.len() {
-            let Some(m) = self.messages[i].as_ref() else {
-                continue;
+    pub(super) fn deliver_messages(&mut self) -> Result<LiveStep, Error> {
+        if self.advance_peer_reply()? {
+            return Ok(LiveStep::Progress);
+        }
+        for i in 0..self.live_messages.len() {
+            let m = self.live_messages.at(i).ok_or(Fault::Stale)?;
+            let original = m.original;
+            let room = original.room();
+            let LiveRoute { exclude, recent } = m.route;
+            let Some(message) = self.core.read_retained(original)? else {
+                self.live_messages.finish(i);
+                return Ok(LiveStep::Progress);
             };
-            if m.fanned {
-                continue;
+            let hash = *message.hash();
+            if message.original().is_none() {
+                self.live_messages.finish(i);
+                return Ok(LiveStep::Progress);
             }
-            let (room, hash, exclude, recent) = (m.room, m.hash, m.exclude, m.recent);
-            if self.core.service_attribution(room, &hash).is_err() {
-                continue;
+            let archive = self.room_history(room)?;
+            match self.core.service_attribution(room, &hash, archive) {
+                Ok(_) => {}
+                Err(core::Error::Protocol(Fault::NotReady))
+                    if message.phase() != core::MessagePhase::Rejected =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    self.live_messages.finish(i);
+                    return Ok(LiveStep::Progress);
+                }
             }
-            let message = self.core.message(room, &hash)?;
+            let kind = message.kind();
             let body = message.body()?;
             let info = matches!(body, Body::Info { .. });
-            let is_request = matches!(body, Body::Request { .. });
             let target = if let Body::Request { hash } = body {
                 Some(*hash)
             } else {
                 None
             };
-            let mut destinations = Vec::new();
-            destinations
-                .try_reserve(self.limits.clients + self.limits.tunnels)
-                .map_err(|_| Fault::Capacity)?;
+            if target.is_some()
+                && let Some(channel) = exclude
+            {
+                let until = self.until()?;
+                let key = self.core.room_key(room)?;
+                let history = self.history.as_ref().and_then(|history| history.room(key));
+                let decision = match self.tunnels.iter_mut().flatten().find(|tunnel| {
+                    tunnel.channel == channel
+                        && tunnel.room == room
+                        && !tunnel.closing
+                        && !tunnel.remote_closed
+                }) {
+                    Some(tunnel) => peer_request::select(
+                        &self.core,
+                        tunnel,
+                        &hash,
+                        until,
+                        history,
+                        &mut self.history_workspace,
+                    )?,
+                    None => Decision::Consume,
+                };
+                match decision {
+                    Decision::Wait => continue,
+                    Decision::Consume => {
+                        self.live_messages.finish(i);
+                        self.statistics.notified();
+                        return Ok(LiveStep::Progress);
+                    }
+                    Decision::Forward => {}
+                }
+            }
+            self.fanout.clear();
+            let position = ReplayTarget::Application
+                .includes(kind)
+                .then(|| self.core.retained_position(original))
+                .transpose()?;
+            let mut talk_timestamp = None;
             if !info {
-                for app in self.apps.iter().flatten() {
-                    for l in &app.rooms {
-                        if l.room != room || !l.phase.is_active() {
+                for (row, app) in self.apps.iter().enumerate() {
+                    let Some(app) = app else { continue };
+                    for lease in &app.rooms {
+                        if lease.room != room || !lease.phase.is_active() {
+                            continue;
+                        }
+                        // Live work owns already examined slots. From the
+                        // unexamined prefix, replay can admit the original
+                        // once this live work is released.
+                        if lease
+                            .bootstrap
+                            .zip(position)
+                            .is_some_and(|(cursor, at)| cursor.covers(at))
+                        {
                             continue;
                         }
                         if let Body::Talk { discourse, .. } = body {
-                            let Some(member) = self.core.service_member(l.source)? else {
+                            let Some(member) = self.core.service_member(lease.source)? else {
                                 continue;
                             };
-                            let original = message.original().ok_or(Fault::NotFound)?;
-                            let timestamp = wire::message::Message::decode_with_profiles(
-                                original,
-                                message.layout().body_profile(
-                                    wire::envelope::Envelope::decode(original)?.header()?.kind,
-                                )?,
-                                message.layout().padding,
-                                message.padding(),
-                            )?
-                            .header()
-                            .timestamp
-                            .as_micros();
+                            let timestamp = if let Some(timestamp) = talk_timestamp {
+                                timestamp
+                            } else {
+                                let original = message.original().ok_or(Fault::NotFound)?;
+                                let timestamp = wire::envelope::Envelope::decode(original)?
+                                    .header()?
+                                    .timestamp
+                                    .as_micros();
+                                talk_timestamp = Some(timestamp);
+                                timestamp
+                            };
                             if !self.core.may_deliver_talk(member, discourse, timestamp)? {
                                 continue;
                             }
                         }
-                        destinations.push(Destination::App {
-                            client: app.client.serial,
-                            source: l.source,
-                        });
+                        self.fanout.push(Destination::App {
+                            row,
+                            source: lease.source,
+                        })?;
                     }
                 }
             }
-            let mut answered = false;
-            let mut denied = false;
-            if let (Some(target), Some(channel)) = (target, exclude)
-                && self.core.message(room, &target).is_ok()
-            {
-                destinations.clear();
-                if self.core.service_request_may_read(room, &hash, &target)?
-                    && self
-                        .tunnels
-                        .iter()
-                        .flatten()
-                        .any(|t| t.channel == channel && !t.closing && !t.remote_closed)
+            for (row, t) in self.tunnels.iter().enumerate() {
+                let Some(t) = t else { continue };
+                if t.room == room
+                    && !t.closing
+                    && !t.remote_closed
+                    && Some(t.channel) != exclude
+                    && (info || t.handshake.is_ready())
+                    && !(ReplayTarget::Peer.includes(kind)
+                        && t.bootstrap
+                            .zip(position)
+                            .is_some_and(|(cursor, at)| cursor.covers(at)))
                 {
-                    destinations.push(Destination::Peer(channel));
-                    answered = true
-                } else {
-                    denied = true
+                    self.fanout.push(Destination::Peer {
+                        row,
+                        channel: t.channel,
+                    })?;
                 }
             }
-            if !denied && (!is_request || !answered) {
-                for t in self.tunnels.iter().flatten() {
-                    if t.room == room
-                        && !t.closing
-                        && !t.remote_closed
-                        && Some(t.channel) != exclude
-                        && (info || t.handshake.is_ready())
-                    {
-                        destinations.push(Destination::Peer(t.channel));
-                    }
-                }
-            }
-            if let Some(target) = target
-                && !answered
-                && !denied
-            {
+            if let Some(target) = target {
                 self.note_request(room, target)?;
             }
-            if destinations.len() > self.tasks.iter().filter(|t| t.is_none()).count() {
-                return Ok(false);
+            if !self.fanout.is_empty() {
+                let until = self.until()?;
+                if !self.fanout.publish(
+                    Delivery::Notification { original, recent },
+                    &mut self.tasks,
+                    &mut self.next_sequence,
+                    until,
+                )? {
+                    return Ok(LiveStep::Backpressured);
+                }
             }
-            // REQUEST response is the actual requested signed original, never a forged
-            // success envelope; an answered request itself is not flooded onward.
-            for d in destinations {
-                let response = answered && matches!(d,Destination::Peer(c) if Some(c)==exclude);
-                self.add_task(
-                    room,
-                    if response {
-                        target.ok_or(Fault::Conflict)?
-                    } else {
-                        hash
-                    },
-                    d,
-                    recent,
-                    response,
-                )?;
-            }
-            self.messages[i].as_mut().ok_or(Fault::Stale)?.fanned = true;
+            self.live_messages.finish(i);
             self.statistics.notified();
-            return Ok(true);
+            return Ok(LiveStep::Progress);
         }
-        Ok(false)
+        Ok(LiveStep::Idle)
     }
+
     pub(super) fn queue_app_task(
         &mut self,
         row: usize,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
-        let serial = self.apps[row].as_ref().ok_or(Fault::Stale)?.client.serial;
-        for n in 0..self.tasks.len() {
-            let i = (self.task_cursor + n) % self.tasks.len();
-            let Some(t) = self.tasks[i].as_ref() else {
-                continue;
-            };
-            let Destination::App { client, source } = t.destination else {
-                continue;
-            };
-            if client != serial || t.queued {
-                continue;
-            }
-            if !self.apps[row]
-                .as_ref()
-                .ok_or(Fault::Stale)?
-                .rooms
-                .iter()
-                .any(|l| l.source == source && !l.phase.is_closing())
-            {
-                self.tasks[i] = None;
-                return Ok(true);
-            }
-            let (sequence, room, hash, recent, requested, until) =
-                (t.sequence, t.room, t.hash, t.recent, t.requested, t.until);
-            let attribution = self.core.service_attribution(room, &hash)?;
-            let message = self.core.message(room, &hash)?;
-            let Some(raw) = message.original() else {
-                self.tasks[i] = None;
-                return Ok(true);
-            };
-            let decoded = wire::message::Message::decode_with_profiles(
-                raw,
-                message
-                    .layout()
-                    .body_profile(wire::envelope::Envelope::decode(raw)?.header()?.kind)?,
-                message.layout().padding,
-                message.padding(),
-            )?;
-            if let Body::Talk { discourse, .. } = decoded.body() {
-                let allowed = if let Some(member) = self.core.service_member(source)? {
-                    self.core.may_deliver_talk(
-                        member,
-                        discourse,
-                        decoded.header().timestamp.as_micros(),
-                    )?
-                } else {
-                    false
-                };
-                if !allowed {
-                    self.tasks[i] = None;
-                    return Ok(true);
-                }
-            }
-            let unpadded = decoded
-                .hash_input()
-                .len()
-                .checked_add(68)
-                .ok_or(Fault::Overflow)?;
-            let raw = &raw[..unpadded];
-            let key = *self.core.room_key(room)?;
-            let flags = (u32::from(self.core.service_is_sender(source, &hash)?))
-                | if attribution.peer { 4 } else { 0 }
-                | if recent { 8 } else { 0 };
-            let frame = self.response(Response::Receive {
-                key: &key,
-                sender: &attribution.sender,
-                context: &attribution.context,
-                hash: &hash,
-                epoch: &attribution.epoch,
-                flags,
-                message: wire::SensitiveBytes::new(raw),
-            })?;
-            let total = frame.len();
-            let app = self.apps[row].as_mut().ok_or(Fault::Stale)?;
-            app.io.reserve(total, Class::Ordinary)?;
-            app.io
-                .enqueue_owned(
-                    frame,
-                    Origin {
-                        client: serial,
-                        sequence,
-                    },
-                    Class::Ordinary,
-                )
-                .map_err(|r| r.reason)?;
-            app.output = Some(Output {
-                sequence,
-                total,
-                sent: 0,
-                until,
-                action: WrittenAction::None,
-                task: Some(sequence),
-            });
-            self.tasks[i].as_mut().ok_or(Fault::Stale)?.queued = true;
-            self.task_cursor = (i + 1) % self.tasks.len();
-            let _ = requested;
-            observe(Event::Queued {
-                sequence,
-                peer: false,
-            });
-            return Ok(true);
-        }
-        Ok(false)
-    }
-    pub(super) fn peer_task(&mut self, observe: &mut impl FnMut(Event)) -> Result<bool, Error> {
-        if self.cadet.pending_transmit().is_some() || !self.history_ready() {
-            return Ok(false);
-        }
-        for n in 0..self.tasks.len() {
-            let i = (self.task_cursor + n) % self.tasks.len();
-            let Some(t) = self.tasks[i].as_ref() else {
-                continue;
-            };
-            let Destination::Peer(channel) = t.destination else {
-                continue;
-            };
-            if t.queued {
-                continue;
-            }
-            let Some(tunnel) = self
-                .tunnels
-                .iter()
-                .flatten()
-                .find(|x| x.channel == channel && !x.closing && !x.remote_closed)
-            else {
-                self.tasks[i] = None;
-                return Ok(true);
-            };
-            if self.cadet.channel_info(channel)?.send_credit == 0 {
-                continue;
-            }
-            let (sequence, room, hash, until) = (t.sequence, t.room, t.hash, t.until);
-            let msg = self.core.message(room, &hash)?;
-            let Some(raw) = msg.original() else {
-                self.tasks[i] = None;
-                return Ok(true);
-            };
-            let kind = msg.body()?.kind();
-            if !tunnel.handshake.is_ready() && kind != Kind::INFO {
-                continue;
-            }
-            let bytes = carrier::encode(
-                raw,
-                msg.layout(),
-                msg.padding(),
-                self.layouts.transport(&tunnel.peer).outgoing_padding,
-                &mut self.entropy,
-            )?;
-            let transmit = self.cadet.send(channel, 0, &bytes)?;
-            self.tasks[i].as_mut().ok_or(Fault::Stale)?.queued = true;
-            self.peer_output = Some(PeerOutput {
-                transmit,
-                target: PeerTarget::Channel(channel),
-                sequence,
-                task: Some(sequence),
-                until,
-            });
-            self.task_cursor = (i + 1) % self.tasks.len();
-            observe(Event::Queued {
-                sequence,
-                peer: true,
-            });
-            return Ok(true);
-        }
-        Ok(false)
-    }
-    pub(super) fn bootstrap(&mut self) -> Result<bool, Error> {
-        for i in 0..self.tunnels.len() {
-            let Some(t) = self.tunnels[i].as_ref() else {
-                continue;
-            };
-            if t.closing
-                || t.remote_closed
-                || !t.handshake.is_ready()
-                || t.bootstrap >= self.messages.len()
-            {
-                continue;
-            }
-            let (room, channel, mut cursor) = (t.room, t.channel, t.bootstrap);
-            while cursor < self.messages.len() {
-                let index = cursor;
-                cursor += 1;
-                let Some(m) = self.messages[index].as_ref() else {
-                    continue;
-                };
-                if m.room != room {
-                    continue;
-                }
-                let hash = m.hash;
-                let msg = self.core.message(room, &hash)?;
-                if msg.original().is_none() {
-                    continue;
-                }
-                let kind = msg.body()?.kind();
-                // Same session/peer bootstrap data as the official forward_about_members,
-                // not arbitrary historical chat/plaintext and not a new history permission.
-                if !matches!(
-                    kind,
-                    Kind::JOIN
-                        | Kind::LEAVE
-                        | Kind::KEY
-                        | Kind::ID
-                        | Kind::NAME
-                        | Kind::PEER
-                        | Kind::MERGE
-                        | Kind::CONNECTION
-                ) {
-                    continue;
-                }
-                if self.core.service_attribution(room, &hash).is_err() {
-                    continue;
-                }
-                self.add_task(room, hash, Destination::Peer(channel), false, true)?;
-                self.tunnels[i].as_mut().ok_or(Fault::Stale)?.bootstrap = cursor;
-                return Ok(true);
-            }
-            self.tunnels[i].as_mut().ok_or(Fault::Stale)?.bootstrap = cursor;
-            return Ok(true);
-        }
-        Ok(false)
-    }
-    pub(super) fn receive_packet(
-        &mut self,
-        observe: &mut impl FnMut(Event),
-    ) -> Result<bool, Error> {
-        let selected = (0..self.received.len())
-            .map(|n| (self.receive_cursor + n) % self.received.len())
-            .find(|i| self.received[*i].is_some());
-        let Some(receive_index) = selected else {
+        let app = self.apps[row].as_ref().ok_or(Fault::Stale)?;
+        let serial = app.client.serial;
+        let Some((id, t)) = self.tasks.lane(Lane::App(row)).next() else {
             return Ok(false);
         };
-        self.receive_cursor = (receive_index + 1) % self.received.len();
+        let Destination::App { source, .. } = t.destination else {
+            return Err(Fault::Conflict.into());
+        };
+        if t.queued {
+            return Ok(false);
+        }
+        if !app.can_deliver(source) {
+            self.tasks.discard(id);
+            return Ok(true);
+        }
+        let (sequence, delivery, until) = (t.sequence, t.delivery, t.until);
+        let requester = match delivery {
+            Delivery::PeerRequest { .. } => return Err(Fault::Conflict.into()),
+            Delivery::Get { requester, .. } => Some(requester),
+            _ => None,
+        };
+        let original = delivery.original();
+        let room = original.room();
+        let key = self.core.room_key(room)?;
+        let selected = match original {
+            OutputOriginal::Resident(original) => ApplicationFrame::resident(
+                &self.core,
+                original,
+                source,
+                requester,
+                self.room_history(room)?,
+            )?,
+            OutputOriginal::Archived(original) => {
+                let history = self.history.as_ref().ok_or(Fault::NotReady)?;
+                let Some(location) = history.room(key).and_then(|view| original.location(view))
+                else {
+                    self.tasks.discard(id);
+                    return Ok(true);
+                };
+                let Some(view) = history.original_view(location)? else {
+                    self.request_delivery_page(id, location.page())?;
+                    return Ok(false);
+                };
+                let result = match requester {
+                    Some(requester) => self.core.service_detached_get_original(
+                        requester,
+                        source,
+                        location.hash(),
+                        view,
+                    ),
+                    None => self.core.service_detached_app_bootstrap_original(
+                        source,
+                        location.hash(),
+                        view,
+                    ),
+                };
+                local_get::while_live(result)?
+                    .map(ApplicationFrame::archived)
+                    .transpose()?
+            }
+        };
+        let Some(ApplicationFrame {
+            hash,
+            raw,
+            attribution,
+            sent,
+        }) = selected
+        else {
+            self.tasks.discard(id);
+            return Ok(true);
+        };
+        let flags = u32::from(sent)
+            | if attribution.peer { 4 } else { 0 }
+            | if delivery.is_recent() { 8 } else { 0 };
+        let response = Response::Receive {
+            key,
+            sender: &attribution.sender,
+            context: &attribution.context,
+            hash: &hash,
+            epoch: &attribution.epoch,
+            flags,
+            message: wire::SensitiveBytes::new(raw),
+        };
+        let mut prefix = [0; wire::RECV_PREFIX];
+        let used = response.encode_prefix(self.limits.profile, &mut prefix)?;
+        let prefix = &prefix[..used];
+        let total = prefix.len() + raw.len();
+        let (earlier, rest) = self.apps.split_at_mut(row);
+        let (app, later) = rest.split_first_mut().ok_or(Fault::Stale)?;
+        let app = app.as_mut().ok_or(Fault::Stale)?;
+        app.io.reserve(total, Class::Ordinary)?;
+        let shared = earlier
+            .iter_mut()
+            .chain(later)
+            .flatten()
+            .filter(|other| {
+                other
+                    .output
+                    .as_ref()
+                    .is_some_and(|out| out.task.is_some() && out.total == total)
+            })
+            .find_map(|other| other.io.try_share_front(prefix, raw).ok().flatten());
+        // Sharing is optional. If its metadata allocation failed, admit a unique frame.
+        let frame = match shared {
+            Some(frame) => frame.into(),
+            None => OwnedFrame::copy_from_parts(prefix, raw)?.into(),
+        };
+        app.io
+            .enqueue_frame(
+                frame,
+                Origin {
+                    client: serial,
+                    sequence,
+                },
+                Class::Ordinary,
+            )
+            .map_err(|r| r.reason)?;
+        app.output = Some(Output {
+            sequence,
+            total,
+            sent: 0,
+            until,
+            action: WrittenAction::None,
+            task: Some(id),
+        });
+        self.tasks.mark_queued(id)?;
+        observe(Event::Queued {
+            sequence,
+            peer: false,
+        });
+        Ok(true)
+    }
+    pub(super) fn peer_task(&mut self, observe: &mut impl FnMut(Event)) -> Result<bool, Error> {
+        if self.tasks.is_empty() || self.cadet.pending_transmit().is_some() || !self.history_ready()
+        {
+            return Ok(false);
+        }
+        for offset in 0..self.tunnels.len() {
+            let row = (self.peer_delivery_cursor + offset) % self.tunnels.len();
+            if self.peer_task_at(row, observe)? {
+                self.peer_delivery_cursor = (row + 1) % self.tunnels.len();
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn peer_task_at(&mut self, row: usize, observe: &mut impl FnMut(Event)) -> Result<bool, Error> {
+        let delivery = 'select: {
+            let mut lane = self
+                .tasks
+                .lane(Lane::Peer(row))
+                .filter(|(_, task)| !task.queued);
+            let Some((first_id, first)) = lane.next() else {
+                return Ok(false);
+            };
+            let Destination::Peer { channel, .. } = first.destination else {
+                return Err(Fault::Conflict.into());
+            };
+            let Some(tunnel) = self.tunnels[row].as_ref().filter(|tunnel| {
+                tunnel.channel == channel && !tunnel.closing && !tunnel.remote_closed
+            }) else {
+                break 'select PeerDelivery::Discard(first_id);
+            };
+            if self.cadet.channel_info(channel)?.send_credit == 0 {
+                return Ok(false);
+            }
+            for (id, task) in std::iter::once((first_id, first)).chain(lane) {
+                if task.destination != (Destination::Peer { row, channel }) {
+                    break 'select PeerDelivery::Discard(id);
+                }
+                let (raw, layout, padding) = match task.delivery {
+                    Delivery::Notification { .. }
+                    | Delivery::PeerRequest {
+                        answer: PeerAnswer::Resident(_),
+                        ..
+                    } => {
+                        let message = match task.delivery {
+                            Delivery::Notification { original, .. } => {
+                                self.core.read_retained(original)?
+                            }
+                            Delivery::PeerRequest {
+                                answer: PeerAnswer::Resident(answer),
+                                ..
+                            } if answer.source() == tunnel.source => {
+                                let archive = self.room_history(tunnel.room)?;
+                                self.core.read_service_request_answer(answer, archive)?
+                            }
+                            _ => return Err(Fault::Conflict.into()),
+                        };
+                        let Some(message) = message else {
+                            break 'select PeerDelivery::Discard(id);
+                        };
+                        if !tunnel.handshake.is_ready() && message.kind() != Kind::INFO {
+                            continue;
+                        }
+                        let Some(raw) = message.original() else {
+                            break 'select PeerDelivery::Discard(id);
+                        };
+                        (raw, message.layout(), message.padding())
+                    }
+                    Delivery::HistoryReplay(_)
+                    | Delivery::PeerRequest {
+                        answer: PeerAnswer::Archived(_),
+                        ..
+                    } => {
+                        if !tunnel.handshake.is_ready() {
+                            continue;
+                        }
+                        let history = self.history.as_ref().ok_or(Fault::NotReady)?;
+                        let key = self.core.room_key(tunnel.room)?;
+                        let Some(view) = history.room(key) else {
+                            break 'select PeerDelivery::Discard(id);
+                        };
+                        let location = match task.delivery {
+                            Delivery::HistoryReplay(original) => original.location(view),
+                            Delivery::PeerRequest {
+                                answer: PeerAnswer::Archived(answer),
+                                ..
+                            } if answer.source() == tunnel.source => {
+                                self.core.service_detached_answer_location(answer, view)?
+                            }
+                            _ => return Err(Fault::Conflict.into()),
+                        };
+                        let Some(location) = location else {
+                            break 'select PeerDelivery::Discard(id);
+                        };
+                        let Some(view) = history.original_view(location)? else {
+                            break 'select PeerDelivery::Read(id, location.page());
+                        };
+                        match task.delivery {
+                            Delivery::HistoryReplay(_) => {
+                                let Some(message) =
+                                    self.core.service_detached_peer_bootstrap_original(
+                                        tunnel.room,
+                                        location.hash(),
+                                        view,
+                                    )?
+                                else {
+                                    break 'select PeerDelivery::Discard(id);
+                                };
+                                (message.bytes(), message.layout(), message.padding())
+                            }
+                            Delivery::PeerRequest {
+                                answer: PeerAnswer::Archived(answer),
+                                ..
+                            } => {
+                                let Some(message) =
+                                    self.core.read_service_detached_answer(answer, view)?
+                                else {
+                                    break 'select PeerDelivery::Discard(id);
+                                };
+                                (message.bytes(), message.layout(), message.padding())
+                            }
+                            _ => return Err(Fault::Conflict.into()),
+                        }
+                    }
+                    Delivery::Get { .. } => return Err(Fault::Conflict.into()),
+                };
+                let frame = carrier::prepare(
+                    raw,
+                    layout,
+                    padding,
+                    self.layouts.transport(&tunnel.peer).outgoing_padding,
+                )?;
+                break 'select PeerDelivery::Send {
+                    id,
+                    channel,
+                    sequence: task.sequence,
+                    until: task.until,
+                    frame,
+                };
+            }
+            return Ok(false);
+        };
+        match delivery {
+            PeerDelivery::Discard(id) => self.tasks.discard(id),
+            PeerDelivery::Read(id, page) => {
+                self.request_delivery_page(id, page)?;
+                return Ok(false);
+            }
+            PeerDelivery::Send {
+                id,
+                channel,
+                sequence,
+                until,
+                frame,
+            } => {
+                let transmit = self
+                    .cadet
+                    .send_with(channel, 0, frame.encoded_len(), |bytes| {
+                        frame.encode_into(bytes, &mut self.entropy)?;
+                        Ok(())
+                    })?;
+                self.tasks.mark_queued(id)?;
+                self.peer_output = Some(PeerOutput {
+                    transmit,
+                    target: PeerTarget::Channel(channel),
+                    sequence,
+                    task: Some(id),
+                    until,
+                });
+                observe(Event::Queued {
+                    sequence,
+                    peer: true,
+                });
+            }
+        }
+        Ok(true)
+    }
+    fn receive_packet(&mut self, observe: &mut impl FnMut(Event)) -> Result<bool, Error> {
+        let start = self.receive_cursor;
+        for n in 0..self.received.len() {
+            let index = (start + n) % self.received.len();
+            if self.received[index].is_none() {
+                continue;
+            }
+            self.receive_cursor = (index + 1) % self.received.len();
+            match self.receive_packet_at(index, observe) {
+                Ok(false) => {}
+                Err(error) if busy(&error) => {}
+                result => return result,
+            }
+        }
+        Ok(false)
+    }
+
+    fn receive_packet_at(
+        &mut self,
+        receive_index: usize,
+        observe: &mut impl FnMut(Event),
+    ) -> Result<bool, Error> {
         let received = self.received[receive_index].as_ref().ok_or(Fault::Stale)?;
         let channel = received.input.channel();
         let Some(index) = self.tunnels.iter().position(|t| {
@@ -490,6 +605,9 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         };
         if self.history_frozen() {
             return Ok(false);
+        }
+        if let Some(admitted) = received.admitted {
+            return self.finish_carrier(receive_index, index, admitted);
         }
         if received.offset == received.input.messages().len() {
             if !self.history_ready() {
@@ -524,15 +642,24 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         let offset = received.offset;
         let bytes = &received.input.messages()[offset..];
         let (frame, _) = gnunet_wire::official::Frame::decode_prefix(bytes)?;
-        let count = frame.encoded_len();
+        let next = offset
+            .checked_add(frame.encoded_len())
+            .ok_or(Fault::Overflow)?;
         let raw = carrier::decode(frame)?.expose();
         let (room, source, peer) = {
             let t = self.tunnels[index].as_ref().ok_or(Fault::Stale)?;
             (t.room, t.source, t.peer)
         };
-        let layout =
-            self.layouts
-                .incoming(&self.core, room, raw, peer, padding::Decode::Required)?;
+        let key = self.core.room_key(room)?;
+        let archive = self.history.as_ref().and_then(|history| history.room(key));
+        let layout = self.layouts.incoming(
+            &self.core,
+            room,
+            raw,
+            peer,
+            padding::Decode::Required,
+            archive,
+        )?;
         let kind = wire::envelope::Envelope::decode(raw)?.header()?.kind;
         let parsed = wire::message::Message::decode_with_profiles(
             raw,
@@ -549,62 +676,95 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         {
             return Err(Fault::Unsupported.into());
         }
-        let known = self.core.service_attribution(room, &hash).is_ok();
-        if !known && self.messages.iter().all(Option::is_some) {
-            return Ok(false);
-        }
         let requested = self
             .retrievals
             .iter()
             .flatten()
             .any(|r| r.room == room && r.hash == hash);
-        let input = OwnedBytes::copy_from(raw)?;
-        self.core
-            .receive_profiled(
-                source,
-                ReceiveMeta {
-                    epoch: self.core.service_state(room)?.epoch,
-                    flags: 4,
-                    requested,
-                    sender_hash: None,
-                    context: None,
+        let archived = archive
+            .map(|view| view.detached_layout(&hash))
+            .transpose()?
+            .flatten()
+            .is_some();
+        let pending = if kind == Kind::INFO
+            || archived
+            || self.core.service_attribution(room, &hash, archive).is_ok()
+        {
+            None
+        } else {
+            self.live_messages.reserve(
+                self.core.retained_id(room, &hash)?,
+                LiveRoute {
+                    exclude: Some(channel),
+                    recent: !requested,
                 },
-                layout,
-                input,
-            )
-            .map_err(|r| Error::Core(r.error))?;
-        self.core.advance(room, self.last_now)?;
-        if kind == Kind::INFO {
-            let authenticated = self.core.service_attribution(room, &hash)?;
-            if authenticated.sender != gnunet_crypto::hash512(&peer) {
-                return Err(Fault::Authentication.into());
-            }
-            self.tunnels[index]
-                .as_mut()
-                .ok_or(Fault::Stale)?
-                .handshake
-                .observe_info();
-            // INFO is connection-local; no app notification or rebroadcast.
-            self.track(room, hash, Some(channel), false)?;
-            let m = self
-                .messages
-                .iter_mut()
-                .flatten()
-                .find(|m| m.room == room && m.hash == hash)
-                .ok_or(Fault::Stale)?;
-            m.fanned = true;
-        } else if !known {
-            self.track(room, hash, Some(channel), !requested)?
+            )?
+        };
+        // The enclosing DATA and its credit stay on this channel through retries.
+        let meta = ReceiveMeta {
+            epoch: self.core.service_state(room)?.epoch,
+            flags: 4,
+            requested,
+            sender_hash: None,
+            context: None,
+        };
+        match archive {
+            Some(archive) => self
+                .core
+                .receive_borrowed_with_history(source, meta, layout, raw, archive)?,
+            None => self.core.receive_borrowed(source, meta, layout, raw)?,
+        };
+        let original = self.core.retained_id(room, &hash)?;
+        if let (Some(pending), Some(original)) = (pending, original) {
+            pending.commit(original);
         }
+        let admitted = AdmittedCarrier {
+            original,
+            next,
+            info: kind == Kind::INFO,
+        };
         self.received[receive_index]
             .as_mut()
             .ok_or(Fault::Stale)?
-            .offset = offset.checked_add(count).ok_or(Fault::Overflow)?;
+            .admitted = Some(admitted);
+        // A durable replay may already be settled. A newly queued frame stays
+        // on this DATA cursor until Core has had its own turn.
+        self.finish_carrier(receive_index, index, admitted)?;
         self.report.received = self.report.received.saturating_add(1);
         observe(Event::Received {
             peer: true,
-            authenticated: self.core.service_attribution(room, &hash).is_ok(),
+            authenticated: kind == Kind::INFO
+                || archived
+                || self
+                    .core
+                    .message(room, &hash)
+                    .is_ok_and(|message| message.original_signer().is_some()),
         });
+        Ok(true)
+    }
+
+    fn finish_carrier(
+        &mut self,
+        receive: usize,
+        tunnel: usize,
+        admitted: AdmittedCarrier<'c>,
+    ) -> Result<bool, Error> {
+        if let Some(original) = admitted.original
+            && self.core.retained_needs_turn(original)?
+        {
+            return Ok(false);
+        }
+        if admitted.info {
+            // Both working admission and an exact retained replay verify
+            // INFO against this tunnel's current peer.
+            self.tunnels[tunnel]
+                .as_mut()
+                .ok_or(Fault::Stale)?
+                .observe_handshake(&self.core, PeerHandshake::observe_info)?;
+        }
+        let receive = self.received[receive].as_mut().ok_or(Fault::Stale)?;
+        receive.offset = admitted.next;
+        receive.admitted = None;
         Ok(true)
     }
     /// Local abandonment for one actually revoked tunnel; no receive credit.
@@ -637,7 +797,6 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         match self.receive_packet(observe) {
             Ok(true) => return Poll::Ready(Ok(Progress::Activity)),
             Ok(false) => {}
-            Err(e) if busy(&e) => {}
             Err(reason) => {
                 // receive_packet rotated this exact original slot before any
                 // fallible decoding. Refuse that input, never another channel's
@@ -709,7 +868,14 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             }
             Ok(())
         }) {
-            Poll::Pending => return Poll::Pending,
+            Poll::Pending => {
+                // CADET can start a port write during this poll. Arm its hard
+                // bound even when the first write produces no progress.
+                if self.cadet.pending_transmit() != self.cadet_pending.map(|(tx, _)| tx) {
+                    self.refresh_cadet_pending(Instant::now());
+                }
+                return Poll::Pending;
+            }
             Poll::Ready(Err(_)) if gate_expired => {
                 self.expire_cadet_output(observe)?;
                 return Poll::Ready(Ok(Progress::Activity));
@@ -718,13 +884,13 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         };
         match p {
             cadet::Step::Incoming { channel, port } => {
-                let room = self
+                let entry = self
                     .rooms
                     .iter()
                     .flatten()
                     .find(|r| r.port == Some(port))
-                    .ok_or(Fault::NotFound)?
-                    .room;
+                    .ok_or(Fault::NotFound)?;
+                let (room, closing) = (entry.room, entry.closing);
                 let index = self
                     .tunnels
                     .iter()
@@ -744,9 +910,10 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                     peer: info.peer,
                     handshake: PeerHandshake::default(),
                     info_queued: false,
-                    closing: false,
+                    closing,
                     remote_closed: false,
-                    bootstrap: 0,
+                    bootstrap: None,
+                    history_reply: None,
                     until: self.until()?,
                 });
             }
@@ -758,7 +925,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 {
                     let out = self.peer_output.take().ok_or(Fault::Stale)?;
                     if let Some(task) = out.task {
-                        self.finish_task(task)
+                        self.tasks.discard(task)
                     }
                     self.report.written = self.report.written.saturating_add(1);
                     observe(Event::Written {
@@ -792,6 +959,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                     room,
                     source,
                     offset: 0,
+                    admitted: None,
                     until: self.until()?,
                 });
             }
@@ -802,7 +970,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                     .flatten()
                     .find(|t| t.channel == channel)
                 {
-                    tunnel.handshake.observe_credit();
+                    tunnel.observe_handshake(&self.core, PeerHandshake::observe_credit)?;
                 }
             }
             cadet::Step::Destroyed(channel) => {
@@ -840,12 +1008,18 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         if self.history_frozen() {
             return Ok(false);
         }
-        if self.deliver_messages()? {
+        // Share runnable relay turns with replay. Once a live batch needs
+        // capacity, let writes release its slots before admitting more replay.
+        if std::mem::take(&mut self.replay_due) && self.bootstrap()? {
             return Ok(true);
         }
-        if self.bootstrap()? {
-            return Ok(true);
+        match self.deliver_messages()? {
+            LiveStep::Progress => {
+                self.replay_due = true;
+                Ok(true)
+            }
+            LiveStep::Backpressured => Ok(false),
+            LiveStep::Idle => self.bootstrap(),
         }
-        Ok(false)
     }
 }

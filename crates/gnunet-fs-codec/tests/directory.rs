@@ -48,17 +48,14 @@ fn build(root: &[u8], entry: &[u8]) -> Result<Vec<u8>, dir::Error> {
         dir::PreparedMetadata::validate(root, &mut plain, &mut inflater, md::Limits::default())?;
     let entry =
         dir::PreparedMetadata::validate(entry, &mut plain, &mut inflater, md::Limits::default())?;
-    let mut record = vec![0; entry.bytes().len() + 512];
-    let entry = dir::PreparedEntry::prepare(
-        Content {
-            key: [1; 64],
-            query: [2; 64],
-            size: 80000,
-        }
-        .uri(),
-        entry,
-        &mut record,
-    )?;
+    let uri = Content {
+        key: [1; 64],
+        query: [2; 64],
+        size: 80000,
+    }
+    .uri();
+    let mut prefix = vec![0; dir::PreparedEntry::prefix_bytes(uri)?];
+    let entry = dir::PreparedEntry::prepare(uri, entry, &mut prefix)?;
     let entries = [entry];
     let mut placements = [dir::Placement::default()];
     let plan = dir::plan(

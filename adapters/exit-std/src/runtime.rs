@@ -1,10 +1,11 @@
 //! Original actual CADET/TUN/literal-DNS reactor, with no hidden task/thread.
 use gnunet_cadet_host as cadet;
 use gnunet_exit::{
-    engine::{self as core, Engine, Flow, Input, Source, Target, Tun, Write},
+    engine::{self as core, Engine, Flow, Input, InputBatch, Source, Target, Tun, Write},
     nat::Entropy,
 };
-use gnunet_service_runtime::{clock::RuntimeClock, framing::OwnedFrame};
+use gnunet_resources::{PackedSlot, PackedSlots};
+use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_tun_host as tun;
 use gnunet_types::{Error as Fault, MonoInstant};
 use gnunet_wire::official::Frame;
@@ -12,16 +13,14 @@ use std::{
     fmt,
     future::{Future, poll_fn},
     io,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    net::UdpSocket,
-    time::{Instant, Sleep},
-};
+use tokio::time::{Instant, Sleep};
 mod types;
 pub use types::{
     Binding, BindingStatus, BuildFailure, Error, Event, Limits, OsEntropy, Parts, Progress, Report,
@@ -33,6 +32,7 @@ pub use packet_source::PacketSource;
 mod device;
 mod dns;
 mod peers;
+use dns::DnsJob;
 struct Port<'id> {
     binding: Binding,
     port: Option<cadet::Port<'id>>,
@@ -40,14 +40,13 @@ struct Port<'id> {
 }
 struct Outer<'id> {
     packet: cadet::Received<'id>,
-    // Captured at actual DATA admission, used only for draining a gone peer.
-    expires: MonoInstant,
+    batch: InputBatch,
+    // The original batch deadline in the native clock for draining a gone peer.
     until: Instant,
     at: usize,
     next: usize,
     pending: Option<Input>,
     ready: bool,
-    receipts: Vec<Input>,
 }
 struct Peer<'id> {
     channel: cadet::Channel<'id>,
@@ -67,7 +66,7 @@ enum Action<'id> {
     },
     Ack {
         channel: cadet::Channel<'id>,
-        receipts: Vec<Input>,
+        batch: InputBatch,
     },
     Destroy(cadet::Channel<'id>),
     Internal,
@@ -91,18 +90,6 @@ struct TunInput {
     packet: tun::Received,
     until: Instant,
 }
-struct DnsJob {
-    job: core::Dns,
-    flow: Flow,
-    query: OwnedFrame,
-    question: Vec<u8>,
-    socket: Option<UdpSocket>,
-    until: Instant,
-    expires: MonoInstant,
-    next_send: Instant,
-    written: bool,
-    response: Option<Vec<u8>>,
-}
 /// Actual production runtime over one explicit CADET client, one native/helper
 /// packet source and bounded original DNS sockets. Caller retains borrowed CADET slot storage.
 pub struct Driver<'cfg, 'id, 'slots, E: Entropy> {
@@ -114,13 +101,13 @@ pub struct Driver<'cfg, 'id, 'slots, E: Entropy> {
     core_tun: Option<Tun>,
     source: Option<(cadet::Epoch<'id>, Source)>,
     ports: Vec<Port<'id>>,
-    peers: Vec<Option<Peer<'id>>>,
+    peers: PackedSlots<Peer<'id>>,
     pending: Option<Pending<'id>>,
     peer_held: Option<Held>,
     tun_held: Option<Held>,
     tun_pending: Option<TunPending>,
     tun_input: Option<TunInput>,
-    dns_jobs: Vec<Option<DnsJob>>,
+    dns_jobs: PackedSlots<DnsJob>,
     dns_buffer: Vec<u8>,
     resolver: Option<Resolver>,
     limits: Limits,
@@ -128,7 +115,6 @@ pub struct Driver<'cfg, 'id, 'slots, E: Entropy> {
     clock: Arc<dyn RuntimeClock>,
     anchor: Instant,
     last_clock: Option<u64>,
-    flow_timer: Option<(u64, Pin<Box<Sleep>>)>,
     timer: Pin<Box<Sleep>>,
     read_hard: Option<Instant>,
     class: usize,
@@ -137,12 +123,6 @@ pub struct Driver<'cfg, 'id, 'slots, E: Entropy> {
     stopping: bool,
     stopped: bool,
     report: Report,
-}
-fn slots<T>(n: usize) -> Result<Vec<Option<T>>, Fault> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
-    v.resize_with(n, || None);
-    Ok(v)
 }
 fn buffer(n: usize) -> Result<Vec<u8>, Fault> {
     let mut v = Vec::new();
@@ -249,19 +229,18 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                     disabled: false,
                 });
             }
-            let peers = slots(limits.channels)?;
-            let dns_jobs = slots(limits.dns_jobs)?;
-            let dns_buffer = buffer(limits.dns_bytes.checked_add(1).ok_or(Fault::Overflow)?)?;
+            let peers = PackedSlots::new(limits.channels)?;
+            let dns_jobs = PackedSlots::new(limits.dns_jobs)?;
             let clock = cadet.clock();
             let epoch = tun.as_ref().map(PacketSource::epoch);
-            let core_tun = if tun.is_some() {
-                Some(engine.tun_attached()?)
+            let core_tun = if let Some(port) = &tun {
+                Some(engine.tun_attached(port.write_headroom())?)
             } else {
                 None
             };
-            Ok((ports, peers, dns_jobs, dns_buffer, clock, epoch, core_tun))
+            Ok((ports, peers, dns_jobs, clock, epoch, core_tun))
         })();
-        let (ports, peers, dns_jobs, dns_buffer, clock, epoch, core_tun) = match prepared {
+        let (ports, peers, dns_jobs, clock, epoch, core_tun) = match prepared {
             Ok(value) => value,
             Err(error) => {
                 return Err(BuildFailure {
@@ -291,14 +270,13 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             tun_pending: None,
             tun_input: None,
             dns_jobs,
-            dns_buffer,
+            dns_buffer: Vec::new(),
             resolver,
             limits,
             entropy,
             clock,
             anchor: Instant::now(),
             last_clock: None,
-            flow_timer: None,
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
             read_hard: None,
             class: 0,
@@ -375,15 +353,15 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             .checked_add(self.limits.io_grace)
             .ok_or(Fault::Overflow)
     }
-    fn peer(&self, channel: cadet::Channel<'id>) -> Option<usize> {
+    fn peer(&self, channel: cadet::Channel<'id>) -> Option<PackedSlot> {
         self.peers
             .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.channel == channel))
+            .find_map(|(slot, p)| (p.channel == channel).then_some(slot))
     }
-    fn flow(&self, flow: &Flow) -> Option<usize> {
+    fn flow(&self, flow: &Flow) -> Option<PackedSlot> {
         self.peers
             .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.flow.as_ref() == Some(flow)))
+            .find_map(|(slot, p)| (p.flow.as_ref() == Some(flow)).then_some(slot))
     }
     fn pending(
         &mut self,
@@ -411,27 +389,27 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             _ => None,
         }
     }
-    fn closing(&mut self, i: usize) -> Result<(), Error> {
+    fn closing(&mut self, slot: PackedSlot) -> Result<(), Error> {
         let hard = self.hard()?;
-        let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
+        let p = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
         p.closing = true;
+        p.first = None;
         p.hard.get_or_insert(hard);
         if let Some(flow) = &p.flow {
             self.engine.close(flow)?;
         }
         Ok(())
     }
-    fn finish_peer(&mut self, i: usize) -> Result<(), Error> {
-        let p = self.peers[i].take().ok_or(Fault::Stale)?;
+    fn finish_peer(&mut self, slot: PackedSlot) -> Result<(), Error> {
+        let p = self
+            .peers
+            .remove_retaining_initial_capacity(slot)
+            .ok_or(Fault::Stale)?;
+        self.peers.reclaim_sparse_capacity();
         if let Some(flow) = p.flow {
             self.engine.closed(&flow)?;
             if let Some(outer) = p.input {
-                for input in outer.receipts.into_iter().chain(outer.pending) {
-                    match self.engine.processing_retired(&input) {
-                        Ok(()) | Err(Fault::Stale) => {}
-                        Err(e) => return Err(e.into()),
-                    }
-                }
+                self.engine.batch_retired(&outer.batch)?;
             }
         }
         Ok(())
@@ -444,74 +422,36 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
     }
     fn timers(
         &mut self,
-        cx: &mut Context<'_>,
         now: MonoInstant,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        let drain_actual = Instant::now();
-        for i in 0..self.peers.len() {
-            if self.peers[i].as_ref().is_some_and(|p| {
-                p.remote_closed
-                    && !p.closing
-                    && (p.input.as_ref().is_some_and(|outer| now >= outer.expires)
-                        || p.hard.is_some_and(|hard| drain_actual >= hard))
-            }) {
-                self.closing(i)?;
-                return Ok(true);
-            }
-        }
-        let target = self
-            .engine
-            .next_deadline()
-            .into_iter()
-            .chain(self.dns_jobs.iter().flatten().map(|d| d.expires))
-            .chain(self.peers.iter().flatten().filter_map(|p| {
-                if p.remote_closed && !p.closing {
-                    p.input.as_ref().map(|outer| outer.expires)
-                } else {
-                    None
-                }
-            }))
-            .map(|n| n.0)
-            .min();
-        if target != self.flow_timer.as_ref().map(|(n, _)| *n) {
-            self.flow_timer = target
-                .map(|n| {
-                    let original = self
-                        .anchor
-                        .checked_add(Duration::from_micros(n))
-                        .ok_or(Fault::Overflow)?;
-                    Ok::<_, Fault>((n, Box::pin(tokio::time::sleep_until(original))))
-                })
-                .transpose()?;
-        }
-        if let Some((_, deadline)) = &mut self.flow_timer {
-            match deadline.as_mut().poll(cx) {
-                Poll::Pending => {}
-                Poll::Ready(()) => {
-                    self.flow_timer = None;
-                    self.engine.advance(now)?;
-                    self.expire_dns(now, observe)?;
-                    return Ok(true);
-                }
-            }
-        }
         let actual = Instant::now();
-        for i in 0..self.peers.len() {
-            if self.peers[i]
-                .as_ref()
-                .is_some_and(|p| p.first.is_some_and(|d| actual >= d) && !p.closing)
-            {
-                self.closing(i)?;
-                return Ok(true);
-            }
+        let drained = self.peers.ordered_from(0).find_map(|(slot, p)| {
+            (p.remote_closed && !p.closing && p.hard.is_some_and(|hard| actual >= hard))
+                .then_some(slot)
+        });
+        if let Some(slot) = drained {
+            self.closing(slot)?;
+            return Ok(true);
+        }
+        if self.engine.next_deadline().is_some_and(|at| at <= now) {
+            self.engine.advance(now)?;
+            self.expire_dns(actual, observe)?;
+            return Ok(true);
+        }
+        let first_input_expired = self
+            .peers
+            .ordered_from(0)
+            .find_map(|(slot, p)| p.first.is_some_and(|at| actual >= at).then_some(slot));
+        if let Some(slot) = first_input_expired {
+            self.closing(slot)?;
+            return Ok(true);
         }
         if (self.pending.as_ref().is_some_and(|p| actual >= p.hard)
             || self.read_hard.is_some_and(|d| actual >= d)
             || self
                 .peers
-                .iter()
-                .flatten()
+                .values()
                 .any(|p| !p.remote_closed && p.hard.is_some_and(|d| actual >= d)))
             && self.cadet.epoch().is_some()
         {
@@ -538,14 +478,24 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             observe(Event::TunDropped(Fault::Deadline));
             return Ok(true);
         }
-        self.expire_dns(now, observe)
+        self.expire_dns(actual, observe)
     }
-    fn arm(&mut self, cx: &mut Context<'_>, wait: Option<Instant>) {
+    fn arm(&mut self, cx: &mut Context<'_>, wait: Option<Instant>) -> Result<(), Fault> {
+        let flow = self
+            .engine
+            .next_deadline()
+            .map(|at| {
+                self.anchor
+                    .checked_add(Duration::from_micros(at.0))
+                    .ok_or(Fault::Overflow)
+            })
+            .transpose()?;
         let at = wait
             .into_iter()
+            .chain(flow)
             .chain(self.pending.iter().map(|p| p.hard))
             .chain(self.read_hard)
-            .chain(self.peers.iter().flatten().flat_map(|p| {
+            .chain(self.peers.values().flat_map(|p| {
                 p.first
                     .into_iter()
                     .chain(p.hard.filter(|_| !p.remote_closed || !p.closing))
@@ -553,18 +503,17 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             .chain(self.peer_held.iter().map(|p| p.until))
             .chain(self.tun_held.iter().map(|p| p.until))
             .chain(self.tun_input.iter().map(|p| p.until))
-            .chain(self.dns_jobs.iter().flatten().flat_map(|j| {
-                Some(j.until).into_iter().chain(
-                    (j.response.is_none() && j.next_send > Instant::now()).then_some(j.next_send),
-                )
-            }))
+            .chain(self.dns_jobs.values().map(DnsJob::wake_at))
             .min();
         if let Some(at) = at {
-            self.timer.as_mut().reset(at);
+            if self.timer.deadline() != at {
+                self.timer.as_mut().reset(at);
+            }
             if self.timer.as_mut().poll(cx).is_ready() {
                 cx.waker().wake_by_ref();
             }
         }
+        Ok(())
     }
     /// One bounded fair source/domain action. Waiting futures may be cancelled
     /// without transferring any original source, byte cursor, packet or receipt.
@@ -584,7 +533,7 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
         let now = self.now()?;
-        if self.timers(cx, now, observe)? {
+        if self.timers(now, observe)? {
             return Poll::Ready(Ok(Progress::Activity));
         }
         if self.stopping && self.engine.is_quiescent() {
@@ -625,7 +574,7 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 return r;
             }
         }
-        self.arm(cx, wait);
+        self.arm(cx, wait)?;
         Poll::Pending
     }
     /// Caller-driven wait over the original owners; never spawns a task.
@@ -655,15 +604,13 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 failure = Some(e)
             }
         }
-        for i in 0..self.dns_jobs.len() {
-            if self.dns_jobs[i].is_some()
-                && let Err(e) = self.cancel_dns(i, None, &mut observe)
+        while let Some(slot) = self.dns_jobs.first_slot_from(0) {
+            if let Err(e) = self.cancel_dns(slot, None, &mut observe)
                 && failure.is_none()
             {
                 failure = Some(e)
             }
         }
-        self.flow_timer = None;
         self.tun_input = None;
         self.peer_held = None;
         self.tun_held = None;

@@ -1,23 +1,46 @@
-use crate::{Address, AfProfile, Family};
-use core::{cell::Cell, ptr};
+use crate::indexed::{Entry, Slot};
+use crate::{
+    Address, AfProfile, Family, IndexedStorage, PacketSlot, RequestStorage,
+    request_storage::ClientRequests,
+};
+use core::{
+    cell::Cell,
+    fmt,
+    num::{NonZeroU32, NonZeroU64},
+    ptr,
+};
 use gnunet_types::{AbsoluteTime, Error, MonoInstant};
+pub(crate) type Serial = NonZeroU64;
+
 /// Explicit stable allocation domain; checked local ids never enter official wire.
 #[derive(Default, Debug)]
 pub struct Instance {
-    pub(crate) next: Cell<u64>,
+    pub(crate) last: Cell<Option<Serial>>,
 }
 impl Instance {
     /// Fresh original node domain.
     #[must_use]
     pub const fn new() -> Self {
-        Self { next: Cell::new(0) }
+        Self {
+            last: Cell::new(None),
+        }
+    }
+
+    pub(crate) fn issue(&self) -> Result<Serial, Error> {
+        let serial = self
+            .last
+            .get()
+            .map_or(Some(Serial::MIN), |previous| previous.checked_add(1))
+            .ok_or(Error::Overflow)?;
+        self.last.set(Some(serial));
+        Ok(serial)
     }
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Handle<'id> {
     pub domain: &'id Instance,
     pub row: usize,
-    pub serial: u64,
+    pub serial: Serial,
 }
 impl PartialEq for Handle<'_> {
     fn eq(&self, o: &Self) -> bool {
@@ -34,7 +57,7 @@ macro_rules! token {
             /// Diagnostic original allocation, never a wire capability.
             #[must_use]
             pub const fn value(self) -> u64 {
-                self.0.serial
+                self.0.serial.get()
             }
         }
     };
@@ -55,7 +78,7 @@ token!(Buffer, "Original immutable buffered packet allocation.");
 #[derive(Clone, Copy, Debug)]
 pub struct Tun<'id> {
     pub(crate) domain: &'id Instance,
-    pub(crate) serial: u64,
+    pub(crate) serial: Serial,
 }
 impl PartialEq for Tun<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -67,13 +90,13 @@ impl Eq for Tun<'_> {}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Routing<'id> {
     pub(crate) tun: Tun<'id>,
-    pub(crate) serial: u64,
+    pub(crate) serial: Serial,
 }
 /// Original discovery job; selecting a result does not physically retire its job.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Discovery<'id> {
     pub(crate) flow: Flow<'id>,
-    pub(crate) serial: u64,
+    pub(crate) serial: Serial,
 }
 impl<'id> Discovery<'id> {
     /// Original flow allocation of this discovery job. This is metadata for
@@ -87,13 +110,13 @@ impl<'id> Discovery<'id> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Open<'id> {
     pub(crate) flow: Flow<'id>,
-    pub(crate) serial: u64,
+    pub(crate) serial: Serial,
 }
 /// Actual end-to-end channel source chosen by the original open work.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Peer<'id> {
     pub(crate) flow: Flow<'id>,
-    pub(crate) serial: u64,
+    pub(crate) serial: Serial,
     pub(crate) identity: [u8; 32],
 }
 impl<'id> Peer<'id> {
@@ -112,7 +135,7 @@ impl<'id> Peer<'id> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Delivery<'id> {
     pub(crate) peer: Peer<'id>,
-    pub(crate) serial: u64,
+    pub(crate) serial: Serial,
     pub(crate) buffer: Buffer<'id>,
 }
 impl<'id> Delivery<'id> {
@@ -147,7 +170,7 @@ pub(crate) enum Origin {
 pub struct Effect<'id> {
     pub(crate) origin: Origin,
     pub(crate) destination: Destination<'id>,
-    pub(crate) serial: u64,
+    pub(crate) serial: Serial,
 }
 impl<'id> Effect<'id> {
     /// Original IPC request for this actual result frame, preserving the original
@@ -194,6 +217,26 @@ pub struct Prepared<'a, 'id> {
     pub effect: Effect<'id>,
     /// Entire official frame or raw TUN packet.
     pub bytes: &'a [u8],
+}
+
+/// Original raw TUN output with the flow that owns its input.
+pub struct PreparedTun<'a, 'id> {
+    /// Flow whose original peer input produced this packet.
+    pub flow: Flow<'id>,
+    /// Exact original TUN write attempt.
+    pub effect: Effect<'id>,
+    /// Entire immutable raw packet.
+    pub bytes: &'a [u8],
+}
+
+impl fmt::Debug for PreparedTun<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedTun")
+            .field("flow", &self.flow)
+            .field("effect", &self.effect)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
 }
 /// Original physical facts, never an IP-delivery or remote-application proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -335,12 +378,13 @@ pub enum Target {
     Internet(Address),
 }
 /// Original kernel-side tuple, without invented wire connection identifiers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Tuple {
-    /// Original local kernel source.
-    pub source: Address,
+    // Sort by virtual destination first to group all holders of an address.
     /// Original allocated virtual destination.
     pub destination: Address,
+    /// Original local kernel source.
+    pub source: Address,
     /// Actual original protocol.
     pub protocol: u8,
     /// Original source port, zero for ICMP.
@@ -422,18 +466,19 @@ pub struct Loss {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Reference {
     pub row: usize,
-    pub serial: u64,
+    pub serial: Serial,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Work {
-    pub serial: u64,
+    pub serial: Serial,
     pub queued: bool,
     pub revoked: bool,
 }
 #[derive(Clone, Copy)]
 pub(crate) struct ClientState {
-    pub serial: u64,
+    pub serial: Serial,
     pub pending: Option<Reference>,
+    pub requests: ClientRequests,
 }
 /// Caller-owned actual local MQ metadata.
 #[derive(Clone, Copy)]
@@ -452,44 +497,33 @@ impl Default for ClientSlot {
         Self::new()
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Debug)]
 pub(crate) struct RequestState {
-    pub serial: u64,
+    pub serial: Serial,
     pub client: Reference,
     pub id: [u8; 8],
     pub lease: Option<Reference>,
     pub bytes: [u8; 32],
-    pub len: usize,
+    pub len: u8,
     pub status: Outcome,
-    pub attempt: Option<u64>,
+    pub attempt: Option<Serial>,
     pub canceled: bool,
-    pub dead: bool,
-}
-/// Caller-owned fixed response/callback row; maximum32-byte IPC body is inline.
-#[derive(Clone, Copy)]
-pub struct RequestSlot {
-    pub(crate) state: Option<RequestState>,
-}
-impl RequestSlot {
-    /// Fresh unused row.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { state: None }
-    }
-}
-impl Default for RequestSlot {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 #[derive(Clone, Copy)]
 pub(crate) struct LeaseState {
-    pub serial: u64,
-    pub address: Address,
-    pub target: Target,
+    pub serial: Serial,
+    pub target: LeaseTarget,
     pub expires: AbsoluteTime,
     pub used: AbsoluteTime,
-    pub publication: LeasePublication,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LeaseTarget {
+    Redirect(Target),
+    Native {
+        destination: Address,
+        publication: LeasePublication,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -497,22 +531,53 @@ pub(crate) enum LeasePublication {
     Reserved,
     Armed,
     Published,
-    LocalPublished,
     Uncertain(MonoInstant),
 }
 
+pub(crate) enum LeaseRelease {
+    Absolute(AbsoluteTime),
+    Submission(MonoInstant),
+    Held,
+}
+
 impl LeaseState {
-    pub(crate) fn owns_address(self, now: AbsoluteTime, activity: Option<MonoInstant>) -> bool {
-        self.expires > now
-            || match self.publication {
-                LeasePublication::Reserved | LeasePublication::Armed => true,
-                LeasePublication::Published | LeasePublication::LocalPublished => false,
-                LeasePublication::Uncertain(until) => activity.is_none_or(|now| now < until),
-            }
+    pub(crate) const fn target(&self) -> Target {
+        match &self.target {
+            LeaseTarget::Redirect(target) => *target,
+            LeaseTarget::Native { destination, .. } => Target::Internet(*destination),
+        }
     }
 
-    pub(crate) fn routable(self, now: AbsoluteTime) -> bool {
-        self.expires > now && !matches!(self.publication, LeasePublication::Reserved)
+    pub(crate) const fn publication(&self) -> Option<LeasePublication> {
+        match &self.target {
+            LeaseTarget::Redirect(_) => None,
+            LeaseTarget::Native { publication, .. } => Some(*publication),
+        }
+    }
+
+    pub(crate) const fn publication_mut(&mut self) -> Option<&mut LeasePublication> {
+        match &mut self.target {
+            LeaseTarget::Redirect(_) => None,
+            LeaseTarget::Native { publication, .. } => Some(publication),
+        }
+    }
+
+    pub(crate) fn release_gate(&self, activity: Option<MonoInstant>) -> LeaseRelease {
+        match self.publication() {
+            Some(LeasePublication::Reserved | LeasePublication::Armed) => LeaseRelease::Held,
+            Some(LeasePublication::Uncertain(until)) if activity.is_none_or(|now| now < until) => {
+                LeaseRelease::Submission(until)
+            }
+            _ => LeaseRelease::Absolute(self.expires),
+        }
+    }
+
+    pub(crate) fn owns_address(&self, now: AbsoluteTime, activity: Option<MonoInstant>) -> bool {
+        self.expires > now || !matches!(self.release_gate(activity), LeaseRelease::Absolute(_))
+    }
+
+    pub(crate) fn routable(&self, now: AbsoluteTime) -> bool {
+        self.expires > now && self.publication() != Some(LeasePublication::Reserved)
     }
 }
 
@@ -533,13 +598,13 @@ pub enum ReservationOutcome {
 /// Caller-owned address lease metadata.
 #[derive(Clone, Copy)]
 pub struct LeaseSlot {
-    pub(crate) state: Option<LeaseState>,
+    entry: Option<Entry<Address, LeaseState>>,
 }
 impl LeaseSlot {
     /// Fresh unused row.
     #[must_use]
     pub const fn new() -> Self {
-        Self { state: None }
+        Self { entry: None }
     }
 }
 impl Default for LeaseSlot {
@@ -547,10 +612,22 @@ impl Default for LeaseSlot {
         Self::new()
     }
 }
+impl Slot for LeaseSlot {
+    type Key = Address;
+    type State = LeaseState;
+
+    fn entry(&self) -> &Option<Entry<Self::Key, Self::State>> {
+        &self.entry
+    }
+
+    fn entry_mut(&mut self) -> &mut Option<Entry<Self::Key, Self::State>> {
+        &mut self.entry
+    }
+}
 #[derive(Clone, Copy)]
 pub(crate) struct PeerSource {
     pub identity: [u8; 32],
-    pub serial: u64,
+    pub serial: Serial,
     pub transmit_af: AfProfile,
 }
 #[derive(Clone, Copy)]
@@ -601,30 +678,37 @@ impl FlowRoute {
 
 #[derive(Clone, Copy)]
 pub(crate) struct FlowState {
-    pub serial: u64,
-    pub tuple: Tuple,
+    pub serial: Serial,
     pub route: FlowRoute,
     pub phase: Phase,
     pub peer: FlowPeer,
     pub peer_ended: bool,
     pub discovery: Option<Work>,
     pub open: Option<Work>,
-    pub start_encoded: bool,
     pub pending: Option<Reference>,
-    pub receive: Option<(u64, Reference)>,
+    pub receive: Option<(Serial, Reference)>,
+    pub packets: crate::packet_pool::FlowPackets,
     pub used: MonoInstant,
     pub failure: Option<Error>,
+    pub close_notice: CloseLinks,
+}
+
+// Stable caller rows can be encoded in one 32-bit word, reserving zero.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CloseLinks {
+    pub previous: Option<NonZeroU32>,
+    pub next: Option<NonZeroU32>,
 }
 /// Caller-owned kernel tuple/channel/job metadata.
 #[derive(Clone, Copy)]
 pub struct FlowSlot {
-    pub(crate) state: Option<FlowState>,
+    entry: Option<Entry<Tuple, FlowState>>,
 }
 impl FlowSlot {
     /// Fresh unused row.
     #[must_use]
     pub const fn new() -> Self {
-        Self { state: None }
+        Self { entry: None }
     }
 }
 impl Default for FlowSlot {
@@ -632,56 +716,93 @@ impl Default for FlowSlot {
         Self::new()
     }
 }
+impl Slot for FlowSlot {
+    type Key = Tuple;
+    type State = FlowState;
+
+    fn entry(&self) -> &Option<Entry<Self::Key, Self::State>> {
+        &self.entry
+    }
+
+    fn entry_mut(&mut self) -> &mut Option<Entry<Self::Key, Self::State>> {
+        &mut self.entry
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) enum PeerFrame {
+    Unbound { wire_family: Option<Family> },
+    Bound { serial: Serial },
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PacketKind {
-    Peer {
-        wire_family: Option<Family>,
-    },
+    Peer(PeerFrame),
     Tun {
-        tun: u64,
-        delivery: u64,
+        tun: Serial,
+        delivery: Serial,
         credited: bool,
     },
 }
 #[derive(Clone, Copy)]
 pub(crate) struct PacketState {
-    pub serial: u64,
-    pub flow: Reference,
+    pub serial: Serial,
+    flow_serial: Serial,
+    flow_row: u32,
     pub kind: PacketKind,
-    pub len: usize,
+    pub len: u32,
     pub status: Outcome,
-    pub attempt: Option<u64>,
-    pub bound: Option<u64>,
+    pub attempt: Option<Serial>,
 }
-/// Shared variable-sized packet slab; never replicated per flow/channel.
-pub struct PacketSlot<'bytes> {
-    pub(crate) bytes: &'bytes mut [u8],
-    pub(crate) state: Option<PacketState>,
-}
-impl<'bytes> PacketSlot<'bytes> {
-    /// Fresh shared packet buffer.
-    #[must_use]
-    pub fn new(bytes: &'bytes mut [u8]) -> Self {
-        Self { bytes, state: None }
+impl PacketState {
+    pub(crate) fn buffered(serial: Serial, flow: Reference, kind: PacketKind, len: u32) -> Self {
+        // IndexedStorage bounds all flow rows to u32.
+        debug_assert!(u32::try_from(flow.row).is_ok());
+        Self {
+            serial,
+            flow_serial: flow.serial,
+            flow_row: flow.row as u32,
+            kind,
+            len,
+            status: Outcome::Buffered,
+            attempt: None,
+        }
+    }
+
+    pub(crate) const fn flow(&self) -> Reference {
+        Reference {
+            row: self.flow_row as usize,
+            serial: self.flow_serial,
+        }
+    }
+
+    pub(crate) fn releasable(self) -> bool {
+        self.status.terminal()
+            && !matches!(
+                self.kind,
+                PacketKind::Tun {
+                    credited: false,
+                    ..
+                }
+            )
     }
 }
 /// All explicit caller storage. Rows and raw packet bodies have independent scope.
 pub struct Storage<'store, 'bytes> {
     /// Actual local MQ rows.
     pub clients: &'store mut [ClientSlot],
-    /// Original IPC redirection/result rows.
-    pub requests: &'store mut [RequestSlot],
+    /// Original IPC redirection and result rows.
+    pub requests: RequestStorage<'store>,
     /// Address lease rows.
-    pub leases: &'store mut [LeaseSlot],
+    pub leases: IndexedStorage<'store, LeaseSlot>,
     /// Actual transport flow rows.
-    pub flows: &'store mut [FlowSlot],
-    /// Shared immutable packet payload slabs.
+    pub flows: IndexedStorage<'store, FlowSlot>,
+    /// Shared packet slabs. The engine may reorder idle descriptors by capacity.
     pub packets: &'store mut [PacketSlot<'bytes>],
 }
 #[derive(Clone, Copy)]
 pub(crate) struct TunState {
     pub dead: bool,
-    pub serial: u64,
+    pub serial: Serial,
     pub routing: Option<Work>,
     pub ready: bool,
     pub failure: Option<Error>,

@@ -107,6 +107,7 @@ fn receive_after_reset(reset_code: Option<i32>) {
         gate.take_error().as_ref().map(io::Error::kind),
         Some(io::ErrorKind::NotConnected)
     );
+    assert!(gate.take_error().is_none());
     assert_eq!(gate.statistics().isolated_receives, 1);
 }
 

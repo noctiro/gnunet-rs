@@ -9,6 +9,8 @@ pub mod channel;
 /// Caller-owned configuration that is sampled only at documented CLIENT effects.
 mod client_transport;
 mod live_configuration;
+/// Shared local operation and end observation ownership.
+pub mod operations;
 /// Official weak service-presence observation.
 pub mod presence;
 /// Typed process Resolver effects, independent of the broker implementation.

@@ -28,31 +28,12 @@ impl Records {
             count: u16::try_from(records.len()).map_err(|_| Fault::TooLarge)?,
         })
     }
-    pub fn set(
-        &self,
-        label: &[u8],
-        limits: namestore::Limits,
-    ) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let set = namestore::ipc::StoreSet {
+    pub fn set<'a>(&'a self, label: &'a [u8]) -> Result<namestore::ipc::StoreSet<'a>, Error> {
+        Ok(namestore::ipc::StoreSet {
             label: namestore::ipc::CString::new(label)?,
             records: namestore::ipc::Records::new(&self.bytes, self.count)?,
             reserved: 0,
-        };
-        let length = namestore::ipc::encoded_sets_len(&[set])?;
-        let total = namestore::ipc::STORE_PREFIX
-            .checked_add(identity::ipc::KEY_LEN)
-            .and_then(|prefix| prefix.checked_add(length))
-            .ok_or(Fault::Overflow)?;
-        if total > limits.frame_bytes || total > limits.source_bytes {
-            return Err(Fault::TooLarge.into());
-        }
-        let mut bytes = Zeroizing::new(Vec::new());
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| Fault::Capacity)?;
-        bytes.resize(length, 0);
-        namestore::ipc::encode_sets(&[set], &mut bytes)?;
-        Ok(bytes)
+        })
     }
 }
 pub(super) enum Reply {

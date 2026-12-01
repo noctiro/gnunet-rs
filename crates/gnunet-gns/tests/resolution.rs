@@ -6,8 +6,9 @@
 )]
 use gnunet_crypto::gns::{EdkeySecret, PkeySecret};
 use gnunet_gns::*;
-use gnunet_gnscrypto::{Label, ZoneSecret};
+use gnunet_gnscrypto::{Block, Label, LabelArray, LabelStorage, ZoneSecret};
 use gnunet_gnsrecord::{ZoneKeyType, serialize};
+use gnunet_wire::official::FrameBuffer;
 use std::net::{IpAddr, Ipv4Addr};
 use std::num::NonZeroU16;
 
@@ -58,6 +59,15 @@ fn request(zone: ZoneKey, name: &str, kind: RecordType) -> Lookup<'_> {
     }
 }
 fn block(key: &ZoneSecret, name: &str, records: &[RecordData<'_>]) -> Result<Vec<u8>, Error> {
+    block_until(key, name, records, 1000)
+}
+
+fn block_until(
+    key: &ZoneSecret,
+    name: &str,
+    records: &[RecordData<'_>],
+    expiration: u64,
+) -> Result<Vec<u8>, Error> {
     let mut chars = vec!['\0'; 4096];
     let mut normalized = vec![0; 4096];
     let label = Label::normalize(name, &mut chars, &mut normalized)?;
@@ -65,7 +75,7 @@ fn block(key: &ZoneSecret, name: &str, records: &[RecordData<'_>]) -> Result<Vec
     let n = serialize(records, &mut plain)?;
     let mut bytes = vec![0; 64640];
     let n = key
-        .seal(label, 1000, &plain[..n], &mut bytes)?
+        .seal(label, expiration, &plain[..n], &mut bytes)?
         .as_bytes()
         .len();
     bytes.truncate(n);
@@ -88,6 +98,75 @@ fn answer(r: &mut Resolver<'_>, q: QueryId<'_>) -> Result<Vec<Record>, Error> {
     r.take_result(q)?
         .ok_or(Error::NotReady)?
         .map_err(|_| Error::NotFound)
+}
+
+#[test]
+fn cache_miss_and_failure_move_the_original_query_to_dht() -> Result<(), Error> {
+    let root = secret(30);
+    let zone = root.public_key();
+    let mut scalars = ['\0'; 16];
+    let label = LabelArray::<16>::normalize("café", &mut scalars)?;
+    let expected_key = gnunet_gnscrypto::query(zone, label.label()?)?;
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::new(&mut instance, Limits::default())?;
+
+    for cache_failed in [false, true] {
+        let lookup = resolver.lookup(request(zone, "cafe\u{301}", RecordType::A))?;
+        resolver.revoked(effect(&resolver, lookup)?, false)?;
+        let cache = resolver.effect(lookup)?.ok_or(Error::NotReady)?;
+        let EffectKind::Cache { key } = cache.kind else {
+            return Err(Error::Conflict);
+        };
+        assert_eq!(key, expected_key);
+        let cache_id = cache.id;
+        if cache_failed {
+            resolver.failed(cache_id, Error::Storage, 100)?;
+        } else {
+            resolver.cached(cache_id, None, 100)?;
+        }
+        let get = resolver.effect(lookup)?.ok_or(Error::NotReady)?;
+        let EffectKind::Remote { key: remote_key } = get.kind else {
+            return Err(Error::Conflict);
+        };
+        assert_eq!(remote_key, key);
+        assert_ne!(get.id, cache_id);
+        resolver.cancel(lookup)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn signed_cache_hits_still_require_the_original_authority_and_time() -> Result<(), Error> {
+    let root = secret(31);
+    let records = [rd(RecordType::A, 200, RecordFlags::NONE, &[192, 0, 2, 1])];
+    let data = block(&root, "host", &records)?;
+    let signed = OwnedSignedFrame::verify_owned(FrameBuffer::from(data).freeze())?;
+    let zone = root.public_key();
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::new(&mut instance, Limits::default())?;
+
+    for (zone, label, now) in [
+        (secret(32).public_key(), "host", 100),
+        (zone, "other", 100),
+        (zone, "host", 1001),
+    ] {
+        let query = resolver.lookup(Lookup {
+            policy: Policy::LocalOnly,
+            ..request(zone, label, RecordType::A)
+        })?;
+        resolver.revoked(effect(&resolver, query)?, false)?;
+        resolver.cached_signed(effect(&resolver, query)?, Some(&signed), now)?;
+        assert!(matches!(
+            resolver.take_result(query)?,
+            Some(Err(Failure::NotFound))
+        ));
+    }
+
+    let query = resolver.lookup(request(zone, "host", RecordType::A))?;
+    resolver.revoked(effect(&resolver, query)?, false)?;
+    resolver.cached_signed(effect(&resolver, query)?, Some(&signed), 100)?;
+    assert_eq!(answer(&mut resolver, query)?[0].data, [192, 0, 2, 1]);
+    Ok(())
 }
 
 #[test]
@@ -165,7 +244,7 @@ fn remote_wrong_signature_zone_and_label_never_retire_original_get() -> Result<(
     let store = effect(&r, q)?;
     assert_ne!(store, original);
     assert!(
-        matches!(&r.effect(q)?.ok_or(Error::NotReady)?.kind,EffectKind::CachePut{block,..}if block==&good)
+        matches!(&r.effect(q)?.ok_or(Error::NotReady)?.kind,EffectKind::CachePut{block}if block.bytes()==good)
     );
     assert_eq!(r.remote_block(original, &good, 100), Err(Error::Stale));
     r.cache_stored(store, 100)?;
@@ -227,6 +306,98 @@ fn revocation_each_authority_and_same_zone_other_query_receipts_are_distinct() -
     );
     Ok(())
 }
+#[test]
+fn reused_query_slots_keep_interleaved_results_and_reject_old_receipts() -> Result<(), Error> {
+    let root = secret(4);
+    let request = request(root.public_key(), "same", RecordType::A);
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::new(
+        &mut instance,
+        Limits {
+            queries: 3,
+            ..Limits::default()
+        },
+    )?;
+    let a = resolver.lookup(request)?;
+    let b = resolver.lookup(request)?;
+    let c = resolver.lookup(request)?;
+    let a_effect = effect(&resolver, a)?;
+    let b_effect = effect(&resolver, b)?;
+    let c_effect = effect(&resolver, c)?;
+
+    resolver.revoked(b_effect, true)?;
+    assert_eq!(resolver.lookup(request), Err(Error::WouldBlock));
+    assert_eq!(resolver.take_result(b)?, Some(Err(Failure::Revoked)));
+    let replacement = resolver.lookup(request)?;
+    let replacement_effect = effect(&resolver, replacement)?;
+
+    assert!(matches!(resolver.effect(b), Err(Error::Stale)));
+    assert_eq!(resolver.take_result(b), Err(Error::Stale));
+    assert_eq!(resolver.cancel(b), Err(Error::Stale));
+    assert_eq!(resolver.revoked(b_effect, true), Err(Error::Stale));
+    assert_eq!(
+        resolver.cached(replacement_effect, None, 100),
+        Err(Error::InvalidInput)
+    );
+    assert_eq!(effect(&resolver, a)?, a_effect);
+    assert_eq!(effect(&resolver, c)?, c_effect);
+    assert_eq!(effect(&resolver, replacement)?, replacement_effect);
+
+    resolver.revoked(c_effect, true)?;
+    resolver.cancel(replacement)?;
+    assert_eq!(
+        resolver.revoked(replacement_effect, false),
+        Err(Error::Stale)
+    );
+    resolver.close();
+    assert_eq!(resolver.take_result(a)?, Some(Err(Failure::Cancelled)));
+    assert_eq!(resolver.take_result(c)?, Some(Err(Failure::Revoked)));
+    assert_eq!(
+        resolver.take_result(replacement)?,
+        Some(Err(Failure::Cancelled))
+    );
+    Ok(())
+}
+
+#[test]
+fn compacted_query_storage_preserves_a_high_slot_and_rejects_old_receipts() -> Result<(), Error> {
+    let root = secret(4);
+    let request = request(root.public_key(), "same", RecordType::A);
+    let mut instance = Instance::new();
+    let mut resolver = Resolver::new(
+        &mut instance,
+        Limits {
+            queries: 130,
+            ..Limits::default()
+        },
+    )?;
+    let first = resolver.lookup(request)?;
+    let stale = effect(&resolver, first)?;
+    let retired = (1..129)
+        .map(|_| resolver.lookup(request))
+        .collect::<Result<Vec<_>, _>>()?;
+    let last = resolver.lookup(request)?;
+    let last_effect = effect(&resolver, last)?;
+
+    for query in std::iter::once(first).chain(retired) {
+        resolver.cancel(query)?;
+        assert_eq!(resolver.take_result(query)?, Some(Err(Failure::Cancelled)));
+    }
+    let replacement = resolver.lookup(request)?;
+    assert_eq!(resolver.revoked(stale, true), Err(Error::Stale));
+    assert!(matches!(resolver.effect(first), Err(Error::Stale)));
+    assert_eq!(effect(&resolver, last)?, last_effect);
+    resolver.revoked(last_effect, true)?;
+    assert_eq!(resolver.take_result(last)?, Some(Err(Failure::Revoked)));
+    let replacement_effect = effect(&resolver, replacement)?;
+    resolver.revoked(replacement_effect, true)?;
+    assert_eq!(
+        resolver.take_result(replacement)?,
+        Some(Err(Failure::Revoked))
+    );
+    Ok(())
+}
+
 #[test]
 fn critical_unknown_and_apex_delegation_fail_but_expired_unknown_is_ignored() -> Result<(), Error> {
     let root = secret(5);
@@ -300,14 +471,42 @@ fn shadow_boundary_and_delayed_store_recompute_at_receipt_time() -> Result<(), E
         assert_eq!(answer[0].data, address);
         assert!(!answer[0].flags.contains(RecordFlags::SHADOW));
     }
-    let mut i = Instance::new();
-    let mut r = Resolver::new(&mut i, Limits::default())?;
-    let q = r.lookup(request(root.public_key(), "host", RecordType::A))?;
-    r.revoked(effect(&r, q)?, false)?;
-    r.cached(effect(&r, q)?, None, 100)?;
-    r.remote_block(effect(&r, q)?, &bytes, 100)?;
-    r.cache_stored(effect(&r, q)?, 101)?;
-    assert_eq!(answer(&mut r, q)?[0].data, [2, 2, 2, 2]);
+    for (now, confirmed) in [(101, true), (101, false), (1001, true), (1001, false)] {
+        let mut i = Instance::new();
+        let mut r = Resolver::new(&mut i, Limits::default())?;
+        let q = r.lookup(request(root.public_key(), "host", RecordType::A))?;
+        r.revoked(effect(&r, q)?, false)?;
+        r.cached(effect(&r, q)?, None, 100)?;
+        let remote = r.effect(q)?.ok_or(Error::NotReady)?;
+        let EffectKind::Remote { key } = &remote.kind else {
+            return Err(Error::NotReady);
+        };
+        let key = *key;
+        let original = FrameBuffer::copy_from(&bytes, 16)?.freeze();
+        let address = original.as_ptr();
+        r.remote_block_owned(remote.id, original, 100)?;
+        let store = r.effect(q)?.ok_or(Error::NotReady)?;
+        let EffectKind::CachePut { block: cached } = &store.kind else {
+            return Err(Error::NotReady);
+        };
+        assert_eq!(cached.block().query()?, key);
+        assert_eq!(cached.bytes(), bytes);
+        assert_eq!(
+            cached.bytes().as_ptr(),
+            address,
+            "cache write retains the original received allocation"
+        );
+        if confirmed {
+            r.cache_stored(store.id, now)?;
+        } else {
+            r.failed(store.id, Error::Io, now)?;
+        }
+        if now == 101 {
+            assert_eq!(answer(&mut r, q)?[0].data, [2, 2, 2, 2]);
+        } else {
+            assert_eq!(r.take_result(q)?, Some(Err(Failure::NotFound)));
+        }
+    }
     let mut i = Instance::new();
     let mut r = Resolver::new(&mut i, Limits::default())?;
     let q = r.lookup(request(root.public_key(), "host", RecordType::A))?;
@@ -322,6 +521,40 @@ fn shadow_boundary_and_delayed_store_recompute_at_receipt_time() -> Result<(), E
         100,
     )?;
     assert_eq!(r.take_result(q)?, Some(Err(Failure::NotFound)));
+    Ok(())
+}
+
+#[test]
+fn refresh_hands_off_the_original_fresher_signed_frame() -> Result<(), Error> {
+    let root = secret(23);
+    let records = [rd(RecordType::A, 200, RecordFlags::NONE, &[192, 0, 2, 1])];
+    let old = block(&root, "host", &records)?;
+    let mut instance = Instance::new();
+    let limits = Limits::default();
+    let mut resolver = Resolver::new(&mut instance, limits)?;
+    resolver.enable_cache_refresh(true);
+    let query = resolver.lookup(request(root.public_key(), "host", RecordType::A))?;
+    cache(&mut resolver, query, &old, 100)?;
+    let mut refresh = resolver.take_cache_refresh().ok_or(Error::NotReady)?;
+    let duplicate = FrameBuffer::copy_from(&old, 0)?.freeze();
+    assert!(refresh.candidate(duplicate, 100, limits)?.is_none());
+
+    let wrong = block_until(&root, "other", &records, 2000)?;
+    let wrong = FrameBuffer::copy_from(&wrong, 0)?.freeze();
+    assert!(matches!(
+        refresh.candidate(wrong, 100, limits),
+        Err(Error::Authentication)
+    ));
+
+    let fresh = block_until(&root, "host", &records, 2000)?;
+    let frame = FrameBuffer::copy_from(&fresh, 16)?.freeze();
+    let address = frame.as_ptr();
+    let signed = refresh
+        .candidate(frame, 100, limits)?
+        .ok_or(Error::NotFound)?;
+    assert_eq!(signed.expiration(), 2000);
+    assert_eq!(signed.bytes().as_ptr(), address);
+    assert_eq!(signed.block().query()?, *refresh.key());
     Ok(())
 }
 #[test]
@@ -347,23 +580,21 @@ fn relative_redirect_preserves_remainder_and_cross_zone_target() -> Result<(), E
         100,
     )?;
     r.revoked(effect(&r, q)?, false)?;
-    assert!(
-        matches!(&r.effect(q)?.ok_or(Error::NotReady)?.kind,EffectKind::Cache{label,..}if label=="b")
-    );
-    r.cached(
-        effect(&r, q)?,
-        Some(&block(
-            &root,
-            "b",
-            &[rd(
-                RecordType::EDKEY,
-                200,
-                RecordFlags::CRITICAL,
-                child.public_key().key(),
-            )],
-        )?),
-        100,
+    let target = block(
+        &root,
+        "b",
+        &[rd(
+            RecordType::EDKEY,
+            200,
+            RecordFlags::CRITICAL,
+            child.public_key().key(),
+        )],
     )?;
+    let expected_key = Block::decode(&target)?.query()?;
+    assert!(
+        matches!(r.effect(q)?.ok_or(Error::NotReady)?.kind, EffectKind::Cache { key } if key == expected_key)
+    );
+    r.cached(effect(&r, q)?, Some(&target), 100)?;
     cache(
         &mut r,
         q,
@@ -557,6 +788,12 @@ fn gns2dns_tries_every_server_security_and_never_reenters_gns() -> Result<(), Er
             RecordFlags::CRITICAL,
             b"example\x002001:db8::1\0",
         ),
+        rd(
+            RecordType::GNS2DNS,
+            200,
+            RecordFlags::CRITICAL,
+            b"example\x00192.0.2.2\0",
+        ),
         rd(RecordType::new(43), 200, RecordFlags::NONE, b"ds"),
         rd(RecordType::NICK, 200, RecordFlags::SUPPLEMENTAL, b"nick\0"),
     ];
@@ -564,12 +801,31 @@ fn gns2dns_tries_every_server_security_and_never_reenters_gns() -> Result<(), Er
     let mut r = Resolver::new(&mut i, Limits::default())?;
     let q = r.lookup(request(root.public_key(), "www.bridge", RecordType::A))?;
     cache(&mut r, q, &block(&root, "bridge", &records)?, 100)?;
-    assert!(
-        matches!(&r.effect(q)?.ok_or(Error::NotReady)?.kind,EffectKind::Dns{name,security,server,..}if name=="www.example"&&security.len()==1&&*server==IpAddr::V4(Ipv4Addr::new(192,0,2,1)))
-    );
-    let first = effect(&r, q)?;
-    r.failed(first, Error::Timeout, 100)?;
-    let second = effect(&r, q)?;
+    let original = r.effect(q)?.ok_or(Error::NotReady)?;
+    let EffectKind::Dns(attempt) = &original.kind else {
+        return Err(Error::NotReady);
+    };
+    assert_eq!(attempt.server(), IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+    assert_eq!(attempt.question().name(), "www.example");
+    assert_eq!(attempt.question().authority(), "example");
+    assert_eq!(attempt.question().record_type(), RecordType::A);
+    assert_eq!(attempt.question().security().len(), 1);
+    let question = attempt.question().clone();
+    let initial_steps = attempt.remaining_steps();
+    let first = original.id;
+    r.failed_counted(first, Error::Timeout, 1, 100)?;
+    let retry = r.effect(q)?.ok_or(Error::NotReady)?;
+    let EffectKind::Dns(attempt) = &retry.kind else {
+        return Err(Error::NotReady);
+    };
+    assert!(attempt.server().is_ipv6());
+    assert_eq!(attempt.remaining_steps(), initial_steps - 2);
+    assert!(core::ptr::eq(attempt.question().name(), question.name()));
+    assert!(core::ptr::eq(
+        attempt.question().security(),
+        question.security()
+    ));
+    let second = retry.id;
     assert_ne!(first, second);
     assert_eq!(
         r.resolved(
@@ -586,20 +842,144 @@ fn gns2dns_tries_every_server_security_and_never_reenters_gns() -> Result<(), Er
         Err(Error::Malformed)
     );
     assert_eq!(effect(&r, q)?, second);
-    r.resolved(
-        second,
-        &[rd(RecordType::A, 200, RecordFlags::NONE, &[192, 0, 2, 9])],
-        1,
-        100,
-    )?;
+    r.resolved_owned(second, Vec::new(), 1, 100)?;
+    let retry = r.effect(q)?.ok_or(Error::NotReady)?;
+    let EffectKind::Dns(attempt) = &retry.kind else {
+        return Err(Error::NotReady);
+    };
+    let server = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    assert_eq!(attempt.server(), server);
+    assert_eq!(attempt.remaining_steps(), initial_steps - 4);
+    assert!(core::ptr::eq(
+        attempt.question().security(),
+        question.security()
+    ));
+    let records = vec![
+        Record {
+            origin: Origin::Gns(root.public_key()),
+            expiration_time: 99,
+            record_type: RecordType::A,
+            flags: RecordFlags::NONE,
+            data: vec![192, 0, 2, 8],
+        },
+        Record {
+            origin: Origin::System,
+            expiration_time: 100,
+            record_type: RecordType::A,
+            flags: RecordFlags::NONE,
+            data: vec![192, 0, 2, 9],
+        },
+    ];
+    let rows = records.as_ptr();
+    let payload = records[1].data.as_ptr();
+    r.resolved_owned(retry.id, records, 1, 100)?;
     let answer = answer(&mut r, q)?;
+    assert_eq!(answer.as_ptr(), rows);
+    assert_eq!(answer[0].data.as_ptr(), payload);
     assert_eq!(answer[0].data, [192, 0, 2, 9]);
     assert_eq!(answer[1].record_type, RecordType::LEHO);
     assert_eq!(answer[1].data, b"www.example");
     assert_eq!(answer[0].origin, answer[1].origin);
-    assert!(matches!(answer[0].origin, Origin::Dns(_)));
+    assert_eq!(answer[0].origin, Origin::Dns(server));
     assert!(answer[1].flags.contains(RecordFlags::RELATIVE_EXPIRATION));
     assert_eq!(r.failed(first, Error::Timeout, 100), Err(Error::Stale));
+    Ok(())
+}
+
+#[test]
+fn owned_dns_reply_bounds_retained_storage_without_copying_fitting_payloads() -> Result<(), Error> {
+    const PAYLOAD_BUDGET: usize = 96;
+    const ROW_BUDGET: usize = 3;
+    let root = secret(53);
+    let signed = block(
+        &root,
+        "bridge",
+        &[rd(
+            RecordType::GNS2DNS,
+            200,
+            RecordFlags::CRITICAL,
+            b"example\x00192.0.2.1\0",
+        )],
+    )?;
+    let mut owner = Instance::new();
+    let mut resolver = Resolver::new(
+        &mut owner,
+        Limits {
+            records: ROW_BUDGET,
+            record_bytes: PAYLOAD_BUDGET,
+            ..Limits::default()
+        },
+    )?;
+    let query = resolver.lookup(request(root.public_key(), "www.bridge", RecordType::ANY))?;
+    cache(&mut resolver, query, &signed, 100)?;
+    let attempt = effect(&resolver, query)?;
+
+    let record = |kind, expiry, data| Record {
+        origin: Origin::Gns(root.public_key()),
+        expiration_time: expiry,
+        record_type: kind,
+        flags: RecordFlags::NONE,
+        data,
+    };
+    assert_eq!(
+        resolver.resolved_owned(
+            attempt,
+            vec![record(RecordType::TXT, 99, vec![0; PAYLOAD_BUDGET + 1])],
+            1,
+            100,
+        ),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        resolver.resolved_owned(attempt, vec![record(RecordType::A, 99, vec![0; 3])], 1, 100,),
+        Err(Error::Malformed)
+    );
+    assert_eq!(effect(&resolver, query)?, attempt);
+
+    let mut rows = Vec::with_capacity(64);
+    let address = vec![192, 0, 2, 10];
+    let original_address = address.as_ptr();
+    let mut text = Vec::with_capacity(PAYLOAD_BUDGET + 64);
+    text.extend_from_slice(b"valid DNS answer");
+    let oversized = text.as_ptr();
+    rows.push(record(RecordType::A, 200, address));
+    rows.push(record(RecordType::TXT, 201, text));
+    resolver.resolved_owned(attempt, rows, 1, 100)?;
+    let resolved = answer(&mut resolver, query)?;
+    assert_eq!(resolved.len(), ROW_BUDGET);
+    assert!(resolved.capacity() <= ROW_BUDGET);
+    assert_eq!(resolved[0].data.as_ptr(), original_address);
+    assert_eq!(resolved[1].data, b"valid DNS answer");
+    assert_ne!(resolved[1].data.as_ptr(), oversized);
+    assert_eq!(resolved[2].data, b"www.example");
+    assert!(
+        resolved
+            .iter()
+            .map(|record| record.data.capacity())
+            .sum::<usize>()
+            <= PAYLOAD_BUDGET
+    );
+    assert!(
+        resolved
+            .iter()
+            .all(|record| { record.origin == Origin::Dns(Ipv4Addr::new(192, 0, 2, 1).into()) })
+    );
+
+    let query = resolver.lookup(request(root.public_key(), "www.bridge", RecordType::TXT))?;
+    cache(&mut resolver, query, &signed, 100)?;
+    assert_eq!(
+        resolver.resolved_owned(
+            effect(&resolver, query)?,
+            vec![record(RecordType::TXT, 200, vec![1; PAYLOAD_BUDGET])],
+            1,
+            100,
+        ),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        resolver.take_result(query)?,
+        Some(Err(Failure::Fault(Error::Capacity)))
+    );
     Ok(())
 }
 
@@ -787,7 +1167,7 @@ fn relative_gns_nameserver_is_owned_child_and_cancellation_retires_child_attempt
         100,
     )?;
     assert!(
-        matches!(&r.effect(q)?.ok_or(Error::NotReady)?.kind,EffectKind::Dns{server,..}if *server==IpAddr::V4(Ipv4Addr::new(192,0,2,53)))
+        matches!(&r.effect(q)?.ok_or(Error::NotReady)?.kind,EffectKind::Dns(attempt) if attempt.server()==IpAddr::V4(Ipv4Addr::new(192,0,2,53)))
     );
     let dns = effect(&r, q)?;
     r.cancel(q)?;
@@ -828,7 +1208,7 @@ fn nameserver_dns_idna_and_all_addresses_are_tried() -> Result<(), Error> {
         1,
     )?;
     assert!(
-        matches!(&r.effect(q)?.ok_or(Error::NotReady)?.kind,EffectKind::Dns{name,..}if name=="xn--fa-hia.example")
+        matches!(&r.effect(q)?.ok_or(Error::NotReady)?.kind,EffectKind::Dns(attempt) if attempt.question().name()=="xn--fa-hia.example")
     );
     r.failed(effect(&r, q)?, Error::Timeout, 100)?;
     r.failed(effect(&r, q)?, Error::Timeout, 100)?;

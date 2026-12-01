@@ -1,5 +1,17 @@
 //! Physical endpoint ownership beneath one logical DHT peer and job graph.
 use super::*;
+use gnunet_wire::official::dht::{GetMessage, PutMessage, ResultMessage};
+
+fn records_route(frame: Frame<'_>) -> Result<bool, Fault> {
+    let options = match frame.header().message_type() {
+        mt::DHT_P2P_GET => GetMessage::from_frame(frame)?.options,
+        mt::DHT_P2P_PUT => PutMessage::from_frame(frame)?.options,
+        mt::DHT_P2P_RESULT => ResultMessage::from_frame(frame)?.options,
+        _ => return Ok(false),
+    };
+    Ok(options.contains(RouteOptions::RECORD_ROUTE))
+}
+
 impl<'id> Server<'id> {
     pub(super) fn connect_native(&mut self, native: NativePeer<'id>) -> Result<(), Error> {
         if self.peers.iter().any(|peer| peer.native == native) {
@@ -72,22 +84,20 @@ impl<'id> Server<'id> {
         if self.closing {
             return Ok(());
         }
+        let owner = self.owner.as_mut().ok_or(Fault::NotReady)?;
+        self.jobs.retain_live(owner.jobs().map(|info| info.job));
         // No replacement endpoint inherits this original unadmitted job choice.
-        for job in &mut self.jobs {
-            if job.target == Some(native) && !job.cancelled {
-                self.owner
-                    .as_mut()
-                    .ok_or(Fault::NotReady)?
-                    .cancel_job(job.job)?;
-                job.cancelled = true;
+        self.jobs.disarm_where(|job| {
+            if job.target == Some(native) {
+                owner.cancel_job(job.job)?;
+                return Ok(true);
             }
-        }
+            Ok(false)
+        })?;
         if !self.peers.iter().any(|other| other.token == peer.token) {
-            self.owner
-                .as_mut()
-                .ok_or(Fault::NotReady)?
-                .disconnect_peer(peer.token)?;
+            owner.disconnect_peer(peer.token)?;
         }
+        self.jobs.retain_live(owner.jobs().map(|info| info.job));
         // The actual TRANSPORT epoch retains its own admitted registrations.
         // Removing a desired CORE peer never transfers a cancel to another MQ.
         if self.peers.is_empty() {
@@ -136,7 +146,8 @@ impl<'id> Server<'id> {
         anchor: Anchor,
         entropy: &mut impl Entropy,
     ) -> Result<(), Error> {
-        if identity::tracked(wire)? && !self.native_identity_matches(native) {
+        let frame = Frame::decode(wire)?;
+        if records_route(frame)? && !self.native_identity_matches(native) {
             // Frame-level refusal: a valid old-local recipient signature cannot
             // be extended under the current PILS signer. The carrier stays live.
             return Err(Error(Arc::new(Cause::Identity)));
@@ -147,20 +158,12 @@ impl<'id> Server<'id> {
             .find(|peer| peer.native == native)
             .ok_or(Fault::Stale)?
             .token;
-        if Frame::decode(wire)?.header().message_type() == mt::DHT_P2P_HELLO {
+        if frame.header().message_type() == mt::DHT_P2P_HELLO {
             self.discovery
                 .observe(wire, Some(native.identity().0), anchor.now, true)?;
             self.report.hello_observations = self.report.hello_observations.saturating_add(1);
         } else {
-            let mut blocks = BuiltinBlocks {
-                context: BlockContext::new(&self.blocks.plugins, self.blocks.group_profile),
-                work: BlockWork {
-                    hello: &mut self.hello_scratch,
-                    hello_limits: self.limits.hello,
-                    hello_profile: self.blocks.hello_profile,
-                    pow: &mut self.pow,
-                },
-            };
+            let mut blocks = self.block_work.plugins(&self.blocks, self.limits.hello);
             let outcome = self.owner.as_mut().ok_or(Fault::NotReady)?.ingest_peer(
                 token,
                 wire,
@@ -171,11 +174,11 @@ impl<'id> Server<'id> {
             self.sync_jobs(anchor)?;
             let hello = match outcome {
                 network::Outcome::Put => {
-                    let actual = gnunet_wire::official::dht::PutMessage::decode(wire)?;
+                    let actual = PutMessage::from_frame(frame)?;
                     (actual.block_type == 13).then_some(actual.payload)
                 }
                 network::Outcome::Result | network::Outcome::UnmatchedResult => {
-                    let actual = gnunet_wire::official::dht::ResultMessage::decode(wire)?;
+                    let actual = ResultMessage::from_frame(frame)?;
                     (actual.block_type == 13).then_some(actual.payload)
                 }
                 _ => None,
@@ -196,7 +199,7 @@ impl<'id> Server<'id> {
         length: usize,
         tracked: bool,
     ) -> Result<Option<NativePeer<'id>>, Error> {
-        let original = &self.jobs[native_job_index(&self.jobs, job)?];
+        let original = self.jobs.get(job)?;
         if let Some(target) = original.target {
             return if self
                 .peers
@@ -244,9 +247,10 @@ impl<'id> Server<'id> {
                 let owner = self.owner.as_mut().ok_or(Fault::NotReady)?;
                 if !retired {
                     owner.cancel_job(job)?;
+                    self.jobs.disarm(job);
                 } else {
                     owner.retired(job)?;
-                    self.jobs.retain(|native| native.job != job);
+                    self.jobs.remove(job);
                 }
             }
             signer::Target::OwnHello(revision) => {
@@ -264,16 +268,12 @@ impl<'id> Server<'id> {
         if !ip.addresses_current() {
             return Ok(false);
         }
-        let Some(identity) = self.signer.identity() else {
-            return Ok(false);
-        };
         let Some(announcement) = self.signer.announcement() else {
             return Ok(false);
         };
         self.own_hello
             .refresh(
                 announcement,
-                identity,
                 ip.addresses().iter().map(|address| address.url()),
                 AbsoluteTime::from_micros(now),
             )

@@ -1,7 +1,10 @@
+mod body;
+
 use crate::{
     Error, Fault, HttpLimits, IoLease, Method, Proxy, ProxyKind, Request, State,
     transport::{Socket, authority, basic, copy, unescape},
 };
+use body::BodyBuffer;
 use http_body_util::Full;
 use hyper::{Request as HyperRequest, Version, body::Body};
 use hyper_util::rt::TokioIo;
@@ -273,17 +276,11 @@ pub(crate) async fn exchange(socket: Socket, input: Exchange<'_>) -> Result<Repl
             post_guard: None,
         });
     }
-    if request.method() != Method::Head
-        && response
-            .headers()
-            .get(hyper::header::CONTENT_LENGTH)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|n| n.parse::<u64>().ok())
-            .is_some_and(|n| n > limits.body_bytes as u64)
-    {
+    let headers_only = request.method() == Method::Head;
+    if !headers_only && head.length.is_some_and(|n| n > limits.body_bytes as u64) {
         return Err(Fault::Capacity.into());
     }
-    if request.method() != Method::Head
+    if !headers_only
         && response
             .headers()
             .get(hyper::header::CONTENT_ENCODING)
@@ -291,11 +288,7 @@ pub(crate) async fn exchange(socket: Socket, input: Exchange<'_>) -> Result<Repl
     {
         return Err(Fault::Unsupported.into());
     }
-    let mut body = Zeroizing::new(Vec::new());
-    if request.method() != Method::Head {
-        body.try_reserve_exact(limits.body_bytes)
-            .map_err(|_| Fault::Capacity)?;
-    }
+    let mut body = BodyBuffer::new(limits.body_bytes);
     let mut frames = 0usize;
     loop {
         let frame = poll_fn(|cx| {
@@ -330,13 +323,10 @@ pub(crate) async fn exchange(socket: Socket, input: Exchange<'_>) -> Result<Repl
             return Err(Fault::Capacity.into());
         }
         if let Ok(bytes) = frame.into_data() {
-            if request.method() == Method::Head && !bytes.is_empty() {
+            if headers_only && !bytes.is_empty() {
                 return Err(Fault::Malformed.into());
             }
-            if bytes.len() > limits.body_bytes.saturating_sub(body.len()) {
-                return Err(Fault::Capacity.into());
-            }
-            body.extend_from_slice(&bytes);
+            body.append(&bytes)?;
         }
         tokio::task::yield_now().await;
     }
@@ -347,7 +337,7 @@ pub(crate) async fn exchange(socket: Socket, input: Exchange<'_>) -> Result<Repl
     Ok(Reply {
         status,
         head,
-        body,
+        body: body.into_bytes(),
         post_guard,
     })
 }

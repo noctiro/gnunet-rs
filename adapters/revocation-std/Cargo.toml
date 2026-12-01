@@ -10,6 +10,7 @@ gnunet-revocation.workspace = true
 gnunet-block.workspace = true
 gnunet-crypto.workspace = true
 gnunet-gnsrecord.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-client-host.workspace = true
@@ -18,6 +19,8 @@ gnunet-setu-client-host.workspace = true
 gnunet-snapshot-host.workspace = true
 gnunet-service-runtime.workspace = true
 tokio = { workspace = true, features = ["sync", "rt", "time"] }
+
+[dev-dependencies]
 zeroize = { workspace = true, features = ["alloc"] }
 
 [lints]

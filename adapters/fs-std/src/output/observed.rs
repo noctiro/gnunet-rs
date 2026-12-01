@@ -261,7 +261,7 @@ impl OutputDir {
     ) -> Result<ReadFile, Box<ObservedFailure<E>>> {
         let parts = components(relative.as_ref()).map_err(ObservedFailure::operation)?;
         buffers
-            .prepare(content, limits)
+            .prepare(content.size, limits)
             .map_err(ObservedFailure::operation)?;
         let (name, directories) = parts
             .split_last()
@@ -327,7 +327,7 @@ impl OutputDir {
     ) -> Result<ReadFile, Box<ObservedFailure<E>>> {
         let parts = components(relative.as_ref()).map_err(ObservedFailure::operation)?;
         buffers
-            .prepare(content, options.limits)
+            .prepare(content.size, options.limits)
             .map_err(ObservedFailure::operation)?;
         let (name, directories) = parts
             .split_last()

@@ -4,16 +4,18 @@ pub(super) struct Stamp {
     pub(super) _marker: u8,
 }
 macro_rules! handle {
-    ($name:ident,$doc:literal) => {
+    ($name:ident, $doc:literal $(, $slot:ident)?) => {
         #[doc=$doc]
         #[derive(Clone, Debug)]
         pub struct $name {
             pub(super) owner: Rc<Stamp>,
-            pub(super) serial: u64,
+            pub(super) serial: NonZeroU64,
+            $(pub(super) $slot: PackedSlot,)?
         }
         impl PartialEq for $name {
             fn eq(&self, o: &Self) -> bool {
                 Rc::ptr_eq(&self.owner, &o.owner) && self.serial == o.serial
+                    $(&& self.$slot == o.$slot)?
             }
         }
         impl Eq for $name {}
@@ -21,7 +23,7 @@ macro_rules! handle {
             /// Diagnostic local generation, never a private wire field.
             #[must_use]
             pub const fn value(&self) -> u64 {
-                self.serial
+                self.serial.get()
             }
         }
     };
@@ -36,31 +38,45 @@ handle!(
 );
 handle!(
     Flow,
-    "One actual original accepted CADET channel, never a naked wire number."
+    "One actual original accepted CADET channel, never a naked wire number.",
+    slot
 );
 handle!(
     Input,
-    "One original accepted VPN frame awaiting actual processing receipt."
+    "One original accepted VPN frame awaiting actual processing receipt.",
+    slot
 );
+
+/// The original processing debt for one complete outer CADET delivery.
+#[derive(Debug)]
+#[must_use]
+pub struct InputBatch {
+    pub(super) flow: Flow,
+    pub(super) serial: NonZeroU64,
+}
+
 handle!(
     Write,
     "One immutable original output lease, scoped to this EXIT instance."
 );
 handle!(
     Dns,
-    "One exact original external DNS/socket request and its real results."
+    "One exact original external DNS/socket request and its real results.",
+    slot
 );
 /// Explicit bounded capacities; allocations follow actual use, never a thread.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Live/quarantined flow metadata slots.
     pub flows: usize,
-    /// Global exact ready-inner receipts retained until the actual outer ACK.
-    /// Native owners reserve channels*maximum-inner-frames within this bound.
+    /// Maximum inner frames reserved across unsettled outer deliveries.
+    /// Native owners fit channels times maximum inner frames within this bound.
     pub processing_receipts: usize,
     /// Immutable output records shared across TUN and CADET.
     pub output_frames: usize,
-    /// Exact retained wire/IP bytes across both queues.
+    /// Retained packet and frame allocation bytes across both queues, including
+    /// native packet prefixes and CADET envelopes. Submitted frames keep their
+    /// charge until settled.
     pub output_bytes: usize,
     /// Maximum complete raw IP packet (no jumbo packets).
     pub packet_bytes: usize,
@@ -68,7 +84,7 @@ pub struct Limits {
     pub peer_bytes: usize,
     /// Maximum actual DNS packet on the optional DNS port.
     pub dns_bytes: usize,
-    /// Bounded entropy/collision attempts per NAT allocation.
+    /// Bounded collision attempts for NAT allocation or DNS ID assignment.
     pub entropy_draws: u16,
     /// Idle expiry in caller monotonic microseconds.
     pub idle: u64,
@@ -218,8 +234,8 @@ pub enum Effect<'a> {
         flow: Flow,
     },
     /// Every forwarding effect for this exact original VPN input is
-    /// actually written. Host aggregates original outer DATA deliveries, then calls
-    /// acknowledged only after that actual native receive_done frame completes.
+    /// actually written. An outer DATA batch accounts for each receipt, then
+    /// settles only after that original native receive_done frame completes.
     Processed {
         /// Original channel.
         flow: Flow,

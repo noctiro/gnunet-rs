@@ -90,7 +90,7 @@ fn unscoped_sources_refuse_either_scoped_ipv6_endpoint_without_changing_bytes()
         let mut helper = [0; 68];
         packet::encode_helper(&raw, &mut helper)?;
         for input in [
-            raw::helper(OwnedFrame::copy_from(&helper)?),
+            OriginalInput::from_helper(OwnedFrame::copy_from(&helper)?),
             raw::native(OwnedFrame::copy_from(&raw)?, 0),
         ] {
             assert_eq!(
@@ -107,7 +107,7 @@ fn unscoped_sources_refuse_either_scoped_ipv6_endpoint_without_changing_bytes()
             if let Ok(input) = input {
                 assert_eq!(input.storage.bytes()[input.dns.clone()], [0; 12]);
                 input
-                    .admit(&mut engine, source, 1, 100)
+                    .admit(&mut engine, source, 1, 100, |_| Ok(()))
                     .map_err(|refused| refused.reason)?;
             }
         }
@@ -179,7 +179,7 @@ fn raw_sources_require_unicast_endpoints_in_the_original_wire_family() -> Result
             let mut helper = vec![0; packet::HELPER_PREFIX + length];
             packet::encode_helper(bytes, &mut helper)?;
             for input in [
-                raw::helper(OwnedFrame::copy_from(&helper)?),
+                OriginalInput::from_helper(OwnedFrame::copy_from(&helper)?),
                 raw::native(OwnedFrame::copy_from(bytes)?, 0),
             ] {
                 assert_eq!(
@@ -210,12 +210,14 @@ fn reply_permits_reject_foreign_requests_and_sources_without_reserving_output() 
     let mut second = core::Engine::new(&b, core::Limits::default())?;
     let source = first.attach_source()?;
     let other_source = second.attach_source()?;
-    let (request, permit) = query_packet()?
-        .admit(&mut first, source, 1, 100)
+    let permit = query_packet()?
+        .admit(&mut first, source, 1, 100, |_| Ok(()))
         .map_err(|refused| refused.reason)?;
-    let (other_request, other_permit) = query_packet()?
-        .admit(&mut second, other_source, 1, 100)
+    let request = permit.request();
+    let other_permit = query_packet()?
+        .admit(&mut second, other_source, 1, 100, |_| Ok(()))
         .map_err(|refused| refused.reason)?;
+    let other_request = other_permit.request();
     let mut response = DNS;
     response[2] |= 0x80;
     answer(&mut first, request, &response)?;
@@ -291,7 +293,7 @@ fn refused_input_preserves_source_capacity_and_non_dns_diagnostics() -> Result<(
         (&response[..], 53, Fault::Malformed, false),
     ] {
         let refused = match packet_with_dns(dns, port) {
-            Ok(input) => match input.admit(&mut engine, source, 1, 100) {
+            Ok(input) => match input.admit(&mut engine, source, 1, 100, |_| Ok(())) {
                 Ok(_) => return Err(Fault::Conflict),
                 Err(refused) => refused,
             },
@@ -302,10 +304,10 @@ fn refused_input_preserves_source_capacity_and_non_dns_diagnostics() -> Result<(
         assert_eq!(engine.requests().count(), 0);
         assert_eq!(engine.payload_bytes(), 0);
     }
-    let (request, _) = query_packet()?
-        .admit(&mut engine, source, 1, 100)
+    let permit = query_packet()?
+        .admit(&mut engine, source, 1, 100, |_| Ok(()))
         .map_err(|refused| refused.reason)?;
-    assert_eq!(engine.payload(request)?, DNS);
+    assert_eq!(engine.payload(permit.request())?, DNS);
     Ok(())
 }
 
@@ -318,9 +320,10 @@ fn transport_capacity_refusal_preserves_dns_and_unprepared_source_output() -> Re
     let instance = core::Instance::new();
     let mut engine = core::Engine::new(&instance, core::Limits::default())?;
     let source = engine.attach_source()?;
-    let (request, permit) = query_packet()?
-        .admit(&mut engine, source, 1, 100)
+    let permit = query_packet()?
+        .admit(&mut engine, source, 1, 100, |_| Ok(()))
         .map_err(|refused| refused.reason)?;
+    let request = permit.request();
     let mut response = vec![0; core::MAX_DNS_BYTES];
     response[..DNS.len()].copy_from_slice(&DNS);
     response[2] |= 0x80;
@@ -372,9 +375,10 @@ fn prefixed_padded_storage_admits_only_dns_and_preserves_reply_authority() -> Re
     let instance = core::Instance::new();
     let mut engine = core::Engine::new(&instance, core::Limits::default())?;
     let source = engine.attach_source()?;
-    let (request, permit) = input
-        .admit(&mut engine, source, 1, 100)
+    let permit = input
+        .admit(&mut engine, source, 1, 100, |_| Ok(()))
         .map_err(|refused| refused.reason)?;
+    let request = permit.request();
     assert_eq!(engine.payload(request)?, DNS);
     let mut response = DNS;
     response[2] |= 0x80;

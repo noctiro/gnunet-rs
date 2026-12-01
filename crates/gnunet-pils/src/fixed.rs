@@ -1,6 +1,6 @@
 //! Reference PILS authority for an identity selected by the platform.
 
-use super::{Action, ActiveIdentity, Announcement, Profile, fed_addresses};
+use super::{Action, ActiveIdentity, Announcement, Profile};
 use gnunet_hello::{HelloBuilder, Limits};
 use gnunet_types::Error;
 use gnunet_wire::official::pils::{PeerUpdate, Request};
@@ -62,7 +62,7 @@ impl<'memory> FixedService<'memory> {
         let Request::Feed { block } = request else {
             return self.identity.reply(request, out);
         };
-        let addresses = fed_addresses(block, scratch, self.limits)?;
+        let (addresses, _) = HelloBuilder::from_block(block, scratch, self.limits)?;
         self.publish(&addresses, now)?;
         Ok(Action::Broadcast {
             identity_changed: false,
@@ -74,7 +74,7 @@ impl<'memory> FixedService<'memory> {
     pub fn refresh(&mut self, scratch: &mut [u8], now: u64) -> Result<(), Error> {
         self.check_started()?;
         let current = PeerUpdate::decode(self.announcement())?;
-        let addresses = fed_addresses(current.block, scratch, self.limits)?;
+        let (addresses, _) = HelloBuilder::from_block(current.block, scratch, self.limits)?;
         self.publish(&addresses, now)
     }
 

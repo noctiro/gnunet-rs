@@ -36,7 +36,7 @@ impl Entropy for Random {
     }
 }
 #[tokio::test(flavor = "current_thread")]
-async fn impossible_empty_effect_budget_discards_original_large_receipt_then_accepts_next_kx()
+async fn impossible_empty_effect_budget_discards_original_receipt_then_accepts_larger_kx()
 -> Result<(), Box<dyn std::error::Error>> {
     let local = Identity::from_seed([3; 32]);
     let remote = Identity::from_seed([5; 32]);
@@ -101,12 +101,13 @@ async fn impossible_empty_effect_budget_discards_original_large_receipt_then_acc
         remote.peer(),
         local.peer(),
         Policy {
-            datagram_bytes: 192,
+            datagram_bytes: 4096,
             ..Policy::default()
         },
         100,
     )?;
-    let message = [0, 8, 0, 0, 0, 0, 0, 1];
+    let mut message = [0; 2048];
+    message[..2].copy_from_slice(&2048u16.to_be_bytes());
     let packet = sender.initial(&remote, &message, 1, 100, &mut Random)?;
     assert_eq!(
         raw.send_to(packet.bytes(), &local_address.into())?,

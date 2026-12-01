@@ -265,6 +265,13 @@ impl Stream {
     pub fn try_read(&self, bytes: &mut [u8]) -> io::Result<usize> {
         self.registration.0.try_read(bytes)
     }
+    pub(crate) fn poll_peek(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<usize>> {
+        self.registration.0.poll_peek(cx, buf)
+    }
     /// Poll original writable readiness without consuming bytes.
     pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.registration.0.poll_write_ready(cx)

@@ -2,11 +2,12 @@
 use crate::{Bounds, Manager, Provider};
 use gnunet_client::gns::{self, Lookup as WireLookup, WireId};
 use gnunet_gns::{Failure, Policy, QueryId};
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     accepted::{AcceptState, SocketEvent},
     clock::{ClockSubscription, Deadline, RuntimeClock},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{Budget, Framed, ReadStep, WriteProgress},
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::{AbsoluteTime, Duration, Error as Fault};
@@ -19,8 +20,15 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 
+mod calls;
+mod peer;
+mod peers;
 mod reply;
-use reply::{CallState, ReplyPlan};
+#[cfg(test)]
+mod tests;
+use calls::{AdmissionError, Calls, Owned};
+use peer::{Credit, Input, OutputDeadlines};
+use peers::Peers;
 
 /// Stable peer identity storage, independent of protocol request ID bytes.
 pub struct Instance {
@@ -46,6 +54,7 @@ impl Default for Instance {
 pub struct PeerId<'a> {
     owner: &'a u8,
     serial: u64,
+    slot: PackedSlot,
 }
 impl PartialEq for PeerId<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -233,26 +242,37 @@ pub enum Event<'p, 'q, P: Provider> {
     Stopped,
 }
 #[derive(Clone, Copy)]
-struct Reply<'p> {
-    peer: PeerId<'p>,
+struct Reply {
     wire: WireId,
-    serial: u64,
     hard: Instant,
+    call: Option<PackedSlot>,
 }
 struct Peer<'p> {
     id: PeerId<'p>,
-    io: Framed<Reply<'p>>,
-    input_hard: Option<Instant>,
-    partial: Option<(Reply<'p>, usize)>,
-    cancel_errors: Vec<Fault>,
-    output: Vec<Reply<'p>>,
+    io: Framed<Reply>,
+    input: Input,
+    calls: Owned,
+    output: OutputDeadlines,
 }
-struct Call<'p, 'q> {
-    peer: PeerId<'p>,
-    serial: u64,
-    wire: WireId,
-    bounds: Bounds,
-    state: CallState<'q>,
+enum PeerStep {
+    Pending,
+    Dispatch,
+    Read(usize),
+    Written(WriteProgress<Reply>),
+    Closed(Option<Error>),
+}
+
+enum InputStep<'p, 'q> {
+    Ignored(PeerId<'p>),
+    Rejected(WireId, Fault),
+    Admitted {
+        peer: PeerId<'p>,
+        wire: WireId,
+        query: QueryId<'q>,
+    },
+    AwaitAdmission,
+    AwaitPeerCall,
+    Closed(Fault),
 }
 /// Caller-driven frontend. Borrowing Manager keeps constructor failure from
 /// destroying an already live provider and lets the foreground finally retire it.
@@ -268,12 +288,9 @@ pub struct Server<'p, 'q, P: Provider> {
     options: ServiceOptions,
     unix: UnixAccess,
     limits: Limits,
-    peers: Vec<Peer<'p>>,
-    calls: Vec<Call<'p, 'q>>,
+    peers: Peers<'p>,
+    calls: Calls<'p, 'q>,
     peer_serial: u64,
-    call_serial: u64,
-    peer_cursor: usize,
-    call_cursor: usize,
     listener_cursor: usize,
     phase: usize,
     accept: AcceptState,
@@ -281,7 +298,6 @@ pub struct Server<'p, 'q, P: Provider> {
     manager_stopping: bool,
     stopped: bool,
     alarm: Option<Pin<Box<Sleep>>>,
-    alarm_at: Option<Instant>,
     logical: Option<Pin<Box<Deadline>>>,
     logical_at: Option<AbsoluteTime>,
 }
@@ -302,7 +318,7 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
             || limits.per_peer == 0
             || limits.per_peer > limits.calls
             || limits.output.frames == 0
-            || limits.output.bytes < 12
+            || limits.output.bytes < gns::RESULT_HEADER_LEN
             || limits.io_chunk_bytes == 0
             || limits.query_timeout.0 == 0
             || limits.query_timeout.0 == u64::MAX
@@ -314,14 +330,8 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
         {
             return Err(Fault::InvalidInput.into());
         }
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.peers)
-            .map_err(Error::Allocation)?;
-        let mut calls = Vec::new();
-        calls
-            .try_reserve_exact(limits.calls)
-            .map_err(Error::Allocation)?;
+        let peers = Peers::new(limits.peers)?;
+        let calls = Calls::new(limits.calls)?;
         let subscription = clock.subscribe().map_err(Error::Clock)?;
         let sample = clock.sample().map_err(Error::Clock)?;
         Ok(Self {
@@ -339,9 +349,6 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
             peers,
             calls,
             peer_serial: 0,
-            call_serial: 0,
-            peer_cursor: 0,
-            call_cursor: 0,
             listener_cursor: 0,
             phase: 0,
             accept: AcceptState::default(),
@@ -349,7 +356,6 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
             manager_stopping: false,
             stopped: false,
             alarm: None,
-            alarm_at: None,
             logical: None,
             logical_at: None,
         })
@@ -408,11 +414,16 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
         self.refused_clock = false;
         self.logical = None;
         self.logical_at = None;
+        // Native output kept running while input waited for the canonical clock.
+        self.peers.schedule_all();
         Ok(())
     }
     /// Fence new IPC admissions. Soft retains only already admitted calls and
     /// their actual reply writes; the foreground supplies its one fixed grace.
     pub fn request_stop(&mut self, mode: ShutdownMode) {
+        if self.stopping.is_none() && mode == ShutdownMode::Soft {
+            self.peers.schedule_all();
+        }
         self.stopping.get_or_insert(mode);
         if let Some(interceptor) = &mut self.interception {
             interceptor.begin_close(self.manager, mode == ShutdownMode::Immediate);
@@ -425,36 +436,27 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
             interceptor.begin_close(self.manager, true);
         }
     }
-    fn close_peer(&mut self, index: usize, cause: Option<Error>) -> Event<'p, 'q, P> {
-        let mut peer = self.peers.swap_remove(index);
+    fn close_peer(
+        &mut self,
+        slot: PackedSlot,
+        cause: Option<Error>,
+    ) -> Result<Event<'p, 'q, P>, Error> {
+        let mut peer = self.peers.remove(slot).ok_or(Fault::Stale)?;
         let pending_frames = peer.io.queued_frames();
         let pending_suffix_bytes = peer.io.remaining_bytes();
-        let partial_prefix_bytes = peer.partial.map_or(0, |(_, bytes)| bytes);
+        let partial_prefix_bytes = peer.io.written_prefix_bytes();
         peer.io.retire(); // actual old MQ before discarding any response suffix
         self.accept.client_closed();
-        let mut i = 0;
-        while i < self.calls.len() {
-            if self.calls[i].peer != peer.id {
-                i += 1;
-                continue;
-            }
-            if let Some(query) = self.calls[i].state.query() {
-                if let Err(error) = self.manager.cancel(query) {
-                    peer.cancel_errors.push(error);
-                }
-                i += 1; // keep original query/native cleanup debt until taken
-            } else {
-                self.calls.swap_remove(i);
-            }
-        }
-        Event::Closed {
+        self.calls
+            .disconnect(&mut peer.calls, |query| self.manager.cancel(query))?;
+        Ok(Event::Closed {
             peer: peer.id,
             cause,
-            cancel_errors: peer.cancel_errors,
+            cancel_errors: peer.calls.cancel_errors,
             pending_frames,
             pending_suffix_bytes,
             partial_prefix_bytes,
-        }
+        })
     }
     fn native_expiry(&mut self, cx: &mut Context<'_>) -> Result<Option<Event<'p, 'q, P>>, Error> {
         if let Some(event) = self.manager.poll_native_guard(cx)? {
@@ -465,50 +467,24 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
         {
             return Ok(Some(Event::Interception(event)));
         }
-        let now = Instant::now();
-        if let Some(i) = self
-            .peers
-            .iter()
-            .position(|peer| peer.input_hard.is_some_and(|hard| now >= hard))
-        {
-            return Ok(Some(self.close_peer(i, Some(Fault::Timeout.into()))));
+        let transport = self.peers.next_deadline();
+        let prepared = self.calls.next_deadline().and_then(|(at, peer)| {
+            (self.peers.get(peer.slot)?.id == peer).then_some((at, peer.slot))
+        });
+        let Some((at, slot)) = transport.into_iter().chain(prepared).min() else {
+            self.alarm = None;
+            return Ok(None);
+        };
+        if Instant::now() >= at {
+            return self.close_peer(slot, Some(Fault::Timeout.into())).map(Some);
         }
-        if let Some(i) = self
-            .peers
-            .iter()
-            .position(|peer| peer.output.iter().any(|reply| now >= reply.hard))
-        {
-            return Ok(Some(self.close_peer(i, Some(Fault::Timeout.into()))));
+        let alarm = self
+            .alarm
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+        if alarm.deadline() != at {
+            alarm.as_mut().reset(at);
         }
-        if let Some(peer) = self
-            .calls
-            .iter()
-            .find(|call| matches!(call.state, CallState::Ready(_)) && now >= call.bounds.hard())
-            .map(|call| call.peer)
-            && let Some(i) = self.peers.iter().position(|candidate| candidate.id == peer)
-        {
-            return Ok(Some(self.close_peer(i, Some(Fault::Timeout.into()))));
-        }
-        let target = self
-            .peers
-            .iter()
-            .filter_map(|peer| peer.input_hard)
-            .chain(
-                self.peers
-                    .iter()
-                    .flat_map(|peer| peer.output.iter().map(|reply| reply.hard)),
-            )
-            .chain(self.calls.iter().filter_map(|call| {
-                matches!(call.state, CallState::Ready(_)).then_some(call.bounds.hard())
-            }))
-            .min();
-        if self.alarm_at != target {
-            self.alarm_at = target;
-            self.alarm = target.map(|at| Box::pin(tokio::time::sleep_until(at)));
-        }
-        if let Some(alarm) = &mut self.alarm
-            && alarm.as_mut().poll(cx).is_ready()
-        {
+        if alarm.as_mut().poll(cx).is_ready() {
             cx.waker().wake_by_ref();
         }
         Ok(None)
@@ -555,7 +531,7 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
                 Poll::Ready(Ok(accepted)) => accepted,
             };
             let (connection, address, diagnostics) = accepted.into_parts();
-            if self.peers.len() == self.limits.peers {
+            if self.peers.is_full() {
                 drop(connection);
                 return Ok(Some(Event::Refused {
                     address,
@@ -577,298 +553,300 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
                 },
                 PeerAddress::Tcp(address) => self.options.access.allows(address.ip()),
             };
-            if !allowed || self.peers.len() == self.limits.peers {
+            if !allowed {
                 drop(connection);
                 return Ok(Some(Event::Refused {
                     address,
                     diagnostics,
-                    reason: if allowed {
-                        Fault::Capacity
-                    } else {
-                        Fault::PermissionDenied
-                    },
+                    reason: Fault::PermissionDenied,
                 }));
             }
             let serial = self.peer_serial.checked_add(1).ok_or(Fault::Overflow)?;
-            let mut cancel_errors = Vec::new();
-            cancel_errors
-                .try_reserve_exact(self.limits.per_peer)
-                .map_err(Error::Allocation)?;
-            let mut output = Vec::new();
-            output
-                .try_reserve_exact(self.limits.output.frames)
-                .map_err(Error::Allocation)?;
-            let io = Framed::new(
-                connection,
-                FrameLimits {
-                    frame_bytes: 65535,
-                    ordinary: self.limits.output,
-                    reserved: Budget::default(),
-                    accounting: Accounting::Retained,
-                    io_slice_bytes: self.limits.io_chunk_bytes,
-                },
-            )?;
-            let peer = PeerId {
-                owner: self.owner,
-                serial,
-            };
+            let peer = self
+                .peers
+                .attach(self.owner, serial, connection, self.limits)?;
             self.peer_serial = serial;
-            self.peers.push(Peer {
-                id: peer,
-                io,
-                input_hard: None,
-                partial: None,
-                cancel_errors,
-                output,
-            });
             return Ok(Some(Event::Accepted { peer, diagnostics }));
         }
         Ok(None)
     }
     fn reject(
         &mut self,
-        i: usize,
+        slot: PackedSlot,
         wire: WireId,
         reason: Fault,
     ) -> Result<Option<Event<'p, 'q, P>>, Error> {
-        if !self.peers[i].io.capacity(12, Class::Ordinary) {
-            return Ok(None);
-        }
-        self.peers[i].io.reserve(12, Class::Ordinary)?;
-        let serial = self.call_serial.checked_add(1).ok_or(Fault::Overflow)?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(12).map_err(Error::Allocation)?;
-        bytes.resize(12, 0);
-        gns::encode_result(wire, &[], &mut bytes)?;
-        let peer = self.peers[i].id;
-        let hard = self.peers[i].input_hard.ok_or(Fault::NotReady)?;
-        let origin = Reply {
-            peer,
-            wire,
-            serial,
-            hard,
-        };
-        self.peers[i]
-            .io
-            .enqueue_owned(OwnedFrame::new(bytes), origin, Class::Ordinary)
-            .map_err(|rejected| Error::Protocol(rejected.reason))?;
-        self.peers[i].output.push(origin);
-        self.call_serial = serial;
-        self.peers[i].io.release_frame();
-        self.peers[i].input_hard = None;
-        Ok(Some(Event::Rejected { peer, wire, reason }))
+        let queued = self
+            .peers
+            .edit(slot, |peer, _| {
+                let origin = Reply {
+                    wire,
+                    hard: peer.input.hard().ok_or(Fault::NotReady)?,
+                    call: None,
+                };
+                if !peer.try_queue(origin, gns::RESULT_HEADER_LEN, |bytes| {
+                    gns::encode_result(wire, &[], bytes)
+                })? {
+                    peer.input.block(Credit::Output)?;
+                    return Ok::<_, Fault>(None);
+                }
+                peer.end_input();
+                Ok(Some(peer.id))
+            })
+            .ok_or(Fault::Stale)??;
+        Ok(queued.map(|peer| {
+            self.peers.schedule(slot);
+            Event::Rejected { peer, wire, reason }
+        }))
     }
     fn dispatch(
         &mut self,
-        i: usize,
+        slot: PackedSlot,
         now: AbsoluteTime,
         native: Instant,
     ) -> Result<Option<Event<'p, 'q, P>>, Error> {
         if self.stopping.is_some() {
             return Ok(None);
         }
-        let peer = self.peers[i].id;
-        let frame = self.peers[i].io.frame().ok_or(Fault::NotReady)?;
-        if frame.get(2..4) != Some(500u16.to_be_bytes().as_slice()) {
-            if self.options.tolerant {
-                self.peers[i].io.release_frame();
-                self.peers[i].input_hard = None;
-                return Ok(Some(Event::Ignored(peer)));
+        let step = self
+            .peers
+            .edit(slot, |peer, _| {
+                let frame = peer.io.frame().ok_or(Fault::NotReady)?;
+                let kind = gnunet_wire::official::message_type::GNS_LOOKUP.value();
+                if frame.get(2..4) != Some(kind.to_be_bytes().as_slice()) {
+                    if self.options.tolerant {
+                        peer.end_input();
+                        return Ok(InputStep::Ignored(peer.id));
+                    }
+                    return Ok(InputStep::Closed(Fault::Unsupported));
+                }
+                let Some(id) = frame.get(4..8) else {
+                    return Ok(InputStep::Closed(Fault::Truncated));
+                };
+                let wire = WireId(id.try_into().map_err(|_| Fault::Truncated)?);
+                let lookup = match WireLookup::decode(frame) {
+                    Ok(lookup) => lookup,
+                    Err(reason) => return Ok(InputStep::Rejected(wire, reason)),
+                };
+                let Ok(name) = std::str::from_utf8(lookup.name()) else {
+                    return Ok(InputStep::Rejected(wire, Fault::Malformed));
+                };
+                let parameters = lookup.parameters();
+                let policy = match Policy::from_local_options(parameters.options.bits()) {
+                    Ok(policy) => policy,
+                    Err(reason) => return Ok(InputStep::Rejected(wire, reason)),
+                };
+                if peer.calls.len() == self.limits.per_peer {
+                    return Ok(InputStep::AwaitPeerCall);
+                }
+                if self.calls.is_full() || !self.manager.accepts_query() {
+                    return Ok(InputStep::AwaitAdmission);
+                }
+                let input_hard = peer.input.hard().ok_or(Fault::NotReady)?;
+                if Instant::now() >= input_hard {
+                    return Ok(InputStep::Closed(Fault::Timeout));
+                }
+                let until = AbsoluteTime::from_micros(
+                    now.as_micros()
+                        .checked_add(self.limits.query_timeout.0)
+                        .ok_or(Fault::Overflow)?,
+                );
+                let hard = native
+                    .checked_add(std::time::Duration::from_micros(
+                        self.limits.query_timeout.0,
+                    ))
+                    .ok_or(Fault::Overflow)?;
+                let bounds = Bounds::new(until, hard)?;
+                let request = gnunet_gns::Lookup {
+                    zone: parameters.zone,
+                    name,
+                    record_type: parameters.record_type,
+                    policy,
+                    recursion_limit: parameters.recursion_depth,
+                };
+                let query = match self.calls.admit(
+                    &mut peer.calls,
+                    peer.id,
+                    wire,
+                    hard,
+                    self.limits.per_peer,
+                    || self.manager.lookup(request, bounds, now),
+                ) {
+                    Ok(query) => query,
+                    Err(AdmissionError::Storage(error)) => return Err(error),
+                    Err(AdmissionError::Query(Fault::WouldBlock)) => {
+                        return Ok(InputStep::AwaitAdmission);
+                    }
+                    Err(AdmissionError::Query(error)) => {
+                        return Ok(InputStep::Rejected(wire, error));
+                    }
+                };
+                if Instant::now() >= input_hard {
+                    return Ok(InputStep::Closed(Fault::Timeout));
+                }
+                peer.end_input();
+                Ok(InputStep::Admitted {
+                    peer: peer.id,
+                    wire,
+                    query,
+                })
+            })
+            .ok_or(Fault::Stale)??;
+        let event = match step {
+            InputStep::Ignored(peer) => Event::Ignored(peer),
+            InputStep::Admitted { peer, wire, query } => Event::Lookup { peer, wire, query },
+            InputStep::Rejected(wire, reason) => return self.reject(slot, wire, reason),
+            InputStep::Closed(reason) => {
+                return self.close_peer(slot, Some(reason.into())).map(Some);
             }
-            return Ok(Some(self.close_peer(i, Some(Fault::Unsupported.into()))));
-        }
-        let Some(id) = frame.get(4..8) else {
-            return Ok(Some(self.close_peer(i, Some(Fault::Truncated.into()))));
+            InputStep::AwaitPeerCall => {
+                self.peers
+                    .edit(slot, |peer, _| peer.input.block(Credit::PeerCall))
+                    .ok_or(Fault::Stale)??;
+                return Ok(None);
+            }
+            InputStep::AwaitAdmission => {
+                self.peers.await_admission(slot)?;
+                return Ok(None);
+            }
         };
-        let wire = WireId(id.try_into().map_err(|_| Fault::Truncated)?);
-        let lookup = match WireLookup::decode(frame) {
-            Ok(value) => value,
-            Err(reason) => return self.reject(i, wire, reason),
-        };
-        let name = match std::str::from_utf8(lookup.name()) {
-            Ok(value) => value,
-            Err(_) => return self.reject(i, wire, Fault::Malformed),
-        };
-        let parameters = lookup.parameters();
-        let policy = match Policy::from_local_options(parameters.options.bits()) {
-            Ok(value) => value,
-            Err(reason) => return self.reject(i, wire, reason),
-        };
-        if self.calls.len() == self.limits.calls
-            || self.calls.iter().filter(|call| call.peer == peer).count() == self.limits.per_peer
-        {
-            return Ok(None); // keep the same complete frame under real backpressure
-        }
-        if self.peers[i]
-            .input_hard
-            .is_some_and(|hard| Instant::now() >= hard)
-        {
-            return Ok(Some(self.close_peer(i, Some(Fault::Timeout.into()))));
-        }
-        let serial = self.call_serial.checked_add(1).ok_or(Fault::Overflow)?;
-        let until = AbsoluteTime::from_micros(
-            now.as_micros()
-                .checked_add(self.limits.query_timeout.0)
-                .ok_or(Fault::Overflow)?,
-        );
-        let hard = native
-            .checked_add(std::time::Duration::from_micros(
-                self.limits.query_timeout.0,
-            ))
-            .ok_or(Fault::Overflow)?;
-        let bounds = Bounds::new(until, hard)?;
-        let query = match self.manager.lookup(
-            gnunet_gns::Lookup {
-                zone: parameters.zone,
-                name,
-                record_type: parameters.record_type,
-                policy,
-                recursion_limit: parameters.recursion_depth,
-            },
-            bounds,
-            now,
-        ) {
-            Ok(query) => query,
-            Err(Fault::WouldBlock) => return Ok(None),
-            Err(reason) => return self.reject(i, wire, reason),
-        };
-        self.call_serial = serial;
-        self.calls.push(Call {
-            peer,
-            serial,
-            wire,
-            bounds,
-            state: CallState::Resolving(query),
-        });
-        if self.peers[i]
-            .input_hard
-            .is_some_and(|hard| Instant::now() >= hard)
-        {
-            return Ok(Some(self.close_peer(i, Some(Fault::Timeout.into()))));
-        }
-        self.peers[i].io.release_frame();
-        self.peers[i].input_hard = None;
-        Ok(Some(Event::Lookup { peer, query, wire }))
+        self.peers.schedule(slot);
+        Ok(Some(event))
     }
     fn poll_peers(
         &mut self,
         cx: &mut Context<'_>,
         now: Option<(AbsoluteTime, Instant)>,
     ) -> Result<Option<Event<'p, 'q, P>>, Error> {
-        for _ in 0..self.peers.len() {
-            let i = self.peer_cursor % self.peers.len();
-            self.peer_cursor = (i + 1) % self.peers.len();
-            if self.stopping == Some(ShutdownMode::Immediate)
-                || self.stopping == Some(ShutdownMode::Soft)
-                    && !self.calls.iter().any(|call| call.peer == self.peers[i].id)
-                    && self.peers[i].io.queued_frames() == 0
+        if let Some((now, native)) = now
+            && self.stopping.is_none()
+            && !self.calls.is_full()
+            && self.manager.accepts_query()
+        {
+            // Admission waiters already hold complete frames. Consume freed
+            // credit in arrival order before admitting a newly read frame.
+            while !self.calls.is_full()
+                && self.manager.accepts_query()
+                && let Some(slot) = self.peers.next_admission()
             {
-                return Ok(Some(self.close_peer(i, None)));
-            }
-            let peer = self.peers[i].id;
-            match self.peers[i].io.poll_write(cx) {
-                Poll::Ready(Err(error)) => {
-                    return Ok(Some(self.close_peer(i, Some(Error::Io(error)))));
-                }
-                Poll::Ready(Ok(progress)) => {
-                    if progress.origin.peer != peer {
-                        return Err(Fault::Stale.into());
-                    }
-                    if progress.complete {
-                        self.peers[i].partial = None;
-                        self.peers[i]
-                            .output
-                            .retain(|reply| reply.serial != progress.origin.serial);
-                        self.calls.retain(|call| {
-                            call.peer != peer || call.serial != progress.origin.serial
-                        });
-                    } else {
-                        let old = self.peers[i]
-                            .partial
-                            .filter(|(reply, _)| reply.serial == progress.origin.serial)
-                            .map_or(0, |(_, bytes)| bytes);
-                        self.peers[i].partial = Some((
-                            progress.origin,
-                            old.checked_add(progress.bytes).ok_or(Fault::Overflow)?,
-                        ));
-                    }
-                    return Ok(Some(Event::Written {
-                        peer,
-                        wire: progress.origin.wire,
-                        bytes: progress.bytes,
-                        complete: progress.complete,
-                    }));
-                }
-                Poll::Pending => {}
-            }
-            if self.stopping.is_some() {
-                continue;
-            }
-            let Some((now, native)) = now else {
-                continue;
-            };
-            if self.peers[i].io.frame().is_some() {
-                if let Some(event) = self.dispatch(i, now, native)? {
+                if let Some(event) = self.dispatch(slot, now, native)? {
                     return Ok(Some(event));
                 }
-                continue;
             }
-            let started = Instant::now();
-            match self.peers[i].io.poll_read(cx) {
-                Poll::Pending => {}
-                Poll::Ready(Err(error)) => {
-                    return Ok(Some(self.close_peer(i, Some(Error::Io(error)))));
-                }
-                Poll::Ready(Ok(ReadStep::Eof)) => return Ok(Some(self.close_peer(i, None))),
-                Poll::Ready(Ok(ReadStep::Progress { bytes, .. })) => {
-                    if self.peers[i].input_hard.is_none() {
-                        self.peers[i].input_hard = Some(
-                            started
-                                .checked_add(self.limits.input_timeout)
-                                .ok_or(Fault::Overflow)?,
-                        );
-                    }
-                    return Ok(Some(Event::Read { peer, bytes }));
+        }
+        if self.peers.begin(cx.waker()) {
+            while let Some(slot) = self.peers.next_io() {
+                if let Some(event) = self.poll_peer(slot, now)? {
+                    return Ok(Some(event));
                 }
             }
         }
         Ok(None)
     }
-    fn replies(&mut self) -> Result<Option<Event<'p, 'q, P>>, Error> {
-        for _ in 0..self.calls.len() {
-            let i = self.call_cursor % self.calls.len();
-            self.call_cursor = (i + 1) % self.calls.len();
-            if matches!(self.calls[i].state, CallState::Queued) {
-                continue;
-            }
-            if let Some(query) = self.calls[i].state.query() {
-                let Some(outcome) = self.manager.take_result(query)? else {
-                    continue;
+
+    fn poll_peer(
+        &mut self,
+        slot: PackedSlot,
+        now: Option<(AbsoluteTime, Instant)>,
+    ) -> Result<Option<Event<'p, 'q, P>>, Error> {
+        let (peer, step) = self
+            .peers
+            .edit(slot, |client, wake| {
+                let step = if self.stopping == Some(ShutdownMode::Immediate)
+                    || self.stopping == Some(ShutdownMode::Soft)
+                        && client.calls.is_empty()
+                        && client.io.queued_frames() == 0
+                {
+                    PeerStep::Closed(None)
+                } else {
+                    let cx = &mut Context::from_waker(wake);
+                    match client.poll_output(cx) {
+                        Poll::Ready(Err(error)) => PeerStep::Closed(Some(Error::Io(error))),
+                        Poll::Ready(Ok(progress)) => {
+                            if progress.complete {
+                                if let Some(call) = progress.origin.call {
+                                    self.calls.written(call, client)?;
+                                    client.input.release_credit(Credit::PeerCall);
+                                }
+                                self.calls.released_output(client);
+                                client.input.release_credit(Credit::Output);
+                            }
+                            PeerStep::Written(progress)
+                        }
+                        Poll::Pending
+                            if self.stopping.is_some()
+                                || now.is_none()
+                                || client.input.blocked() =>
+                        {
+                            PeerStep::Pending
+                        }
+                        Poll::Pending if client.io.frame().is_some() => PeerStep::Dispatch,
+                        Poll::Pending => {
+                            let started = Instant::now();
+                            match client.io.poll_read(cx) {
+                                Poll::Pending => PeerStep::Pending,
+                                Poll::Ready(Err(error)) => PeerStep::Closed(Some(Error::Io(error))),
+                                Poll::Ready(Ok(ReadStep::Eof)) => PeerStep::Closed(None),
+                                Poll::Ready(Ok(ReadStep::Progress { bytes, .. })) => {
+                                    if client.input.hard().is_none() {
+                                        client.input = Input::Active(
+                                            started
+                                                .checked_add(self.limits.input_timeout)
+                                                .ok_or(Fault::Overflow)?,
+                                        );
+                                    }
+                                    PeerStep::Read(bytes)
+                                }
+                            }
+                        }
+                    }
                 };
-                self.calls[i].state = CallState::Ready(ReplyPlan::new(outcome));
+                Ok::<_, Fault>((client.id, step))
+            })
+            .ok_or(Fault::Stale)??;
+        let event = match step {
+            PeerStep::Pending => return Ok(None),
+            PeerStep::Closed(cause) => return self.close_peer(slot, cause).map(Some),
+            PeerStep::Dispatch => {
+                let (now, native) = now.ok_or(Fault::NotReady)?;
+                return self.dispatch(slot, now, native);
             }
-            let peer = self.calls[i].peer;
-            let Some(p) = self.peers.iter().position(|candidate| candidate.id == peer) else {
-                self.calls.swap_remove(i);
-                continue;
-            };
-            if self.stopping == Some(ShutdownMode::Immediate) {
-                continue;
-            }
-            let wire = self.calls[i].wire;
-            let origin = Reply {
+            PeerStep::Read(bytes) => Event::Read { peer, bytes },
+            PeerStep::Written(progress) => Event::Written {
                 peer,
-                wire,
-                serial: self.calls[i].serial,
-                hard: self.calls[i].bounds.hard(),
-            };
-            let Some(queued) = self.calls[i]
-                .state
-                .try_queue(&mut self.peers[p].io, origin)?
-            else {
+                wire: progress.origin.wire,
+                bytes: progress.bytes,
+                complete: progress.complete,
+            },
+        };
+        self.peers.schedule(slot);
+        Ok(Some(event))
+    }
+
+    fn manager_event(
+        &mut self,
+        event: crate::manager::ProviderEvent<'q, P>,
+    ) -> Result<Event<'p, 'q, P>, Error> {
+        if let crate::manager::Event::Ready { query } = &event {
+            self.calls
+                .resolve(*query, || self.manager.take_result(*query))?;
+        }
+        if let Some(interceptor) = &mut self.interception {
+            interceptor.manager_event(&event);
+        }
+        Ok(Event::Manager(event))
+    }
+
+    fn replies(&mut self) -> Result<Option<Event<'p, 'q, P>>, Error> {
+        while let Some((slot, peer, wire)) = self.calls.next_offer() {
+            let queued = self
+                .peers
+                .edit(peer.slot, |client, _| self.calls.offer(slot, client))
+                .ok_or(Fault::Stale)??;
+            let Some(queued) = queued else {
                 continue;
             };
-            self.peers[p].output.push(origin);
+            self.peers.schedule(peer.slot);
             return Ok(Some(Event::Reply {
                 peer,
                 wire,
@@ -899,8 +877,8 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
             return Poll::Pending;
         }
         if self.stopping == Some(ShutdownMode::Immediate) {
-            if !self.peers.is_empty() {
-                return Poll::Ready(Ok(self.close_peer(0, None)));
+            if let Some(slot) = self.peers.first_slot() {
+                return Poll::Ready(self.close_peer(slot, None));
             }
             self.begin_manager_stop()?;
         } else if self.stopping == Some(ShutdownMode::Soft)
@@ -944,7 +922,7 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
                     };
                     match result {
                         Poll::Pending => None,
-                        Poll::Ready(Ok(event)) => Some(Event::Manager(event)),
+                        Poll::Ready(Ok(event)) => Some(self.manager_event(event)?),
                         Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
                     }
                 }
@@ -974,16 +952,8 @@ impl<'p, 'q, P: Provider> Server<'p, 'q, P> {
         {
             // Consume canceled/completed logical rows after all real native tasks
             // retired. No output is manufactured for already closed clients.
-            let mut i = 0;
-            while i < self.calls.len() {
-                if let Some(query) = self.calls[i].state.query()
-                    && self.manager.take_result(query)?.is_none()
-                {
-                    i += 1;
-                    continue;
-                }
-                self.calls.swap_remove(i);
-            }
+            self.calls
+                .drain(|query| Ok(self.manager.take_result(query)?.is_some()))?;
             if self.calls.is_empty() {
                 self.stopped = true;
                 self.subscription = None;

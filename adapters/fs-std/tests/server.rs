@@ -5,13 +5,18 @@
     clippy::panic_in_result_fn,
     reason = "Fallible native service tests assert original owner retirement, actual output bytes and durable index state"
 )]
+#[path = "server/client_readiness.rs"]
+mod client_readiness;
+#[path = "server/retained_peer_reply.rs"]
+mod retained_peer_reply;
+
 use gnunet_config::Configuration;
 use gnunet_fs::{content, service as pure};
 use gnunet_fs_host::{
     index::{Index, Limits as IndexLimits, OnDemand},
     server::{
-        Limits, NoPeers, Ports, Progress, Server, UnixAccess,
-        ports::{self, Lookup, LookupProgress, NoSigner, StorePort},
+        Limits, NoPeers, PeerRouter, Ports, Progress, Server, UnixAccess,
+        ports::{self, LocationSigner, Lookup, LookupProgress, NoSigner, StorePort},
     },
 };
 use gnunet_service_runtime::local::{Listener as LocalListener, Stream};
@@ -47,8 +52,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-type Native<'id, 'slots, 'seen, S = ControlledStore> =
-    Server<'id, 'slots, 'seen, S, NoSigner, NoPeers>;
+type Native<'id, 'slots, 'seen, S = ControlledStore, R = NoPeers> =
+    Server<'id, 'slots, 'seen, S, NoSigner, R>;
 const WAIT: Duration = Duration::from_secs(3);
 
 struct Directory(PathBuf);
@@ -232,12 +237,21 @@ fn make_server_with_store<'id, 'slots, 'seen, S: StorePort>(
     datastore: S,
     rescan_interval: Duration,
 ) -> TestResult<Native<'id, 'slots, 'seen, S>> {
+    make_server_with_router(protocol, directory, datastore, NoPeers, rescan_interval)
+}
+fn make_server_with_router<'id, 'slots, 'seen, S: StorePort, R: PeerRouter>(
+    protocol: pure::Service<'id, 'slots, 'seen>,
+    directory: &Directory,
+    datastore: S,
+    peers: R,
+    rescan_interval: Duration,
+) -> TestResult<Native<'id, 'slots, 'seen, S, R>> {
     Ok(Server::new(
         protocol,
         Ports {
             datastore,
             signer: NoSigner,
-            peers: NoPeers,
+            peers,
             index: Index::open(directory.index(), IndexLimits::default())?,
             clock: Arc::new(SystemClock),
         },
@@ -304,7 +318,10 @@ async fn read_frame(socket: &mut Stream) -> io::Result<Vec<u8>> {
     socket.read_exact(&mut frame[4..]).await?;
     Ok(frame)
 }
-async fn step(server: &mut Native<'_, '_, '_>, listeners: &[Listener<'_>]) -> TestResult {
+async fn step<S: StorePort, L: LocationSigner, R: PeerRouter>(
+    server: &mut Server<'_, '_, '_, S, L, R>,
+    listeners: &[Listener<'_>],
+) -> TestResult {
     match timeout(
         WAIT,
         server.drive(listeners, Some(Instant::now() + WAIT), |_| {}),
@@ -330,8 +347,8 @@ async fn drain_ready(server: &mut Native<'_, '_, '_>, listeners: &[Listener<'_>]
     Err(io::Error::other("bounded fixture did not settle its ready work").into())
 }
 // Retain the original socket IO future and cancel only each observation wait.
-async fn with_server<T, S: StorePort>(
-    server: &mut Native<'_, '_, '_, S>,
+async fn with_server<T, S: StorePort, R: PeerRouter>(
+    server: &mut Native<'_, '_, '_, S, R>,
     listeners: &[Listener<'_>],
     io: impl Future<Output = io::Result<T>>,
 ) -> TestResult<T> {
@@ -358,7 +375,7 @@ async fn with_server<T, S: StorePort>(
         }
     }
 }
-async fn stopped<S: StorePort>(server: &mut Native<'_, '_, '_, S>) -> TestResult {
+async fn stopped<S: StorePort, R: PeerRouter>(server: &mut Native<'_, '_, '_, S, R>) -> TestResult {
     let report = timeout(WAIT, server.shutdown(|_| {})).await?;
     assert!(report.worker_quiesced);
     if let Some(error) = report.failure {
@@ -433,6 +450,324 @@ fn loopback_keyword_search_survives_a_datastore_read_interruption() -> TestResul
 }
 
 #[test]
+fn dht_publication_sends_the_original_datastore_value_as_a_put() -> TestResult {
+    use gnunet_datastore_host as ds;
+    use gnunet_dht_client_host as dht;
+    use gnunet_fs_host::server::{
+        PeerRouter,
+        dht::{Limits as RouterLimits, Router, publication},
+        gap::storage::Datastore,
+    };
+    use gnunet_service_runtime::clock::RuntimeClock;
+    use gnunet_types::Duration as DatastoreTimeout;
+    use gnunet_wire::official::{datastore, dht::RouteOptions};
+
+    let directory = Directory::new()?;
+    let block = include_bytes!("../../../crates/gnunet-fs/tests/ublock_vectors/c-keyword.bin");
+    let key = gnunet_crypto::hash512(&block[72..104]);
+    let expiration = AbsoluteTime::NEVER;
+    let runtime = runtime()?;
+    let _entered = runtime.enter();
+    runtime.block_on(timeout(WAIT, async {
+        let datastore_path = directory.0.join("datastore.sock");
+        let dht_path = directory.0.join("dht.sock");
+        let datastore_listener = LocalListener::bind(&datastore_path)?;
+        let dht_listener = LocalListener::bind(&dht_path)?;
+        let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+
+        let mut ds_instance = ds::Instance::new();
+        let mut slots = [ds::Slot::new()];
+        let mut reservations = [];
+        let ds_protocol = ds::ProtocolClient::new(
+            &mut ds_instance,
+            &mut slots,
+            &mut reservations,
+            ds::ProtocolLimits {
+                max_pending: 1,
+                max_frame_bytes: 2048,
+                max_lifetime: DatastoreTimeout(1_000_000),
+                ..ds::ProtocolLimits::default()
+            },
+        )?;
+        let source = Datastore::new(
+            ds::Client::new(
+                ds_protocol,
+                ds::EndpointSource::unix_with_clock(datastore_path, Arc::clone(&clock)),
+                ds::Limits {
+                    frame_bytes: 2048,
+                    reply_frames: 1,
+                    reply_bytes: 2048,
+                    io_slice_bytes: 127,
+                },
+            )?,
+            DatastoreTimeout(1_000_000),
+        )
+        .map_err(|error| -> Box<dyn std::error::Error> { error })?;
+        let mut dht_instance = dht::Instance::new();
+        let mut router = Router::new(
+            &mut dht_instance,
+            dht::EndpointSource::unix_with_clock(dht_path, clock),
+            RouterLimits {
+                block_bytes: block.len(),
+                io_slice_bytes: 71,
+                ..RouterLimits::default()
+            },
+        )?;
+        router.install_publisher(Box::new(source), publication::Limits::default())?;
+
+        let peers = async {
+            let (mut store, _) = datastore_listener.accept().await?;
+            assert_eq!(
+                datastore::Request::decode(&read_frame(&mut store).await?)?,
+                datastore::Request::ZeroAnonymity {
+                    kind: BlockType::UBLOCK.value(),
+                    next_uid: 0
+                },
+            );
+            let row = stored(
+                &key,
+                block,
+                BlockType::UBLOCK.value(),
+                5,
+                expiration.as_micros(),
+            )?;
+            store.write_all(row.bytes()).await?;
+
+            let (mut peer, _) = dht_listener.accept().await?;
+            let wire = read_frame(&mut peer).await?;
+            assert_eq!(
+                dht::ipc::Request::decode(&wire)?,
+                dht::ipc::Request::Put(dht::ipc::Put {
+                    block_type: BlockType::UBLOCK.value(),
+                    options: u32::from(RouteOptions::DEMULTIPLEX_EVERYWHERE.bits()),
+                    replication: 5,
+                    expiration,
+                    key: &key,
+                    payload: block,
+                })
+            );
+            Ok::<_, Box<dyn std::error::Error>>((store, peer))
+        };
+        let writing = async {
+            while !router
+                .publication_report()
+                .is_some_and(|r| r.puts_written == 1)
+            {
+                let _progress = poll_fn(|cx| router.poll(cx, false)).await?;
+            }
+            Ok::<_, Box<dyn std::error::Error>>(())
+        };
+        let (_sockets, ()) = tokio::try_join!(peers, writing)?;
+        let report = router
+            .publication_report()
+            .ok_or("missing publication report")?;
+        assert_eq!(
+            (report.rows, report.puts_admitted, report.puts_written),
+            (1, 1, 1)
+        );
+        Ok::<_, Box<dyn std::error::Error>>(())
+    }))??;
+    Ok(())
+}
+
+#[test]
+fn dht_routes_use_original_keys_and_retire_partial_stop_at_the_native_fence() -> TestResult {
+    use gnunet_dht_client_host::{EndpointSource, Instance, LossCause, ipc};
+    use gnunet_fs_host::server::{
+        PeerProgress, PeerRouter, RouteAdmission,
+        dht::{Limits as RouterLimits, Router},
+    };
+    use gnunet_service_runtime::clock::{ClockSample, ClockSubscription, RuntimeClock};
+    use gnunet_wire::official::dht::Path;
+
+    struct Clock(AtomicU64);
+    struct Subscription;
+    impl RuntimeClock for Clock {
+        fn sample(&self) -> Result<ClockSample, ProtocolError> {
+            Ok(ClockSample {
+                now: AbsoluteTime::from_micros(self.0.load(Ordering::Relaxed)),
+                revision: 0,
+            })
+        }
+        fn subscribe(&self) -> Result<Box<dyn ClockSubscription>, ProtocolError> {
+            Ok(Box::new(Subscription))
+        }
+    }
+    impl ClockSubscription for Subscription {
+        fn poll_changed(
+            &mut self,
+            _: &mut Context<'_>,
+            _: u64,
+        ) -> Poll<Result<ClockSample, ProtocolError>> {
+            Poll::Pending
+        }
+    }
+
+    async fn read_gets<const N: usize>(
+        router: &mut Router<'_>,
+        listener: &LocalListener,
+        keys: [&[u8; 64]; N],
+    ) -> TestResult<(Stream, [ipc::RequestId; N])> {
+        let peer = async {
+            let (mut stream, _) = listener.accept().await?;
+            let mut ids = [ipc::RequestId([0; 8]); N];
+            for (key, id) in keys.into_iter().zip(&mut ids) {
+                let frame = read_frame(&mut stream).await?;
+                let ipc::Request::Get(get) = ipc::Request::decode(&frame)? else {
+                    return Err("expected an original DHT GET".into());
+                };
+                assert_eq!(get.key, key);
+                *id = get.id;
+            }
+            Ok((stream, ids))
+        };
+        let drive = async {
+            loop {
+                if !matches!(
+                    poll_fn(|cx| router.poll(cx, false)).await?,
+                    PeerProgress::Activity
+                ) {
+                    return Err("unexpected route effect while driving GET".into());
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        timeout(WAIT, async {
+            tokio::select! { result = peer => result, result = drive => result }
+        })
+        .await?
+    }
+
+    fn lookup(query: [u8; 64]) -> Search<'static> {
+        Search {
+            options: 0,
+            block_type: BlockType::UBLOCK,
+            anonymity: 0,
+            target: [0; 32],
+            query,
+            seen: &[],
+        }
+    }
+
+    let directory = Directory::new()?;
+    runtime()?.block_on(async {
+        const LIFETIME: Duration = Duration::from_secs(30);
+        const ROLLBACK: u64 = 1_000_000;
+        const EARLY_END: u64 = 30_000_000;
+        const SLICE: usize = 17;
+        let block = include_bytes!("../../../crates/gnunet-fs/tests/ublock_vectors/c-keyword.bin");
+        let first = gnunet_crypto::hash512(&block[72..104]);
+        let earlier = [47; 64];
+        let survivor = [48; 64];
+        let path = directory.0.join("routes.sock");
+        let listener = LocalListener::bind(&path)?;
+        let clock = Arc::new(Clock(AtomicU64::new(ROLLBACK)));
+        let mut instance = Instance::new();
+        let mut router = Router::new(
+            &mut instance,
+            EndpointSource::unix_with_clock(path, clock.clone()),
+            RouterLimits {
+                routes: 3,
+                timeout: LIFETIME,
+                io_slice_bytes: SLICE,
+                ..RouterLimits::default()
+            },
+        )?;
+        assert_eq!(router.start(1, lookup(first), &[])?, RouteAdmission::Queued);
+        clock.0.store(0, Ordering::Relaxed);
+        assert_eq!(
+            router.start(2, lookup(earlier), &[])?,
+            RouteAdmission::Queued
+        );
+        let (mut peer, [first_id, earlier_id]) =
+            read_gets(&mut router, &listener, [&first, &earlier]).await?;
+
+        // Even a valid UBLOCK cannot authorize the GET with the other key.
+        let mut frame = vec![0; ipc::RESULT_FIXED_LEN + block.len()];
+        for id in [earlier_id, first_id] {
+            ipc::ResultMessage {
+                block_type: BlockType::UBLOCK.value(),
+                options: 0,
+                put_path: Path::empty(),
+                get_path: Path::empty(),
+                id,
+                expiration: AbsoluteTime::NEVER,
+                key: &first,
+                truncated_peer: None,
+                payload: block,
+            }
+            .encode(&mut frame)?;
+            peer.write_all(&frame).await?;
+        }
+        timeout(WAIT, async {
+            loop {
+                match poll_fn(|cx| router.poll(cx, true)).await? {
+                    PeerProgress::Activity => {}
+                    PeerProgress::Reply { route, frame } => {
+                        assert_eq!(route, 1);
+                        assert!(
+                            matches!(Response::decode(frame.bytes())?, Response::Put(put)
+                            if put.block == block)
+                        );
+                        return Ok::<_, Box<dyn std::error::Error>>(());
+                    }
+                    _ => return Err("unexpected route effect before reply".into()),
+                }
+            }
+        })
+        .await??;
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        clock.0.store(EARLY_END, Ordering::Relaxed);
+        assert!(matches!(
+            poll_fn(|cx| router.poll(cx, false)).await?,
+            PeerProgress::Activity
+        ));
+        assert_eq!(router.report().timeouts, 1);
+        let mut stop = [0; ipc::CONTROL_FIXED_LEN];
+        ipc::Stop {
+            id: earlier_id,
+            key: &earlier,
+        }
+        .encode(&mut stop)?;
+        let mut partial = [0; SLICE];
+        tokio::time::resume();
+        timeout(WAIT, peer.read_exact(&mut partial)).await??;
+        assert_eq!(partial, stop[..SLICE]);
+
+        clock.0.store(2 * ROLLBACK, Ordering::Relaxed);
+        assert_eq!(
+            router.start(3, lookup(survivor), &[])?,
+            RouteAdmission::Queued
+        );
+        clock.0.store(EARLY_END, Ordering::Relaxed);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(26)).await;
+        for route in [1, 2] {
+            assert!(matches!(
+                poll_fn(|cx| router.poll(cx, false)).await?,
+                PeerProgress::Ended(actual) if actual == route
+            ));
+        }
+        let retired = router
+            .report()
+            .last_retirement
+            .as_ref()
+            .ok_or("missing fence")?;
+        assert!(matches!(retired.cause, LossCause::Requested));
+        assert_eq!(retired.retained.gets, 1);
+        assert_eq!(router.report().timeouts, 2);
+        tokio::time::resume();
+        assert_eq!(timeout(WAIT, peer.read(&mut partial)).await??, 0);
+        let (_new_peer, [survivor_id]) = read_gets(&mut router, &listener, [&survivor]).await?;
+        assert_ne!(survivor_id, earlier_id);
+        router.close()?;
+        Ok(())
+    })
+}
+
+#[test]
 fn native_datastore_keyword_sweep_restarts_at_zero_and_delivers_later_rows() -> TestResult {
     use gnunet_datastore_host as ds;
     use gnunet_fs::{Content, ublock};
@@ -477,8 +812,7 @@ fn native_datastore_keyword_sweep_restarts_at_zero_and_delivers_later_rows() -> 
         let listeners = bound.listeners();
 
         let mut ds_instance = ds::Instance::new();
-        let mut ds_bytes = [0; 2048];
-        let mut ds_slots = [ds::Slot::new(&mut ds_bytes)];
+        let mut ds_slots = [ds::Slot::new()];
         let mut reservations = [];
         let ds_protocol = ds::ProtocolClient::new(
             &mut ds_instance,

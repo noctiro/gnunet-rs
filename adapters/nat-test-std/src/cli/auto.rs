@@ -1,7 +1,7 @@
 //! Autoconfiguration proposals and finite reachability results.
 use super::{AutoOptions, Failure, Signals, diagnostic, interval, output};
 use crate::{Limits as TestLimits, Outcome, Progress as TestProgress, Test};
-use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution::SharedResolution};
+use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
 use gnunet_config::Configuration;
 use gnunet_nat_client_host::{self as client, AutoProgress, AutoQuery, Deadlines, Instance};
 use gnunet_nat_host::deadline::Bounds;
@@ -30,15 +30,10 @@ pub(super) async fn auto(
     let timeout = interval(config, b"TEST_TIMEOUT", 30_000_000)?;
     let until = Bounds::after(&*clock, timeout)?;
     let mut query = if options.configure {
-        let source = EndpointSource::live(
-            LiveConfiguration::new(config.duplicate()?),
-            b"nat-auto",
-            resolution.clone(),
-        );
-        Some(AutoQuery::from_configuration(
+        Some(AutoQuery::from_live(
             &instance,
-            source,
-            config,
+            LiveConfiguration::new(config.duplicate()?),
+            resolution.clone(),
             Deadlines {
                 send_until: until.expires(),
                 first_input_until: None,
@@ -126,20 +121,23 @@ pub(super) async fn auto(
                         Default::default(),
                     )?;
                     diff.deserialize(response.configuration_diff, None)?;
-                    let mut updated = config.duplicate()?;
-                    let mut changed = false;
-                    for (section, key, value) in diff.entries() {
-                        if section.eq_ignore_ascii_case(b"nat") {
+                    let mut proposed = diff.section_values(b"nat").peekable();
+                    let mut updated = if options.write && proposed.peek().is_some() {
+                        Some(config.duplicate()?)
+                    } else {
+                        None
+                    };
+                    for (section, key, value) in proposed {
+                        if let Some(updated) = &mut updated {
                             updated.set_value(section, key, Some(value))?;
-                            changed = true;
-                            output(format_args!(
-                                "suggested NAT {}={}",
-                                String::from_utf8_lossy(key),
-                                String::from_utf8_lossy(value)
-                            ))?;
                         }
+                        output(format_args!(
+                            "suggested NAT {}={}",
+                            String::from_utf8_lossy(key),
+                            String::from_utf8_lossy(value)
+                        ))?;
                     }
-                    if options.write && changed {
+                    if let Some(mut updated) = updated {
                         let path = filename
                             .as_ref()
                             .ok_or("no selected configuration filename for --write")?;
@@ -189,6 +187,12 @@ pub(super) async fn auto(
             Step::Test(TestProgress::Closed) => {
                 failures.push("NAT test closed without an original terminal result".into());
                 test_done = true;
+            }
+            Step::Test(TestProgress::TargetFailed { target, error }) => {
+                diagnostic(
+                    reports,
+                    format_args!("NAT test target {target} failed: {error}"),
+                );
             }
             _ => {}
         }

@@ -1,4 +1,4 @@
-//! Exact64-sample weighted West arithmetic and source transmission delay formula.
+//! Weighted West arithmetic for the official history and transmission delay.
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime,
@@ -46,35 +46,66 @@ pub fn summarize(newest: &[u32], peer_count: usize) -> Result<Summary, Error> {
     if newest.len() > HISTORY_SIZE {
         return Err(Error::Capacity);
     }
-    let mut mean = 0.0;
-    let mut sum = 0.0;
-    let mut sumweight = 0.0;
-    for (i, &value) in newest.iter().enumerate() {
-        let weight = (newest.len() + 1 - i) as f64;
-        let temp = weight + sumweight;
-        let q = f64::from(value) - mean;
-        let r = q * weight / temp;
-        mean += r;
-        sum += sumweight * q * r;
-        sumweight = temp;
+    Ok(Distribution::of(newest).estimate(PeerFloor::from_count(peer_count)))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PeerFloor(f64);
+
+impl PeerFloor {
+    pub(crate) const EMPTY: Self = Self(0.0);
+
+    pub(crate) fn from_count(peer_count: usize) -> Self {
+        Self(libm::log(peer_count.max(1) as f64) / libm::log(2.0))
     }
-    let variance = if newest.is_empty() {
-        0.0
-    } else {
-        (sum / sumweight) * newest.len() as f64 / (newest.len() as f64 - 1.0)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Distribution {
+    pub(crate) mean: f64,
+    deviation: f64,
+}
+
+impl Distribution {
+    pub(crate) const EMPTY: Self = Self {
+        mean: 0.0,
+        deviation: 0.0,
     };
-    let deviation = if variance >= 0.0 {
-        libm::sqrt(variance)
-    } else {
-        variance
-    };
-    let floor = libm::log(peer_count.max(1) as f64) / libm::log(2.0);
-    let corrected = mean - 0.332747;
-    Ok(Summary {
-        mean,
-        deviation,
-        log2_size: if corrected > floor { corrected } else { floor },
-    })
+
+    pub(crate) fn of(newest: &[u32]) -> Self {
+        let mut mean = 0.0;
+        let mut sum = 0.0;
+        let mut sumweight = 0.0;
+        for (i, &value) in newest.iter().enumerate() {
+            let weight = (newest.len() + 1 - i) as f64;
+            let temp = weight + sumweight;
+            let q = f64::from(value) - mean;
+            let r = q * weight / temp;
+            mean += r;
+            sum += sumweight * q * r;
+            sumweight = temp;
+        }
+        let variance = if newest.is_empty() {
+            0.0
+        } else {
+            (sum / sumweight) * newest.len() as f64 / (newest.len() as f64 - 1.0)
+        };
+        let deviation = if variance >= 0.0 {
+            libm::sqrt(variance)
+        } else {
+            variance
+        };
+        Self { mean, deviation }
+    }
+
+    pub(crate) fn estimate(self, PeerFloor(floor): PeerFloor) -> Summary {
+        let corrected = self.mean - 0.332747;
+        Summary {
+            mean: self.mean,
+            deviation: self.deviation,
+            log2_size: if corrected > floor { corrected } else { floor },
+        }
+    }
 }
 
 /// Distance delay before caller-provided jitter. Uses the source formula and pure libm.

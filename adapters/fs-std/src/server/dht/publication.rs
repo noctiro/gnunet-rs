@@ -6,7 +6,7 @@ use gnunet_dht_client_host::{Cancel, Client, Completion, OperationId, Outcome};
 use gnunet_service_runtime::{clock::RuntimeClock, framing::OwnedFrame};
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    datastore::{Request, Response},
+    datastore::{self, Request, Response},
     dht::{RouteOptions, ipc},
     fs::BlockType,
 };
@@ -19,8 +19,10 @@ use std::{
 use tokio::time::Instant;
 /// Actual provider/protocol cause, never a fabricated publication ACK.
 pub type Failure = Box<dyn StdError + Send + Sync>;
-/// Exact caller-owned selection request storage; response storage is separate.
-pub const DATASTORE_REQUEST_BYTES: usize = gnunet_wire::official::datastore::ZERO_ANONYMITY_LEN;
+pub(super) fn retained_selection_bytes(block_bytes: usize) -> usize {
+    datastore::DATA_LEN + block_bytes.min(datastore::MAX_VALUE_BYTES)
+}
+
 /// Explicit local scheduling and original whole selection/PUT bounds.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -209,7 +211,7 @@ impl<'id> Publisher<'id> {
             empty_us,
             timeout: limits.operation_timeout,
             timeout_us,
-            block_bytes: block_bytes.min(65535 - ipc::PUT_FIXED_LEN),
+            block_bytes: block_bytes.min(datastore::MAX_VALUE_BYTES),
             serial: 0,
             cursor: 0,
             count: 0,
@@ -475,18 +477,30 @@ impl<'id> Publisher<'id> {
             self.reject(uid, key, Error::InvalidInput);
             return Ok(true);
         }
-        let operation = client.put(ipc::Put {
+        let prefix = ipc::Put {
             block_type: BlockType::UBLOCK.value(),
             options: u32::from(RouteOptions::DEMULTIPLEX_EVERYWHERE.bits()),
             replication: 5,
             expiration: data.expiration,
             key: &key,
             payload: data.value,
-        })?;
-        let selected = self.selected.take().ok_or(Error::Stale)?;
+        }
+        .prefix()?;
+        let Selected { frame, uid, bounds } = self.selected.take().ok_or(Error::Stale)?;
+        let operation = match client.put_from_frame(&prefix, frame, datastore::DATA_LEN) {
+            Ok(operation) => operation,
+            Err(rejected) => {
+                self.selected = Some(Selected {
+                    frame: rejected.value,
+                    uid,
+                    bounds,
+                });
+                return Err(gnunet_dht_client_host::Error::from(rejected.reason).into());
+            }
+        };
         self.flight = Some(Flight {
             operation,
-            bounds: selected.bounds,
+            bounds,
             cancellation: None,
             stopped: None,
         });

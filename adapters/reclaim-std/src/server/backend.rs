@@ -1,6 +1,14 @@
+use super::jobs::{Availability, Lane};
 use super::*;
 use gnunet_identity::SecretKey;
 use gnunet_wire::official::namestore as wire;
+
+enum Offer {
+    Idle,
+    Blocked(Lane),
+    Submitted,
+}
+
 impl<'n, 'g> Server<'n, 'g> {
     pub(super) fn progress(
         &mut self,
@@ -24,7 +32,10 @@ impl<'n, 'g> Server<'n, 'g> {
         if bytes < binding.sent || bytes > binding.total {
             return Err(Fault::Conflict.into());
         }
-        let entry = self.entry_mut(binding.tag)?;
+        let entry = self
+            .jobs
+            .state_mut(binding.tag)
+            .ok_or(Fault::StaleGeneration)?;
         if bytes > binding.sent {
             let delta = bytes - binding.sent;
             binding.sent = bytes;
@@ -37,27 +48,55 @@ impl<'n, 'g> Server<'n, 'g> {
         }
         Ok(())
     }
-    pub(super) fn offer(
+    fn store_available(&self) -> bool {
+        self.ns_active.is_none() && self.ns_source.as_ref().is_some_and(|(_, s)| s.is_live())
+    }
+
+    fn lookup_available(&self) -> bool {
+        self.gns_active.is_none()
+            && self.gns.pending_writes() == 0
+            && self.gns_source.as_ref().is_some_and(|(_, s)| s.is_live())
+    }
+
+    pub(super) fn poll_jobs(
         &mut self,
-        index: usize,
         observe: &mut impl FnMut(Event),
-    ) -> Result<bool, Error> {
-        let Some(entry) = self.jobs[index].as_ref() else {
-            return Ok(false);
-        };
+    ) -> Poll<Result<Progress, Error>> {
+        if self.jobs.is_empty() {
+            return Poll::Pending;
+        }
+        loop {
+            let availability = Availability {
+                writer: self.writer.is_none(),
+                scan: self.scan.is_none(),
+                store: self.store_available(),
+                lookup: self.lookup_available(),
+            };
+            let Some(tag) = self.jobs.next_ready(availability) else {
+                return Poll::Pending;
+            };
+            match self.offer(tag, observe)? {
+                Offer::Idle => {}
+                Offer::Blocked(lane) => self.jobs.route(tag, Some(lane))?,
+                Offer::Submitted => return Poll::Ready(Ok(Progress::Activity)),
+            }
+        }
+    }
+
+    fn offer(&mut self, tag: Tag, observe: &mut impl FnMut(Event)) -> Result<Offer, Error> {
+        let entry = self.jobs.entry(tag).ok_or(Fault::StaleGeneration)?;
         if entry.client.is_none() || entry.job.status().end.is_some() {
-            return Ok(false);
+            return Ok(Offer::Idle);
         }
         let Some(prepared) = entry.job.prepared()? else {
-            return Ok(false);
+            return Ok(Offer::Idle);
         };
-        if !entry.readonly {
-            if self.writer.is_some_and(|tag| tag != entry.tag) {
-                return Ok(false);
+        if entry.serializes_writes() {
+            if self.writer.is_some_and(|writer| writer != tag) {
+                return Ok(Offer::Blocked(Lane::Writer));
             }
-            self.writer = Some(entry.tag);
+            self.writer = Some(tag);
         }
-        let tag = entry.tag;
         let effect = prepared.effect.clone();
         let deadline = prepared.deadline;
         let now = self.last_now;
@@ -68,7 +107,7 @@ impl<'n, 'g> Server<'n, 'g> {
                     Action::Identifier => self.entropy.clone(),
                     _ => self.credential.clone(),
                 };
-                let entry = self.jobs[index].as_mut().ok_or(Fault::Stale)?;
+                let entry = self.jobs.edit(tag).ok_or(Fault::StaleGeneration)?;
                 let actual = self.providers.run(&mut entry.job, &source, now);
                 if let Some(cause) = self.providers.take_failure() {
                     observe(Event::SystemFailed {
@@ -83,11 +122,11 @@ impl<'n, 'g> Server<'n, 'g> {
                     provider: source.provider(),
                 });
                 self.progress(tag, observe)?;
-                Ok(true)
+                Ok(Offer::Submitted)
             }
             Action::Scan { key } => {
                 if self.scan.is_some() {
-                    return Ok(false);
+                    return Ok(Offer::Blocked(Lane::Scan));
                 }
                 let key = SecretKey::from_serialized(key.expose_serialized())?;
                 let iterator = ns::ZoneIterator::new(
@@ -107,48 +146,26 @@ impl<'n, 'g> Server<'n, 'g> {
                     total: wire::ITERATE_PREFIX + gnunet_identity::KEY_LEN,
                     sent: 0,
                 });
-                Ok(true)
+                Ok(Offer::Submitted)
             }
             Action::Store {
                 key,
                 label,
                 records,
             } => {
-                if self.ns_active.is_some() {
-                    return Ok(false);
+                if !self.store_available() {
+                    return Ok(Offer::Blocked(Lane::Store));
                 }
-                let Some((epoch, source)) = self
-                    .ns_source
-                    .as_ref()
-                    .filter(|(_, s)| s.is_live())
-                    .cloned()
-                else {
-                    return Ok(false);
-                };
+                let (epoch, source) = self.ns_source.clone().ok_or(Fault::Stale)?;
                 let key = SecretKey::from_serialized(key.expose_serialized())?;
                 let set = wire::StoreSet {
                     label: wire::CString::new(label)?,
                     records,
                     reserved: 0,
                 };
-                let mut bytes = Zeroizing::new(Vec::new());
-                bytes
-                    .try_reserve_exact(set.encoded_len()?)
-                    .map_err(|_| Fault::Capacity)?;
-                bytes.resize(set.encoded_len()?, 0);
-                set.encode(&mut bytes)?;
-                let sets = wire::RecordSets::new(&bytes, 1)?;
-                // The actual RID changes bytes, never the encoded length.
-                // Finish every fallible size check before native admission.
-                let total = wire::Request::Store {
-                    rid: 0,
-                    zone: key.view()?,
-                    single_tx: 1,
-                    reserved: 0,
-                    sets,
-                }
-                .encoded_len()?;
-                let operation = self.ns.store(&key, sets, true, deadline)?;
+                let stored = self.ns.store_sets(&key, &[set], true, deadline)?;
+                let operation = stored.operation;
+                let total = stored.frame_bytes;
                 self.ns_active = Some(Store {
                     binding: Native {
                         tag,
@@ -170,24 +187,17 @@ impl<'n, 'g> Server<'n, 'g> {
                     job: tag.serial,
                     provider: Provider::Namestore,
                 });
-                Ok(true)
+                Ok(Offer::Submitted)
             }
             Action::Lookup {
                 zone,
                 label,
                 record_type,
             } => {
-                if self.gns_active.is_some() || self.gns.pending_writes() != 0 {
-                    return Ok(false);
+                if !self.lookup_available() {
+                    return Ok(Offer::Blocked(Lane::Lookup));
                 }
-                let Some((epoch, source)) = self
-                    .gns_source
-                    .as_ref()
-                    .filter(|(_, s)| s.is_live())
-                    .cloned()
-                else {
-                    return Ok(false);
-                };
+                let (epoch, source) = self.gns_source.clone().ok_or(Fault::Stale)?;
                 let parameters = gns::Parameters {
                     zone,
                     record_type,
@@ -228,7 +238,7 @@ impl<'n, 'g> Server<'n, 'g> {
                     job: tag.serial,
                     provider: Provider::Gns,
                 });
-                Ok(true)
+                Ok(Offer::Submitted)
             }
         }
     }
@@ -256,9 +266,7 @@ impl<'n, 'g> Server<'n, 'g> {
     ) -> Result<(), Error> {
         match event {
             ns::Progress::Connected(epoch) => {
-                if let Some((_, source)) = self.ns_source.take() {
-                    source.lost();
-                }
+                self.lose_namestore_source()?;
                 let source = self.factory.bind(Provider::Namestore)?;
                 observe(Event::Connected {
                     provider: Provider::Namestore,
@@ -313,14 +321,7 @@ impl<'n, 'g> Server<'n, 'g> {
                     epoch: report.epoch.map(|e| e.diagnostic()),
                     cause: LostCause::Namestore(cause),
                 });
-                if let Some((_, source)) = self.ns_source.take() {
-                    source.lost();
-                }
-                if let Some(active) = &self.ns_active {
-                    let tag = active.binding.tag;
-                    let now = self.last_now;
-                    self.entry_mut(tag)?.job.expire(now);
-                }
+                self.lose_namestore_source()?;
             }
             ns::Progress::Unavailable(error) => {
                 self.ns_retry = Some(
@@ -343,6 +344,17 @@ impl<'n, 'g> Server<'n, 'g> {
             | ns::Progress::ControlQueued { .. }
             | ns::Progress::ControlWritten { .. } => return Err(Fault::Malformed.into()),
             _ => {}
+        }
+        Ok(())
+    }
+    fn lose_namestore_source(&mut self) -> Result<(), Error> {
+        if let Some((_, source)) = self.ns_source.take() {
+            source.lost();
+            if let Some(active) = &self.ns_active {
+                let tag = active.binding.tag;
+                let now = self.last_now;
+                self.entry_mut(tag)?.job.expire(now);
+            }
         }
         Ok(())
     }
@@ -683,22 +695,6 @@ impl<'n, 'g> Server<'n, 'g> {
                 self.metrics.callback(active.kind, elapsed);
                 active.callback_recorded = true;
             }
-            let mut values = Vec::new();
-            values
-                .try_reserve_exact(records.len())
-                .map_err(|_| Fault::Capacity)?;
-            for record in records.iter() {
-                values.push(record?);
-            }
-            let len = gnunet_gnsrecord::serialized_len(&values)?;
-            let mut bytes = Zeroizing::new(Vec::new());
-            bytes.try_reserve_exact(len).map_err(|_| Fault::Capacity)?;
-            bytes.resize(len, 0);
-            gnunet_gnsrecord::serialize(&values, &mut bytes)?;
-            let records = wire::Records::new(
-                &bytes,
-                u16::try_from(values.len()).map_err(|_| Fault::TooLarge)?,
-            )?;
             self.entry_mut(active.binding.tag)?.job.complete(
                 &active.binding.effect,
                 &active.binding.source,
@@ -791,7 +787,9 @@ impl<'n, 'g> Server<'n, 'g> {
                 let delta = written_bytes.min(scan.total - scan.sent);
                 scan.sent += delta;
                 let source = scan.source.as_ref().ok_or(Fault::NotReady)?;
-                self.entry_mut(scan.tag)?
+                self.jobs
+                    .state_mut(scan.tag)
+                    .ok_or(Fault::StaleGeneration)?
                     .job
                     .exposed(&scan.effect, source, delta)?;
             }
@@ -802,7 +800,10 @@ impl<'n, 'g> Server<'n, 'g> {
                     return Err(Fault::StaleGeneration.into());
                 }
                 let source = scan.source.as_ref().ok_or(Fault::NotReady)?;
-                let entry = self.entry_mut(scan.tag)?;
+                let entry = self
+                    .jobs
+                    .state_mut(scan.tag)
+                    .ok_or(Fault::StaleGeneration)?;
                 if scan.sent < scan.total {
                     entry
                         .job

@@ -115,7 +115,8 @@ fn one_lost_mq_retires_all_sources_with_a_full_small_event_queue() -> Result<(),
                         info_queued: false,
                         closing: false,
                         remote_closed: false,
-                        bootstrap: 0,
+                        bootstrap: None,
+                        history_reply: None,
                         until: Instant::now() + limits.operation_lifetime,
                     });
                     // Leave the last eight real attachments in the eight-slot

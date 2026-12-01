@@ -7,7 +7,7 @@
 //! let mut service = Service::<0, 1>::new(&mut instance, Config::default())?;
 //! let subscriber = service.subscribe(&[0, 4, 1, 65])?;
 //! let notification = service.next_notification(0)?.ok_or(gnunet_types::Error::NotReady)?;
-//! service.notified(&notification)?;
+//! service.notified(notification.id())?;
 //! service.unsubscribe(subscriber)?;
 //! service.close();
 //! # Ok::<(), gnunet_types::Error>(())

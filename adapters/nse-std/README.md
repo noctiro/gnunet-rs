@@ -66,10 +66,16 @@ the [native naming barrier](../native-std/API.md#anchored-filesystem-operations)
 
 ## Streams and cancellation
 
-Each START321 belongs to its original subscriber. Estimates323 retain immutable
-notification origins and partial cursors; only a full native write invokes
-`notified`. Later revisions coalesce behind that original output, including
-duplicate START refreshes.
+Each START321 belongs to its original subscriber. Native slots grow with
+admission, and only ready streams are polled. Estimates323 retain the original
+notification ID and partial cursor; a full native write acknowledges it and
+can return the frame allocation for reuse. Later revisions and START refreshes
+coalesce behind the original output.
+
+NSE offers floods to destinations in rotating order. A blocked destination
+keeps its frame ready while other destinations can send. The host encodes a
+frame after checking CORE capacity and correlates its terminal outcome by the
+original CORE send ID. A refusal releases the NSE lease without a submission.
 
 Rotation or PILS loss invalidates old logical effects, closes CORE output and
 subscribers, cancels original PILS operations and retires alarms before a new

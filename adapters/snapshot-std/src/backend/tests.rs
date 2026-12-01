@@ -7,6 +7,9 @@ use super::*;
 use std::{ffi::OsStr, fs, io, path::PathBuf};
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
+#[path = "tests/selection.rs"]
+mod selection;
+
 #[test]
 #[cfg(unix)]
 fn replay_namespace_refuses_a_nonprivate_parent_before_creating_any_entry() -> Result {
@@ -50,7 +53,6 @@ fn every_namespace_roundtrips_its_existing_envelope_and_actual_barrier_profile()
         Namespace::Namestore,
         Namespace::Revocation,
         Namespace::Oidc,
-        Namespace::Messenger,
         Namespace::Hostlist,
         Namespace::Transport,
         Namespace::TransportDv,
@@ -117,9 +119,187 @@ fn snapshot_readback_uses_the_original_readonly_file_across_chunks() -> Result {
     original.file.read_exact(&mut header)?;
     body[16_384] ^= 1;
     assert!(
-        matches!(image::verify(&reopened.dir, OsStr::new(namespace.image()), &mut original.file, &header, &body),
+        matches!(image::verify(&reopened.dir, OsStr::new(namespace.image()), &mut original.file, &header, body.len(), |out| out.write_all(&body)),
         Err(error) if error.stage == "readback-mismatch")
     );
+    Ok(())
+}
+
+#[test]
+fn streamed_recovery_preserves_original_bytes_and_receipt() -> Result {
+    let scratch = Private::create()?;
+    let path = scratch.0.join("streamed");
+    let namespace = Namespace::Namestore;
+    let limits = Limits::default();
+    let (mut store, initial) = Store::open_decoded(namespace, &path, limits, |_| {
+        Err::<(), _>(failure("unexpected-decoder", Error::InvalidInput, None))
+    })?;
+    assert!(initial.created_directory());
+    assert!(initial.into_body().is_none());
+
+    let bytes: Vec<_> = (0u8..=250).cycle().take(32_777).collect();
+    store.commit(0, Zeroizing::new(bytes.clone()))?;
+    let identity = store
+        .image
+        .as_ref()
+        .ok_or("missing committed file")?
+        .identity;
+    drop(store);
+    let (store, loaded) = Store::open_decoded(namespace, &path, limits, |body| {
+        assert_eq!(body.generation().get(), 1);
+        let mut decoded = vec![0; body.remaining()];
+        let (direct, rest) = decoded.split_at_mut(12_300);
+        body.read_exact(direct)?;
+        body.read_exact(&mut rest[..19])?;
+        body.read_exact(&mut rest[19..])?;
+        assert_eq!(body.remaining(), 0);
+        Ok::<_, Failure>(decoded)
+    })?;
+    let original = store.image.as_ref().ok_or("missing recovered file")?;
+    gnunet_native::filesystem::validate_readonly(&original.file)?;
+    assert_eq!(original.identity, identity);
+    assert_eq!(loaded.generation(), 1);
+    assert_eq!(loaded.namespace(), namespace);
+    assert_eq!(loaded.into_body(), Some(bytes));
+    Ok(())
+}
+
+#[test]
+fn streamed_recovery_checks_unread_bytes_before_returning_decoder_error() -> Result {
+    let scratch = Private::create()?;
+    let path = scratch.0.join("streamed");
+    let namespace = Namespace::Namestore;
+    let limits = Limits::default();
+    let (mut store, _) = Store::open(namespace, &path, limits)?;
+    store.commit(0, Zeroizing::new(vec![15; 19_000]))?;
+    drop(store);
+    let refuse = |_: &mut RecoveryBody<'_>| {
+        Err::<(), _>(failure("decode-fixture", Error::InvalidInput, None))
+    };
+    let image = path.join(namespace.image());
+    assert!(
+        matches!(Store::open_decoded(namespace, &path, limits, refuse),
+        Err(error) if error.stage == "decode-fixture")
+    );
+    let mut bytes = fs::read(&image)?;
+    *bytes.last_mut().ok_or("missing body")? ^= 1;
+    fs::write(&image, &bytes)?;
+    assert!(
+        matches!(Store::open_decoded(namespace, &path, limits, refuse),
+        Err(error) if error.stage == "image-checksum")
+    );
+    assert!(
+        matches!(Store::open_decoded(namespace, &path, limits, |_| Ok::<_, Failure>(())),
+        Err(error) if error.stage == "image-checksum")
+    );
+    fs::write(&image, &bytes[..bytes.len() - 1])?;
+    assert!(
+        matches!(Store::open_decoded(namespace, &path, limits, refuse),
+        Err(error) if error.stage == "image-format")
+    );
+    Ok(())
+}
+
+#[test]
+fn encoded_body_matches_the_contiguous_image_and_recovers() -> Result {
+    let scratch = Private::create()?;
+    let namespace = Namespace::Namestore;
+    let limits = Limits::default();
+    for len in [24_593, 200_003] {
+        let contiguous = scratch.0.join(format!("contiguous-{len}"));
+        let encoded = scratch.0.join(format!("encoded-{len}"));
+        let bytes: Vec<_> = (0u8..=250).cycle().take(len).collect();
+        let (mut store, _) = Store::open(namespace, &contiguous, limits)?;
+        store.commit(0, Zeroizing::new(bytes.clone()))?;
+        drop(store);
+
+        let (mut store, _) = Store::open(namespace, &encoded, limits)?;
+        let expected = bytes.clone();
+        let body = Body::encoded(len, move |out| {
+            let (prefix, rest) = expected.split_at(len / 3 + 1);
+            for chunk in prefix.chunks(73) {
+                out.write_all(chunk)?;
+            }
+            out.flush()?;
+            out.write_all(&rest[..17])?;
+            out.write_all(&rest[17..])
+        });
+        assert_eq!(store.commit(0, body)?.generation(), 1);
+        drop(store);
+
+        assert_eq!(
+            fs::read(encoded.join(namespace.image()))?,
+            fs::read(contiguous.join(namespace.image()))?
+        );
+        let (_, loaded) = Store::open(namespace, &encoded, limits)?;
+        assert_eq!(loaded.generation(), 1);
+        assert_eq!(loaded.into_body().as_slice(), bytes);
+    }
+    Ok(())
+}
+
+#[test]
+fn encoded_length_mismatch_cannot_replace_the_previous_generation() -> Result {
+    let scratch = Private::create()?;
+    let namespace = Namespace::Namestore;
+    let limits = Limits::default();
+    for (declared, kind) in [
+        (2, io::ErrorKind::UnexpectedEof),
+        (0, io::ErrorKind::InvalidInput),
+    ] {
+        let path = scratch.0.join(declared.to_string());
+        let (mut store, _) = Store::open(namespace, &path, limits)?;
+        store.commit(0, Zeroizing::new(b"previous".to_vec()))?;
+        let error = store
+            .commit(1, Body::encoded(declared, |out| out.write_all(b"x")))
+            .err()
+            .ok_or("invalid body was accepted")?;
+        assert_eq!(error.exposure, Exposure::NotPublished);
+        assert_eq!(error.io.as_ref().map(io::Error::kind), Some(kind));
+        assert!(error.cleanup.is_none());
+        assert_eq!(store.generation(), 1);
+        drop(store);
+
+        let (_, loaded) = Store::open(namespace, &path, limits)?;
+        assert_eq!(loaded.generation(), 1);
+        assert_eq!(loaded.recovered_temporaries(), 0);
+        assert_eq!(loaded.into_body().as_slice(), b"previous");
+    }
+    Ok(())
+}
+
+#[test]
+fn encoded_readback_disagreement_keeps_the_first_unknown_outcome() -> Result {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let scratch = Private::create()?;
+    let path = scratch.0.join("encoded");
+    let namespace = Namespace::Namestore;
+    let limits = Limits::default();
+    let (mut store, _) = Store::open(namespace, &path, limits)?;
+    store.commit(0, Zeroizing::new(b"previous".to_vec()))?;
+    // A deliberately nonrepeatable encoder makes the exact readback disagree.
+    let byte = AtomicU8::new(42);
+    let body = Body::encoded(1, move |out| {
+        out.write_all(&[byte.fetch_add(1, Ordering::Relaxed)])
+    });
+    let failed = store
+        .commit(1, body)
+        .err()
+        .ok_or("disagreeing readback was accepted")?;
+    assert_eq!(failed.exposure, Exposure::Unknown);
+    assert_eq!(failed.stage, "readback-mismatch");
+    assert_eq!(store.generation(), 1);
+    let again = store
+        .commit(1, Zeroizing::new(b"must not publish".to_vec()))
+        .err()
+        .ok_or("fenced store admitted another commit")?;
+    assert!(Arc::ptr_eq(&failed, &again));
+    drop(store);
+
+    let (_, loaded) = Store::open(namespace, &path, limits)?;
+    assert_eq!(loaded.generation(), 2);
+    assert_eq!(loaded.into_body().as_slice(), [42]);
     Ok(())
 }
 

@@ -77,9 +77,13 @@ retain their socket, keys, replay state and MQ. Failed packets are never retried
 and consumed BOX sequences are not refunded. Socket-owner, resource and positive
 short-write failures remain terminal.
 
-`socket::DatagramSocket` owns one nonblocking socket, one retained
-immutable outgoing `Datagram`, and one preallocated65536-byte receive slot. Wait cancellation leaves these owners intact. An explicit socket-identity and generation receipt
-must be consumed before the next receive. Sends use one whole datagram
+`socket::DatagramSocket` owns one nonblocking socket, one retained immutable
+outgoing `Datagram`, and at most one received datagram. Default and selected
+scan sockets share one cached 64 KiB receive buffer, allocated on readiness.
+Each held datagram keeps its own buffer until its receipt is consumed or its
+socket retires. Received bytes are erased before the buffer can be reused.
+Wait cancellation preserves the socket identity, generation and payload of an
+outstanding receipt. Sends use one whole datagram
 syscall; errors retain the same packet and original OS cause. There is no suffix
 send, nonce regeneration, implicit remote receipt or cryptographic credit refund. IPv6 sets IPV6_V6ONLY. The source profiles are IPv4 base1452/KX1300/BOX1404
 and IPv6 base1232/KX1080/BOX1184; source-compatible rekey adds36 to the BOX extent.
@@ -134,8 +138,10 @@ can create a new driver/MQ after terminal retirement; no old packet is replayed.
 
 The multi-peer communicator retires the complete KX/BOX sender generation after
 a negative result for one of its queues. A later CREATE gets fresh queue IDs;
-old ACKs cannot return credit or resurrect that sender. Endpoint admission
-explicitly distinguishes Live, Retiring and New. Native input encountering a
+old ACKs cannot return credit or resurrect that sender. Peer and endpoint rows
+allocate as they are admitted, within the configured limits. CREATE matches the
+peer and address; UDP and burst admission also match the original socket.
+Endpoint admission distinguishes Live, Retiring and New. Native input encountering a
 retiring endpoint is consumed before replay commit, while other key-id candidates
 can still authenticate. A burst selection waits for retirement under its original
 deadline before transferring its socket or issuing a completion. Failed results
@@ -152,16 +158,27 @@ signed discovery and passive probes consume only that datagram. No fallback
 network category, ACK or new queue is admitted, and healthy endpoints retain the
 original shared socket and MQ. A live endpoint uses its retained classification.
 
-Retained effect frame count and charged wire bytes are explicit. Both frozen
-52-byte success/failure alternatives of a pending native attempt count toward
-those limits, although only one can be emitted. One MQ output frame, one MQ RX
-buffer, the65536-byte socket RX slot and65536-byte plaintext scratch are separate
-fixed owners. Incoming staging reserves at most two116-byte ACK envelopes, one
-65535-byte incoming envelope before authentication, then one address/queue
-envelope before replay/KID consumption. A frame allocation may retain unused capacity; its
-physical upper bound is65535 bytes per retained frame, separately from charged
-wire bytes. No successful authentication/replay commit is followed by a fallible
-effect-buffer allocation.
+The dispatch index stores KID prefixes as lookup hints. The original receiver
+matches the complete KID and authenticates the BOX. Initial admission, rotation
+and refill stage only the selectors entering or leaving a receive window and
+apply them after commit. Consumed KIDs stay selectable for replay classification
+until their cache entries are pruned or retired.
+
+Retained effect frame count and charged wire bytes are explicit. A pending native
+attempt reserves one 52-byte result frame. The result is encoded once, after the
+original attempt settles. While the socket is busy, the MQ reader retains the SEND
+command without allocating a result. The MQ output, MQ receive storage, socket
+datagram and plaintext scratch have separate owners. Idle socket receive storage
+is shared by the default and selected scan sockets; a held receipt retains its
+own datagram. Both receivers check worst-case queue room before allocating
+plaintext scratch or authenticating. They lazily cache enough scratch for the
+largest local source profile, including rekey overhead. Larger admitted datagrams
+use temporary scratch, and short packets such as clear discovery use no heap
+scratch. Once authenticated, the receiver reserves space for the required
+ACK and application frames. Endpoint, selector index and effect allocations
+finish before the KID or replay stamp commits. The commit writes the message
+from scratch into the final IPC frame without UDP padding or an intermediate
+payload allocation. The fixed peer driver uses the same frame storage.
 
 An incoming datagram whose worst-case effects cannot fit even an empty configured
 frame/byte budget is explicitly consumed as `Discarded(Capacity)` before crypto
@@ -282,13 +299,14 @@ probes produce only bounded unauthenticated dial candidates; they do not generat
 a completion without an original active command. Adopted IPv6 utility sockets
 retain their bound endpoint and IPv6 mode; mapped-v4 endpoints are refused.
 
-A live socket is distinct from a quiescent
-socket: endpoint creation checks handle ownership, and an extra slot is
-reused only after closure, all endpoint references and pending send completions
-are gone. The receive loop skips only closed owners; it polls healthy idle
-sockets to register their read waker and receive original packets. Quiescence
-remains a separate teardown/debt diagnostic. Ready deadline alarms retire
-the original probe resources before further clock/provider work.
+Extra socket storage grows as candidates are promoted. Each promoted socket
+is polled on installation and on read readiness. If admission has to wait for
+ACK work or for space in the effect queue, the socket keeps the original
+receipt and retries without repeatedly waking the communicator. An extra slot
+can be reused only after its final endpoint and send completion retire and its
+old read waker is invalidated. Pending sends reserve effect capacity until
+their original result is settled. Ready deadline alarms retire the original
+probe resources before further clock or provider work.
 
 The multi-peer `Communicator` separates the physical TRANSPORT MQ from its
 original UDP socket, identity, receiver, sender and replay-journal owners. Actual
@@ -305,15 +323,31 @@ queue SETUPs for surviving endpoints. KX capacity retains its unlimited message
 count; BOX capacity comes from the same sender's remaining `available()`
 message count, including already applied grants and spent preparations. It never
 restores a previous delta or resets credit. Expiry keeps the original ACK and
-native-clock targets. Endpoints track the exact MQ generation of their queues. Fresh-source commands and native work interleave with bounded restoration, so a
-TRANSPORT service emitting reachability SENDs cannot block SETUP replay in a
-full-duplex buffer cycle. ACK work on an unannounced endpoint updates only its
+native-clock targets. SEND selects an indexed QID, then checks the exact peer,
+MQ generation and endpoint state. Fresh-source commands and native work
+interleave with bounded restoration, so a TRANSPORT service emitting reachability
+SENDs cannot block SETUP replay in a full-duplex buffer cycle. ACK work on an
+unannounced endpoint updates only its
 retained sender; its later SETUP captures that total. Announced endpoints use the
 normal delta UPDATE path. New CREATE/RX endpoints are marked current and skipped
-by restoration. Partly applied ACK work keeps its cursor and generation watermark,
-but cannot release a replacement-source input frame. A source-bound FIFO write
-fence completes restoration even when unrelated new traffic remains queued. `Activity::Registered` and `Activity::Restored`
-report distinct local write milestones and imply no peer acknowledgement.
+by restoration. An ACK walks only its peer's endpoints in slot order. The
+communicator reserves a queue frame and any new QID only for an increase on the
+current source. Duplicate ACKs refresh liveness without needing output room. The
+generation watermark excludes replacements that reuse an unvisited slot. Partly
+applied ACK work cannot release a replacement-source input frame. A source-bound
+FIFO write fence completes restoration even when unrelated traffic remains
+queued. `Activity::Registered` and `Activity::Restored` report distinct local
+write milestones and imply no peer acknowledgement.
+
+Endpoint deadlines use the original ACK clock. An authenticated receiver becomes
+eligible to expire when its final endpoint retires, using its last received
+datagram's time. A new endpoint parks that receiver's expiry until it has no
+endpoint again. Already-due withdrawals are handled separately from the next
+timer deadline, so withdrawals waiting for MQ capacity don't cause timer wakes.
+A retiring endpoint settles its original pending SEND before withdrawing its
+queues. A withdrawal waits for room for all of that endpoint's DOWN frames;
+a later retirement that fits may proceed first. Losing the original MQ releases
+these waits without writing the old DOWN frames on a replacement source.
 
 Publication tickets retain the immutable communicator brand and exact original
 MQ generation. A historical whole write remains `Written` after retirement; an

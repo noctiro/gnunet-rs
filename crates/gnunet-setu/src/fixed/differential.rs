@@ -2,7 +2,10 @@
 
 use super::{Buffers, Config, ElementSource, LocalEntry, Phase, Session, element_hash};
 use crate::{
-    ibf::{BUCKET_WIRE_BYTES, Decode, Ibf, Key, Order},
+    ibf::{
+        BUCKET_WIRE_BYTES, Decode, Ibf, Key, Order,
+        peel::{self, PeelIndex},
+    },
     wire::{Element, Peer},
 };
 use gnunet_types::Error;
@@ -48,13 +51,12 @@ impl RemoteEntry {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
 enum Round {
     AwaitFilter,
     Receiving,
     Sending,
     Passive,
-    Peeling,
+    Peeling(PeelIndex),
     AwaitDone,
     ReturningDone,
     AwaitClose,
@@ -126,8 +128,20 @@ impl Differential {
         }
     }
 
-    pub(super) fn reset(&mut self, cells: usize) -> Result<(), Error> {
-        if self.max_buckets < MIN_BUCKETS || self.max_buckets > cells || self.max_rounds == 0 {
+    /// Bytes in [`Buffers::raw`] needed to index this many differential buckets.
+    /// The same workspace must also fit the estimator prefix.
+    #[must_use]
+    pub const fn peel_index_bytes(buckets: u32) -> usize {
+        peel::bytes(buckets)
+    }
+
+    pub(super) fn reset(&mut self, cells: usize, raw_bytes: usize) -> Result<(), Error> {
+        let buckets = u32::try_from(self.max_buckets).map_err(|_| Error::Capacity)?;
+        if self.max_buckets < MIN_BUCKETS
+            || self.max_buckets > cells
+            || Self::peel_index_bytes(buckets) > raw_bytes
+            || self.max_rounds == 0
+        {
             return Err(Error::Capacity);
         }
         *self = Self::new(self.max_buckets, self.max_rounds);
@@ -183,6 +197,7 @@ impl Differential {
     fn receive_filter(
         &mut self,
         io: &mut Io<'_>,
+        raw: &mut [u8],
         offered: Filter,
         bytes: &[u8],
     ) -> Result<(), Error> {
@@ -196,7 +211,7 @@ impl Differential {
         }
         let count = bytes.len() / BUCKET_WIRE_BYTES;
         let end = offered.cursor.checked_add(count).ok_or(Error::Overflow)?;
-        if self.round != Round::Receiving
+        if !matches!(self.round, Round::Receiving)
             || self.filter.size != offered.size
             || self.filter.cursor != offered.cursor
             || self.filter.salt != offered.salt
@@ -220,7 +235,7 @@ impl Differential {
             {
                 filter.remove(key.salted(offered.salt))?;
             }
-            self.round = Round::Peeling;
+            self.round = Round::Peeling(PeelIndex::start(&filter, raw)?);
         }
         Ok(())
     }
@@ -306,12 +321,13 @@ impl Differential {
     fn receive(
         &mut self,
         io: &mut Io<'_>,
+        raw: &mut [u8],
         peer: Peer<'_>,
         learn: impl FnOnce(Element<'_>) -> Result<(), Error>,
     ) -> Result<Option<Phase>, Error> {
         let decoding = matches!(
             self.round,
-            Round::Peeling | Round::Sending | Round::Passive | Round::AwaitDone
+            Round::Peeling(_) | Round::Sending | Round::Passive | Round::AwaitDone
         );
         match peer {
             Peer::Ibf {
@@ -327,7 +343,7 @@ impl Differential {
                     salt: io.config.abi.effective_salt(salt_field),
                     bits: u8::try_from(counter_bits).map_err(|_| Error::Malformed)?,
                 };
-                self.receive_filter(io, offered, data)?;
+                self.receive_filter(io, raw, offered, data)?;
             }
             Peer::Inquiry { salt, keys } if decoding => {
                 for key in keys.as_chunks::<8>().0 {
@@ -335,7 +351,7 @@ impl Differential {
                 }
             }
             Peer::Offer(hashes) if decoding => self.offers(io, hashes.as_chunks::<64>().0)?,
-            Peer::Demand(hashes) if decoding || self.round == Round::ReturningDone => {
+            Peer::Demand(hashes) if decoding || matches!(self.round, Round::ReturningDone) => {
                 Self::demands(io, hashes.as_chunks::<64>().0)?;
             }
             Peer::Element(element)
@@ -343,8 +359,10 @@ impl Differential {
             {
                 self.element(io, element, learn)?;
             }
-            Peer::Done if self.round == Round::Passive => self.round = Round::ReturningDone,
-            Peer::Done if self.round == Round::AwaitDone => self.round = Round::Closing,
+            Peer::Done if matches!(self.round, Round::Passive) => {
+                self.round = Round::ReturningDone;
+            }
+            Peer::Done if matches!(self.round, Round::AwaitDone) => self.round = Round::Closing,
             Peer::Over if self.awaiting_close() => {
                 return Ok(Some(Phase::Complete {
                     request_close: true,
@@ -365,7 +383,7 @@ impl Differential {
         if self.pending.is_some() {
             return Err(Error::Conflict);
         }
-        if self.round == Round::Sending {
+        if matches!(self.round, Round::Sending) {
             return self.filter_slice(io, output).map(Some);
         }
         loop {
@@ -408,7 +426,7 @@ impl Differential {
                     .map(Some);
             }
             match self.round {
-                Round::Peeling if matches!(self.inquiry, Inquiry::Idle) => {
+                Round::Peeling(_) if matches!(self.inquiry, Inquiry::Idle) => {
                     if let Some(frame) = self.peel(io, output)? {
                         return Ok(Some(frame));
                     }
@@ -433,9 +451,12 @@ impl Differential {
         io: &mut Io<'_>,
         output: &mut Output<'_>,
     ) -> Result<Option<(usize, Phase)>, Error> {
+        let Round::Peeling(index) = &mut self.round else {
+            return Err(Error::Stale);
+        };
         let hashes = io.hashes();
         let mut filter = Ibf::view(&mut io.cells[..self.filter.size], hashes, io.order)?;
-        let (key, side) = match filter.peel()? {
+        let (key, side) = match index.peel(&mut filter, output.raw)? {
             Decode::Empty => {
                 return self
                     .stage(io, output.frame, Peer::Done, Admit::ActiveDone)
@@ -659,14 +680,14 @@ impl<S: ElementSource> Session<'_, '_, S> {
         peer: Peer<'_>,
         learn: impl FnOnce(Element<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let (delta, mut io, _) = parts(
+        let (delta, mut io, output) = parts(
             &mut self.buffers,
             self.config,
             self.order,
             self.size as usize,
             self.peer_count,
         )?;
-        if let Some(next) = delta.receive(&mut io, peer, learn)? {
+        if let Some(next) = delta.receive(&mut io, output.raw, peer, learn)? {
             self.phase = next;
         }
         Ok(())

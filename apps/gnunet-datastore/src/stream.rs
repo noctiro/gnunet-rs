@@ -234,7 +234,7 @@ impl Stream {
     }
     pub async fn read_exact(
         &mut self,
-        driver: &mut Driver<'_, '_, '_, '_>,
+        driver: &mut Driver<'_, '_, '_>,
         budget: &mut Budget,
         out: &mut [u8],
         eof: bool,
@@ -287,7 +287,7 @@ impl Stream {
     }
     pub async fn write_all(
         &mut self,
-        driver: &mut Driver<'_, '_, '_, '_>,
+        driver: &mut Driver<'_, '_, '_>,
         budget: &mut Budget,
         data: &[u8],
         stage: &'static str,

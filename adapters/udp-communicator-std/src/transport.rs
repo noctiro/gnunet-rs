@@ -1,12 +1,24 @@
 //! Exact public UDP communicator TRANSPORT IPC fields, without callback authority.
 //! Numeric ids stay original wire bytes. Parsing/encoding alone admits no send,
 //! native completion, replay commit, cryptographic ACK or current identity.
+use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::{PeerId, wire::Ack};
-use gnunet_wire::official::{Frame, message_type as mt};
-use std::net::SocketAddr;
+use gnunet_wire::official::{Frame, communicator::IncomingHeader, message_type as mt};
+use std::{fmt, io::Write as _, net::SocketAddr};
+use zeroize::Zeroizing;
+
+mod receive;
+pub(crate) use receive::ReceiveFrames;
+
 /// Fixed UDP communicator prefix; no private negotiation or URI envelope.
 pub const PREFIX: &[u8] = b"udp";
+pub(crate) use gnunet_wire::official::communicator::INCOMING_PREFIX as INCOMING_PREFIX_BYTES;
+pub(crate) const ACK_NOTIFY_BYTES: usize = 116;
+pub(crate) const SEND_RESULT_BYTES: usize = 52;
+pub(crate) const QUEUE_UPDATE_BYTES: usize = 64;
+pub(crate) const QUEUE_DOWN_BYTES: usize = 40;
+pub(crate) const QUEUE_SETUP_OVERHEAD: usize = QUEUE_UPDATE_BYTES + 1;
 fn kind(input: &[u8]) -> Result<u16, Error> {
     Ok(Frame::decode(input)?.header().message_type().value())
 }
@@ -191,10 +203,12 @@ impl Queue {
             return Err(Error::InvalidInput);
         }
         core::str::from_utf8(address).map_err(|_| Error::InvalidInput)?;
-        let n = 65usize.checked_add(address.len()).ok_or(Error::Overflow)?;
+        let n = QUEUE_SETUP_OVERHEAD
+            .checked_add(address.len())
+            .ok_or(Error::Overflow)?;
         let b = prepare(out, n, mt::TRANSPORT_QUEUE_SETUP.value())?;
         self.fields(b);
-        b[64..n - 1].copy_from_slice(address);
+        b[QUEUE_UPDATE_BYTES..n - 1].copy_from_slice(address);
         Ok(n)
     }
     /// Add only a matched peer/CMAC ACK's actual positive delta. This encoder
@@ -203,16 +217,16 @@ impl Queue {
         if self.mtu < 4 {
             return Err(Error::InvalidInput);
         }
-        let b = prepare(out, 64, mt::TRANSPORT_QUEUE_UPDATE.value())?;
+        let b = prepare(out, QUEUE_UPDATE_BYTES, mt::TRANSPORT_QUEUE_UPDATE.value())?;
         self.fields(b);
-        Ok(64)
+        Ok(QUEUE_UPDATE_BYTES)
     }
     /// Teardown the original qid and peer on its original physical MQ.
     pub fn down(self, out: &mut [u8]) -> Result<usize, Error> {
-        let b = prepare(out, 40, mt::TRANSPORT_QUEUE_TEARDOWN.value())?;
+        let b = prepare(out, QUEUE_DOWN_BYTES, mt::TRANSPORT_QUEUE_TEARDOWN.value())?;
         b[4..8].copy_from_slice(&self.id.to_be_bytes());
         b[8..40].copy_from_slice(&self.peer);
-        Ok(40)
+        Ok(QUEUE_DOWN_BYTES)
     }
 }
 /// Reply to the actual CREATE request. Success means numeric/native admission,
@@ -231,32 +245,82 @@ pub fn sent(
     success: bool,
     out: &mut [u8],
 ) -> Result<usize, Error> {
-    let b = prepare(out, 52, mt::TRANSPORT_SEND_MSG_ACK.value())?;
+    let b = prepare(out, SEND_RESULT_BYTES, mt::TRANSPORT_SEND_MSG_ACK.value())?;
     b[4..8].copy_from_slice(&(if success { 1i32 } else { -1i32 }).to_be_bytes());
     b[8..16].copy_from_slice(&mid);
     b[16..20].copy_from_slice(&qid.to_be_bytes());
     b[20..52].copy_from_slice(&peer);
-    Ok(52)
+    Ok(SEND_RESULT_BYTES)
+}
+
+/// Reserve one SEND result before preparing its packet. The native owner
+/// chooses the outcome and freezes the reserved frame without allocating again.
+pub(crate) struct SendResult {
+    pub(crate) qid: u32,
+    pub(crate) mid: [u8; 8],
+    pub(crate) peer: PeerId,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+impl SendResult {
+    pub(crate) fn reserve(qid: u32, mid: [u8; 8], peer: PeerId) -> Result<Self, Error> {
+        let mut bytes = Zeroizing::new(Vec::new());
+        bytes
+            .try_reserve_exact(SEND_RESULT_BYTES)
+            .map_err(|_| Error::Capacity)?;
+        bytes.resize(SEND_RESULT_BYTES, 0);
+        Ok(Self {
+            qid,
+            mid,
+            peer,
+            bytes,
+        })
+    }
+
+    pub(crate) fn finish(mut self, success: bool) -> Result<OwnedFrame, Error> {
+        sent(self.qid, self.mid, self.peer, success, &mut self.bytes)?;
+        Ok(OwnedFrame::from_zeroizing(self.bytes))
+    }
 }
 /// Pass exactly one authenticated network frame without incoming flow-control
 /// acknowledgement, matching UDP's actual no-backpressure service contract.
 pub fn incoming(peer: PeerId, message: &[u8], out: &mut [u8]) -> Result<usize, Error> {
     Frame::decode(message)?;
-    let n = 88usize.checked_add(message.len()).ok_or(Error::Overflow)?;
-    let b = prepare(out, n, mt::TRANSPORT_INCOMING_MSG.value())?;
-    b[16..24].copy_from_slice(&3_600_000_000u64.to_be_bytes());
-    b[24..56].copy_from_slice(&peer);
-    b[88..].copy_from_slice(message);
-    Ok(n)
+    let (prefix, size) = incoming_header(peer, message.len())?;
+    let (header, body) = out
+        .get_mut(..size)
+        .ok_or(Error::Capacity)?
+        .split_at_mut(prefix.len());
+    header.copy_from_slice(&prefix);
+    body.copy_from_slice(message);
+    Ok(size)
+}
+
+fn incoming_header(
+    peer: PeerId,
+    message_bytes: usize,
+) -> Result<([u8; INCOMING_PREFIX_BYTES], usize), Error> {
+    IncomingHeader {
+        flow_control: false,
+        flow_id: [0; 8],
+        validity: 3_600_000_000,
+        peer,
+        neighbour: [0; 32],
+    }
+    .encode(message_bytes)
 }
 /// Notify the actual transport1212 backchannel, with its reserved4 and peer32,
 /// exact ACK72 then terminated UDP prefix. There is no direct clear UDP ACK.
 pub fn notify(peer: PeerId, ack: Ack, out: &mut [u8]) -> Result<usize, Error> {
-    let b = prepare(out, 116, mt::TRANSPORT_COMMUNICATOR_BACKCHANNEL.value())?;
+    let b = prepare(
+        out,
+        ACK_NOTIFY_BYTES,
+        mt::TRANSPORT_COMMUNICATOR_BACKCHANNEL.value(),
+    )?;
     b[8..40].copy_from_slice(&peer);
     ack.encode(&mut b[40..112])?;
     b[112..].copy_from_slice(b"udp\0");
-    Ok(116)
+    Ok(ACK_NOTIFY_BYTES)
 }
 /// Publish a caller-owned actual NAT/interface address; no address validation or
 /// NAT discovery is inferred by this encoder.
@@ -288,7 +352,43 @@ pub fn address_remove(id: u32, out: &mut [u8]) -> Result<usize, Error> {
 /// Format the official numeric UDP address prefix and native endpoint.
 #[must_use]
 pub fn address(endpoint: SocketAddr) -> String {
-    format!("udp-{endpoint}")
+    NumericAddress(endpoint).to_string()
+}
+
+struct NumericAddress(SocketAddr);
+
+impl fmt::Display for NumericAddress {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(output, "udp-{}", self.0)
+    }
+}
+
+// Brackets, eight IPv6 groups and separators, scope with '%', port with ':',
+// and the "udp-" prefix.
+const QUEUE_ADDRESS_BYTES: usize = 2 + 39 + 11 + 6 + 4;
+
+/// Numeric socket address rendered only when encoding a queue SETUP.
+pub(crate) struct QueueAddress {
+    bytes: [u8; QUEUE_ADDRESS_BYTES],
+    len: usize,
+}
+
+impl QueueAddress {
+    pub(crate) fn new(endpoint: SocketAddr) -> Result<Self, Error> {
+        let mut bytes = [0; QUEUE_ADDRESS_BYTES];
+        let mut tail = &mut bytes[..];
+        write!(tail, "{}", NumericAddress(endpoint)).map_err(|_| Error::Capacity)?;
+        let len = QUEUE_ADDRESS_BYTES - tail.len();
+        Ok(Self { bytes, len })
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    pub(crate) fn setup_size(&self) -> usize {
+        QUEUE_SETUP_OVERHEAD + self.len
+    }
 }
 /// Parse a complete official numeric IPv4/IPv6 endpoint. No DNS resolution,
 /// private fallback, NAT reachability or peer identity is inferred.
@@ -298,4 +398,20 @@ pub fn parse_address(bytes: &[u8]) -> Result<SocketAddr, Error> {
         .ok_or(Error::Unsupported)?
         .parse()
         .map_err(|_| Error::InvalidInput)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv6Addr, SocketAddrV6};
+
+    #[test]
+    fn queue_address_retains_longest_ipv6_scope_and_port() -> Result<(), Error> {
+        let endpoint = SocketAddrV6::new(Ipv6Addr::from([u16::MAX; 8]), u16::MAX, 0, u32::MAX);
+        let encoded = QueueAddress::new(endpoint.into())?;
+        if encoded.bytes() != b"udp-[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535" {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
 }

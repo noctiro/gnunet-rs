@@ -51,6 +51,166 @@ fn fixture(path: &Path) -> io::Result<()> {
 }
 
 #[test]
+fn synchronized_metadata_follows_content_postorder_and_retains_only_the_selected_root() -> TestResult
+{
+    use crate::{
+        extraction::{ManualMetadata, MetadataSettings},
+        network::BlockOptions,
+        publication::{self, auto_prepare as prepare},
+    };
+    use gnunet_native::filesystem::Directory;
+    use gnunet_types::AbsoluteTime;
+
+    let temp = Temporary::new()?;
+    let source = temp.0.join("source");
+    fixture(&source)?;
+    drop(Directory::open(&temp.0)?.create_private_directory("publication".as_ref())?);
+    let group = temp.0.join("publication");
+    let mut manual = ManualMetadata::default();
+    manual.push(b"title:Namespace root annotation")?;
+    let prepared = prepare::prepare_with_annotations(
+        &group,
+        &source,
+        &mut Buffers::new(),
+        BlockOptions {
+            expiration: AbsoluteTime::NEVER,
+            anonymity: 1,
+            priority: 0,
+            replication: 0,
+        },
+        publication::Limits::default(),
+        prepare::Policy {
+            indexed: false,
+            metadata: crate::extraction::Policy {
+                extract: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        prepare::Annotations {
+            metadata: MetadataSettings::default().with_manual(manual),
+            root_keywords: &prepare::RootKeywords::default(),
+            observer: None,
+            root_metadata: prepare::RootMetadata::RetainWire,
+        },
+        |_| Control::Continue,
+    )?;
+    let Artifact::Tree(tree) = &prepared.content.manifest().plan.artifact else {
+        return Err("a directory must produce a tree plan".into());
+    };
+    assert_eq!(prepared.metadata.len(), tree.objects.len());
+    for (ordinal, (artifact, object)) in prepared.metadata.iter().zip(&tree.objects).enumerate() {
+        assert_eq!(artifact.name, PathBuf::from(format!("metadata-{ordinal}")));
+        assert_eq!(
+            crate::input_tree::protocol_path(&artifact.relative)?,
+            object.path
+        );
+        let Uri::Content(target) = Uri::parse(&artifact.target, Default::default())? else {
+            return Err("unsigned metadata artifact must target a CHK".into());
+        };
+        assert_eq!(target, object.content);
+        let wire = fs::read(group.join(&artifact.name))?;
+        assert_eq!(wire.len(), artifact.wire_bytes());
+        assert_eq!(gnunet_crypto::hash512(&wire), artifact.digest());
+        let md = gnunet_fs::metadata::decode_uncompressed(
+            &wire,
+            Default::default(),
+            gnunet_fs::metadata::Mode::Strict,
+        )?;
+        let gnunet_fs::metadata::Decoded::Present(md) = md else {
+            return Err("metadata artifact must be present".into());
+        };
+        let root = object.path.is_empty();
+        let name = artifact
+            .relative
+            .file_name()
+            .or_else(|| source.file_name())
+            .ok_or("missing original name")?;
+        assert_eq!(dir::filename(md.items()), Some(name.as_encoded_bytes()));
+        assert!(
+            dir::hints(md.items()).next().is_none(),
+            "FULL_DATA belongs only to directory member records"
+        );
+        assert_eq!(
+            md.items()
+                .any(|item| item.text() == Some(b"Namespace root annotation")),
+            root
+        );
+        if root {
+            assert_eq!(prepared.root_metadata.as_deref(), Some(wire.as_slice()));
+            assert_eq!(prepared.content_uri, artifact.target);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn changed_metadata_archive_refuses_keyword_preparation() -> TestResult {
+    use crate::{
+        network::BlockOptions,
+        publication::{self, auto_prepare as prepare},
+    };
+    use gnunet_native::filesystem::Directory;
+    use gnunet_types::AbsoluteTime;
+
+    let temp = Temporary::new()?;
+    let source = temp.0.join("source");
+    fs::create_dir(&source)?;
+    fs::write(source.join("leaf"), b"content")?;
+    drop(Directory::open(&temp.0)?.create_private_directory("publication".as_ref())?);
+    let group = temp.0.join("publication");
+    let archive = group.join("metadata-0");
+    let mut changed = None;
+    let mut observer = |event: Event<'_>| {
+        if matches!(event, Event::MetadataComplete) {
+            changed = Some((|| -> io::Result<()> {
+                let mut wire = fs::read(&archive)?;
+                let last = wire.last_mut().ok_or(io::ErrorKind::InvalidData)?;
+                *last ^= 1;
+                fs::write(&archive, wire)
+            })());
+        }
+        Control::Continue
+    };
+    let mut root_keywords = prepare::RootKeywords::default();
+    root_keywords.push(b"explicit root keyword", false)?;
+    let result = prepare::prepare_with_annotations(
+        &group,
+        &source,
+        &mut Buffers::new(),
+        BlockOptions {
+            expiration: AbsoluteTime::NEVER,
+            anonymity: 1,
+            priority: 0,
+            replication: 0,
+        },
+        publication::Limits::default(),
+        prepare::Policy {
+            indexed: false,
+            metadata: crate::extraction::Policy {
+                extract: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        prepare::Annotations {
+            metadata: Default::default(),
+            root_keywords: &root_keywords,
+            observer: Some(&mut observer),
+            root_metadata: prepare::RootMetadata::ArtifactOnly,
+        },
+        |_| Control::Continue,
+    );
+    changed.ok_or("missing postorder archive")??;
+    assert!(matches!(
+        result,
+        Err(prepare::Failure::Plan(Error::Binding))
+    ));
+    assert!(!group.join("keyword-0").try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn located_tree_embeds_each_authenticated_child_uri_and_preserves_chk_fallback() -> TestResult {
     let temp = Temporary::new()?;
     let source = temp.0.join("source");
@@ -137,18 +297,13 @@ fn located_tree_embeds_each_authenticated_child_uri_and_preserves_chk_fallback()
                 } else {
                     let hint = hint.ok_or(crate::Error::Corrupt)?;
                     let layout = gnunet_fs::content::Layout::new(child.content.size);
-                    crate::resize(
-                        &mut inline_buffers.keys,
-                        layout.required_keys(),
-                        Default::default(),
-                    )?;
+                    inline_buffers.reserve_layout(layout)?;
                     let verified = dir::verify_inline(
                         hint,
                         uri,
                         dir::InlineBuffers {
                             keys: &mut inline_buffers.keys,
-                            index: &mut inline_buffers.index,
-                            encoded: &mut inline_buffers.encoded,
+                            encoded: &mut inline_buffers.block,
                         },
                         layout.encoded_tree_bytes(),
                     )?;

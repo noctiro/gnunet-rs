@@ -3,14 +3,24 @@
 //! no PILS/CORE service, normal daemon or C interoperability is asserted.
 use super::*;
 use crate::test_support::Directory;
+use gnunet_block::bloom::NativeEndian;
 use gnunet_client_host::EndpointSource;
-use gnunet_service_runtime::clock::SystemClock;
-use gnunet_wire::official::dht::{GetMessage, Path, ResultMessage, RouteOptions};
+use gnunet_service_runtime::{clock::SystemClock, connection::Connection};
+use gnunet_wire::official::dht::{GetMessage, Path, PutMessage, ResultMessage, RouteOptions};
 use std::{
     net::{IpAddr, Ipv4Addr},
     time::Duration,
 };
-use tokio::{net::UdpSocket, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    time::timeout,
+};
+
+mod hello_egress;
+mod local_put;
+mod local_results;
+mod local_schedule;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct FixedEntropy;
@@ -52,6 +62,27 @@ fn response(key: &[u8; 64], expiration: u64, payload: &[u8]) -> TestResult<Vec<u
 #[test]
 #[expect(
     clippy::panic_in_result_fn,
+    reason = "Assert the exact URL payload and empty-reply wire shape"
+)]
+fn hello_url_reply_encodes_the_official_text_directly() -> TestResult {
+    let block = include_bytes!("../../../../crates/gnunet-hello/tests/fixtures/normal.block");
+    let text = include_bytes!("../../../../crates/gnunet-hello/tests/fixtures/normal.url");
+    let mut work = gnunet_hello::Workspace::default();
+    let hello = work.parse_block(block, Limits::default().hello)?;
+    let reply = hello::encode_url(Some(hello))?;
+    let frame = Frame::decode(&reply)?;
+    assert_eq!(frame.header().message_type(), mt::DHT_CLIENT_HELLO_URL);
+    assert_eq!(frame.payload().split_last(), Some((&0, text.as_slice())));
+    let empty = hello::encode_url(None)?;
+    let frame = Frame::decode(&empty)?;
+    assert_eq!(frame.header().message_type(), mt::DHT_CLIENT_HELLO_URL);
+    assert!(frame.payload().is_empty());
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
     reason = "The finite component case asserts actual endpoint generations, router effects and datagram retirement"
 )]
 fn shared_peer_retains_reverse_route_until_last_endpoint_and_never_retargets_original_work()
@@ -67,7 +98,7 @@ fn shared_peer_retains_reverse_route_until_last_endpoint_and_never_retargets_ori
             let limits = Limits { underlays: Underlays { gnunet: false, ip: Some(crate::ip::Config {
                 bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), port: 0, targets: 3, sends: 1,
                 ..crate::ip::Config::default() }) }, try_connect: false, ..Limits::default() };
-            let blocks = Blocks { plugins: Vec::new(), group_profile: limits.network.group_profile,
+            let blocks = Blocks { plugins: Vec::new(), group_profile: NativeEndian::native(),
                 hello_profile: limits.pils_profile.hello() };
             let mut instances = Instances::default();
             let mut server = Server::new(&mut instances, ports, limits, blocks)?;
@@ -103,24 +134,23 @@ fn shared_peer_retains_reverse_route_until_last_endpoint_and_never_retargets_ori
             let first_reply = response(&key, anchor.now + 5_000_000, b"original blocked reply")?;
             server.ingest_native(NativePeer::Ip(native[2]), &first_reply, anchor, &mut FixedEntropy)?;
             let (original, original_frame) = server.owner.as_ref().ok_or(Fault::NotReady)?.work().find_map(|work| match work {
-                Work::Send { job, peer, kind: JobKind::Result, frame, .. } if peer == token => Some((job, frame.as_ptr())), _ => None,
+                Work::Send { job, peer, kind: JobKind::Result, frame, .. } if peer == token => Some((job, frame.slices().map(|part| part.as_ptr()))), _ => None,
             }).ok_or(Fault::NotReady)?;
             // Fill the real one-datagram native queue before the router chooses
             // its endpoint. No socket write occurs until the owner is polled.
-            let bound = Bound::new(server.clock.as_ref(), Duration::from_secs(2))?;
-            assert!(server.send_frame(NativePeer::Ip(native[0]), None, &request, bound)?);
+            let targets = Targets::after(server.clock.as_ref(), Duration::from_secs(2))?;
+            assert!(server.send_frame(NativePeer::Ip(native[0]), None, &request, targets)?);
             assert!(!server.work()?);
             assert!(server.owner.as_ref().ok_or(Fault::NotReady)?.work().any(|work| matches!(work,
-                Work::Send { job, frame, .. } if job == original && frame.as_ptr() == original_frame)));
+                Work::Send { job, frame, .. } if job == original && frame.slices().map(|part| part.as_ptr()) == original_frame)));
             assert_eq!(server.sends.len(), 1);
             assert!(server.sends[0].job.is_none());
-            assert_eq!(server.jobs.iter().find(|job| job.job == original).ok_or(Fault::NotReady)?.target,
-                Some(NativePeer::Ip(native[0])));
-            let row = &server.jobs[native_job_index(&server.jobs, original)?];
+            let row = server.jobs.get(original)?;
+            assert_eq!(row.target, Some(NativePeer::Ip(native[0])));
             let captured = (row.bound.until, row.bound.hard, row.target, row.cancelled);
             let later = server.anchor()?;
             server.sync_jobs(later)?;
-            let row = &server.jobs[native_job_index(&server.jobs, original)?];
+            let row = server.jobs.get(original)?;
             assert_eq!((row.bound.until, row.bound.hard, row.target, row.cancelled), captured);
             assert!(matches!(server.ip.as_mut().ok_or(Fault::NotReady)?.try_connect([4; 32], b"ip+udp://127.0.0.1:1"),
                 Err(crate::ip::Error::Protocol(Fault::WouldBlock))));
@@ -140,7 +170,7 @@ fn shared_peer_retains_reverse_route_until_last_endpoint_and_never_retargets_ori
             let next_job = server.owner.as_ref().ok_or(Fault::NotReady)?.work().find_map(|work| match work {
                 Work::Send { job, peer, .. } if peer == token => Some(job), _ => None,
             }).ok_or(Fault::NotReady)?;
-            let original_bound = server.jobs.iter().find(|job| job.job == next_job).ok_or(Fault::NotReady)?;
+            let original_bound = server.jobs.get(next_job)?;
             let (until, hard) = (original_bound.bound.until, original_bound.bound.hard);
             let admitted = server.report.ip_admitted;
             assert!(server.work()?);
@@ -190,6 +220,14 @@ fn model_server<'id>(
     instances: &'id mut Instances,
     core: Option<EndpointSource>,
 ) -> TestResult<Server<'id>> {
+    model_server_with_limits(instances, core, |_| {})
+}
+
+fn model_server_with_limits<'id>(
+    instances: &'id mut Instances,
+    core: Option<EndpointSource>,
+    configure: impl FnOnce(&mut Limits),
+) -> TestResult<Server<'id>> {
     let clock: Arc<dyn RuntimeClock> = core.as_ref().map_or_else(
         || Arc::new(SystemClock) as Arc<dyn RuntimeClock>,
         EndpointSource::clock,
@@ -211,7 +249,7 @@ fn model_server<'id>(
         options: Default::default(),
         unix: Default::default(),
     };
-    let limits = Limits {
+    let mut limits = Limits {
         underlays: Underlays {
             gnunet,
             ip: Some(crate::ip::Config {
@@ -225,9 +263,10 @@ fn model_server<'id>(
         try_connect: false,
         ..Limits::default()
     };
+    configure(&mut limits);
     let blocks = Blocks {
         plugins: Vec::new(),
-        group_profile: limits.network.group_profile,
+        group_profile: NativeEndian::native(),
         hello_profile: limits.pils_profile.hello(),
     };
     let mut server = Server::new(instances, ports, limits, blocks)?;
@@ -272,6 +311,277 @@ async fn close_model(server: &mut Server<'_>) -> TestResult {
         }
     }
 }
+
+async fn local_socket<'id>(
+    server: &mut Server<'id>,
+    listener: &TcpListener,
+) -> TestResult<(ClientId<'id>, PackedSlot, TcpStream)> {
+    local_socket_with_bound(server, listener, None).await
+}
+
+async fn local_socket_with_bound<'id>(
+    server: &mut Server<'id>,
+    listener: &TcpListener,
+    first: Option<Targets>,
+) -> TestResult<(ClientId<'id>, PackedSlot, TcpStream)> {
+    let client = TcpStream::connect(listener.local_addr()?).await?;
+    let (stream, _) = listener.accept().await?;
+    let mut framing = server.framing();
+    framing.ordinary.frames = 1;
+    framing.io_slice_bytes = 4096;
+    let io =
+        Framed::with_receive_storage(Connection::from_tcp(stream), framing, LOCAL_RECEIVE_STORAGE)?;
+    let owner = server.owner.as_mut().ok_or(Fault::NotReady)?;
+    let (slot, token) = server.locals.attach(owner, io, first)?;
+    Ok((token, slot, client))
+}
+
+async fn read_local_request(
+    server: &mut Server<'_>,
+    slot: PackedSlot,
+    stream: &mut TcpStream,
+    bytes: &[u8],
+) -> TestResult {
+    stream.write_all(bytes).await?;
+    let local = server.locals.get_mut(slot).ok_or(Fault::Stale)?;
+    loop {
+        match poll_fn(|cx| local.io.poll_read(cx)).await? {
+            ReadStep::Progress { complete: true, .. } => return Ok(()),
+            ReadStep::Progress { .. } => {}
+            ReadStep::Eof => return Err(Fault::Closed.into()),
+        }
+    }
+}
+
+async fn local_request(
+    server: &mut Server<'_>,
+    slot: PackedSlot,
+    stream: &mut TcpStream,
+    bytes: &[u8],
+) -> TestResult {
+    read_local_request(server, slot, stream, bytes).await?;
+    if !server.process_local(slot, server.anchor()?, &mut FixedEntropy)? {
+        return Err(Fault::NotReady.into());
+    }
+    Ok(())
+}
+
+async fn drain_local(
+    local: &mut Local<'_>,
+    recipient: &mut TcpStream,
+    mut bytes: &mut [u8],
+) -> TestResult {
+    while !bytes.is_empty() {
+        let progress = poll_fn(|cx| local.io.poll_write(cx)).await?;
+        if progress.origin.client != local.token
+            || progress.complete != (progress.bytes == bytes.len())
+        {
+            return Err(Fault::Conflict.into());
+        }
+        let (written, remaining) = bytes.split_at_mut(progress.bytes);
+        recipient.read_exact(written).await?;
+        bytes = remaining;
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Assertions compare recipient admission, socket progress and complete wire frames"
+)]
+fn shared_monitor_output_alternates_and_keeps_independent_native_cursors() -> TestResult {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            timeout(Duration::from_secs(8), async {
+                let mut instances = Instances::default();
+                let mut server = model_server(&mut instances, None)?;
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+                let (a, first_slot, mut first) = local_socket(&mut server, &listener).await?;
+                let (b, stopped_slot, mut stopped) = local_socket(&mut server, &listener).await?;
+                let (_, second_slot, mut second) = local_socket(&mut server, &listener).await?;
+                let (retired, retired_slot, mut retired_socket) =
+                    local_socket(&mut server, &listener).await?;
+                let (requester, request_slot, _) = local_socket(&mut server, &listener).await?;
+                let key = [0x59; 64];
+                let monitor = ipc::Monitor {
+                    block_type: 65000,
+                    get: 0,
+                    get_response: 0,
+                    put: 1,
+                    key: Some(&key),
+                };
+                let mut start = [0; 80];
+                let mut stop = [0; 80];
+                monitor.encode(false, &mut start)?;
+                monitor.encode(true, &mut stop)?;
+                for (slot, stream) in [
+                    (first_slot, &mut first),
+                    (stopped_slot, &mut stopped),
+                    (second_slot, &mut second),
+                    (retired_slot, &mut retired_socket),
+                ] {
+                    local_request(&mut server, slot, stream, &start).await?;
+                }
+                let mut hello = [0; 4];
+                ipc::encode_hello(None, false, &mut hello)?;
+                server
+                    .locals
+                    .get_mut(stopped_slot)
+                    .ok_or(Fault::Stale)?
+                    .io
+                    .enqueue_owned(
+                        OwnedFrame::new(hello.to_vec()),
+                        Origin { client: b },
+                        Class::Ordinary,
+                    )
+                    .map_err(|e| e.reason)?;
+                let anchor = server.anchor()?;
+                let expiration = AbsoluteTime::from_micros(anchor.now + 10_000_000);
+                let payload = vec![0x36; 32 * 1024];
+                let put = PutMessage {
+                    block_type: 65000,
+                    options: RouteOptions::NONE,
+                    hop_count: 0,
+                    desired_replication_level: 1,
+                    expiration,
+                    key: &key,
+                    peer_bloom: &[0; 128],
+                    truncated_peer: None,
+                    put_path: Path::empty(),
+                    sender_signature: None,
+                    payload: &payload,
+                };
+                let mut wire = vec![0; put.encoded_len()?];
+                put.encode(&mut wire)?;
+                let owner = server.owner.as_mut().ok_or(Fault::NotReady)?;
+                let upstream = owner.connect_peer([2; 32])?;
+                let mut blocks = server
+                    .block_work
+                    .plugins(&server.blocks, server.limits.hello);
+                owner.ingest_peer(upstream, &wire, anchor.now, &mut blocks, &mut FixedEntropy)?;
+                let mut hello_request = [0; 4];
+                ipc::encode_hello(None, true, &mut hello_request)?;
+                owner.ingest_client(
+                    requester,
+                    &hello_request,
+                    anchor.now,
+                    &mut blocks,
+                    &mut FixedEntropy,
+                )?;
+
+                assert!(server.local_output()?);
+                assert_eq!(
+                    server
+                        .locals
+                        .get(first_slot)
+                        .ok_or(Fault::Stale)?
+                        .io
+                        .queued_frames(),
+                    1
+                );
+                assert_eq!(
+                    server
+                        .locals
+                        .get(request_slot)
+                        .ok_or(Fault::Stale)?
+                        .io
+                        .queued_frames(),
+                    0
+                );
+                assert!(server.local_output()?);
+                assert_eq!(
+                    server
+                        .locals
+                        .get(request_slot)
+                        .ok_or(Fault::Stale)?
+                        .io
+                        .queued_frames(),
+                    1
+                );
+                assert!(
+                    !server.local_output()?,
+                    "the original next recipient has no queue credit"
+                );
+                local_request(&mut server, stopped_slot, &mut stopped, &stop).await?;
+                local_request(&mut server, stopped_slot, &mut stopped, &start).await?;
+                server.close_local(retired_slot);
+                let (replacement, replacement_slot, mut replacement_socket) =
+                    local_socket(&mut server, &listener).await?;
+                assert_ne!(retired, replacement);
+                assert_eq!(retired_slot, replacement_slot);
+                local_request(
+                    &mut server,
+                    replacement_slot,
+                    &mut replacement_socket,
+                    &start,
+                )
+                .await?;
+                assert!(server.local_output()?);
+                assert!(!server.local_output()?);
+                assert_eq!(
+                    server
+                        .locals
+                        .get(stopped_slot)
+                        .ok_or(Fault::Stale)?
+                        .io
+                        .remaining_bytes(),
+                    hello.len()
+                );
+                assert_eq!(
+                    server
+                        .locals
+                        .get(replacement_slot)
+                        .ok_or(Fault::Stale)?
+                        .io
+                        .queued_frames(),
+                    0
+                );
+
+                let message = ipc::MonitorPut {
+                    options: u32::from(RouteOptions::LAST_HOP.bits()),
+                    block_type: put.block_type,
+                    hop_count: 0,
+                    replication: 1,
+                    expiration,
+                    key: &key,
+                    truncated_peer: None,
+                    put_path: Path::empty(),
+                    payload: &payload,
+                };
+                let mut expected = vec![0; message.encoded_len()?];
+                message.encode(&mut expected)?;
+                let mut first_bytes = vec![0; expected.len()];
+                let first_local = server.locals.get_mut(first_slot).ok_or(Fault::Stale)?;
+                let prefix = poll_fn(|cx| first_local.io.poll_write(cx)).await?;
+                assert_eq!(prefix.origin.client, a);
+                assert!(!prefix.complete);
+                first.read_exact(&mut first_bytes[..prefix.bytes]).await?;
+                let mut second_bytes = vec![0; expected.len()];
+                drain_local(
+                    server.locals.get_mut(second_slot).ok_or(Fault::Stale)?,
+                    &mut second,
+                    &mut second_bytes,
+                )
+                .await?;
+                assert_eq!(second_bytes, expected);
+                let first_local = server.locals.get_mut(first_slot).ok_or(Fault::Stale)?;
+                assert_eq!(
+                    first_local.io.remaining_bytes(),
+                    expected.len() - prefix.bytes
+                );
+                drain_local(first_local, &mut first, &mut first_bytes[prefix.bytes..]).await?;
+                assert_eq!(first_bytes, expected);
+                close_model(&mut server).await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })
+            .await??;
+            Ok(())
+        })
+}
+
 #[test]
 #[expect(
     clippy::panic_in_result_fn,
@@ -290,22 +600,20 @@ fn identity_change_retires_actual_old_udp_debt_without_replaying_or_renewing_put
                 hop_count: 0, desired_replication_level: 1, peer_bloom: &[255; 128], key: &key,
                 result_filter: &[], extended_query: &[] };
             let mut frame = vec![0; request.encoded_len()?]; request.encode(&mut frame)?;
-            let bound = Bound::new(server.clock.as_ref(), Duration::from_secs(3))?;
-            assert!(server.send_frame(NativePeer::Ip(old), None, &frame, bound)?);
+            let targets = Targets::after(server.clock.as_ref(), Duration::from_secs(3))?;
+            assert!(server.send_frame(NativePeer::Ip(old), None, &frame, targets)?);
             // An accepted local PUT waits behind that real, unpolled one-frame
             // FIFO. Its original intent is not a native submission or storage ACK.
             let put = ipc::Put { block_type: 65000, options: 0, replication: 1,
                 expiration: AbsoluteTime::from_micros(anchor.now + 10_000_000), key: &key,
                 payload: b"original unsubmitted body" };
             let mut input = vec![0; put.encoded_len()?]; put.encode(&mut input)?;
-            let mut blocks = BuiltinBlocks { context: BlockContext::new(&server.blocks.plugins, server.blocks.group_profile),
-                work: BlockWork { hello: &mut server.hello_scratch, hello_limits: server.limits.hello,
-                    hello_profile: server.blocks.hello_profile, pow: &mut server.pow } };
+            let mut blocks = server.block_work.plugins(&server.blocks, server.limits.hello);
             let owner = server.owner.as_mut().ok_or(Fault::NotReady)?;
             let client = owner.connect_client()?;
             owner.ingest_client(client, &input, anchor.now, &mut blocks, &mut FixedEntropy)?;
             server.sync_jobs(anchor)?;
-            let original = server.puts.first().ok_or(Fault::NotReady)?;
+            let original = server.puts.rows().front().ok_or(Fault::NotReady)?;
             let captured = (original.put, original.bound.until, original.bound.hard);
             assert!(!server.work()?);
             // The old remote identity becomes self. Both its logical mapping
@@ -316,7 +624,7 @@ fn identity_change_retires_actual_old_udp_debt_without_replaying_or_renewing_put
             assert_eq!(server.owner.as_ref().ok_or(Fault::NotReady)?.local_snapshot().clients, 1);
             assert_eq!(server.sends.len(), 1);
             assert_eq!(server.sends[0].peer, NativePeer::Ip(old));
-            let original = server.puts.first().ok_or(Fault::NotReady)?;
+            let original = server.puts.get(captured.0)?;
             assert_eq!((original.put, original.bound.until, original.bound.hard), captured);
             let event = next(&mut server).await?;
             assert!(matches!(event, crate::ip::Event::Finished { peer,
@@ -331,9 +639,7 @@ fn identity_change_retires_actual_old_udp_debt_without_replaying_or_renewing_put
             assert!(matches!(socket.try_recv_from(&mut received), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
             let replacement = attach_ip(&mut server, [3; 32], &socket).await?;
             let now = server.anchor()?;
-            let mut blocks = BuiltinBlocks { context: BlockContext::new(&server.blocks.plugins, server.blocks.group_profile),
-                work: BlockWork { hello: &mut server.hello_scratch, hello_limits: server.limits.hello,
-                    hello_profile: server.blocks.hello_profile, pow: &mut server.pow } };
+            let mut blocks = server.block_work.plugins(&server.blocks, server.limits.hello);
             server.owner.as_mut().ok_or(Fault::NotReady)?.tick(now.now, &mut blocks, &mut FixedEntropy)?;
             server.sync_jobs(now)?;
             assert!(server.work()?);
@@ -471,27 +777,34 @@ fn changed_pils_keeps_old_core_ordinary_input_but_tracks_only_matching_ip_and_re
             let now = server.anchor()?;
             let reply = response(&[7; 64], now.now + 5_000_000, b"old captured signer")?;
             server.ingest_native(NativePeer::Ip(upstream), &reply, now, &mut FixedEntropy)?;
-            let (job, material) = server.owner.as_ref().ok_or(Fault::NotReady)?.work().find_map(|work| match work {
-                Work::Sign { job, material, .. } => Some((job, *material)), _ => None,
+            let owner = server.owner.as_ref().ok_or(Fault::NotReady)?;
+            let job = owner.work().find_map(|work| match work {
+                Work::Sign { job, .. } => Some(job), _ => None,
             }).ok_or(Fault::NotReady)?;
+            let material = owner.signing_material(job)?;
             // The actual original CORE endpoint is selected before PILS can
             // admit a signature. This fixture has no PILS source authority.
             assert!(sign_not_ready(server.work()));
-            assert!(matches!(server.jobs[native_job_index(&server.jobs, job)?].target, Some(NativePeer::Core(_))));
+            assert!(matches!(server.jobs.get(job)?.target, Some(NativePeer::Core(_))));
             // The actual pure issued job and real signature model the already
             // authenticated Signer completion boundary; this is not native PILS IO.
             server.owner.as_mut().ok_or(Fault::NotReady)?.sign_started(job)?;
-            let captured = &server.jobs[native_job_index(&server.jobs, job)?];
+            let captured = server.jobs.get(job)?;
             let original = (captured.bound.until, captured.bound.hard, captured.target);
             let signature = old_key.sign(gnunet_dht::path::PURPOSE, &material)?;
             let changed = server.anchor()?;
             server.observe_identity(new_local, changed)?;
             assert!(!server.closing);
             assert_eq!(server.core.as_ref().ok_or(Fault::NotReady)?.phase.local_identity(), Some(old_local));
-            let captured = &server.jobs[native_job_index(&server.jobs, job)?];
+            let captured = server.jobs.get(job)?;
             assert_eq!((captured.bound.until, captured.bound.hard, captured.target), original);
+            server.cancel_sign_target(signer::Target::Path(job), false)?;
+            assert!(server.jobs.get(job)?.cancelled);
+            assert!(server.owner.as_ref().ok_or(Fault::NotReady)?.job_info(job)
+                .is_some_and(|info| info.issued && info.retiring));
             assert!(server.complete_path_signature(job, old_key.public_key(), Ok((old_key.public_key(), signature)))?.is_none());
             assert!(!server.owner.as_ref().ok_or(Fault::NotReady)?.owns_job(job));
+            assert!(server.jobs.get(job).is_err());
             // Same physical CORE MQ: tracked input is rejected as a frame,
             // while the following ordinary GET still creates its real route.
             assert!(matches!(core_step(&mut server).await?, Event::Error { provider: Provider::Core, cause }
@@ -515,12 +828,12 @@ fn changed_pils_keeps_old_core_ordinary_input_but_tracks_only_matching_ip_and_re
             // PILS is intentionally unconnected. Planning freezes the matching
             // IP target before its actual NotReady, skipping the earlier mismatched CORE row.
             assert!(sign_not_ready(server.work()));
-            let captured = &server.jobs[native_job_index(&server.jobs, next_job)?];
+            let captured = server.jobs.get(next_job)?;
             assert_eq!(captured.target, Some(NativePeer::Ip(matching)));
             let original = (captured.bound.until, captured.bound.hard, captured.target);
             let now = server.anchor()?; server.sync_jobs(now)?;
             assert!(sign_not_ready(server.work()));
-            let captured = &server.jobs[native_job_index(&server.jobs, next_job)?];
+            let captured = server.jobs.get(next_job)?;
             assert_eq!((captured.bound.until, captured.bound.hard, captured.target), original);
             close_model(&mut server).await?;
             timeout(Duration::from_secs(2), &mut actor.0).await???;

@@ -5,6 +5,7 @@
 mod format;
 /// V2 public frontier image and actual original bootstrap barrier.
 pub mod pairing;
+use format::{Change, Image, Update};
 use gnunet_crypto::EddsaPublicKey;
 use gnunet_snapshot_host::{
     Namespace,
@@ -260,11 +261,7 @@ impl Catalog<'_> {
         if !self.ledger.authority.bound.get() {
             return Err(Error::NotReady);
         }
-        Ok(self
-            .ledger
-            .find(peer, kind)
-            .ok()
-            .map(|i| self.ledger.records[i].stamp))
+        Ok(self.ledger.image.floor(peer, kind))
     }
 }
 /// Opaque live lease derived only from an actual complete Catalog. It retains
@@ -380,8 +377,7 @@ struct Pending {
     token: Token,
     job: Job,
     expected: u64,
-    change: Option<Record>,
-    bind: bool,
+    update: Update,
     cancelled: bool,
 }
 /// Actual original worker outcome. Cancellation does not cancel filesystem IO:
@@ -454,15 +450,14 @@ pub struct Shutdown {
     /// Actual independent join failure.
     pub join: Option<Error>,
 }
-/// One fixed catalog and one physical shared snapshot worker. Only raw owned
-/// zeroizing image bytes cross the thread; public proof/operation brands stay
-/// on the reactor, without Atomic64 or per-peer worker allocation.
+/// One committed catalog and one snapshot worker. The worker receives an
+/// immutable image and its prepared edit; proof and operation brands stay on
+/// the reactor.
 pub struct Ledger {
     authority: Rc<Authority>,
     domain: Rc<()>,
     next: u64,
-    records: Vec<Record>,
-    maximum: usize,
+    image: Image,
     worker: Option<Worker>,
     pending: Option<Pending>,
     initialized: bool,
@@ -515,20 +510,21 @@ impl Ledger {
             return Err(fault("namespace", Error::Authentication, false).into());
         }
         let body = loaded.into_body();
-        let (id, records, bound, initialize) = if generation == 0 {
+        let (id, image, bound, initialize) = if generation == 0 {
             if intent.minimum != 0 || intent.dirty || intent.reserved != 0 || !body.is_empty() {
                 return Err(fault("missing-initialization", Error::Authentication, false).into());
             }
-            let id = intent.ledger;
-            let records = Vec::new();
-            let id = LedgerId(id);
-            let body = format::encode(id, local, &records, None, false)
+            let id = LedgerId(intent.ledger);
+            let mut image = Image::empty(id, local, maximum)
                 .map_err(|e| fault("initialize-image", e, false))?;
-            (id, records, false, Some(body))
+            let initialize = image
+                .prepare(Change::Initialize)
+                .map_err(|e| fault("initialize-image", e, false))?;
+            (id, image, false, Some(initialize))
         } else {
-            let (id, records, bound) = format::decode(&body, generation, local, limits.records)
+            let (id, image, bound) = Image::load(body, generation, local, maximum)
                 .map_err(|e| fault("complete-catalog", e, false))?;
-            (id, records, bound, None)
+            (id, image, bound, None)
         };
         if id.0 != intent.ledger
             || generation < intent.minimum
@@ -537,7 +533,6 @@ impl Ledger {
         {
             return Err(fault("frontier-catalog-binding", Error::Authentication, false).into());
         }
-        drop(body);
         let worker = Worker::start(store).map_err(|e| Failure {
             stage: "worker-start",
             uncertain: false,
@@ -559,8 +554,7 @@ impl Ledger {
             }),
             domain: Rc::new(()),
             next: 0,
-            records,
-            maximum: limits.records,
+            image,
             worker: Some(worker),
             pending: None,
             initialized: generation != 0,
@@ -568,7 +562,7 @@ impl Ledger {
             ended: false,
             first: None,
         };
-        if let Some(body) = initialize {
+        if let Some((body, update)) = initialize {
             let result = ledger
                 .worker
                 .as_mut()
@@ -586,8 +580,7 @@ impl Ledger {
                         token,
                         job,
                         expected: 1,
-                        change: None,
-                        bind: false,
+                        update,
                         cancelled: false,
                     });
                 }
@@ -601,18 +594,6 @@ impl Ledger {
             }
         }
         Ok(ledger)
-    }
-    fn find(&self, peer: EddsaPublicKey, kind: ReplayKind) -> Result<usize, usize> {
-        self.records.binary_search_by(|value| {
-            format::compare(
-                value,
-                &Record {
-                    peer,
-                    kind,
-                    stamp: 0,
-                },
-            )
-        })
     }
     fn check_catalog(&self) -> Result<(), Error> {
         if self.first.is_some() {
@@ -666,7 +647,7 @@ impl Ledger {
         self.check_catalog()
             .map_err(|e| fault("pair-catalog", e, false))?;
         if self.authority.bound.get()
-            || !self.records.is_empty()
+            || !self.image.is_empty()
             || self
                 .authority
                 .frontier
@@ -684,14 +665,10 @@ impl Ledger {
             .next
             .checked_add(1)
             .ok_or_else(|| fault("pair-token", Error::Overflow, false))?;
-        let body = format::encode(
-            self.authority.id,
-            self.authority.local,
-            &self.records,
-            None,
-            true,
-        )
-        .map_err(|e| fault("pair-image", e, false))?;
+        let (body, update) = self
+            .image
+            .prepare(Change::Bind)
+            .map_err(|e| fault("pair-image", e, false))?;
         let frontier_sync =
             pairing::barrier(path, self.authority.id.0, self.authority.local, generation).map_err(
                 |e| Failure {
@@ -719,8 +696,7 @@ impl Ledger {
             token: token.clone(),
             job,
             expected,
-            change: None,
-            bind: true,
+            update,
             cancelled: false,
         });
         Ok(token)
@@ -728,7 +704,7 @@ impl Ledger {
     /// Submit the exact timestamp from an already signature-checked original
     /// Session replay effect. This does not verify arbitrary caller metadata.
     /// Less-than-local-floor is refused; equal remains valid as in official C.
-    /// No catalog mutation occurs on capacity/encode/worker admission refusal.
+    /// The committed catalog changes only after the original worker receipt.
     pub fn submit(
         &mut self,
         peer: EddsaPublicKey,
@@ -746,53 +722,22 @@ impl Ledger {
         {
             return Err(Error::NotReady);
         }
-        let position = self.find(peer, kind);
-        if let Ok(index) = position
-            && self.records[index].stamp > stamp
-        {
-            return Err(Error::Stale);
-        }
-        if position.is_err() && self.records.len() == self.maximum {
-            return Err(Error::Capacity);
-        }
+        let record = Record { peer, kind, stamp };
+        let advance = self.image.advance(record)?;
         let serial = self.next.checked_add(1).ok_or(Error::Overflow)?;
         let token = Token {
             domain: self.domain.clone(),
             serial,
         };
-        if let Ok(index) = position
-            && self.records[index].stamp == stamp
-        {
-            self.next = serial;
-            return Ok(Submission::Known(self.floor_receipt(
-                token,
-                self.records[index],
-                self.authority.generation.get(),
-            )));
-        }
-        let record = Record { peer, kind, stamp };
         let generation = self.authority.generation.get();
+        let Some(advance) = advance else {
+            self.next = serial;
+            return Ok(Submission::Known(
+                self.floor_receipt(token, record, generation),
+            ));
+        };
         let expected = generation.checked_add(1).ok_or(Error::Overflow)?;
-        let body = format::encode(
-            self.authority.id,
-            self.authority.local,
-            &self.records,
-            Some(record),
-            true,
-        )?;
-        if position.is_err() && self.records.len() == self.records.capacity() {
-            // Reserve before admitting filesystem debt: installing its eventual
-            // committed row must not allocate or fail after publication.
-            let capacity = self
-                .records
-                .capacity()
-                .saturating_mul(2)
-                .max(4)
-                .min(self.maximum);
-            self.records
-                .try_reserve_exact(capacity - self.records.len())
-                .map_err(|_| Error::Capacity)?;
-        }
+        let (body, update) = self.image.prepare(Change::Store(advance))?;
         let job = self
             .worker
             .as_mut()
@@ -805,8 +750,7 @@ impl Ledger {
             token: token.clone(),
             job,
             expected,
-            change: Some(record),
-            bind: false,
+            update,
             cancelled: false,
         });
         Ok(Submission::Queued(token))
@@ -891,13 +835,15 @@ impl Ledger {
                 fault("original-generation", Error::Stale, true),
             ));
         }
-        if let Some(record) = pending.change {
-            match self.find(record.peer, record.kind) {
-                Ok(i) => self.records[i] = record,
-                Err(i) => self.records.insert(i, record),
+        let change = match self.image.install(pending.update) {
+            Ok(change) => change,
+            Err(error) => {
+                return Poll::Ready(
+                    self.failed(Some(pending.token), fault("install-catalog", error, true)),
+                );
             }
-        }
-        if pending.bind {
+        };
+        if matches!(change, Change::Bind) {
             self.authority.bound.set(true);
         }
         self.initialized = true;
@@ -912,14 +858,14 @@ impl Ledger {
             });
         }
         self.authority.ready.set(true);
-        Poll::Ready(match pending.change {
-            Some(record) => Progress::Persisted(self.floor_receipt(
+        Poll::Ready(match change {
+            Change::Store(advance) => Progress::Persisted(self.floor_receipt(
                 pending.token,
-                record,
+                advance.record(),
                 committed.generation(),
             )),
-            None if pending.bind => Progress::Bound(pending.token),
-            None => Progress::Initialized(pending.token),
+            Change::Bind => Progress::Bound(pending.token),
+            Change::Initialize => Progress::Initialized(pending.token),
         })
     }
     /// Refuse new authority without clock sampling, preserving original IO debt.

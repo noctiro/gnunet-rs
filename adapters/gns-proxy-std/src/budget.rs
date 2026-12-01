@@ -49,9 +49,8 @@ impl Stop {
     /// Permanently fence this session and wake its original task.
     pub fn request(&self) {
         self.0.stopped.store(true, Ordering::Release);
-        if let Ok(mut wake) = self.0.wake.lock()
-            && let Some(wake) = wake.take()
-        {
+        let wake = self.0.wake.lock().ok().and_then(|mut wake| wake.take());
+        if let Some(wake) = wake {
             wake.wake();
         }
     }
@@ -125,6 +124,9 @@ impl Budget {
     /// Original native target, never recomputed for a new phase.
     pub fn hard(&self) -> Instant {
         self.0.hard
+    }
+    pub(crate) fn stop(&self) -> &Stop {
+        &self.0.stop
     }
     /// Original canonical target, never recomputed for a new phase.
     pub fn until(&self) -> u64 {

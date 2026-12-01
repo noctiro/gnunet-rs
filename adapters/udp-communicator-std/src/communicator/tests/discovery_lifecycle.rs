@@ -8,7 +8,7 @@ fn retain(
     serial: u64,
     hard: Instant,
 ) -> Result<Interface, Box<dyn std::error::Error>> {
-    let source = owner.sockets[0].local_address();
+    let source = owner.sockets.defaults()[0].local_address();
     // Directly exercise the retained-send owner below the public LAN snapshot
     // validator. This intentionally uses loopback and is no interface evidence.
     let interface = Interface {
@@ -16,7 +16,7 @@ fn retain(
         index: 1,
         broadcast: Some(std::net::Ipv4Addr::LOCALHOST),
     };
-    owner.sockets[0].queue_discovery(source, 1, target, serial, [0; 96], hard)?;
+    owner.sockets.defaults_mut()[0].queue_discovery(source, 1, target, serial, [0; 96], hard)?;
     owner.discovery.as_mut().ok_or(Error::Stale)?.pending[0] = Some(Pending {
         operation: serial,
         interface,
@@ -31,7 +31,7 @@ async fn expiry_and_snapshot_revocation_retire_only_the_original_announcement() 
     owner.enable_discovery(Default::default())?;
     let target = UdpSocket::bind("127.0.0.1:0").await?;
     let destination = target.local_addr()?;
-    let original_socket = owner.sockets[0].local_address();
+    let original_socket = owner.sockets.defaults()[0].local_address();
     let generation = owner.transport_generation();
     let hard = Instant::now() + Duration::from_millis(10);
     let interface = retain(&mut owner, destination, 1, hard)?;
@@ -41,7 +41,7 @@ async fn expiry_and_snapshot_revocation_retire_only_the_original_announcement() 
         Poll::Ready(Ok::<_, Box<dyn std::error::Error>>(()))
     })
     .await?;
-    check(!owner.sockets[0].has_pending_send())?;
+    check(!owner.sockets.defaults()[0].has_pending_send())?;
     let event = poll_fn(|cx| Poll::Ready(owner.discovery_step(cx, &local, 100))).await?;
     check(matches!(event, Some(Activity::DiscoveryFailed {
         socket: 0,
@@ -59,11 +59,11 @@ async fn expiry_and_snapshot_revocation_retire_only_the_original_announcement() 
     // Dropping its guard must not cancel the original retained announcement.
     drop(owner.prepare_interfaces(&[])?);
     check(
-        owner.sockets[0].has_pending_send()
+        owner.sockets.defaults()[0].has_pending_send()
             && owner.discovery.as_ref().ok_or(Error::Stale)?.pending[0].is_some(),
     )?;
     owner.update_interfaces(&[])?;
-    check(!owner.sockets[0].has_pending_send())?;
+    check(!owner.sockets.defaults()[0].has_pending_send())?;
     let event = poll_fn(|cx| Poll::Ready(owner.discovery_step(cx, &local, 100))).await?;
     check(matches!(event, Some(Activity::DiscoveryFailed {
         socket: 0,
@@ -72,7 +72,7 @@ async fn expiry_and_snapshot_revocation_retire_only_the_original_announcement() 
     }) if original == interface && intended == destination))?;
     check(
         owner.discovery.as_ref().ok_or(Error::Stale)?.failures[0].is_none()
-            && owner.sockets[0].local_address() == original_socket
+            && owner.sockets.defaults()[0].local_address() == original_socket
             && owner.transport_generation() == generation
             && owner.transport_attached(),
     )?;

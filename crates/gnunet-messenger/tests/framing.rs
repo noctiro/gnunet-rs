@@ -74,19 +74,26 @@ fn official_messenger_outer_and_coverage_model() -> Result<(), Error> {
         return Err(Error::Malformed);
     };
     assert_eq!(message.expose(), &encoded[..n]);
-    frame.encode_response(
-        Response::Receive {
-            key: &key,
-            sender: &key,
-            context: &key,
-            hash: &key,
-            epoch: &key,
-            flags: 0x80000001,
-            message: SensitiveBytes::new(&encoded[..n]),
-        },
-        Profile::LITTLE_255,
-    )?;
+    let response = Response::Receive {
+        key: &key,
+        sender: &[1; 64],
+        context: &[2; 64],
+        hash: &[3; 64],
+        epoch: &[4; 64],
+        flags: 0x80000001,
+        message: SensitiveBytes::new(&encoded[..n]),
+    };
+    frame.encode_response(response, Profile::LITTLE_255)?;
     assert_eq!(frame.len(), wire::RECV_PREFIX + n);
+    let mut prefix = [0xa5; wire::RECV_PREFIX];
+    assert_eq!(
+        response.encode_prefix(Profile::LITTLE_255, &mut prefix[..wire::RECV_PREFIX - 1]),
+        Err(Error::Capacity)
+    );
+    assert_eq!(prefix, [0xa5; wire::RECV_PREFIX]);
+    let used = response.encode_prefix(Profile::LITTLE_255, &mut prefix)?;
+    assert_eq!(used, wire::RECV_PREFIX);
+    assert_eq!(&prefix, &frame.expose()[..used]);
     let Response::Receive { flags, message, .. } = frame.response(Profile::LITTLE_255)? else {
         return Err(Error::Malformed);
     };

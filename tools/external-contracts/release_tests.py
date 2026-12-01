@@ -1,15 +1,29 @@
 #!/usr/bin/env python3
 """Local controls for gate integrity, not GNUnet interoperability evidence."""
 import copy
+from contextlib import contextmanager
+from dataclasses import replace
 import json
 from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import release as gate
+import statistics_persistence as persistence
+import statistics_persistence_receipt as persistence_receipt
 import statistics_watch_initial as watch
 import statistics_watch_receipt as watch_receipt
+
+
+def write_bundle_index(root, index):
+    (root / "index.json").write_text(json.dumps(index))
+    return gate.EvidenceBundle.read(root)
 
 
 class ReleaseControls(unittest.TestCase):
@@ -35,7 +49,9 @@ class ReleaseControls(unittest.TestCase):
         self.assertFalse(self.req["C_helper_mapping_required"])
 
     def test_pending_inventory_blocks_even_empty_consistent_evidence(self):
-        report = gate.evaluate(self.req, self.index, self.lock["requirements_sha256"], {}, self.survey, gate.ROOT)
+        bundle = gate.EvidenceBundle.read(gate.ROOT, gate.DATA / "release-evidence.json")
+        with patch.object(gate, "REVIEW_CATALOG_SHA256", None):
+            report = gate.evaluate(self.req, [bundle], self.lock["requirements_sha256"], self.survey)
         self.assertFalse(report["release_ready"])
         self.assertEqual(len(report["unknown_contracts"]), 734)
         self.assertEqual(len(report["pending_cases"]) - report["draft_semantic_cases"], 156)
@@ -55,25 +71,25 @@ class ReleaseControls(unittest.TestCase):
             req, survey, schema, _ = gate.read_requirements()
             gate.validate_requirements(req, survey, schema, self.legacy)
 
-    def test_legacy_catalog_changes_do_not_invalidate_external_actor_bindings(self):
+    def test_only_profile_inputs_invalidate_actor_and_package_bindings(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            for directory in gate.INPUT_DIRS:
-                (root / directory).mkdir(parents=True, exist_ok=True)
-            for name in gate.INPUT_FILES:
-                (root / name).write_text("actual production/build input")
-            source = root / "crates/actor.rs"
-            source.write_text("fn actor() {}")
-            legacy = root / "spec/gnunet/api/catalog.json"
-            legacy.parent.mkdir(parents=True)
-            legacy.write_text('{"internal_helper":"pending"}')
-            original = gate.implementation_inputs(root)
-            legacy.write_text('{"internal_helper":"unmapped"}')
-            self.assertEqual(gate.implementation_inputs(root), original)
-            legacy.unlink()
-            self.assertEqual(gate.implementation_inputs(root), original)
-            source.write_text("fn actor() { changed(); }")
-            self.assertNotEqual(gate.implementation_inputs(root), original)
+            paths = ("crates/actor/src/main.rs", "platform/package/manifest", "NOTICE.md")
+            for path in (*paths, "ARCHITECTURE.md", "spec/gnunet/api/catalog.json"):
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_text(path)
+            scope = {"files": ["NOTICE.md"], "directories": ["crates/actor/src", "platform/package"]}
+            original = gate.implementation_inputs(root, scope)
+            self.assertEqual(set(original), set(paths))
+            for path in ("ARCHITECTURE.md", "spec/gnunet/api/catalog.json"):
+                (root / path).write_text("unrelated edit")
+            self.assertEqual(gate.implementation_inputs(root, scope), original)
+            for path in paths:
+                (root / path).write_text("changed actor or package input")
+            self.assertNotEqual(gate.implementation_inputs(root, scope), original)
+            (root / "platform/package/manifest").unlink()
+            with self.assertRaises(gate.Invalid):
+                gate.implementation_inputs(root, scope)
 
     def test_owner_cannot_be_dropped_or_downgraded(self):
         self.invalid_requirement(lambda x: x["required_subsystems"].pop())
@@ -114,8 +130,10 @@ class ReleaseControls(unittest.TestCase):
         self.invalid_requirement(lambda x: x.update(full_GNUnet_conformance_verified=True))
         r = copy.deepcopy(self.index)
         r["release_ready"] = True
-        with self.assertRaises(gate.Invalid):
-            gate.evaluate(self.req, r, self.lock["requirements_sha256"], {}, self.survey, gate.ROOT)
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = write_bundle_index(Path(temp), r)
+            with self.assertRaises(gate.Invalid):
+                gate.evaluate(self.req, [bundle], self.lock["requirements_sha256"], self.survey)
 
     def test_source_survey_is_not_active_or_semantically_complete(self):
         for field in ["compiled_active", "external_semantics_complete", "submodule_contents_reviewed"]:
@@ -164,9 +182,10 @@ class ReceiptFixture(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.req = copy.deepcopy(ReleaseControls.req)
         self.survey = {"ref.c": {"kind": "file", "sha256": "1" * 64}}
-        self.inputs = {"src.rs": "2" * 64}
-        for name in ["binary", "loaded", "raw", "observation", "review", "build-config", "build-receipt"]:
+        self.scope = {"files": ["src.rs"], "directories": []}
+        for name in ["binary", "loaded", "raw", "observation", "review", "build-config", "build-receipt", "src.rs"]:
             (self.root / name).write_text("synthetic " + name)
+        self.inputs = gate.implementation_inputs(self.root, self.scope)
         self.script = self.root / "adapter.py"
         self.script.write_text('import sys,json,hashlib\np=sys.argv[sys.argv.index("--receipt")+1]\nprint(json.dumps({"receipt_sha256":hashlib.sha256(open(p,"rb").read()).hexdigest(),"semantic_verdict":"pass"}))\n')
         self.adapter = {"id": "synthetic-test-only", "script": "adapter.py", "sha256": gate.sha(self.script), "review": "synthetic control, no protocol credit"}
@@ -174,10 +193,12 @@ class ReceiptFixture(unittest.TestCase):
         self.case = next(x for x in self.req["case_obligations"] if x["id"] == self.receipt["requirement"])
         self.case["profile_direction_review"] = "reviewed"
         self.case["evidence_slots"] = [{key: self.receipt[key] for key in ("profile", "direction", "adapter")}]
-        profile = next(x for x in self.req["reviewed_partial_profiles"] if x["id"] == "core-host-selfloop")
-        for role in profile["required_components"]:
+        self.profile = next(x for x in self.req["reviewed_partial_profiles"] if x["id"] == "core-host-selfloop")
+        self.profile["implementation_inputs"] = self.scope
+        for role in self.profile["required_components"]:
             self.receipt["processes"].append({"role": role, "argv": ["synthetic-test"], "binary": self.ref("binary"), "binary_before": gate.sha(self.root / "binary"), "binary_after": gate.sha(self.root / "binary"), "exit_code": 0, "termination": "exited", "loaded_files_before": {"loaded": gate.sha(self.root / "loaded")}, "loaded_files_after": {"loaded": gate.sha(self.root / "loaded")}})
         self.path = self.root / "receipt.json"
+        self.bind_review(self.case, self.profile)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -186,12 +207,21 @@ class ReceiptFixture(unittest.TestCase):
         return {"path": name, "sha256": gate.sha(self.root / name)}
 
 
+    def bind_review(self, case, profile):
+        review = gate.evidence_review(case, profile, self.receipt["direction"], self.adapter)
+        (self.root / "review").write_text(json.dumps(review))
+        self.receipt["review"] = self.ref("review")
+
+
 class ReceiptControls(ReceiptFixture):
     def verify(self, adapters=True):
         raw = json.dumps(self.receipt).encode()
         self.path.write_bytes(raw)
         with patch.object(gate, "ROOT", self.root):
-            return gate.verify_receipt(raw, self.path, self.req, self.inputs, self.survey, self.root, {self.adapter["id"]: self.adapter} if adapters else {})
+            return gate.verify_receipt(raw, self.path, {self.case["id"]: self.case},
+                                       {self.profile["id"]: self.profile},
+                                       lambda profile: gate.implementation_inputs(self.root, profile["implementation_inputs"]),
+                                       self.survey, self.root, {self.adapter["id"]: self.adapter} if adapters else {})
 
     def rejected(self, mutate):
         mutate(self.receipt)
@@ -199,7 +229,7 @@ class ReceiptControls(ReceiptFixture):
             self.verify()
 
     def test_synthetic_integrity_fixture_checks_exact_frozen_receipt(self):
-        self.assertEqual(self.verify(), ("core.init-loopback:case:1", "core-host-selfloop", "C-to-Rust"))
+        self.assertEqual(self.verify(), ("core.init-loopback:case:1", "core-host-selfloop", "C-to-Rust", None))
 
     def test_draft_FS_receipt_cannot_impersonate_reviewed_case_or_profile(self):
         self.rejected(lambda x: x.update(requirement="fs:uri-chk:case:1", profile="fs-artifact-uri"))
@@ -291,9 +321,10 @@ class ReceiptControls(ReceiptFixture):
         self.req["evidence_adapters"] = [self.adapter]
         index = {"schema": 1, "kind": "external-release-evidence-index", "requirements_sha256": "a" * 64,
                  "records": [self.ref("receipt.json"), self.ref("receipt.json")]}
-        with patch.object(gate, "ROOT", self.root):
+        bundle = write_bundle_index(self.root, index)
+        with patch.object(gate, "ROOT", self.root), patch.object(gate, "REVIEW_CATALOG_SHA256", None):
             with self.assertRaisesRegex(gate.Invalid, "duplicate evidence receipt"):
-                gate.evaluate(self.req, index, "a" * 64, self.inputs, {"paths": self.survey}, self.root)
+                gate.evaluate(self.req, [bundle], "a" * 64, ReleaseControls.survey)
 
     def test_empty_build_provenance_does_not_pass(self):
         self.rejected(lambda x: x["build"].update(argv=[]))
@@ -301,8 +332,9 @@ class ReceiptControls(ReceiptFixture):
     def test_evidence_cannot_bind_to_another_requirement_version(self):
         index = copy.deepcopy(ReleaseControls.index)
         index["requirements_sha256"] = "0" * 64
-        with self.assertRaises(gate.Invalid):
-            gate.evaluate(self.req, index, ReleaseControls.lock["requirements_sha256"], self.inputs, {"paths": self.survey}, self.root)
+        bundle = write_bundle_index(self.root, index)
+        with self.assertRaisesRegex(gate.Invalid, "evidence for different requirements"):
+            gate.evaluate(self.req, [bundle], ReleaseControls.lock["requirements_sha256"], ReleaseControls.survey)
 
     def test_generated_configuration_or_dependency_drift_rejected(self):
         (self.root / "build-config").write_text("new configuration")
@@ -325,6 +357,64 @@ class ReceiptControls(ReceiptFixture):
         self.rejected(lambda x: x.update(full_GNUnet_conformance_verified=True))
 
 
+class EvidenceBundleControls(ReceiptFixture):
+    def setUp(self):
+        super().setUp()
+        self.req["evidence_adapters"] = [self.adapter]
+        self.case["evidence_slots"].append(dict(self.case["evidence_slots"][0], direction="Rust-to-C"))
+        self.forward = self.write_bundle("forward", "C-to-Rust")
+        self.reverse = self.write_bundle("reverse", "Rust-to-C")
+
+    def write_bundle(self, name, direction):
+        root = self.root / name
+        root.mkdir()
+        receipt = dict(self.receipt, direction=direction, reference_inputs=ReleaseControls.survey["paths"])
+        for path in {ref["path"] for ref in gate.receipt_files(receipt)}:
+            shutil.copyfile(self.root / path, root / path)
+        review = gate.evidence_review(self.case, self.profile, direction, self.adapter)
+        (root / "review").write_text(json.dumps(review))
+        receipt["review"] = {"path": "review", "sha256": gate.sha(root / "review")}
+        path = root / self.path.name
+        path.write_text(json.dumps(receipt))
+        return write_bundle_index(root, dict(ReleaseControls.index,
+                                             records=[{"path": path.name, "sha256": gate.sha(path)}]))
+
+    def evaluate_bundles(self, *bundles):
+        with patch.object(gate, "ROOT", self.root), patch.object(gate, "REVIEW_CATALOG_SHA256", None):
+            return gate.evaluate(self.req, bundles, ReleaseControls.lock["requirements_sha256"],
+                                 ReleaseControls.survey)
+
+    def test_distinct_slots_with_the_same_receipt_and_artifact_paths(self):
+        report = self.evaluate_bundles(self.forward, self.reverse)
+        self.assertEqual(report["integrity_checked_receipts"], 2)
+        self.assertNotIn(self.case["id"], report["pending_cases"])
+        self.assertFalse(report["release_ready"])
+
+    def test_duplicate_slot_across_bundles_is_rejected(self):
+        root = self.root / "duplicate"
+        shutil.copytree(self.forward.root, root)
+        with self.assertRaisesRegex(gate.Invalid, "duplicate case/profile/direction/reference"):
+            self.evaluate_bundles(self.forward, gate.EvidenceBundle.read(root))
+
+    def test_missing_file_cannot_be_resolved_from_a_different_root(self):
+        (self.reverse.root / "raw").unlink()
+        with self.assertRaisesRegex(gate.Invalid, "missing/nonregular file: raw"):
+            self.evaluate_bundles(self.forward, self.reverse)
+
+    def test_earlier_index_is_rechecked_after_later_bundle(self):
+        verify = gate.verify_receipt
+
+        def change_index(raw, path, *args, **kwargs):
+            key = verify(raw, path, *args, **kwargs)
+            if path.parent == self.reverse.root:
+                self.forward.index_path.write_bytes(self.forward.index_bytes + b"\n")
+            return key
+
+        with patch.object(gate, "verify_receipt", side_effect=change_index):
+            with self.assertRaisesRegex(gate.Invalid, "evidence index changed during release verification"):
+                self.evaluate_bundles(self.forward, self.reverse)
+
+
 class ReviewedCatalogControls(ReceiptFixture):
     """Synthetic catalog fixtures, isolated from canonical approval."""
 
@@ -337,7 +427,7 @@ class ReviewedCatalogControls(ReceiptFixture):
         self.catalog_survey = copy.deepcopy(ReleaseControls.survey)
         self.catalog_survey["paths"].update(self.survey)
         self.catalog = {
-            "schema": 1, "kind": "external-release-review-catalog",
+            "schema": 2, "kind": "external-release-review-catalog",
             "stage2_lock_sha256": gate.RELEASE_LOCK_SHA256, "reference_revision": gate.REVISION,
             "operations": [{
                 "id": operation_id, "owner": "statistics", "contract": "Synthetic operation",
@@ -348,6 +438,7 @@ class ReviewedCatalogControls(ReceiptFixture):
                 "id": profile_id, "required_operations": [operation_id],
                 "required_components": [row["role"] for row in self.receipt["processes"]],
                 "forbidden_data_plane_substitutions": ["synthetic-forbidden-role"],
+                "implementation_inputs": self.scope,
             }],
             "cases": [{
                 "id": self.case_id, "operation": operation_id, "contract": "Synthetic case",
@@ -355,22 +446,24 @@ class ReviewedCatalogControls(ReceiptFixture):
                                     "adapter": self.adapter["id"]}],
             }],
             "adapters": [self.adapter],
+            "dispositions": [],
         }
         self.receipt.update(requirement=self.case_id, profile=profile_id,
                             reference_inputs=self.catalog_survey["paths"])
+        self.bind_review(self.catalog["cases"][0], self.catalog["profiles"][0])
         for row in self.baseline["semantic_inventories"]:
             destination = self.root / row["path"]
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes((gate.DATA / row["path"]).read_bytes())
         self.catalog_path = self.root / gate.REVIEW_CATALOG_NAME
 
-    def evaluate_catalog(self, records=(), pinned=True, expected_digest=None):
+    def evaluate_catalog(self, records=(), pinned=True, expected_digest=None, reference_source=None):
         self.catalog_path.write_text(json.dumps(self.catalog))
         pin = (expected_digest or gate.sha(self.catalog_path)) if pinned else None
-        evidence = dict(ReleaseControls.index, records=list(records))
+        bundle = write_bundle_index(self.root, dict(ReleaseControls.index, records=list(records)))
         with patch.object(gate, "ROOT", self.root), patch.object(gate, "REVIEW_CATALOG_SHA256", pin):
-            return gate.evaluate(self.baseline, evidence, ReleaseControls.lock["requirements_sha256"],
-                                 self.inputs, self.catalog_survey, self.root, self.root)
+            return gate.evaluate(self.baseline, [bundle], ReleaseControls.lock["requirements_sha256"],
+                                 self.catalog_survey, self.root, reference_source)
 
     def test_review_catalog_cannot_self_pin_even_if_its_evidence_is_provided(self):
         report = self.evaluate_catalog(pinned=False)
@@ -414,8 +507,99 @@ class ReviewedCatalogControls(ReceiptFixture):
         with self.assertRaisesRegex(gate.Invalid, "reuses an existing identity"):
             self.evaluate_catalog()
         operation["id"] = gate.semantic_summaries(self.baseline, self.catalog_survey)[0]["draft_operations"][0]
-        with self.assertRaisesRegex(gate.Invalid, "reuses an existing identity"):
+        with self.assertRaisesRegex(gate.Invalid, "changed the retained semantic operation"):
             self.evaluate_catalog()
+
+    def test_reviewed_retained_case_waits_for_its_receipt(self):
+        original = next(x for x in self.baseline["case_obligations"] if x["id"] == self.case["id"])
+        self.catalog["operations"].clear()
+        case = self.catalog["cases"][0]
+        case.update(id=original["id"], operation=original["operation"], contract=original["contract"])
+        profile = self.catalog["profiles"][0]
+        profile["required_operations"] = [case["operation"]]
+        self.receipt["requirement"] = case["id"]
+        self.bind_review(case, profile)
+        pending = self.evaluate_catalog()
+        self.assertEqual(pending["pending_cases"].count(case["id"]), 1)
+        self.assertEqual(pending["retained_state_failure_cases"], len(self.baseline["case_obligations"]))
+        self.path.write_text(json.dumps(self.receipt))
+        record = self.ref(self.path.name)
+        report = self.evaluate_catalog([record])
+        self.assertEqual(report["integrity_checked_receipts"], 1)
+        self.assertNotIn(case["id"], report["pending_cases"])
+        self.assertFalse(report["release_ready"])
+        case["contract"] = "narrower contract"
+        with self.assertRaisesRegex(gate.Invalid, "changed the retained case contract"):
+            self.evaluate_catalog([record])
+
+    def test_retained_profile_cannot_drop_required_operations_or_roles(self):
+        profile = self.catalog["profiles"][0]
+        profile.update(id=self.profile["id"], required_operations=self.profile["required_operations"])
+        profile["required_components"] = self.profile["required_components"][:-1]
+        with self.assertRaisesRegex(gate.Invalid, "review reduced the retained profile"):
+            self.evaluate_catalog()
+        profile["required_components"] = self.profile["required_components"]
+        profile["forbidden_data_plane_substitutions"] = self.profile["forbidden_data_plane_substitutions"]
+        profile["required_operations"] = self.profile["required_operations"][:-1]
+        with self.assertRaisesRegex(gate.Invalid, "review reduced the retained profile"):
+            self.evaluate_catalog()
+
+    def test_reference_only_classification_preserves_registry_floor(self):
+        row = {"id": "registry:TRANSPORT_XU_MESSAGE", "decision": "reference-only",
+               "reason": "Fixture for a source-reviewed inactive registration",
+               "source_refs": self.catalog["operations"][0]["source_refs"]}
+        self.catalog["dispositions"].append(row)
+        report = self.evaluate_catalog()
+        self.assertNotIn(row["id"], report["unknown_contracts"])
+        self.assertEqual(report["registry_assignments"], len(self.baseline["registry_assignments"]))
+        self.assertIn(row["id"], {x["id"] for x in self.baseline["unknowns"]})
+        for forbidden in ("owner:statistics", "registry:CORE_INIT", "registry:FS_CADET_QUERY"):
+            row["id"] = forbidden
+            with self.assertRaisesRegex(gate.Invalid, "required behavior"):
+                self.evaluate_catalog()
+
+    def test_mapped_registry_obligation_cannot_omit_retained_cases(self):
+        self.catalog["dispositions"].append(
+            {"id": "registry:CORE_INIT", "decision": "covered-by-cases",
+             "reason": "Synthetic unrelated case does not cover CORE INIT",
+             "source_refs": self.catalog["operations"][0]["source_refs"],
+             "cases": [self.case_id]})
+        with self.assertRaisesRegex(gate.Invalid, "omits retained operation cases"):
+            self.evaluate_catalog()
+
+    def test_source_bound_draft_case_can_be_reviewed_without_replacing_its_contract(self):
+        inventory = gate.semantic_summaries(self.baseline, self.catalog_survey)[0]
+        case = inventory["cases"]["fs:uri-chk:case:1"]
+        operation = inventory["operations"][case["operation"]]
+        self.catalog["operations"] = [{key: operation[key]
+                                       for key in ("id", "owner", "contract", "source_refs")}]
+        profile = self.catalog["profiles"][0]
+        original = inventory["profiles"]["fs-artifact-uri"]
+        profile.update(id=original["id"], required_operations=original["required_operations"])
+        self.catalog["cases"] = [{key: case[key] for key in ("id", "operation", "contract")} |
+                                 {"evidence_slots": [{"profile": profile["id"], "direction": "artifact",
+                                                      "adapter": self.adapter["id"]}]}]
+        self.receipt.update(requirement=case["id"], profile=profile["id"], direction="artifact")
+        self.bind_review(self.catalog["cases"][0], profile)
+        self.path.write_text(json.dumps(self.receipt))
+        record = self.ref(self.path.name)
+        report = self.evaluate_catalog([record], reference_source=None)
+        self.assertNotIn(case["id"], report["pending_cases"])
+        self.assertIn(operation["id"], report["pending_semantic_review"])
+        slot = self.catalog["cases"][0]["evidence_slots"][0]
+        slot["direction"] = "mixed"
+        with self.assertRaisesRegex(gate.Invalid, "outside the retained draft profile or direction"):
+            self.evaluate_catalog(reference_source=None)
+
+    def test_slot_binding_rejects_changed_contract_but_not_additional_slot(self):
+        self.path.write_text(json.dumps(self.receipt))
+        ref = self.ref(self.path.name)
+        case = self.catalog["cases"][0]
+        case["evidence_slots"].append(dict(case["evidence_slots"][0], direction="Rust-to-C"))
+        self.assertEqual(self.evaluate_catalog([ref])["integrity_checked_receipts"], 1)
+        case["contract"] = "Changed contract for the same case"
+        with self.assertRaisesRegex(gate.Invalid, "does not bind the reviewed slot"):
+            self.evaluate_catalog([ref])
 
     def test_catalog_requires_compatible_reachable_profiles_slots_and_adapters(self):
         slot = self.catalog["cases"][0]["evidence_slots"][0]
@@ -566,8 +750,8 @@ class SemanticDraftControls(unittest.TestCase):
         with self.assertRaises(gate.Invalid):
             gate.read_requirements(history)
         with patch.object(gate, "REVIEW_CATALOG_SHA256", "a" * 64):
-            report = gate.evaluate(req, gate.load_json(history / "release-evidence.json"),
-                                   lock["requirements_sha256"], {}, survey, gate.ROOT, history)
+            bundle = gate.EvidenceBundle.read(gate.ROOT, history / "release-evidence.json")
+            report = gate.evaluate(req, [bundle], lock["requirements_sha256"], survey, history)
         self.assertNotIn("reviewed_additions", report)
         self.assertEqual((len(report["unknown_contracts"]), len(report["pending_cases"]), report["semantic_inventories"]), (734, 156, 0))
         with self.assertRaises(gate.Invalid):
@@ -600,7 +784,8 @@ class SemanticDraftControls(unittest.TestCase):
             operation = next(x for x in value["operations"] if x["id"] == "fs:optional-helper-ipc")
             operation["condition"] = ""
         self.invalid_inventory(erase_condition)
-        report = gate.evaluate(self.req, gate.load_json(gate.DATA / "release-evidence.json"), self.lock["requirements_sha256"], {}, self.survey, gate.ROOT)
+        bundle = gate.EvidenceBundle.read(gate.ROOT, gate.DATA / "release-evidence.json")
+        report = gate.evaluate(self.req, [bundle], self.lock["requirements_sha256"], self.survey)
         self.assertEqual(report["conditional_draft_operations"], ["fs:optional-helper-ipc"])
         self.assertEqual(len(report["conditional_draft_cases"]), 4)
         self.assertTrue(set(report["conditional_draft_cases"]) <= set(report["pending_cases"]))
@@ -617,14 +802,130 @@ class SemanticDraftControls(unittest.TestCase):
         self.invalid_inventory(lambda x: x.update(schema=True))
 
 
-class StatisticsWatchControls(unittest.TestCase):
+class StatisticsReceiptFixture:
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
-        self.directory = self.root / "run"
-        self.directory.mkdir()
-        self.artifacts = []
+        self.root = Path(directory.name).resolve()
+
+    def retain(self, name, data):
+        (self.directory / name).write_bytes(data)
+        return {"path": name, "sha256": watch.sha(data)}
+
+    def actor(self, index, argv, stdout, libraries, configuration):
+        role = self.profile.roles[index]
+        key = self.profile.participants[index]
+        start = "/snapshot/" + key
+        binary = {"path": key + ".image", "sha256": watch.sha(key.encode())}
+        maps = [{"device": [0, 1], "inode": i, "mapped_path": path, "artifact": ref}
+                for i, (path, ref) in enumerate([(start, binary)] + [
+                    ("/lib/" + path, {"path": path + ".image", "sha256": digest})
+                    for path, digest in libraries], 2)]
+        dependencies = {entry["artifact"]["path"]: entry["artifact"]["sha256"] for entry in maps[1:]}
+        phase = {"binary": binary, "mapped_files": maps, "loaded_files": dependencies}
+        out, err = self.retain(key + ".out", stdout), self.retain(key + ".err", b"")
+        row = {"name": role, "argv": [start, *argv], "pid": 1 + index,
+               "configuration": configuration, "owned_process_group": True, "one_shot": False,
+               "diagnostic": False, "exit_code": 0, "ready_images": phase, "pre_stop_images": copy.deepcopy(phase),
+               "stdout": out["path"], "stderr": err["path"], "stdout_sha256": out["sha256"], "stderr_sha256": err["sha256"]}
+        participant = {"original": "/original/" + key, "snapshot": start, "sha256": binary["sha256"]}
+        return row, participant
+
+    def assembly_inputs(self, extra_build_events=(), publication=None, rust_build=None):
+        profile = self.profile
+        directory = self.root / "build" / self.directory.parent.name / profile.direction
+        directory.mkdir(parents=True)
+
+        def bind(name, raw):
+            path = directory / name
+            path.write_bytes(raw)
+            return watch_receipt.regular_ref(path)
+
+        host = {"system": "Linux", "machine": "x86_64"}
+        c = watch.decode((self.directory / self.run["retained_reference_receipt"]["path"]).read_bytes())
+        c["host"] = host
+        c["source"] = str(self.root / "official-source")
+        for row, participant in (self.rust, self.c):
+            tag = row["name"]
+            image = b"\x7fELF synthetic " + tag.encode()
+            artifact = gate.load_json(rust_build)["binary"] if rust_build and row is self.rust[0] else bind(tag, image)
+            participant.update(original=artifact["path"], sha256=artifact["sha256"])
+            epoch = row["ready_images"]
+            binary = epoch["binary"]
+            binary.update(self.retain(binary["path"], image))
+            row["pre_stop_images"] = copy.deepcopy(epoch)
+        # Each frozen dependency must have a real retained file at its declared digest.
+        for epoch in (self.c[0]["ready_images"], self.c[0]["pre_stop_images"]):
+            for entry, library in zip(epoch["mapped_files"][1:], c["libraries"]):
+                path = entry["artifact"]["path"]
+                ref = self.retain(path, path.encode())
+                entry["artifact"] = ref
+                epoch["loaded_files"][path] = library["sha256"] = ref["sha256"]
+        c_bin = self.c[1]
+        c["artifacts"][profile.c_artifact] = {
+            "path": c_bin["original"], "sha256": c_bin["sha256"],
+            "built_path": bind("meson-built-actor", Path(c_bin["original"]).read_bytes())["path"],
+        }
+        (command,) = c["commands"]
+        log = bind("meson.log", b"synthetic compiler log")
+        command.update(log=log["path"], log_sha256=log["sha256"])
+        c["commands"].append(dict(command, name="meson-setup"))
+        c["tool_versions"] = [dict(command, name=name) for name in ("meson-version", "compiler-version")]
+        c["default_configurations"] = []
+        for library in c["libraries"]:
+            library["symlink"] = True
+        version = watch.GIT_TAG.removeprefix("v")
+        if publication is not None:
+            release, source, inputs = publication
+            version = release.version
+            upstream = watch_receipt.published_source.source_state(source, inputs)
+            c.update(kind=watch.PUBLISHED_BUILD, build=str(source.parent.parent / "build"),
+                     source=str(source), published_inputs=inputs, upstream=upstream,
+                     published_verifier_sha256=self.input_map["tools/reference/published_source.py"])
+            c["commands"][1]["argv"] = ["meson", "setup", c["build"], c["source"]]
+            self.run.update(upstream=upstream, reference_build_kind=c["kind"])
+        c["generated_config"] = bind("gnunet_private_config.h", f'#define PACKAGE_VERSION "{version}"\n'.encode())
+        self.run["retained_reference_receipt"] = self.retain("reference-build.json", json.dumps(c).encode())
+        if rust_build is not None:
+            return rust_build
+        target = "x86_64-unknown-linux-gnu"
+        rust_bin = self.rust[1]
+        manifest = gate.ROOT / "apps" / profile.package / "Cargo.toml"
+        cargo_log = bind("cargo.jsonl", b"\n".join(json.dumps(row).encode() for row in [
+            *extra_build_events,
+            {"reason": "compiler-artifact", "fresh": False, "executable": rust_bin["original"],
+             "manifest_path": str(manifest),
+             "target": {"name": profile.program, "kind": ["bin"],
+                        "src_path": str(manifest.parent / profile.source)}},
+            {"reason": "build-finished", "success": True},
+        ]))
+        rust = {
+            "schema": watch.BUILD_SCHEMA, "kind": watch.BUILD_KIND, "host": host, "exit_code": 0,
+            "source_inputs": self.input_map,
+            "argv": ["cargo", "build", "--offline", "--locked", "--package", profile.package,
+                     "--bin", profile.program, "--target", target],
+            "binary": {"path": rust_bin["original"], "sha256": rust_bin["sha256"]},
+            "lockfile": {"path": str(gate.ROOT / "Cargo.lock"), "sha256": self.input_map["Cargo.lock"]},
+            "cargo_log": cargo_log, "cargo_stderr": bind("cargo.err", b""),
+            "compiler": bind("rustc.txt", f"host: {target}\nrelease: synthetic\ncommit-hash: synthetic\n".encode()),
+        }
+        if profile.feature:
+            rust["argv"].extend(("--no-default-features", "--features", profile.feature))
+        return Path(bind("rust-build.json", json.dumps(rust).encode())["path"])
+
+
+class StatisticsWatchControls(StatisticsReceiptFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.slots = watch_receipt.ReviewedWatch.load_slots(tuple(watch.PROFILES))
+        self.prepare_run(watch.FORWARD)
+
+    def prepare_run(self, profile, origin="git"):
+        self.profile = profile
+        self.directory = self.root / "run" / origin / profile.direction
+        self.directory.mkdir(parents=True)
+        self.slot = self.slots[profile.direction]
+        self.input_map = self.slot.implementation_inputs()
         self.configuration = self.retain("watch-initial.conf", b"""[statistics]
 UNIXPATH = /private/run/watch.sock
 DATABASE = /private/run/watch.dat
@@ -638,32 +939,34 @@ DISABLE_SOCKET_FORWARDING = YES
                                    b"\x00\x27\x00\xa8\x00\x00\x00\x02" + (55).to_bytes(8, "big")
                                    + b"rust-c-interop\x00counter\x00")
         common = ["-c", "/private/run/watch.conf", "-L", "ERROR"]
-        self.rust = self.actor(watch.ROLES[0], "rust_service", common,
-                               b"READY statistics persistence=official-set-snapshot\n", [])
-        libs = [("libgnunetutil.so.1", "3" * 64), ("libgnunetstatistics.so.1", "4" * 64)]
-        watcher_argv = common + ["-q", "-w", "-s", "rust-c-interop", "-n", "counter"]
-        self.client = self.actor(watch.ROLES[1], "c_client", watcher_argv, b"55\r\n", libs)
-        rows, processes, participants = zip(self.rust, self.client)
-        participants = dict(zip(("rust_service", "c_client"), participants))
-        upstream = {"revision": gate.REVISION, "tracked_sources_clean": True}
-        c = {"kind": "unmodified-official-c-reference-build", "status": "passed", "source_unchanged": True,
-             "host": {"system": "Linux"}, "upstream": upstream, "artifacts": {"client": {
-                 "sha256": participants["c_client"]["sha256"], "path": participants["c_client"]["original"]}},
-             "commands": [{"name": "meson-build", "argv": ["meson", "compile", "gnunet-statistics"], "exit_code": 0}],
+        forward = profile == watch.FORWARD
+        libs = [("libgnunetutil.so.1", "3" * 64)]
+        if forward:
+            libs.append(("libgnunetstatistics.so.1", "4" * 64))
+        ready = b"READY statistics persistence=official-set-snapshot\n" if forward else b""
+        service = self.actor(0, common, ready, [] if forward else libs, self.configuration)
+        watcher_argv = common + ["-q", "-s", "rust-c-interop", "-n", "counter", "-w"]
+        self.client = self.actor(1, watcher_argv, b"55\r\n", libs if forward else [], self.configuration)
+        self.rust, self.c = (service, self.client) if forward else (self.client, service)
+        rows, participants = zip(service, self.client)
+        participants = dict(zip(profile.participants, participants))
+        upstream = {"revision": gate.REVISION, "tag": watch.GIT_TAG, "tracked_sources_clean": True}
+        c = {"kind": watch.GIT_BUILD, "status": "passed", "source_unchanged": True,
+             "builder_sha256": self.input_map["tools/reference/build_reference.py"],
+             "reference_policy_sha256": self.input_map["spec/gnunet/compatibility-policy.json"],
+             "upstream": upstream, "artifacts": {},
+             "commands": [{"name": "meson-build", "argv": ["meson", "compile", "gnunet-statistics",
+                                                             "gnunet-service-statistics"], "exit_code": 0}],
              "generated_config": {"sha256": "5" * 64}, "libraries": [
                  {"path": "/c/lib/" + path, "sha256": digest} for path, digest in libs]}
         frozen_build = self.retain("reference-build.json", json.dumps(c).encode())
-        compiled = [
-            {"reason": "compiler-artifact", "fresh": False, "executable": "/original/rust_service",
-             "target": {"name": "gnunet-service-statistics", "kind": ["bin"],
-                        "src_path": "/repo/apps/gnunet-service-statistics/src/main.rs"}},
-            {"reason": "build-finished", "success": True},
-        ]
-        cargo = self.retain("cargo.jsonl", b"\n".join(json.dumps(row).encode() for row in compiled))
         self.run = {"schema": 1, "kind": "official-c-statistics-daemon-ipc", "selected_profile": "watch-initial-only",
+                    "watch_direction": profile.direction, "full_c_statistics_daemon": not forward,
                     "status": "passed", "cleanup_errors": [], "owned_processes_reaped": True, "owned_runtime_removed": True,
                     "diagnostics": {"commands": []}, "owned_runtime": "/private/run", "upstream": upstream,
-                    "input_fingerprints": {"source_files": [{"path": "source.rs", "sha256": "1" * 64}], "spec_files": []},
+                    "reference_build_kind": c["kind"],
+                    "input_fingerprints": {"source_files": [{"path": path, "sha256": digest}
+                                           for path, digest in self.input_map.items()], "spec_files": []},
                     "commands": list(rows), "participants": participants, "persistent_dumps": [self.fixture],
                     "retained_reference_receipt": frozen_build,
                     "configurations": {"/private/run/watch.conf": self.configuration},
@@ -673,159 +976,335 @@ DISABLE_SOCKET_FORWARDING = YES
         self.run.update(dict.fromkeys(("source_unchanged", "reference_unchanged", "reference_receipt_unchanged",
             "reference_runtime_inputs_unchanged", "configurations_unchanged", "participants_unchanged",
             "persistent_dumps_unchanged"), True))
-        self.receipt = {"requirement": watch.CASE, "profile": watch.PROFILE, "adapter": watch.ADAPTER,
-                        "direction": "C-to-Rust", "reference_revision": gate.REVISION,
-                        "implementation_inputs": {"source.rs": "1" * 64},
-                        "artifacts": self.artifacts, "processes": processes,
-                        "build": {"argv": ["cargo", "build", "--locked", "-p", "gnunet-service-statistics"],
-                                  "inputs": [{"sha256": "5" * 64}], "receipt": self.prefixed(cargo)}}
-
-    def prefixed(self, ref):
-        return {**ref, "path": "run/" + ref["path"]}
-
-    def retain(self, name, data):
-        (self.directory / name).write_bytes(data)
-        reference = {"path": name, "sha256": watch.sha(data)}
-        self.artifacts.append(self.prefixed(reference))
-        return reference
-
-    def actor(self, role, key, argv, stdout, libraries):
-        start = "/snapshot/" + key
-        binary = {"path": key + ".image", "sha256": watch.sha(key.encode())}
-        maps = [{"device": [0, 1], "inode": i, "mapped_path": path, "artifact": ref}
-                for i, (path, ref) in enumerate([(start, binary)] + [
-                    ("/lib/" + path, {"path": path + ".image", "sha256": digest})
-                    for path, digest in libraries], 2)]
-        dependencies = {entry["artifact"]["path"]: entry["artifact"]["sha256"] for entry in maps[1:]}
-        phase = {"binary": binary, "mapped_files": maps, "loaded_files": dependencies}
-        out, err = self.retain(key + ".out", stdout), self.retain(key + ".err", b"")
-        row = {"name": role, "argv": [start, *argv], "pid": 1 + len(self.artifacts),
-               "configuration": self.configuration, "owned_process_group": True, "one_shot": False,
-               "diagnostic": False, "exit_code": 0, "ready_images": phase, "pre_stop_images": copy.deepcopy(phase),
-               "stdout": out["path"], "stderr": err["path"], "stdout_sha256": out["sha256"], "stderr_sha256": err["sha256"]}
-        receipt_deps = {"run/" + path: digest for path, digest in dependencies.items()}
-        process = {"role": role, "argv": row["argv"], "binary": self.prefixed(binary),
-                   "binary_before": binary["sha256"], "binary_after": binary["sha256"],
-                   "loaded_files_before": receipt_deps, "loaded_files_after": receipt_deps}
-        participant = {"original": "/original/" + key, "snapshot": start, "sha256": binary["sha256"]}
-        return row, process, participant
-
-    def evaluate(self):
-        run = self.retain("result.json", json.dumps(self.run).encode())
-        self.receipt["observation"] = self.prefixed(run)
-        watch.verify(self.root, self.receipt)
-
-    def test_synthetic_frozen_profile_validates_the_join(self):
-        self.evaluate()
 
     def test_pass_labels_do_not_cover_missing_or_drifted_actor_images(self):
+        build = self.assembly_inputs()
         self.client[0]["pre_stop_images"] = {"unavailable": "owner exited early"}
-        with self.assertRaisesRegex(ValueError, "mappings changed"):
-            self.evaluate()
+        with self.assertRaisesRegex(ValueError, "missing live actor images"):
+            self.assemble(build, self.root / "bundle")
 
     def test_pass_labels_do_not_cover_incorrect_watch_output(self):
+        build = self.assembly_inputs()
         different = self.retain("different-value.out", b"56\r\n")
         self.client[0].update(stdout=different["path"], stdout_sha256=different["sha256"])
         self.run["linux_image_capture"]["matched_long_lived"][1] = different["path"]
         with self.assertRaisesRegex(ValueError, "expected one WATCH value"):
-            self.evaluate()
+            self.assemble(build, self.root / "bundle")
 
-    def assembly_inputs(self):
-        directory = self.root / "build"
-        directory.mkdir()
-
-        def bind(name, raw):
-            path = directory / name
-            path.write_bytes(raw)
-            return watch_receipt.regular_ref(path)
-
-        host = {"system": "Linux", "machine": "x86_64"}
-        input_map = {"source.rs": "1" * 64, "Cargo.lock": "6" * 64}
-        self.run["input_fingerprints"]["source_files"].append({"path": "Cargo.lock", "sha256": "6" * 64})
-        c = watch.decode((self.directory / self.run["retained_reference_receipt"]["path"]).read_bytes())
-        c["host"] = host
-        c["source"] = str(self.root / "official-source")
-        for row, _, participant in (self.rust, self.client):
-            tag = row["name"]
-            image = b"\x7fELF synthetic " + tag.encode()
-            artifact = bind(tag, image)
-            participant.update(original=artifact["path"], sha256=artifact["sha256"])
-            epoch = row["ready_images"]
-            binary = epoch["binary"]
-            binary.update(self.retain(binary["path"], image))
-            row["pre_stop_images"] = copy.deepcopy(epoch)
-        # Each frozen dependency must have a real retained file at its declared digest.
-        for epoch in (self.client[0]["ready_images"], self.client[0]["pre_stop_images"]):
-            for entry, library in zip(epoch["mapped_files"][1:], c["libraries"]):
-                path = entry["artifact"]["path"]
-                ref = self.retain(path, path.encode())
-                entry["artifact"] = ref
-                epoch["loaded_files"][path] = library["sha256"] = ref["sha256"]
-        c_bin = self.client[2]
-        c["artifacts"]["client"] = {
-            "path": c_bin["original"], "sha256": c_bin["sha256"],
-            "built_path": bind("meson-built-cli", Path(c_bin["original"]).read_bytes())["path"],
-        }
-        c["generated_config"] = bind("gnunet_private_config.h", b"synthetic generated header")
-        (command,) = c["commands"]
-        log = bind("meson.log", b"synthetic compiler log")
-        command.update(log=log["path"], log_sha256=log["sha256"])
-        c["commands"].append(dict(command, name="meson-setup"))
-        c["tool_versions"] = [dict(command, name=name) for name in ("meson-version", "compiler-version")]
-        c["default_configurations"] = []
-        for library in c["libraries"]:
-            library["symlink"] = True
-        self.run["retained_reference_receipt"] = self.retain("reference-build.json", json.dumps(c).encode())
-        target = "x86_64-unknown-linux-gnu"
-        rust_bin = self.rust[2]
-        cargo_log = bind("cargo.jsonl", b"\n".join(json.dumps(row).encode() for row in [
-            {"reason": "compiler-artifact", "fresh": False, "executable": rust_bin["original"],
-             "target": {"name": "gnunet-service-statistics", "kind": ["bin"],
-                        "src_path": "/repo/apps/gnunet-service-statistics/src/main.rs"}},
-            {"reason": "build-finished", "success": True},
-        ]))
-        rust = {
-            "schema": 1, "kind": watch_receipt.BUILD_KIND, "host": host, "exit_code": 0, "source_inputs": input_map,
-            "argv": ["cargo", "build", "--locked", "-p", "gnunet-service-statistics", "--target", target],
-            "binary": {"path": rust_bin["original"], "sha256": rust_bin["sha256"]},
-            "lockfile": {"path": str(gate.ROOT / "Cargo.lock"), "sha256": "6" * 64},
-            "cargo_log": cargo_log, "cargo_stderr": bind("cargo.err", b""),
-            "compiler": bind("rustc.txt", f"host: {target}\nrelease: synthetic\ncommit-hash: synthetic\n".encode()),
-        }
-        rust_path = Path(bind("rust-build.json", json.dumps(rust).encode())["path"])
-        review = Path(bind("review.txt", b"Review pending")["path"])
+    def capture(self, build):
         self.retain("result.json", json.dumps(self.run).encode())
-        return input_map, rust_path, review
+        return watch_receipt.Capture(self.profile.direction, self.directory / "result.json", build)
 
-    def assemble_candidate(self, source, build, review, output):
-        reference = {"tracked.c": {"kind": "file", "sha256": "1" * 64}}
-        with patch.object(gate, "implementation_inputs", return_value=source), \
-                patch.object(gate, "tracked_inputs", return_value=reference), \
-                patch.object(gate, "read_requirements", return_value=(None, {"paths": reference}, None, None)):
-            watch_receipt.assemble(self.root, self.directory / "result.json", build, review,
-                                   self.root / "official-source", output)
+    def assemble_captures(self, output, captures, git=True):
+        with patch.object(gate, "tracked_inputs", return_value=self.slot.reference_inputs), \
+                patch.object(watch_receipt.ReviewedWatch, "load_slots", return_value=self.slots):
+            source = self.root / "official-source" if git else None
+            return watch_receipt.assemble(self.root, source, output, captures)
 
-    def test_assembly_keeps_validated_bytes_under_a_pending_review_wrapper(self):
-        source, build, review = self.assembly_inputs()
-        output = self.root / "candidate.json"
-        self.assemble_candidate(source, build, review, output)
-        candidate = json.loads(output.read_bytes())
-        self.assertEqual((candidate["kind"], candidate["review_state"]),
-                         ("external-boundary-review-candidate", "pending"))
-        self.assertEqual(candidate["receipt"]["requirement"], watch.CASE)
-        self.assertEqual({row["role"] for row in candidate["receipt"]["processes"]}, set(watch.ROLES))
+    def assemble(self, build, output):
+        return self.assemble_captures(output, [self.capture(build)])
+
+    def test_one_git_receipt_resolves_only_its_reference_and_direction(self):
+        build = self.assembly_inputs()
+        output = self.root / "bundle"
+        self.assemble(build, output)
         with self.assertRaises(FileExistsError):
-            self.assemble_candidate(source, build, review, output)
+            self.assemble(build, output)
+        req, survey, _, lock = gate.read_requirements()
+        report = gate.evaluate(req, [gate.EvidenceBundle.read(output)], lock["requirements_sha256"], survey)
+        self.assertEqual(report["integrity_checked_receipts"], 1)
+        pending = [slot for slot in report["pending_evidence_slots"] if slot["case"] == watch.FORWARD.case]
+        self.assertEqual([slot["published_release"] for slot in pending], [gate.published_target().version])
+        self.assertIn(watch.REVERSE.case, report["pending_cases"])
+        self.assertIn("startup.service-activation:case:1", report["pending_cases"])
+        self.assertIn("registry:STATISTICS_WATCH", report["unknown_contracts"])
+        with self.assertRaises(gate.Invalid):
+            gate.require_release(report)
+
+    @contextmanager
+    def publication_fixture(self):
+        release = gate.published_target()
+        output = self.root / "signed-build"
+        source = output / "source" / release.directory
+        source.mkdir(parents=True)
+        (source / ".version").write_text(release.version + "\n")
+        assets = output / "publication"
+        assets.mkdir()
+        archive = assets / (release.directory + ".tar.gz")
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(source, arcname=release.directory)
+        signature, key, log = assets / (archive.name + ".sig"), assets / "release-key.asc", assets / "signature.log"
+        signature.write_bytes(b"synthetic detached signature")
+        key.write_bytes(b"synthetic public key")
+        signer = release.signer_fingerprint
+        log.write_text(f"[GNUPG:] VALIDSIG {signer} 2026-08-20 1787226216 0 4 0 1 10 00 {signer}\n")
+        inputs = {name: watch_receipt.regular_ref(path) for name, path in
+                  zip(gate.PUBLICATION_FILES, (archive, signature, key, log))}
+        release = replace(release, archive_sha256=inputs["archive"]["sha256"],
+                          signature_sha256=inputs["signature"]["sha256"])
+        data = self.root / "review-data"
+        data.mkdir()
+        shutil.copytree(gate.DATA / "semantic", data / "semantic")
+        catalog = gate.load_json(gate.DATA / gate.REVIEW_CATALOG_NAME)
+        catalog["published_reference"] = release.identity()
+        catalog_path = data / gate.REVIEW_CATALOG_NAME
+        catalog_path.write_text(json.dumps(catalog))
+        slots = {key: replace(slot, published_reference=release.identity()) for key, slot in self.slots.items()}
+        with patch.object(gate, "REVIEW_CATALOG_SHA256", gate.sha(catalog_path)), \
+                patch.object(gate, "published_target", return_value=release), \
+                patch.object(watch_receipt.published_source, "published_target", return_value=release), \
+                patch.object(self, "slots", slots):
+            yield (release, source, inputs), data
+
+    def evaluate_bundle(self, index, data=gate.DATA):
+        req, survey, _, lock = gate.read_requirements()
+        bundle = gate.EvidenceBundle.read(index.parent, index)
+        return gate.evaluate(req, [bundle], lock["requirements_sha256"], survey, data)
+
+    def test_two_rust_builds_cover_four_independent_reference_slots(self):
+        git_forward = self.capture(self.assembly_inputs())
+        self.prepare_run(watch.REVERSE)
+        git_reverse = self.capture(self.assembly_inputs())
+        output = self.root / "bundle"
+        with self.publication_fixture() as (publication, data):
+            captures = [git_forward, git_reverse]
+            for git_capture in (git_forward, git_reverse):
+                self.prepare_run(watch.PROFILES[git_capture.direction], "published")
+                captures.append(self.capture(self.assembly_inputs(publication=publication, rust_build=git_capture.rust_build)))
+            index = self.assemble_captures(output, captures)
+            report = self.evaluate_bundle(index, data)
+        self.assertEqual(report["integrity_checked_receipts"], 4)
+        self.assertNotIn(watch.FORWARD.case, report["pending_cases"])
+        self.assertNotIn(watch.REVERSE.case, report["pending_cases"])
+        self.assertFalse(report["release_ready"])
+
+    def test_signed_observation_cannot_fill_git_slot_even_with_rehashed_receipt(self):
+        with self.publication_fixture() as (publication, data):
+            self.prepare_run(watch.FORWARD, "published")
+            capture = self.capture(self.assembly_inputs(publication=publication))
+            output = self.root / "bundle"
+            index = self.assemble_captures(output, [capture], git=False)
+            report = self.evaluate_bundle(index, data)
+            pending = [slot for slot in report["pending_evidence_slots"] if slot["case"] == watch.FORWARD.case]
+            self.assertEqual(report["integrity_checked_receipts"], 1)
+            self.assertTrue(len(pending) == 1 and "published_release" not in pending[0])
+            manifest = gate.load_json(index)
+            record = output / manifest["records"][0]["path"]
+            receipt = gate.load_json(record)
+            receipt.pop("published_reference")
+            review = output / "relabeled-review.json"
+            review.write_text(json.dumps(self.slot.binding()))
+            receipt.update(schema=1, reference_revision=gate.REVISION, reference_inputs=self.slot.reference_inputs,
+                           review=watch_receipt.regular_ref(review, output))
+            record.write_text(json.dumps(receipt))
+            manifest["records"] = [watch_receipt.regular_ref(record, output)]
+            index.write_text(json.dumps(manifest))
+            with self.assertRaises(subprocess.CalledProcessError) as rejected:
+                self.evaluate_bundle(index, data)
+            self.assertIn(b"wrong pinned Git C build", rejected.exception.stderr)
+
+    def test_signed_c_record_cannot_substitute_a_git_generated_configuration(self):
+        with self.publication_fixture() as (publication, _):
+            self.prepare_run(watch.FORWARD, "published")
+            rust_build = self.assembly_inputs(publication=publication)
+            record_name = self.run["retained_reference_receipt"]["path"]
+            c = gate.load_json(self.directory / record_name)
+            header = Path(c["generated_config"]["path"])
+            header.write_text(f'#define PACKAGE_VERSION "{watch.GIT_TAG.removeprefix("v")}"\n')
+            c["generated_config"] = watch_receipt.regular_ref(header)
+            self.run["retained_reference_receipt"] = self.retain(record_name, json.dumps(c).encode())
+            capture = self.capture(rust_build)
+            with self.assertRaisesRegex(ValueError, "configuration has the wrong reference version"):
+                self.assemble_captures(self.root / "bundle", [capture], git=False)
+
+    def test_reverse_case_rejects_a_forward_capture(self):
+        capture = self.capture(self.assembly_inputs())
+        claimed_reverse = watch_receipt.Capture(watch.REVERSE.direction, capture.run, capture.rust_build)
+        with self.assertRaisesRegex(ValueError, "successful Linux WATCH run for this direction"):
+            self.assemble_captures(self.root / "bundle", [claimed_reverse])
+
+    def test_assembly_refuses_workspace_inputs_outside_reviewed_scope(self):
+        build = self.assembly_inputs([{"reason": "compiler-artifact",
+            "manifest_path": str(gate.ROOT / "apps/new-dependency/Cargo.toml"),
+            "target": {"src_path": str(gate.ROOT / "apps/new-dependency/src/lib.rs")},
+        }])
+        with self.assertRaisesRegex(ValueError, "outside the reviewed profile"):
+            self.assemble(build, self.root / "bundle")
 
     def test_assembly_refuses_a_changed_live_dependency_without_output(self):
-        source, build, review = self.assembly_inputs()
+        build = self.assembly_inputs()
         ready = self.client[0]["ready_images"]
         path = next(iter(ready["loaded_files"]))
         (self.directory / path).write_bytes(b"mutated mapped file")
-        output = self.root / "candidate.json"
+        output = self.root / "bundle"
         with self.assertRaisesRegex(gate.Invalid, "digest mismatch"):
-            self.assemble_candidate(source, build, review, output)
+            self.assemble(build, output)
         self.assertFalse(output.exists())
+
+
+class StatisticsPersistenceControls(StatisticsReceiptFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.slots = persistence_receipt.ReviewedPersistence.load_slots()
+
+    def prepare(self, direction="C-to-Rust"):
+        self.slot = self.slots[direction]
+        self.directory = self.root / "run" / "git" / direction
+        self.directory.mkdir(parents=True)
+        roles = persistence.DIRECTIONS[direction]
+        actors = tuple(persistence.ACTORS[role] for role in roles)
+        self.profile = SimpleNamespace(direction=direction, roles=roles, participants=actors, feature=None,
+                                       package="gnunet-service-statistics", program="gnunet-service-statistics",
+                                       source="src/main.rs", c_artifact="service")
+        inputs = self.slot.implementation_inputs()
+        self.input_map = self.slots_build_sources(inputs)
+        configurations, created = {}, {}
+        runtime = "/private/run"
+        uid = 1000
+        for index, phase in enumerate(("writer", "reader")):
+            path = f"{runtime}/{phase}.conf"
+            configurations[path] = self.retain(f"{phase}.conf", f"""[PATHS]
+GNUNET_RUNTIME_DIR = {runtime}
+GNUNET_DATA_HOME = {runtime}
+GNUNET_CACHE_HOME = {runtime}
+GNUNET_CONFIG_HOME = {runtime}
+[statistics]
+UNIXPATH = {runtime}/{phase}.sock
+DATABASE = {runtime}/{phase}.dat
+HOSTNAME = localhost
+PORT = 0
+START_ON_DEMAND = NO
+UNIX_MATCH_UID = YES
+UNIX_MATCH_GID = NO
+ACCEPT_FROM = 127.0.0.1;
+ACCEPT_FROM6 = ::1;
+DISABLE_SOCKET_FORWARDING = YES
+""".encode())
+            is_c = actors[index] == "c_service"
+            created[actors[index]] = self.actor(
+                index, ["-c", path, "-L", "ERROR"],
+                b"" if is_c else b"READY statistics persistence=official-set-snapshot\n",
+                [("libgnunetutil.so.1", "3" * 64)] if is_c else [], configurations[path])
+            created[actors[index]][0]["stop_signal"] = "SIGTERM"
+        self.c, self.rust = created["c_service"], created["rust_service"]
+        commands = [created[actor][0] for actor in actors]
+        upstream = {"revision": gate.REVISION, "tag": watch.GIT_TAG, "tracked_sources_clean": True}
+        c = {"kind": watch.GIT_BUILD, "status": "passed", "source_unchanged": True, "upstream": upstream,
+             "builder_sha256": inputs["tools/reference/build_reference.py"],
+             "reference_policy_sha256": inputs["spec/gnunet/compatibility-policy.json"],
+             "artifacts": {}, "commands": [{"name": "meson-build", "argv": ["meson", "compile",
+                                                                         "gnunet-service-statistics"], "exit_code": 0}],
+             "libraries": [{"path": "/c/lib/libgnunetutil.so.1", "sha256": "3" * 64}]}
+
+        def frame(kind, payload=b""):
+            return struct.pack("!HH", len(payload) + 4, kind) + payload
+
+        def exchange(request, *replies):
+            return {"sent": request.hex(), "received": [reply.hex() for reply in replies]}
+
+        counter = b"storage-interop\0persistent\0"
+        transient = b"storage-interop\0transient\0"
+        stored = 0x0102030405060708
+        saved = frame(168, struct.pack("!IQ", 2, stored) + counter)
+        set_transient = frame(168, struct.pack("!IQ", 0, 99) + transient)
+        end = frame(171)
+        persistent_value = frame(170, struct.pack("!IQ", 0x80000007, stored) + counter)
+        self.transient_value = frame(170, struct.pack("!IQ", 8, 99) + transient)
+        read_value = exchange(frame(169, counter), persistent_value, end)
+        close = exchange(frame(174), frame(175))
+        dump, loaded = (self.retain(name, saved) for name in ("written.dat", "imported.dat"))
+        self.run = {"schema": 1, "kind": "official-c-statistics-daemon-ipc", "status": "passed",
+                    "selected_profile": "storage-interchange", "storage_direction": direction,
+                    "full_c_statistics_daemon": True, "cleanup_errors": [], "diagnostics": {"commands": []},
+                    "owned_runtime": runtime, "owned_processes_reaped": True, "owned_runtime_removed": True,
+                    "upstream": upstream, "reference_build_kind": c["kind"],
+                    "retained_reference_receipt": self.retain("reference-build.json", json.dumps(c).encode()),
+                    "input_fingerprints": {"source_files": [{"path": path, "sha256": digest}
+                                                           for path, digest in inputs.items()], "spec_files": []},
+                    "commands": commands, "participants": {actor: created[actor][1] for actor in actors},
+                    "persistent_dumps": [dump, loaded], "configurations": configurations,
+                    "linux_image_capture": {"status": "matched-long-lived-actors",
+                                            "matched_long_lived": [row["stdout"] for row in commands],
+                                            "unobserved_one_shot": [], "excluded_diagnostic": [], "failures": []},
+                    "storage": {"uid": uid, "database_before_start": {
+                        "writer": {"path": runtime + "/writer.dat", "state": "absent"},
+                        "reader": {"path": runtime + "/reader.dat", "artifact": loaded},
+                    }, "wire": {
+                        "writer": {"peer": {"pid": commands[0]["pid"], "uid": uid}, "socket": runtime + "/writer.sock",
+                                   "exchanges": [exchange(saved + set_transient), copy.deepcopy(read_value),
+                                                 exchange(frame(169, transient), self.transient_value, end),
+                                                 copy.deepcopy(close)]},
+                        "reader": {"peer": {"pid": commands[1]["pid"], "uid": uid}, "socket": runtime + "/reader.sock",
+                                   "exchanges": [read_value, exchange(frame(169, transient), end), close]},
+                    }}}
+        self.run.update(dict.fromkeys(("source_unchanged", "reference_unchanged", "reference_receipt_unchanged",
+            "reference_runtime_inputs_unchanged", "configurations_unchanged", "participants_unchanged",
+            "persistent_dumps_unchanged"), True))
+        return self.assembly_inputs()
+
+    def slots_build_sources(self, inputs):
+        sources = self.slots["C-to-Rust"].profile["implementation_inputs"]
+        watch_sources = watch_receipt.ReviewedWatch.load("C-to-Rust").profile["implementation_inputs"]
+        self.assertEqual(set(sources["files"]) - persistence.CAPTURE_INPUTS, set(watch_sources["files"]))
+        self.assertEqual(sources["directories"], watch_sources["directories"])
+        return persistence.build_sources(inputs)
+
+    def assemble(self, build, output):
+        self.retain("result.json", json.dumps(self.run).encode())
+        with patch.object(gate, "tracked_inputs", return_value=self.slot.reference_inputs), \
+                patch.object(persistence_receipt.ReviewedPersistence, "load_slots", return_value=self.slots):
+            return persistence_receipt.assemble(self.root, self.root / "official-source", build,
+                                                [self.directory / "result.json"], output)
+
+    def test_each_direction_resolves_only_its_observed_git_slot(self):
+        req, survey, _, lock = gate.read_requirements()
+        for direction in self.slots:
+            with self.subTest(direction=direction):
+                build = self.prepare(direction)
+                output = self.root / ("bundle-" + direction)
+                self.assemble(build, output)
+                result = gate.evaluate(req, [gate.EvidenceBundle.read(output)], lock["requirements_sha256"], survey)
+                self.assertEqual(result["integrity_checked_receipts"], 1)
+                pending = [slot for slot in result["pending_evidence_slots"] if slot["profile"] == persistence.PROFILE]
+                expected = {(name, origin) for name in self.slots for origin in (None, gate.published_target().version)}
+                self.assertEqual({(item["direction"], item.get("published_release")) for item in pending},
+                                 expected - {(direction, None)})
+
+    def test_rehashed_wrong_import_bytes_are_rejected(self):
+        build = self.prepare()
+        original = self.run["storage"]["database_before_start"]["reader"]
+        changed = self.retain(original["artifact"]["path"], b"different reader database")
+        original["artifact"] = self.run["persistent_dumps"][1] = changed
+        with self.assertRaisesRegex(ValueError, "not the writer's graceful-shutdown SET dump"):
+            self.assemble(build, self.root / "bundle")
+
+    def test_wrong_wire_peer_or_values_are_rejected(self):
+        build = self.prepare()
+        wire = self.run["storage"]["wire"]
+        mutations = (
+            ("other daemon PID", "does not identify the configured daemon",
+             lambda row: row["peer"].update(pid=wire["writer"]["peer"]["pid"])),
+            ("different UID", "does not identify the configured daemon",
+             lambda row: row["peer"].update(uid=row["peer"]["uid"] + 1)),
+            ("missing persistence marker", "wrong STATISTICS value or persistence marker",
+             lambda row: row["exchanges"][0]["received"].__setitem__(
+                 0, row["exchanges"][0]["received"][0][:8] + "00000007" + row["exchanges"][0]["received"][0][16:])),
+            ("transient restored", "wrong STATISTICS request or reply count",
+             lambda row: row["exchanges"][1]["received"].insert(0, self.transient_value.hex())),
+        )
+        reader = copy.deepcopy(wire["reader"])
+        for description, error, mutate in mutations:
+            with self.subTest(description=description):
+                wire["reader"] = copy.deepcopy(reader)
+                mutate(wire["reader"])
+                with self.assertRaisesRegex(ValueError, error):
+                    self.assemble(build, self.root / "bundle")
+
+    def test_other_direction_cannot_reuse_the_same_daemon_order(self):
+        build = self.prepare()
+        self.run["storage_direction"] = "Rust-to-C"
+        with self.assertRaisesRegex(ValueError, "wrong persistence daemon order"):
+            self.assemble(build, self.root / "bundle")
 
 
 if __name__ == "__main__":

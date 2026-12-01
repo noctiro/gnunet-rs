@@ -1,5 +1,10 @@
 //! Actual STATISTICS protocol/store assembly; no private readiness/control files.
-use crate::{Failure, aggregate, control::Control, reporting::Reports, settings::Settings};
+use crate::{
+    Failure, aggregate,
+    control::Control,
+    reporting::Reports,
+    settings::{Database, Settings},
+};
 use gnunet_ipc_unix::{
     IpcError,
     server::{ServeContext, serve_statistics_controlled_with_async_ready},
@@ -7,8 +12,8 @@ use gnunet_ipc_unix::{
 use gnunet_program_host::policy::Level;
 use gnunet_service_runtime::{BoundListeners, clock::RuntimeClock, private_parents};
 use gnunet_service_startup::ControlReceiver;
-use gnunet_statistics::AllocatedStatistics;
-use gnunet_statistics_store::Store;
+use gnunet_statistics::{AllocatedStatistics, ResourceLimits};
+use gnunet_statistics_store::{LoadReport, SaveReport, Store, StoreError};
 use std::{
     cell::RefCell,
     future::{Future, poll_fn},
@@ -27,6 +32,42 @@ fn normalized(path: &Path) -> io::Result<PathBuf> {
         .unwrap_or(Path::new("."));
     Ok(parent.canonicalize()?.join(name))
 }
+
+struct Persistence {
+    store: Store,
+    scratch: Vec<u8>,
+}
+
+impl Persistence {
+    fn open(
+        database: &Database,
+        bound: &BoundListeners,
+        limits: ResourceLimits,
+    ) -> Result<(Self, Core, LoadReport), Failure> {
+        private_parents(&database.path)?;
+        let path = normalized(&database.path)?;
+        for socket in bound.unix_paths() {
+            if path == normalized(socket)? {
+                return Err("statistics socket and DATABASE must differ".into());
+            }
+        }
+        // Publish no partially replayed state. Reserve the reusable save
+        // buffer once the temporary load buffer has been released.
+        let store = Store::new(path, database.limits)?;
+        let (mut core, loaded) = store.load_with(|| Core::with_limits(limits))?;
+        let mut scratch = Vec::new();
+        let frame = database.limits.max_frame_bytes;
+        scratch.try_reserve_exact(frame)?;
+        core.set_external_retained_bytes(scratch.capacity())?;
+        scratch.resize(frame, 0);
+        Ok((Self { store, scratch }, core, loaded))
+    }
+
+    fn save(&mut self, core: &Core) -> Result<SaveReport, StoreError> {
+        self.store.save(core, &mut self.scratch)
+    }
+}
+
 pub(crate) struct Inputs<'a, 'route, 'log> {
     pub(crate) bound: &'a BoundListeners,
     pub(crate) parent: Option<ControlReceiver>,
@@ -45,46 +86,22 @@ pub(crate) async fn run<Ready: Future<Output = Result<(), IpcError>>>(
         clock,
         reports,
     } = input;
-    let database = settings
-        .database
-        .as_deref()
-        .map(|p| {
-            private_parents(p)?;
-            normalized(p)
-        })
-        .transpose()?;
-    for path in bound.unix_paths() {
-        if database.as_ref() == Some(&normalized(path)?) {
-            return Err("statistics socket and DATABASE must differ".into());
-        }
-    }
-    let store = database
-        .map(|path| Store::new(path, settings.store))
-        .transpose()?;
-    let mut core: Core = if let Some(store) = &store {
-        // The actual bounded loader builds a fresh unpublished core. Invalid
-        // existing data fails startup and is never replaced by an empty image.
-        let (core, loaded) = store.load_with(|| Core::with_limits(settings.core))?;
+    let (mut persistence, mut core) = if let Some(database) = &settings.database {
+        let (persistence, core, loaded) = Persistence::open(database, bound, settings.core)?;
         reports.message(
             Level::INFO,
             "statistics.database.loaded",
             format_args!("statistics actual database load: {loaded:?}"),
         );
-        core
+        (Some(persistence), core)
     } else {
         reports.warning(
             "statistics.database.memory",
             format_args!("statistics DATABASE absent: memory-only values"),
         );
-        Core::with_limits(settings.core)?
+        (None, Core::with_limits(settings.core)?)
     };
     reports.startup_check()?;
-    // Preallocate the actual shutdown snapshot scratch before client admission.
-    let mut scratch = Vec::new();
-    scratch.try_reserve_exact(65535)?;
-    scratch.resize(65535, 0);
-    // Keep the actual saving buffer charged while the same core is serving.
-    core.set_external_retained_bytes(scratch.capacity())?;
     let mut control = Control::new(parent)?;
     let control_error = RefCell::new(None);
     let shutdown = poll_fn(|cx| {
@@ -120,7 +137,7 @@ pub(crate) async fn run<Ready: Future<Output = Result<(), IpcError>>>(
                 writeln!(
                     output,
                     "READY statistics persistence={}",
-                    if store.is_some() {
+                    if persistence.is_some() {
                         "official-set-snapshot"
                     } else {
                         "memory-only"
@@ -149,7 +166,7 @@ pub(crate) async fn run<Ready: Future<Output = Result<(), IpcError>>>(
         (Some(original), Ok(_)) => Err(original),
         (None, result) => result.map(|_| ()).map_err(|e| Box::new(e) as Failure),
     };
-    let saved = store.as_ref().map(|s| s.save(&core, &mut scratch));
+    let saved = persistence.as_mut().map(|storage| storage.save(&core));
     match &saved {
         Some(Ok(actual)) => reports.message(
             Level::INFO,

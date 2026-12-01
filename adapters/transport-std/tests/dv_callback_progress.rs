@@ -330,9 +330,16 @@ impl CancellationFixture {
         Self::new_with_characteristics(1).await
     }
     async fn new_with_characteristics(characteristics: u32) -> Result<Self, Failure> {
+        Self::new_with_limit(characteristics, 1).await
+    }
+    async fn new_with_limit(characteristics: u32, maximum: usize) -> Result<Self, Failure> {
         let mut key = Key(EddsaPrivateKey::from_seed([0x43; 32]));
         let remote = Key(EddsaPrivateKey::from_seed([0x47; 32]));
-        let mut server = Server::new(Engine::new(key.identity(), Limits::default())?, 1, 262140)?;
+        let mut server = Server::new(
+            Engine::new(key.identity(), Limits::default())?,
+            maximum,
+            262140,
+        )?;
         let (socket, mut comm) = support::pair().await?;
         server.admit(Connection::from_tcp(socket))?;
         let mut random = Random(0);
@@ -373,9 +380,14 @@ impl CancellationFixture {
             .find(|queue| queue.peer() == peer)
             .ok_or("no original validated peer queue")?;
         let bytes = learn(&self.key, stamp)?.to_vec();
-        let transfer =
-            self.server
-                .dv_enqueue_output(&self.source, &queue, &bytes, true, hard, TIMES)?;
+        let transfer = self.server.dv_enqueue_output(
+            &self.source,
+            &queue,
+            bytes.as_slice().into(),
+            true,
+            hard,
+            TIMES,
+        )?;
         self.observer.parent = Some(transfer.clone());
         Ok((transfer, bytes))
     }
@@ -580,6 +592,80 @@ async fn original_native_deadline_cancels_held_transfer_without_retiring_its_mq(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn native_guard_expires_original_transfers_by_deadline_then_admission() -> Result<(), Failure>
+{
+    let mut fixture = CancellationFixture::new().await?;
+    let peer = fixture.remote.identity();
+    let now = Instant::now();
+    let early = now + Duration::from_millis(80);
+    let late = now + Duration::from_millis(100);
+    let (later, _) = fixture.enqueue_until(peer, 59, late)?;
+    let (first, _) = fixture.enqueue_until(peer, 61, early)?;
+    let (second, _) = fixture.enqueue_until(peer, 63, early)?;
+
+    tokio::time::sleep_until(late).await;
+    for expected in [first, second, later] {
+        let event = poll_fn(|cx| Poll::Ready(fixture.server.poll_native_guard(cx))).await?;
+        assert!(matches!(event, Some(NativeGuardEvent::TransferUnsent(id)) if id == expected));
+        let state = fixture
+            .server
+            .dv_take_transfer(expected)
+            .map_err(|rejected| rejected.reason)?;
+        assert_eq!(state.outcome, Some(TransferOutcome::Unsent));
+    }
+    assert!(fixture.server.take_native_retirement().is_none());
+    assert_eq!(fixture.server.engine().snapshot().clients, 1);
+    fixture.finish()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn native_guard_orders_equal_dv_deadlines_by_original_connection_after_slot_reuse()
+-> Result<(), Failure> {
+    let mut fixture = CancellationFixture::new_with_limit(1, 3).await?;
+    let (socket, _unused) = support::pair().await?;
+    let unused = fixture.server.admit(Connection::from_tcp(socket))?;
+    let (socket, mut older) = support::pair().await?;
+    fixture.server.admit(Connection::from_tcp(socket))?;
+    fixture.server.close_client(&unused)?;
+    let (socket, mut newer) = support::pair().await?;
+    fixture.server.admit(Connection::from_tcp(socket))?;
+    let old_peer = Key(EddsaPrivateKey::from_seed([0x5a; 32]));
+    let new_peer = Key(EddsaPrivateKey::from_seed([0x5b; 32]));
+    for (peer, socket) in [(&old_peer, &mut older), (&new_peer, &mut newer)] {
+        validated(
+            &mut fixture.server,
+            &mut fixture.key,
+            peer,
+            socket,
+            &mut fixture.random,
+            &mut fixture.observer,
+        )
+        .await?;
+    }
+
+    let now = Instant::now();
+    let early = now + Duration::from_millis(100);
+    let late = now + Duration::from_millis(150);
+    let (new_late, _) = fixture.enqueue_until(new_peer.identity(), 59, late)?;
+    let (old_late, _) = fixture.enqueue_until(old_peer.identity(), 61, late)?;
+    let (new_early, _) = fixture.enqueue_until(new_peer.identity(), 63, early)?;
+
+    tokio::time::sleep_until(late).await;
+    for expected in [new_early, old_late, new_late] {
+        let event = poll_fn(|cx| Poll::Ready(fixture.server.poll_native_guard(cx))).await?;
+        assert!(matches!(event, Some(NativeGuardEvent::TransferUnsent(id)) if id == expected));
+        let state = fixture
+            .server
+            .dv_take_transfer(expected)
+            .map_err(|rejected| rejected.reason)?;
+        assert_eq!(state.outcome, Some(TransferOutcome::Unsent));
+    }
+    assert!(fixture.server.take_native_retirement().is_none());
+    assert_eq!(fixture.server.engine().snapshot().clients, 3);
+    fixture.finish()
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn native_admitted_cancel_retires_the_actual_mq_before_claiming_source_lost()
 -> Result<(), Failure> {
     for whole_ipc in [false, true] {
@@ -647,7 +733,14 @@ async fn raw_dv_quarantine_does_not_block_its_same_mq_send_callback() -> Result<
         .ok_or("no validated queue")?;
     let outbound = learn(&key, 19)?;
     let hard = Instant::now() + Duration::from_secs(2);
-    let transfer = server.dv_enqueue_output(&source, &queue, &outbound, true, hard, TIMES)?;
+    let transfer = server.dv_enqueue_output(
+        &source,
+        &queue,
+        outbound.as_slice().into(),
+        true,
+        hard,
+        TIMES,
+    )?;
     observer.parent = Some(transfer.clone());
     poll_fn(|cx| server.poll_retry_observed_at(cx, TIMES, &mut random, &mut Store, &mut observer))
         .await?;
@@ -712,8 +805,8 @@ async fn raw_dv_quarantine_does_not_block_its_same_mq_send_callback() -> Result<
     // grant or FC completion is produced by these retries.
     for _ in 0..3 {
         let refused = server
-            .dv_try_inbox_generic(&current, |_, origin, bytes| {
-                assert_eq!(bytes, inbound);
+            .dv_try_inbox(&current, |_, origin, frame| {
+                assert_eq!(frame.bytes(), inbound);
                 Err::<(), _>(origin)
             })?
             .err()
@@ -761,7 +854,7 @@ async fn raw_dv_quarantine_does_not_block_its_same_mq_send_callback() -> Result<
     let replacement = server.dv_attach_source(key.identity())?;
     assert_ne!(source, replacement);
     let called = Cell::new(false);
-    let old = server.dv_try_inbox_generic(&current, |_, origin, _| {
+    let old = server.dv_try_inbox(&current, |_, origin, _| {
         called.set(true);
         Err::<(), Ingress>(origin)
     });
@@ -871,7 +964,7 @@ async fn complete_peer_at(
     let transfer = fixture.server.dv_enqueue_output(
         &fixture.source,
         &queue,
-        &bytes,
+        bytes.as_slice().into(),
         true,
         Instant::now() + Duration::from_secs(2),
         times,
@@ -966,7 +1059,7 @@ async fn settled_partial_transfer_keeps_its_mq_but_a_missing_callback_still_reti
         let transfer = fixture.server.dv_enqueue_output(
             &fixture.source,
             &queue,
-            &bytes,
+            bytes.as_slice().into(),
             false,
             hard,
             TIMES,
@@ -1124,10 +1217,14 @@ async fn whole_local_write_waiting_for_remote_ack_retires_only_its_job_at_native
         .ok_or("no original unreliable queue")?;
     let bytes = learn(&fixture.key, 101)?.to_vec();
     let hard = Instant::now() + Duration::from_millis(200);
-    let transfer =
-        fixture
-            .server
-            .dv_enqueue_output(&fixture.source, &queue, &bytes, true, hard, TIMES)?;
+    let transfer = fixture.server.dv_enqueue_output(
+        &fixture.source,
+        &queue,
+        bytes.as_slice().into(),
+        true,
+        hard,
+        TIMES,
+    )?;
     fixture.observer.parent = Some(transfer.clone());
     fixture.retry().await?;
     let read_original = async {

@@ -107,6 +107,26 @@ fn route_loss_refuses_a_queued_replacement_and_withdraws_only_the_current_peer()
     )?;
     let (current, hash) = prepare_loss(&mut core, room, local_source, &signer, &peer, 5)?;
     assert_eq!(core.service_peer_announcement(room, &local)?, None);
+    let row = core.rooms.get_mut(room.slot)?;
+    // Fill the currently allocated alias buckets without changing the route.
+    row.put_alias([1; 64], [2; 64])?;
+    row.put_alias([3; 64], [4; 64])?;
+    assert_eq!(row.epoch_aliases.len(), 4);
+    let minimum = row.history.minimum_extra_bytes()?;
+    let budget = core.limits.total_bytes;
+    let used = core.charged_bytes();
+    core.limits.total_bytes = used + minimum;
+    assert_eq!(
+        core.service_commit_route_loss(current, &fresh.hash, 5),
+        Err(Fault::Capacity.into())
+    );
+    assert_eq!(core.charged_bytes(), used);
+    assert_eq!(
+        core.service_peer_announcement(room, &peer)?,
+        Some(fresh.hash)
+    );
+    assert!(core.rooms.get(room.slot)?.find_node(&hash).is_none());
+    core.limits.total_bytes = budget;
     assert_eq!(
         core.service_commit_route_loss(current, &fresh.hash, 5)?,
         hash
@@ -114,7 +134,7 @@ fn route_loss_refuses_a_queued_replacement_and_withdraws_only_the_current_peer()
     assert_eq!(core.service_peer_announcement(room, &peer)?, None);
     assert!(core.message(room, &hash)?.semantic_applied());
     assert_eq!(
-        core.service_attribution(room, &hash)?.sender,
+        core.service_attribution(room, &hash, None)?.sender,
         hash512(&local)
     );
     core.retire_operation(current.operation())?;

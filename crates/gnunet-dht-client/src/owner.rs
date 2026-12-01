@@ -1,14 +1,23 @@
 use crate::{
     AttemptId, Epoch, GetId, HelloId, Instance, MonitorId, OperationId, identity::Brand, ipc,
 };
-use alloc::vec::Vec;
-use gnunet_crypto::hash512;
-use gnunet_types::Error;
-use gnunet_wire::official::{AbsoluteTime, Frame, message_type};
-use zeroize::{Zeroize, Zeroizing};
+use alloc::{collections::VecDeque, vec::Vec};
+use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
+use gnunet_types::{Error, Rejected};
+use gnunet_wire::official::{
+    AbsoluteTime, Frame, FrameInput, HEADER_LEN, MAX_MESSAGE_SIZE, OwnedFrame, message_type,
+};
+use zeroize::Zeroizing;
 
-/// Explicit resource policy; variable source allocations and physical output
-/// frames have independent budgets.
+mod commands;
+mod queries;
+mod storage;
+use commands::{CommandKind, Commands};
+use queries::Queries;
+use storage::{RESULT_HASH_BYTES, ResultHistory, SourceBudget, reclaim_queue};
+
+/// Explicit resource policy; retained sources and physical output frames have
+/// independent budgets.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Active and draining logical GETs.
@@ -21,11 +30,12 @@ pub struct Limits {
     pub operations: usize,
     /// Original physical attempts issued concurrently.
     pub attempts: usize,
-    /// Original GET/known/one-shot allocation charges until final release.
+    /// Shared byte budget for GET headers and extension capacity, allocated
+    /// result history, and one-shots.
     pub source_bytes: usize,
-    /// Distinct remembered hashes per GET; zero disables automatic history.
+    /// Maximum distinct hashes per GET. History storage grows on demand.
     pub known_per_get: usize,
-    /// Complete outgoing/input frame upper bound, from144 through65535.
+    /// Complete outgoing/input frame upper bound, from 144 through 65535 bytes.
     pub frame_bytes: usize,
 }
 impl Default for Limits {
@@ -38,7 +48,7 @@ impl Default for Limits {
             attempts: 64,
             source_bytes: 1024 * 1024,
             known_per_get: 128,
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
@@ -82,7 +92,7 @@ impl Monitor {
     }
     fn matches(&self, kind: MonitorKind, block: u32, key: &[u8; 64]) -> bool {
         (self.block_type == 0 || self.block_type == block)
-            && self.key.is_none_or(|k| k == *key)
+            && self.key.as_ref().is_none_or(|k| k == key)
             && match kind {
                 MonitorKind::Get => self.get != 0,
                 MonitorKind::Result => self.result != 0,
@@ -128,7 +138,7 @@ pub enum Action<'a> {
 /// Private original output capability; scalar fields cannot reconstruct one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Attempt<'a> {
-    id: AttemptId<'a>,
+    serial: u64,
     epoch: Epoch<'a>,
     action: Action<'a>,
 }
@@ -146,14 +156,17 @@ impl<'a> Attempt<'a> {
     /// Diagnostic identity only.
     #[must_use]
     pub const fn id(self) -> AttemptId<'a> {
-        self.id
+        AttemptId {
+            brand: self.epoch.brand,
+            serial: self.serial,
+        }
     }
 }
 /// One original immutable wire frame. Dropping it does not undo its issue;
 /// finish its FIFO write or retire that original physical MQ.
 pub struct Outbound<'a> {
     attempt: Attempt<'a>,
-    bytes: Zeroizing<Vec<u8>>,
+    frame: OwnedFrame,
 }
 impl<'a> Outbound<'a> {
     /// Original capability to settle only after an actual complete local write.
@@ -164,12 +177,12 @@ impl<'a> Outbound<'a> {
     /// Exact official bytes with no private prefix.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.frame.bytes()
     }
-    /// Move the same buffer to native framing. The receiver owns erasure duty.
+    /// Move the unchanged storage and its erase-on-drop policy to native framing.
     #[must_use]
-    pub fn into_parts(mut self) -> (Attempt<'a>, Vec<u8>) {
-        (self.attempt, core::mem::take(&mut self.bytes))
+    pub fn into_parts(self) -> (Attempt<'a>, OwnedFrame) {
+        (self.attempt, self.frame)
     }
 }
 /// Terminal local one-shot outcome; none means service processing or delivery.
@@ -245,7 +258,7 @@ pub enum Event<'a> {
 pub struct Received<'a> {
     epoch: Epoch<'a>,
     event: Event<'a>,
-    bytes: Zeroizing<Vec<u8>>,
+    frame: OwnedFrame,
 }
 impl<'a> Received<'a> {
     /// Actual original physical stream.
@@ -261,15 +274,26 @@ impl<'a> Received<'a> {
     /// Original complete bytes, empty only for explicitly ignored input.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.frame.bytes()
+    }
+    /// Capacity of the allocation holding this observation's complete bytes.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.frame.retained_bytes()
+    }
+    /// Take the complete received bytes with their original allocation and
+    /// erase-on-drop policy.
+    #[must_use]
+    pub fn into_frame(self) -> OwnedFrame {
+        self.frame
     }
     /// Decode a RESULT145 without adding authenticity.
     pub fn result(&self) -> Result<ipc::ResultMessage<'_>, Error> {
-        ipc::ResultMessage::decode(&self.bytes)
+        ipc::ResultMessage::decode(self.bytes())
     }
     /// Extract a structurally valid HELLO159 URL, including actual None absence.
     pub fn hello_url(&self) -> Result<Option<&[u8]>, Error> {
-        match ipc::Request::decode(&self.bytes)? {
+        match ipc::Request::decode(self.bytes())? {
             ipc::Request::HelloUrl(url) => Ok(url),
             _ => Err(Error::Unsupported),
         }
@@ -288,24 +312,10 @@ pub struct Snapshot {
     pub operations: usize,
     /// Issued original physical frames not fully written yet.
     pub attempts: usize,
-    /// Actual retained variable source allocation capacities.
+    /// Charged GET headers, extension and result history capacity, and one-shots.
     pub source_bytes: usize,
     /// Permanent close state.
     pub closed: bool,
-}
-struct Query<'a> {
-    id: GetId<'a>,
-    wire: ipc::RequestId,
-    key: [u8; 64],
-    kind: u32,
-    source: Zeroizing<Vec<u8>>,
-    known: Vec<[u8; 64]>,
-    charge: usize,
-    announced: Option<Epoch<'a>>,
-    written: Option<Epoch<'a>>,
-    next_known: usize,
-    canceled: bool,
-    stop_issued: bool,
 }
 struct Registration<'a> {
     id: MonitorId<'a>,
@@ -321,33 +331,61 @@ struct Observation<'a> {
     written: Option<Epoch<'a>>,
     canceled: bool,
 }
-#[derive(Clone, Copy)]
-enum CommandKind {
-    Put,
-    Offer,
-}
-#[derive(Clone, Copy)]
-enum CommandState<'a> {
-    Pending,
-    Issued(Epoch<'a>),
-    Terminal(Option<Epoch<'a>>, Outcome),
-}
-struct Command<'a> {
-    id: OperationId<'a>,
-    kind: CommandKind,
+struct CommandSlot<'client, 'a> {
+    client: &'client mut Client<'a>,
     epoch: Epoch<'a>,
-    source: Zeroizing<Vec<u8>>,
-    charge: usize,
-    state: CommandState<'a>,
-    canceled: bool,
+    id: OperationId<'a>,
+    retention: usize,
 }
+
+impl<'a> CommandSlot<'_, 'a> {
+    fn commit(self, kind: CommandKind, frame: OwnedFrame) -> OperationId<'a> {
+        debug_assert!(
+            frame.retained_bytes() <= self.retention,
+            "the owned frame must fit the command slot"
+        );
+        let client = self.client;
+        client
+            .commands
+            .push_reserved(self.id, self.epoch, kind, frame, &mut client.sources);
+        client.serial = self.id.serial;
+        self.id
+    }
+
+    fn commit_checked(
+        self,
+        kind: CommandKind,
+        frame: OwnedFrame,
+    ) -> Result<OperationId<'a>, Error> {
+        if frame.retained_bytes() > self.retention {
+            return Err(Error::Capacity);
+        }
+        Ok(self.commit(kind, frame))
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Selected {
-    Query(usize, u8),
-    Monitor(usize, bool),
-    Hello(usize),
+    Query(queries::Work),
+    Control(Control),
     Command(usize),
 }
+
+#[derive(Clone, Copy)]
+enum Control {
+    Monitor(usize, bool),
+    Hello(usize),
+}
+
+impl Control {
+    const fn size(self) -> usize {
+        match self {
+            Self::Monitor(..) => ipc::MONITOR_LEN,
+            Self::Hello(_) => HEADER_LEN,
+        }
+    }
+}
+
 /// Bounded pure logical DHT client. The native host must retire original IO
 /// before `lost`/`close`; no socket, task, callback or hidden RNG exists here.
 pub struct Client<'a> {
@@ -357,37 +395,48 @@ pub struct Client<'a> {
     wire_serial: u64,
     wire_exhausted: bool,
     epoch: Option<Epoch<'a>>,
-    queries: Vec<Query<'a>>,
+    queries: Queries<'a>,
     monitors: Vec<Registration<'a>>,
     hellos: Vec<Observation<'a>>,
-    commands: Vec<Command<'a>>,
-    attempts: Vec<Attempt<'a>>,
-    source_bytes: usize,
+    commands: Commands<'a>,
+    // The privately minted Attempt already carries its action and epoch.
+    // Keep only its never-reused serial in the FIFO of outstanding writes.
+    attempts: VecDeque<u64>,
+    sources: SourceBudget,
     domain: usize,
-    cursors: [usize; 4],
+    monitor_cursor: usize,
+    hello_cursor: usize,
     closed: bool,
 }
 impl<'a> Client<'a> {
-    /// Reserve all bounded metadata, then accept caller requests without native IO.
+    /// Initialize bounded metadata without allocating storage or performing native IO.
     pub fn new(instance: &'a mut Instance, limits: Limits) -> Result<Self, Error> {
-        if !(144..=65535).contains(&limits.frame_bytes) || limits.attempts == 0 {
+        if !(ipc::CONTROL_FIXED_LEN + RESULT_HASH_BYTES..=MAX_MESSAGE_SIZE)
+            .contains(&limits.frame_bytes)
+            || limits.attempts == 0
+        {
             return Err(Error::InvalidInput);
         }
+        validate_array_capacity::<Registration<'_>>(limits.monitors)?;
+        validate_array_capacity::<Observation<'_>>(limits.hellos)?;
+        validate_array_capacity::<u64>(limits.attempts)?;
+        let brand = Brand(instance);
         Ok(Self {
-            brand: Brand(instance),
+            brand,
             limits,
             serial: 0,
             wire_serial: 0,
             wire_exhausted: false,
             epoch: None,
-            queries: reserved(limits.gets)?,
-            monitors: reserved(limits.monitors)?,
-            hellos: reserved(limits.hellos)?,
-            commands: reserved(limits.operations)?,
-            attempts: reserved(limits.attempts)?,
-            source_bytes: 0,
+            queries: Queries::new(brand, limits.gets)?,
+            monitors: Vec::new(),
+            hellos: Vec::new(),
+            commands: Commands::new(brand, limits.operations)?,
+            attempts: VecDeque::new(),
+            sources: SourceBudget::new(limits.source_bytes),
             domain: 0,
-            cursors: [0; 4],
+            monitor_cursor: 0,
+            hello_cursor: 0,
             closed: false,
         })
     }
@@ -415,13 +464,6 @@ impl<'a> Client<'a> {
             Ok(())
         } else {
             Err(Error::Stale)
-        }
-    }
-    fn charge(&self, n: usize) -> Result<(), Error> {
-        if self.source_bytes.checked_add(n).ok_or(Error::Overflow)? > self.limits.source_bytes {
-            Err(Error::Capacity)
-        } else {
-            Ok(())
         }
     }
     /// Adopt exactly one new physical MQ after old IO has really retired.
@@ -452,7 +494,7 @@ impl<'a> Client<'a> {
     /// Admission assigns never-reused opaque correlation, starting with legal zero.
     pub fn get(&mut self, g: Get<'_>) -> Result<GetId<'a>, Error> {
         self.open()?;
-        if self.queries.len() == self.limits.gets {
+        if self.queries.is_full() {
             return Err(Error::Capacity);
         }
         if self.wire_exhausted {
@@ -468,100 +510,44 @@ impl<'a> Client<'a> {
             id: wire,
             extended_query: g.extended_query,
         };
-        let n = message.encoded_len()?;
-        if n > self.limits.frame_bytes {
-            return Err(Error::TooLarge);
-        }
-        let mut source = Zeroizing::new(bytes(n)?);
-        message.encode(&mut source)?;
-        let known = reserved::<[u8; 64]>(self.limits.known_per_get)?;
-        let charge = source
-            .capacity()
-            .checked_add(known.capacity().checked_mul(64).ok_or(Error::Overflow)?)
-            .ok_or(Error::Overflow)?;
-        self.charge(charge)?;
         let id = GetId {
             brand: self.brand,
             serial,
         };
+        self.queries
+            .admit(id, message, self.limits.frame_bytes, &mut self.sources)?;
         self.serial = serial;
         if self.wire_serial == u64::MAX {
-            self.wire_exhausted = true
+            self.wire_exhausted = true;
         } else {
-            self.wire_serial += 1
+            self.wire_serial += 1;
         }
-        self.source_bytes += charge;
-        self.queries.push(Query {
-            id,
-            wire,
-            key: *g.key,
-            kind: g.block_type,
-            source,
-            known,
-            charge,
-            announced: None,
-            written: None,
-            next_known: 0,
-            canceled: false,
-            stop_issued: false,
-        });
         Ok(id)
-    }
-    fn query_index(&self, id: GetId<'a>) -> Result<usize, Error> {
-        self.open()?;
-        self.check_brand(id.brand)?;
-        self.queries
-            .iter()
-            .position(|q| q.id == id)
-            .ok_or(Error::Stale)
     }
     /// Inspect only the original wire correlation data, never reconstruct authority.
     pub fn request_id(&self, id: GetId<'a>) -> Result<ipc::RequestId, Error> {
-        Ok(self.queries[self.query_index(id)?].wire)
+        self.open()?;
+        self.queries.request_id(id)
     }
-    /// Atomically retain all distinct explicit known hashes or refuse capacity.
+    /// Atomically retain all distinct explicit known hashes within both source limits.
+    ///
+    /// # Errors
+    /// A canceled or invalid GET, exhausted byte or hash budget, or failed
+    /// allocation leaves the original history and replay cursor unchanged.
     pub fn known(&mut self, id: GetId<'a>, hashes: &[[u8; 64]]) -> Result<(), Error> {
-        let i = self.query_index(id)?;
-        let q = &mut self.queries[i];
-        if q.canceled {
-            return Err(Error::Stale);
-        }
-        let extra = hashes
-            .iter()
-            .enumerate()
-            .filter(|(i, h)| !q.known.contains(h) && !hashes[..*i].contains(h))
-            .count();
-        if q.known.len().checked_add(extra).ok_or(Error::Overflow)? > self.limits.known_per_get {
-            return Err(Error::Capacity);
-        }
-        for hash in hashes {
-            if !q.known.contains(hash) {
-                q.known.push(*hash)
-            }
-        }
-        Ok(())
+        self.open()?;
+        self.queries
+            .known(id, hashes, self.limits.known_per_get, &mut self.sources)
     }
     /// Stop the original query. Already issued bytes retain FIFO ownership.
     pub fn stop(&mut self, id: GetId<'a>) -> Result<Cancel, Error> {
-        let i = self.query_index(id)?;
-        if self.queries[i].canceled {
-            return Ok(Cancel::Draining);
-        }
-        if self.queries[i].announced == self.epoch && self.epoch.is_some() {
-            self.queries[i].canceled = true;
-            Ok(Cancel::Draining)
-        } else {
-            let q = self.queries.remove(i);
-            self.source_bytes -= q.charge;
-            Ok(Cancel::BeforeIssue)
-        }
+        self.open()?;
+        self.queries.stop(id, &mut self.sources)
     }
     /// Admit a public monitor; it is restored on replacement MQs.
     pub fn monitor(&mut self, spec: Monitor) -> Result<MonitorId<'a>, Error> {
         self.open()?;
-        if self.monitors.len() == self.limits.monitors {
-            return Err(Error::Capacity);
-        }
+        try_reserve_bounded(&mut self.monitors, self.limits.monitors, 1)?;
         let serial = self.next_serial()?;
         let id = MonitorId {
             brand: self.brand,
@@ -602,9 +588,7 @@ impl<'a> Client<'a> {
     /// be reissued on a fresh MQ; it is not replay of its original physical bytes.
     pub fn hello(&mut self) -> Result<HelloId<'a>, Error> {
         self.open()?;
-        if self.hellos.len() == self.limits.hellos {
-            return Err(Error::Capacity);
-        }
+        try_reserve_bounded(&mut self.hellos, self.limits.hellos, 1)?;
         let serial = self.next_serial()?;
         let id = HelloId {
             brand: self.brand,
@@ -642,124 +626,122 @@ impl<'a> Client<'a> {
             Ok(Cancel::BeforeIssue)
         }
     }
-    fn one_shot(
-        &mut self,
-        kind: CommandKind,
-        source: Zeroizing<Vec<u8>>,
-    ) -> Result<OperationId<'a>, Error> {
+    fn command_epoch(&self) -> Result<Epoch<'a>, Error> {
         self.open()?;
-        if self.epoch.is_none() {
-            return Err(Error::NotReady);
-        }
-        let epoch = self.epoch.ok_or(Error::NotReady)?;
-        if self.commands.len() == self.limits.operations {
+        self.epoch.ok_or(Error::NotReady)
+    }
+
+    fn command_slot(&mut self, wire_len: usize) -> Result<CommandSlot<'_, 'a>, Error> {
+        let epoch = self.command_epoch()?;
+        if self.commands.is_full() {
             return Err(Error::Capacity);
         }
-        if source.len() > self.limits.frame_bytes {
+        if wire_len > self.limits.frame_bytes {
             return Err(Error::TooLarge);
         }
-        let charge = source.capacity();
-        self.charge(charge)?;
-        let serial = self.next_serial()?;
+        self.sources.check(wire_len)?;
         let id = OperationId {
             brand: self.brand,
-            serial,
+            serial: self.next_serial()?,
         };
-        self.serial = serial;
-        self.source_bytes += charge;
-        self.commands.push(Command {
-            id,
-            kind,
+        self.commands.reserve()?;
+        let retention = self.sources.remaining().min(self.limits.frame_bytes);
+        Ok(CommandSlot {
+            client: self,
             epoch,
-            source,
-            charge,
-            state: CommandState::Pending,
-            canceled: false,
-        });
-        Ok(id)
+            id,
+            retention,
+        })
     }
     /// Admit a nonempty original PUT only while an MQ exists. Completion means
     /// local full writing, never service acceptance, replication or durability.
     pub fn put(&mut self, p: ipc::Put<'_>) -> Result<OperationId<'a>, Error> {
-        self.open()?;
-        if self.epoch.is_none() {
-            return Err(Error::NotReady);
-        }
+        self.command_epoch()?;
         if p.payload.is_empty() {
             return Err(Error::InvalidInput);
         }
-        let n = p.encoded_len()?;
-        if n > self.limits.frame_bytes {
-            return Err(Error::TooLarge);
+        let prefix = p.prefix()?;
+        let slot = self.command_slot(prefix.frame_len())?;
+        slot.commit_checked(
+            CommandKind::Put,
+            OwnedFrame::copy_from_parts(prefix.bytes(), p.payload)?,
+        )
+    }
+
+    /// Admit a PUT backed by the suffix of an owned input frame.
+    ///
+    /// The declared PUT payload is exactly the bytes from `payload_offset` to
+    /// the end of `source`. Reuse its allocation when the new header fits and
+    /// the complete allocation fits the current source and frame budgets.
+    /// Excess capacity beyond both wire lengths is compacted.
+    ///
+    /// # Errors
+    /// Invalid lengths, unavailable command slots and exhausted source budgets
+    /// return the original allocation unchanged, with no issued operation.
+    pub fn put_from_frame(
+        &mut self,
+        prefix: &ipc::PutPrefix,
+        mut source: OwnedFrame,
+        payload_offset: usize,
+    ) -> Result<OperationId<'a>, Rejected<OwnedFrame>> {
+        let admitted = self.command_slot(prefix.frame_len()).and_then(|slot| {
+            let payload_len = source
+                .len()
+                .checked_sub(payload_offset)
+                .ok_or(Error::Truncated)?;
+            if payload_len == 0 || payload_len != prefix.frame_len() - ipc::PUT_FIXED_LEN {
+                return Err(Error::InvalidInput);
+            }
+            let retention = slot.retention.min(source.len().max(prefix.frame_len()));
+            source.replace_prefix(payload_offset, prefix.bytes(), retention)?;
+            Ok(slot)
+        });
+        match admitted {
+            Ok(slot) => Ok(slot.commit(CommandKind::Put, source)),
+            Err(reason) => Err(Rejected {
+                reason,
+                value: source,
+            }),
         }
-        let mut source = Zeroizing::new(bytes(n)?);
-        p.encode(&mut source)?;
-        self.one_shot(CommandKind::Put, source)
     }
     /// Offer a parsed, unexpired, signature-checked official URL. The returned
     /// coverage is MetadataOnly for v0.29.1; no address authenticity is inferred.
     pub fn offer_hello(
         &mut self,
         url: &[u8],
-        storage: &mut [u8],
+        mut scratch: gnunet_hello::Scratch<'_>,
         limits: gnunet_hello::Limits,
         now: AbsoluteTime,
     ) -> Result<(OperationId<'a>, gnunet_hello::SignatureCoverage), Error> {
-        self.open()?;
-        if self.epoch.is_none() {
-            return Err(Error::NotReady);
-        }
+        self.command_epoch()?;
         let n = url.len().checked_add(5).ok_or(Error::Overflow)?;
         if n > self.limits.frame_bytes {
             return Err(Error::TooLarge);
         }
-        let hello = gnunet_hello::Hello::parse_url(url, storage, limits)?;
+        let hello = scratch.parse_url(url, limits)?;
         let checked = hello.verify_at(gnunet_hello::SignatureProfile::Gnunet029, now)?;
         let coverage = checked.coverage();
+        let slot = self.command_slot(n)?;
         let mut source = Zeroizing::new(bytes(n)?);
         ipc::encode_hello(Some(url), false, &mut source)?;
-        Ok((self.one_shot(CommandKind::Offer, source)?, coverage))
+        let operation =
+            slot.commit_checked(CommandKind::Offer, OwnedFrame::from_zeroizing(source))?;
+        Ok((operation, coverage))
     }
     /// Cancel an original one-shot notification. Issued immutable bytes must
     /// finish or lose that MQ; they are never silently swapped or replayed.
     pub fn cancel(&mut self, id: OperationId<'a>) -> Result<Cancel, Error> {
         self.open()?;
-        self.check_brand(id.brand)?;
-        let i = self
-            .commands
-            .iter()
-            .position(|c| c.id == id)
-            .ok_or(Error::Stale)?;
-        match self.commands[i].state {
-            CommandState::Pending => {
-                let c = self.commands.remove(i);
-                self.source_bytes -= c.charge;
-                Ok(Cancel::BeforeIssue)
-            }
-            CommandState::Issued(_) => {
-                self.commands[i].canceled = true;
-                Ok(Cancel::Draining)
-            }
-            CommandState::Terminal(..) => Err(Error::Stale),
-        }
+        self.commands.cancel(id, &mut self.sources)
     }
     /// Take one retained original terminal notice; metadata/source capacity is
     /// released only for this same logical operation.
     pub fn completion(&mut self) -> Option<Completion<'a>> {
-        let i = self
-            .commands
-            .iter()
-            .position(|c| matches!(c.state, CommandState::Terminal(..)))?;
-        let c = self.commands.remove(i);
-        self.source_bytes -= c.charge;
-        let CommandState::Terminal(epoch, outcome) = c.state else {
-            return None;
-        };
-        Some(Completion {
-            operation: c.id,
-            epoch,
-            outcome,
-        })
+        let completion = self.commands.completion(&mut self.sources)?;
+        if self.closed {
+            self.commands.release_if_empty();
+        }
+        Some(completion)
     }
     fn selected(&self) -> Option<(usize, Selected)> {
         let epoch = self.epoch?;
@@ -770,53 +752,36 @@ impl<'a> Client<'a> {
             let domain = (self.domain + offset) % 4;
             match domain {
                 0 => {
-                    for k in 0..self.queries.len() {
-                        let i = (self.cursors[0] + k) % self.queries.len();
-                        let q = &self.queries[i];
-                        let mode = if q.canceled {
-                            if q.announced == Some(epoch) && !q.stop_issued {
-                                Some(1)
-                            } else {
-                                None
-                            }
-                        } else if q.announced != Some(epoch) {
-                            Some(0)
-                        } else if q.next_known < q.known.len() {
-                            Some(2)
-                        } else {
-                            None
-                        };
-                        if let Some(mode) = mode {
-                            return Some((domain, Selected::Query(i, mode)));
-                        }
+                    if let Some(work) = self.queries.work(self.limits.frame_bytes) {
+                        return Some((domain, Selected::Query(work)));
                     }
                 }
                 1 => {
                     for k in 0..self.monitors.len() {
-                        let i = (self.cursors[1] + k) % self.monitors.len();
+                        let i = (self.monitor_cursor + k) % self.monitors.len();
                         let m = &self.monitors[i];
                         if (m.canceled && m.announced == Some(epoch) && !m.stop_issued)
                             || (!m.canceled && m.announced != Some(epoch))
                         {
-                            return Some((domain, Selected::Monitor(i, m.canceled)));
+                            return Some((
+                                domain,
+                                Selected::Control(Control::Monitor(i, m.canceled)),
+                            ));
                         }
                     }
                 }
                 2 => {
                     for k in 0..self.hellos.len() {
-                        let i = (self.cursors[2] + k) % self.hellos.len();
+                        let i = (self.hello_cursor + k) % self.hellos.len();
                         let h = &self.hellos[i];
                         if !h.canceled && h.announced != Some(epoch) {
-                            return Some((domain, Selected::Hello(i)));
+                            return Some((domain, Selected::Control(Control::Hello(i))));
                         }
                     }
                 }
                 _ => {
-                    for k in 0..self.commands.len() {
-                        let i = (self.cursors[3] + k) % self.commands.len();
-                        if matches!(self.commands[i].state, CommandState::Pending) {
-                            return Some((domain, Selected::Command(i)));
-                        }
+                    if let Some(bytes) = self.commands.next_size() {
+                        return Some((domain, Selected::Command(bytes)));
                     }
                 }
             }
@@ -825,18 +790,9 @@ impl<'a> Client<'a> {
     }
     fn selected_size(&self, selected: Selected) -> usize {
         match selected {
-            Selected::Query(i, 0) => self.queries[i].source.len(),
-            Selected::Query(i, 1) | Selected::Monitor(i, _) => {
-                let _index = i;
-                80
-            }
-            Selected::Query(i, _) => {
-                80 + 64
-                    * (self.queries[i].known.len() - self.queries[i].next_known)
-                        .min((self.limits.frame_bytes - 80) / 64)
-            }
-            Selected::Hello(_) => 4,
-            Selected::Command(i) => self.commands[i].source.len(),
+            Selected::Query(work) => work.bytes,
+            Selected::Control(control) => control.size(),
+            Selected::Command(bytes) => bytes,
         }
     }
     /// Extent of the next fair immutable frame, without leasing or mutating it.
@@ -853,46 +809,33 @@ impl<'a> Client<'a> {
         };
         let epoch = self.epoch.ok_or(Error::NotReady)?;
         let serial = self.next_serial()?;
-        let n = self.selected_size(selected);
-        let mut data = if let Selected::Command(_) = selected {
-            Vec::new()
-        } else {
-            bytes(n)?
+        try_reserve_bounded_deque(&mut self.attempts, self.limits.attempts, 1)?;
+        let (action, frame) = match selected {
+            Selected::Query(work) => self.queries.issue(work, self.limits.frame_bytes)?,
+            Selected::Control(control) => self.issue_control(control, epoch)?,
+            Selected::Command(_) => self.commands.issue(epoch)?,
         };
-        let action = match selected {
-            Selected::Query(i, 0) => {
-                data.copy_from_slice(&self.queries[i].source);
-                self.queries[i].announced = Some(epoch);
-                Action::Get(self.queries[i].id)
-            }
-            Selected::Query(i, 1) => {
-                let q = &self.queries[i];
-                ipc::Stop {
-                    id: q.wire,
-                    key: &q.key,
-                }
-                .encode(&mut data)?;
-                self.queries[i].stop_issued = true;
-                Action::Stop(self.queries[i].id)
-            }
-            Selected::Query(i, _) => {
-                let q = &self.queries[i];
-                let from = q.next_known;
-                let count = (q.known.len() - from).min((self.limits.frame_bytes - 80) / 64);
-                ipc::Known {
-                    key: &q.key,
-                    id: q.wire,
-                    hashes: ipc::Hashes::new(q.known[from..from + count].as_flattened())?,
-                }
-                .encode(&mut data)?;
-                self.queries[i].next_known += count;
-                Action::Known {
-                    get: self.queries[i].id,
-                    count,
-                }
-            }
-            Selected::Monitor(i, stop) => {
+        self.domain = (domain + 1) % 4;
+        self.serial = serial;
+        let attempt = Attempt {
+            serial,
+            epoch,
+            action,
+        };
+        self.attempts.push_back(serial);
+        Ok(Some(Outbound { attempt, frame }))
+    }
+
+    fn issue_control(
+        &mut self,
+        control: Control,
+        epoch: Epoch<'a>,
+    ) -> Result<(Action<'a>, OwnedFrame), Error> {
+        let mut data = bytes(control.size())?;
+        let action = match control {
+            Control::Monitor(i, stop) => {
                 self.monitors[i].spec.wire().encode(stop, &mut data)?;
+                self.monitor_cursor = i + 1;
                 if stop {
                     self.monitors[i].stop_issued = true;
                     Action::MonitorStop(self.monitors[i].id)
@@ -901,63 +844,26 @@ impl<'a> Client<'a> {
                     Action::MonitorStart(self.monitors[i].id)
                 }
             }
-            Selected::Hello(i) => {
+            Control::Hello(i) => {
                 ipc::encode_hello(None, true, &mut data)?;
+                self.hello_cursor = i + 1;
                 self.hellos[i].announced = Some(epoch);
                 Action::Hello(self.hellos[i].id)
             }
-            Selected::Command(i) => {
-                data = core::mem::take(&mut self.commands[i].source);
-                self.commands[i].state = CommandState::Issued(epoch);
-                match self.commands[i].kind {
-                    CommandKind::Put => Action::Put(self.commands[i].id),
-                    CommandKind::Offer => Action::Offer(self.commands[i].id),
-                }
-            }
         };
-        let index = match selected {
-            Selected::Query(i, _)
-            | Selected::Monitor(i, _)
-            | Selected::Hello(i)
-            | Selected::Command(i) => i,
-        };
-        self.cursors[domain] = index + 1;
-        self.domain = (domain + 1) % 4;
-        self.serial = serial;
-        let attempt = Attempt {
-            id: AttemptId {
-                brand: self.brand,
-                serial,
-            },
-            epoch,
-            action,
-        };
-        self.attempts.push(attempt);
-        Ok(Some(Outbound {
-            attempt,
-            bytes: Zeroizing::new(data),
-        }))
+        Ok((action, OwnedFrame::new(data)))
     }
     /// Settle exactly the first original FIFO frame after its last native byte.
     /// A foreign or early/out-of-order report leaves every attempt unchanged.
     pub fn written(&mut self, attempt: Attempt<'a>) -> Result<Action<'a>, Error> {
         self.check_epoch(attempt.epoch)?;
-        if self.attempts.first() != Some(&attempt) {
+        if self.attempts.front() != Some(&attempt.serial) {
             return Err(Error::Stale);
         }
         match attempt.action {
-            Action::Get(id) => {
-                let i = self.query_index(id)?;
-                self.queries[i].written = Some(attempt.epoch)
-            }
-            Action::Stop(id) => {
-                let i = self.query_index(id)?;
-                let q = self.queries.remove(i);
-                self.source_bytes -= q.charge
-            }
-            Action::Known { get, .. } => {
-                self.query_index(get)?;
-            }
+            Action::Get(id) => self.queries.start_written(id)?,
+            Action::Stop(id) => self.queries.stop_written(id, &mut self.sources)?,
+            Action::Known { get, .. } => self.queries.known_written(get)?,
             Action::MonitorStart(id) => {
                 let m = self
                     .monitors
@@ -986,122 +892,105 @@ impl<'a> Client<'a> {
                     self.hellos[i].written = Some(attempt.epoch)
                 }
             }
-            Action::Put(id) | Action::Offer(id) => {
-                let c = self
-                    .commands
-                    .iter_mut()
-                    .find(|c| c.id == id)
-                    .ok_or(Error::Stale)?;
-                if !matches!(c.state,CommandState::Issued(e)if e==attempt.epoch) {
-                    return Err(Error::Stale);
-                }
-                c.state = CommandState::Terminal(
-                    Some(attempt.epoch),
-                    if c.canceled {
-                        Outcome::CanceledWritten
-                    } else {
-                        Outcome::Written
-                    },
-                )
-            }
+            Action::Put(id) | Action::Offer(id) => self.commands.written(id, attempt.epoch)?,
         };
-        self.attempts.remove(0);
+        self.attempts.pop_front();
+        reclaim_queue(&mut self.attempts);
         Ok(attempt.action)
     }
-    /// Interpret one complete actual input only for the current physical MQ.
-    /// Copies and all recipient allocation precede changes to known/result state.
+    /// Admit one complete borrowed frame, copying its bytes for live recipients.
+    ///
+    /// # Errors
+    /// See [`Self::receive_input`].
     pub fn receive(&mut self, epoch: Epoch<'a>, input: &[u8]) -> Result<Received<'a>, Error> {
+        self.receive_input(epoch, input.into())
+    }
+    /// Admit one complete frame for the current epoch, taking suitable backing storage.
+    ///
+    /// An ignored frame keeps its bytes in the caller's storage. A live recipient
+    /// takes the original allocation if it fits the frame bound or receives a copy.
+    ///
+    /// # Errors
+    /// Invalid epochs, malformed or unsupported frames, and capacity refusals
+    /// leave the original bytes and logical receive state unchanged.
+    pub fn receive_input(
+        &mut self,
+        epoch: Epoch<'a>,
+        input: FrameInput<'_>,
+    ) -> Result<Received<'a>, Error> {
         self.check_epoch(epoch)?;
-        if input.len() > self.limits.frame_bytes {
+        let bytes = input.bytes();
+        if bytes.len() > self.limits.frame_bytes {
             return Err(Error::TooLarge);
         }
-        let frame = Frame::decode(input)?;
-        let event = match frame.header().message_type() {
+        let message_type = Frame::decode(bytes)?.header().message_type();
+        let event = match message_type {
             message_type::DHT_CLIENT_RESULT => {
-                let result = ipc::ResultMessage::decode(input)?;
-                let Some(i) = self.queries.iter().position(|q| {
-                    !q.canceled
-                        && q.written == Some(epoch)
-                        && q.wire == result.id
-                        && q.key == *result.key
-                        && (q.kind == 0 || q.kind == result.block_type)
-                }) else {
+                let result = ipc::ResultMessage::decode(bytes)?;
+                let Some(slot) = self.queries.result_target(&result) else {
                     return Ok(ignored(epoch, Ignored::Result));
                 };
-                let hash = hash512(result.payload);
-                let q = &self.queries[i];
-                let duplicate = q.known.contains(&hash);
-                let remembered = duplicate || q.known.len() < self.limits.known_per_get;
-                let owned = copy(input)?;
-                let q = &mut self.queries[i];
-                if !duplicate && remembered {
-                    let previous = q.known.len();
-                    q.known.push(hash);
-                    if q.next_known == previous {
-                        q.next_known += 1
-                    }
-                }
+                let payload_offset = bytes.len() - result.payload.len();
+                let frame = self.retain_input(input)?;
+                let (get, history) = self.queries.observe(
+                    slot,
+                    &frame.bytes()[payload_offset..],
+                    self.limits.known_per_get,
+                    &mut self.sources,
+                )?;
                 return Ok(Received {
                     epoch,
                     event: Event::Result {
-                        get: q.id,
-                        duplicate,
-                        remembered,
+                        get,
+                        duplicate: matches!(history, ResultHistory::Duplicate),
+                        remembered: !matches!(history, ResultHistory::Untracked),
                     },
-                    bytes: Zeroizing::new(owned),
+                    frame,
                 });
             }
             message_type::DHT_MONITOR_GET
             | message_type::DHT_MONITOR_GET_RESP
             | message_type::DHT_MONITOR_PUT => {
-                let (kind, block, key) = match frame.header().message_type() {
+                let (kind, block, key) = match message_type {
                     message_type::DHT_MONITOR_GET => {
-                        let m = ipc::MonitorGet::decode(input)?;
-                        (MonitorKind::Get, m.block_type, *m.key)
+                        let m = ipc::MonitorGet::decode(bytes)?;
+                        (MonitorKind::Get, m.block_type, m.key)
                     }
                     message_type::DHT_MONITOR_GET_RESP => {
-                        let m = ipc::MonitorResult::decode(input)?;
-                        (MonitorKind::Result, m.block_type, *m.key)
+                        let m = ipc::MonitorResult::decode(bytes)?;
+                        (MonitorKind::Result, m.block_type, m.key)
                     }
                     _ => {
-                        let m = ipc::MonitorPut::decode(input)?;
-                        (MonitorKind::Put, m.block_type, *m.key)
+                        let m = ipc::MonitorPut::decode(bytes)?;
+                        (MonitorKind::Put, m.block_type, m.key)
                     }
                 };
-                let mut matches = reserved(self.monitors.len())?;
-                for m in &self.monitors {
-                    if !m.canceled && m.written == Some(epoch) && m.spec.matches(kind, block, &key)
-                    {
-                        matches.push(m.id)
-                    }
-                }
-                if matches.is_empty() {
+                let monitors = collect_recipients(self.monitors.iter().filter_map(|m| {
+                    (!m.canceled && m.written == Some(epoch) && m.spec.matches(kind, block, key))
+                        .then_some(m.id)
+                }))?;
+                if monitors.is_empty() {
                     return Ok(ignored(epoch, Ignored::Monitor));
                 }
-                Event::Monitor {
-                    kind,
-                    monitors: matches,
-                }
+                Event::Monitor { kind, monitors }
             }
             message_type::DHT_CLIENT_HELLO_URL => {
-                let ipc::Request::HelloUrl(_) = ipc::Request::decode(input)? else {
+                let ipc::Request::HelloUrl(_) = ipc::Request::decode(bytes)? else {
                     return Err(Error::Malformed);
                 };
-                let mut requests = reserved(self.hellos.len())?;
-                for h in &self.hellos {
-                    if !h.canceled && h.written == Some(epoch) {
-                        requests.push(h.id)
-                    }
-                }
+                let ready = |h: &Observation<'a>| !h.canceled && h.written == Some(epoch);
+                let requests = collect_recipients(
+                    self.hellos.iter().filter_map(|h| ready(h).then_some(h.id)),
+                )?;
                 if requests.is_empty() {
                     return Ok(ignored(epoch, Ignored::Hello));
                 }
-                let owned = copy(input)?;
-                self.hellos.retain(|h| !requests.contains(&h.id));
+                let frame = self.retain_input(input)?;
+                self.hellos.retain(|h| !ready(h));
                 return Ok(Received {
                     epoch,
                     event: Event::Hello { requests },
-                    bytes: Zeroizing::new(owned),
+                    frame,
                 });
             }
             _ => return Err(Error::Unsupported),
@@ -1109,8 +998,12 @@ impl<'a> Client<'a> {
         Ok(Received {
             epoch,
             event,
-            bytes: Zeroizing::new(copy(input)?),
+            frame: self.retain_input(input)?,
         })
+    }
+    fn retain_input(&self, mut input: FrameInput<'_>) -> Result<OwnedFrame, Error> {
+        let (frame, ()) = input.try_retain(self.limits.frame_bytes, |_| Ok(()))?;
+        Ok(frame)
     }
     /// Retire one original physical MQ after the host has stopped all its IO.
     /// GET/filter/monitor/observation intent survives; one-shots never replay.
@@ -1118,15 +1011,10 @@ impl<'a> Client<'a> {
         self.check_epoch(epoch)?;
         self.epoch = None;
         self.attempts.clear();
-        self.queries.retain(|q| !q.canceled);
+        reclaim_queue(&mut self.attempts);
         self.monitors.retain(|m| !m.canceled);
         self.hellos.retain(|h| !h.canceled);
-        for q in &mut self.queries {
-            q.announced = None;
-            q.written = None;
-            q.next_known = 0;
-            q.stop_issued = false
-        }
+        self.queries.lost(&mut self.sources);
         for m in &mut self.monitors {
             m.announced = None;
             m.written = None;
@@ -1136,20 +1024,7 @@ impl<'a> Client<'a> {
             h.announced = None;
             h.written = None
         }
-        for c in &mut self.commands {
-            if !matches!(c.state, CommandState::Terminal(..)) {
-                c.source.zeroize();
-                c.state = CommandState::Terminal(
-                    Some(epoch),
-                    if c.canceled {
-                        Outcome::CanceledLost
-                    } else {
-                        Outcome::Lost
-                    },
-                )
-            }
-        }
-        self.recount();
+        self.commands.finish_lost();
         Ok(())
     }
     /// Permanently close after native retirement. Outstanding original one-shot
@@ -1157,29 +1032,12 @@ impl<'a> Client<'a> {
     pub fn close(&mut self) {
         self.closed = true;
         self.epoch = None;
-        self.attempts.clear();
-        self.queries.clear();
-        self.monitors.clear();
-        self.hellos.clear();
-        for c in &mut self.commands {
-            if !matches!(c.state, CommandState::Terminal(..)) {
-                let epoch = Some(c.epoch);
-                c.source.zeroize();
-                c.state = CommandState::Terminal(
-                    epoch,
-                    if c.canceled {
-                        Outcome::CanceledLost
-                    } else {
-                        Outcome::Lost
-                    },
-                )
-            }
-        }
-        self.recount();
-    }
-    fn recount(&mut self) {
-        self.source_bytes = self.queries.iter().map(|q| q.charge).sum::<usize>()
-            + self.commands.iter().map(|c| c.charge).sum::<usize>();
+        self.attempts = VecDeque::new();
+        self.queries.close(&mut self.sources);
+        self.monitors = Vec::new();
+        self.hellos = Vec::new();
+        self.commands.finish_lost();
+        self.commands.release_if_empty();
     }
     /// Read bounded logical usage without reconstructing any capability.
     #[must_use]
@@ -1190,7 +1048,7 @@ impl<'a> Client<'a> {
             hellos: self.hellos.len(),
             operations: self.commands.len(),
             attempts: self.attempts.len(),
-            source_bytes: self.source_bytes,
+            source_bytes: self.sources.used(),
             closed: self.closed,
         }
     }
@@ -1199,8 +1057,17 @@ fn ignored<'a>(epoch: Epoch<'a>, reason: Ignored) -> Received<'a> {
     Received {
         epoch,
         event: Event::Ignored(reason),
-        bytes: Zeroizing::new(Vec::new()),
+        frame: OwnedFrame::new(Vec::new()),
     }
+}
+fn collect_recipients<T>(mut ids: impl Iterator<Item = T> + Clone) -> Result<Vec<T>, Error> {
+    let Some(first) = ids.next() else {
+        return Ok(Vec::new());
+    };
+    let mut recipients = reserved(1 + ids.clone().count())?;
+    recipients.push(first);
+    recipients.extend(ids);
+    Ok(recipients)
 }
 fn reserved<T>(n: usize) -> Result<Vec<T>, Error> {
     let mut v = Vec::new();
@@ -1210,10 +1077,5 @@ fn reserved<T>(n: usize) -> Result<Vec<T>, Error> {
 fn bytes(n: usize) -> Result<Vec<u8>, Error> {
     let mut v = reserved(n)?;
     v.resize(n, 0);
-    Ok(v)
-}
-fn copy(input: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut v = bytes(input.len())?;
-    v.copy_from_slice(input);
     Ok(v)
 }

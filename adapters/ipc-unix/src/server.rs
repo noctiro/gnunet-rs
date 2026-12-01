@@ -605,7 +605,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         increment(&mut self.report.requests)
     }
     fn notifications(&mut self, closed: &mut impl FnMut(ServiceEvent)) -> Result<(), IpcError> {
-        while let Some(notification) = self.core.notification().copied() {
+        while let Some(notification) = self.core.notification() {
             let index = self
                 .sessions
                 .iter()

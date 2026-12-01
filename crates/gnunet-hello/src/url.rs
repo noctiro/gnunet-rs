@@ -1,64 +1,114 @@
-use crate::{Hello, HelloBuilder, Limits, address::check_scheme};
+use crate::{
+    BlockHeader, Hello, HelloBuilder, Limits,
+    address::{Record, URI_SEPARATOR, check_scheme},
+};
+#[cfg(feature = "alloc")]
+use crate::{WorkspaceError, order::Ordered};
+#[cfg(feature = "alloc")]
+use core::cmp::Ordering;
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
 use gnunet_wire::official::AbsoluteTime;
 const PREFIX: &[u8] = b"gnunet://hello/";
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
+const INVALID_DIGIT: u8 = 32;
+const BASE32_DIGITS: [u8; 128] = {
+    let mut digits = [INVALID_DIGIT; 128];
+    let mut i = 0;
+    while i < ALPHABET.len() {
+        digits[ALPHABET[i] as usize] = i as u8;
+        i += 1;
+    }
+    digits[b'O' as usize] = digits[b'0' as usize];
+    digits[b'I' as usize] = digits[b'1' as usize];
+    digits[b'L' as usize] = digits[b'1' as usize];
+    digits[b'U' as usize] = digits[b'V' as usize];
+    digits
+};
 
 pub(crate) fn parse<'a>(
     input: &[u8],
     storage: &'a mut [u8],
     limits: Limits,
 ) -> Result<Hello<'a>, Error> {
-    limits.check_input(input)?;
-    if input.contains(&0) {
-        return Err(Error::Malformed);
-    }
-    if !input
-        .get(..PREFIX.len())
-        .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
-    {
-        return Err(Error::Malformed);
-    }
-    let rest = &input[PREFIX.len()..];
-    let first = rest
-        .iter()
-        .position(|b| *b == b'/')
-        .ok_or(Error::Malformed)?;
-    let after = &rest[first + 1..];
-    let second = after
-        .iter()
-        .position(|b| *b == b'/')
-        .ok_or(Error::Malformed)?;
-    let mut peer = [0; 32];
-    let mut signature = [0; 64];
-    decode_base32(&rest[..first], &mut peer)?;
-    decode_base32(&after[..second], &mut signature)?;
-    let tail = &after[second + 1..];
-    let (expiration, consumed) = decimal(tail)?;
-    let mut builder = HelloBuilder::new(storage, limits);
-    if consumed < tail.len() {
-        if tail[consumed] != b'?' {
+    Parsed::decode(input, limits)?.copy_into(storage, limits)
+}
+
+pub(super) struct Parsed<'a> {
+    pub(super) header: BlockHeader,
+    query: Option<&'a [u8]>,
+}
+
+impl<'a> Parsed<'a> {
+    pub(super) fn decode(input: &'a [u8], limits: Limits) -> Result<Self, Error> {
+        limits.check_input(input)?;
+        if input.contains(&0) {
             return Err(Error::Malformed);
         }
-        let query = &tail[consumed + 1..];
-        if query.is_empty() {
+        if !input
+            .get(..PREFIX.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
+        {
             return Err(Error::Malformed);
         }
-        for part in query.split(|b| *b == b'&') {
-            let eq = part
-                .iter()
-                .position(|b| *b == b'=')
-                .ok_or(Error::Malformed)?;
-            add_url_address(&mut builder, &part[..eq], &part[eq + 1..])?;
-        }
+        let rest = &input[PREFIX.len()..];
+        let first = rest
+            .iter()
+            .position(|b| *b == b'/')
+            .ok_or(Error::Malformed)?;
+        let after = &rest[first + 1..];
+        let second = after
+            .iter()
+            .position(|b| *b == b'/')
+            .ok_or(Error::Malformed)?;
+        let mut peer = [0; 32];
+        let mut signature = [0; 64];
+        decode_base32(&rest[..first], &mut peer)?;
+        decode_base32(&after[..second], &mut signature)?;
+        let tail = &after[second + 1..];
+        let (expiration, consumed) = decimal(tail)?;
+        let query = match &tail[consumed..] {
+            [] => None,
+            [b'?', query @ ..] if !query.is_empty() => Some(query),
+            _ => return Err(Error::Malformed),
+        };
+        Ok(Self {
+            header: BlockHeader {
+                peer: EddsaPublicKey::from_bytes(peer),
+                signature: EddsaSignature::from_bytes(signature),
+                expiration: AbsoluteTime::from_micros(expiration),
+            },
+            query,
+        })
     }
-    Ok(builder.finish(
-        EddsaPublicKey::from_bytes(peer),
-        EddsaSignature::from_bytes(signature),
-        AbsoluteTime::from_micros(expiration),
-    ))
+
+    #[cfg(feature = "alloc")]
+    pub(super) fn ordered(
+        &self,
+        limits: Limits,
+    ) -> Result<Ordered<UrlAddress<'a>>, WorkspaceError> {
+        Ordered::collect(self.addresses(), limits)
+    }
+
+    fn addresses(&self) -> impl Iterator<Item = Result<UrlAddress<'a>, Error>> {
+        self.query
+            .into_iter()
+            .flat_map(|query| query.split(|byte| *byte == b'&'))
+            .map(UrlAddress::decode)
+    }
+
+    pub(super) fn copy_into<'out>(
+        self,
+        storage: &'out mut [u8],
+        limits: Limits,
+    ) -> Result<Hello<'out>, Error> {
+        let mut builder = HelloBuilder::new(storage, limits);
+        for address in self.addresses() {
+            builder.insert_record(address?)?;
+        }
+        Ok(builder.finish(self.header))
+    }
 }
 fn decimal(bytes: &[u8]) -> Result<(u64, usize), Error> {
     let mut pos = 0;
@@ -86,44 +136,113 @@ fn decimal(bytes: &[u8]) -> Result<(u64, usize), Error> {
     }
     Ok((value, pos))
 }
-fn add_url_address(
-    builder: &mut HelloBuilder<'_>,
-    scheme: &[u8],
-    value: &[u8],
-) -> Result<(), Error> {
-    check_scheme(scheme)?;
-    let mut decoded = 0_usize;
-    let mut terminated = false;
-    for byte in PercentBytes::new(value) {
-        let byte = byte?;
-        if byte == 0 {
-            terminated = true;
+#[derive(Clone, Copy)]
+pub(super) struct UrlAddress<'a> {
+    part: &'a [u8],
+    scheme_len: usize,
+    plain_len: usize,
+    body_len: usize,
+}
+
+impl<'a> UrlAddress<'a> {
+    fn decode(part: &'a [u8]) -> Result<Self, Error> {
+        let scheme_len = part
+            .iter()
+            .position(|byte| *byte == b'=')
+            .ok_or(Error::Malformed)?;
+        check_scheme(&part[..scheme_len])?;
+        let value = &part[scheme_len + 1..];
+        let mut plain_len = value
+            .iter()
+            .position(|byte| *byte == b'%')
+            .unwrap_or(value.len());
+        let mut body_len = plain_len;
+        if plain_len < value.len() {
+            let mut terminated = false;
+            // A decoded NUL ends the body, but the rest must still be valid input.
+            for byte in PercentBytes::new(&value[plain_len..]) {
+                terminated |= byte? == 0;
+                body_len += usize::from(!terminated);
+            }
+            if body_len == value.len() {
+                // None of the percent signs formed an escape.
+                plain_len = body_len;
+            }
         }
-        if !terminated {
-            decoded = decoded.checked_add(1).ok_or(Error::Overflow)?;
+        if body_len == 0 {
+            return Err(Error::Malformed);
         }
+        Ok(Self {
+            part,
+            scheme_len,
+            plain_len,
+            body_len,
+        })
     }
-    if decoded == 0 {
-        return Err(Error::Malformed);
+
+    fn value(self) -> &'a [u8] {
+        &self.part[self.scheme_len + 1..]
     }
-    let size = scheme
-        .len()
-        .checked_add(4)
-        .and_then(|v| v.checked_add(decoded))
-        .ok_or(Error::Overflow)?;
-    let end = builder.preflight(size)?;
-    let start = builder.used;
-    builder.storage[start..start + scheme.len()].copy_from_slice(scheme);
-    builder.storage[start + scheme.len()..start + scheme.len() + 3].copy_from_slice(b"://");
-    for (pos, byte) in (start + scheme.len() + 3..).zip(PercentBytes::new(value)) {
-        let byte = byte?;
-        if byte == 0 {
-            break;
+
+    fn decoded_body_from(self, offset: usize) -> impl Iterator<Item = u8> + 'a {
+        PercentBytes::new(&self.value()[offset..])
+            .take(self.body_len - offset)
+            .map_while(Result::ok)
+    }
+
+    #[cfg(feature = "alloc")]
+    fn compare_body(self, other: Self) -> Ordering {
+        if self.plain_len == self.body_len && other.plain_len == other.body_len {
+            return self.value()[..self.plain_len].cmp(&other.value()[..other.plain_len]);
         }
-        builder.storage[pos] = byte;
+        let shared = self.plain_len.min(other.plain_len);
+        self.value()[..shared]
+            .cmp(&other.value()[..shared])
+            .then_with(|| {
+                self.decoded_body_from(shared)
+                    .cmp(other.decoded_body_from(shared))
+            })
     }
-    builder.storage[end - 1] = 0;
-    builder.commit_staged(size)
+}
+
+impl Record for UrlAddress<'_> {
+    fn packed_len(self) -> usize {
+        // Each decoded octet consumes at least one input octet. The packed
+        // record adds just three bytes to the original scheme=value pair.
+        self.scheme_len + URI_SEPARATOR.len() + self.body_len + 1
+    }
+
+    #[cfg(feature = "alloc")]
+    fn compare(self, other: Self) -> Ordering {
+        let scheme = &self.part[..self.scheme_len];
+        let other_scheme = &other.part[..other.scheme_len];
+        let shared = scheme.len().min(other_scheme.len());
+        scheme[..shared]
+            .cmp(&other_scheme[..shared])
+            .then_with(|| {
+                // If one scheme is a prefix of the other, ':' participates in the order.
+                let next = |scheme: &[u8]| scheme.get(shared).copied().unwrap_or(b':');
+                next(scheme).cmp(&next(other_scheme))
+            })
+            .then_with(|| self.compare_body(other))
+    }
+
+    fn write(self, output: &mut [u8]) {
+        let (scheme, suffix) = output.split_at_mut(self.scheme_len);
+        let (separator, suffix) = suffix.split_at_mut(URI_SEPARATOR.len());
+        let (body, terminator) = suffix.split_at_mut(self.body_len);
+        let (plain, escaped) = body.split_at_mut(self.plain_len);
+        scheme.copy_from_slice(&self.part[..self.scheme_len]);
+        separator.copy_from_slice(URI_SEPARATOR);
+        plain.copy_from_slice(&self.value()[..self.plain_len]);
+        for (out, byte) in escaped
+            .iter_mut()
+            .zip(self.decoded_body_from(self.plain_len))
+        {
+            *out = byte;
+        }
+        terminator[0] = 0;
+    }
 }
 struct PercentBytes<'a> {
     bytes: &'a [u8],
@@ -192,16 +311,12 @@ const fn ascii_space(byte: u8) -> bool {
     byte == b' ' || (byte >= 9 && byte <= 13)
 }
 fn digit(byte: u8) -> Result<u8, Error> {
-    let b = match byte.to_ascii_uppercase() {
-        b'O' => b'0',
-        b'I' | b'L' => b'1',
-        b'U' => b'V',
-        b => b,
-    };
-    ALPHABET
-        .iter()
-        .position(|v| *v == b)
-        .map(|p| p as u8)
+    let digit = BASE32_DIGITS
+        .get(usize::from(byte.to_ascii_uppercase()))
+        .copied()
+        .unwrap_or(INVALID_DIGIT);
+    (digit != INVALID_DIGIT)
+        .then_some(digit)
         .ok_or(Error::Malformed)
 }
 fn decode_base32(text: &[u8], output: &mut [u8]) -> Result<(), Error> {
@@ -223,7 +338,7 @@ fn decode_base32(text: &[u8], output: &mut [u8]) -> Result<(), Error> {
     Ok(())
 }
 pub(crate) fn length(hello: Hello<'_>) -> Result<usize, Error> {
-    let mut n = PREFIX.len() + 52 + 1 + 103 + 1 + decimal_len(hello.expiration.as_micros());
+    let mut n = PREFIX.len() + 52 + 1 + 103 + 1 + decimal_len(hello.expiration().as_micros());
     for a in hello.addresses() {
         let body_size = body_len(a.body())?;
         n = n
@@ -360,11 +475,11 @@ pub(crate) fn write<'a>(hello: Hello<'_>, output: &'a mut [u8]) -> Result<&'a st
         pos: 0,
     };
     writer.put(PREFIX);
-    writer.base32(hello.peer.as_bytes());
+    writer.base32(hello.peer().as_bytes());
     writer.byte(b'/');
-    writer.base32(hello.signature.as_bytes());
+    writer.base32(hello.signature().as_bytes());
     writer.byte(b'/');
-    writer.decimal(hello.expiration.as_micros());
+    writer.decimal(hello.expiration().as_micros());
     let mut sep = b'?';
     for address in hello.addresses() {
         writer.byte(sep);

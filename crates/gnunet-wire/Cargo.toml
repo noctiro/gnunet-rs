@@ -7,12 +7,15 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["gnunet-types/alloc"]
+alloc = ["gnunet-types/alloc", "dep:zeroize"]
+shared-frame = ["alloc", "dep:triomphe"]
 std = ["alloc", "gnunet-types/std"]
 
 [dependencies]
 gnunet-types.workspace = true
 gnunet-gnsrecord.workspace = true
+triomphe = { workspace = true, optional = true }
+zeroize = { workspace = true, features = ["alloc"], optional = true }
 
 [lints]
 workspace = true

@@ -11,12 +11,12 @@ fn caller_memory_preserves_tombstone_history_and_member_cutoff() -> Result<(), E
     let mut core = structural_core(&mut instance)?;
     let brand = core.instance;
     let room = core.room([1; 64], None)?;
-    let row = core.rooms.get_mut(room.slot)?;
-    let original = row.sessions.insert(session(1, 1)).map_err(|(e, _)| e)?;
-    let mut later = session(2, 1);
+    let original = insert_session_fixture(&mut core, room.slot, session(1, 1)?)?;
+    let mut later = session(2, 1)?;
     later.known_from = 2;
-    let later = row.sessions.insert(later).map_err(|(e, _)| e)?;
+    let later = insert_session_fixture(&mut core, room.slot, later)?;
 
+    let row = core.rooms.get_mut(room.slot)?;
     row.insert_node(node(brand, 1, 0, 1, 1, 1)?)?;
     for (hash, parent, sequence) in [(2, 1, 2), (3, 1, 3), (4, 2, 4)] {
         let mut child = node(brand, hash, parent, 1, 1, sequence)?;

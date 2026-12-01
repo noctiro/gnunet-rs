@@ -370,7 +370,7 @@ impl OwnedProjection {
         if certificates.len() > limits.records {
             return Err(Error::Capacity);
         }
-        if !hello.matches(&set, authority.pure()) || set.records().count() != certificates.len() {
+        if !hello.matches(&set, authority.pure()) || set.record_count() != certificates.len() {
             return Err(Error::Stale);
         }
         let hello_value = hello.projection().ok_or(Error::NotReady)?;
@@ -384,9 +384,7 @@ impl OwnedProjection {
         }
         for (index, certificate) in certificates.iter().enumerate() {
             if certificate.authority() != authority.pure()
-                || !set
-                    .records()
-                    .any(|resource| resource.lease == certificate.lease())
+                || !set.owns(certificate.lease())
                 || certificates[..index]
                     .iter()
                     .any(|old| old.lease() == certificate.lease())

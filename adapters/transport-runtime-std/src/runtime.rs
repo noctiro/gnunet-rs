@@ -451,7 +451,7 @@ pub struct Runtime<'a> {
     pending_own_notice: Option<Error>,
     signatures: Vec<PendingSignature<'a>>,
     publication: Option<PendingPublication<'a>>,
-    publication_scratch: Vec<u8>,
+    publication_input: gnunet_hello::Workspace,
     publication_limits: gnunet_pils::HelloLimits,
     address_publication: AddressPublication,
     reset_publication: bool,
@@ -536,11 +536,6 @@ impl<'a> Runtime<'a> {
         signatures
             .try_reserve_exact(limits.transport.control_messages)
             .map_err(|_| ProtocolError::Capacity)?;
-        let mut publication_scratch = Vec::new();
-        publication_scratch
-            .try_reserve_exact(publication_limits.maximum_address_bytes)
-            .map_err(|_| ProtocolError::Capacity)?;
-        publication_scratch.resize(publication_limits.maximum_address_bytes, 0);
         Ok(Self {
             pils,
             capability,
@@ -573,7 +568,7 @@ impl<'a> Runtime<'a> {
             pending_own_notice: None,
             signatures,
             publication: None,
-            publication_scratch,
+            publication_input: gnunet_hello::Workspace::default(),
             publication_limits,
             address_publication: AddressPublication::Available,
             reset_publication: false,
@@ -637,7 +632,7 @@ impl<'a> Runtime<'a> {
     /// Exact latest verified PILS observation. This does not grant an active
     /// transport lease or authenticate the reference profile's address claims.
     pub fn announcement(&self) -> Option<&[u8]> {
-        self.pils.announcement()
+        self.pils.announcement().map(pc::Announcement::frame)
     }
 
     pub(crate) fn hold_address_publication(&mut self) {
@@ -1055,13 +1050,11 @@ impl<'a> Runtime<'a> {
         if actor.server.address_publication()?.is_some() {
             return Ok(());
         }
-        let bytes = self.pils.announcement().ok_or(ProtocolError::NotReady)?;
-        let update = gnunet_wire::official::pils::PeerUpdate::decode(bytes)?;
-        let hello = gnunet_hello::Hello::parse_block(
-            update.block,
-            &mut self.publication_scratch,
-            self.publication_limits,
-        )?;
+        let announcement = self.pils.announcement().ok_or(ProtocolError::NotReady)?;
+        let hello = self
+            .publication_input
+            .parse_block(announcement.block(), self.publication_limits)
+            .map_err(ProtocolError::from)?;
         if *hello.peer().as_bytes() != peer {
             return Err(ProtocolError::Authentication.into());
         }
@@ -1100,12 +1093,8 @@ impl<'a> Runtime<'a> {
             return Err(ProtocolError::Authentication.into());
         }
         let id = offered.id().clone();
-        let mut builder =
-            gnunet_hello::HelloBuilder::new(&mut self.publication_scratch, self.publication_limits);
-        for uri in offered.uris() {
-            builder.add_address(uri)?;
-        }
-        let operation = match self.pils.feed_addresses(&builder) {
+        let addresses = offered.addresses(self.publication_limits)?;
+        let operation = match self.pils.feed_addresses(addresses) {
             Ok(operation) => operation,
             Err(pils::Error::Protocol(ProtocolError::Capacity | ProtocolError::WouldBlock)) => {
                 return Ok(false);

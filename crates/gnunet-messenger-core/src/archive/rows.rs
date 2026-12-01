@@ -1,23 +1,23 @@
-//! Canonical GMSHIS06 rows for publication, recovery and borrowed history.
+//! Canonical history rows for publication, recovery and borrowed reads.
 
 use super::*;
 
-pub(super) fn number(r: &mut Decoder<'_>) -> Result<u32, Error> {
+pub(super) fn number(r: &mut InputDecoder<impl Input>) -> Result<u32, Error> {
     u32::try_from(r.u64()?).map_err(|_| Fault::Overflow.into())
 }
 
-pub(super) fn alias_count(r: &mut Decoder<'_>, l: Limits) -> Result<usize, Error> {
+pub(super) fn alias_count(r: &mut InputDecoder<impl Input>, l: Limits) -> Result<usize, Error> {
     r.size(l.messages_per_room.checked_mul(3).ok_or(Fault::Overflow)?)
 }
 
-pub(super) fn no_subscriptions(r: &mut Decoder<'_>, l: Limits) -> Result<(), Error> {
+pub(super) fn no_subscriptions(r: &mut InputDecoder<impl Input>, l: Limits) -> Result<(), Error> {
     if r.size(l.subscriptions_per_room)? != 0 {
         return Err(Fault::Malformed.into());
     }
     Ok(())
 }
 
-pub(super) fn read_peer(r: &mut Decoder<'_>) -> Result<Option<PeerRow>, Error> {
+pub(super) fn read_peer(r: &mut InputDecoder<impl Input>) -> Result<Option<PeerRow>, Error> {
     let peer = r.array()?;
     let candidate = r.bool()?;
     // Consume the archived amount and flags without granting live metadata.
@@ -35,17 +35,11 @@ pub(super) struct EpochRecord {
 }
 
 impl EpochRecord {
-    pub(super) fn read(r: &mut Decoder<'_>, l: Limits) -> Result<Self, Error> {
-        use crate::epoch::EpochMutation;
+    pub(super) fn read(r: &mut InputDecoder<impl Input>, l: Limits) -> Result<Self, Error> {
         let at = r.slot(l.epochs_per_room)?;
         let hash = r.array()?;
         let parents: [Hash; 2] = [r.array()?, r.array()?];
-        let mutation = match r.u8()? {
-            0 => EpochMutation::Join(r.slot(l.contacts)?),
-            1 => EpochMutation::Leave(r.slot(l.contacts)?),
-            2 => EpochMutation::Merge,
-            _ => return Err(Fault::Malformed.into()),
-        };
+        let mutation = super::epochs::read_mutation(r)?;
         if hash == [0; 64] || parents.contains(&hash) {
             return Err(Fault::Malformed.into());
         }
@@ -58,7 +52,7 @@ impl EpochRecord {
         })
     }
 
-    pub(super) fn finish(&self, r: &mut Decoder<'_>) -> Result<(bool, u64), Error> {
+    pub(super) fn finish(&self, r: &mut InputDecoder<impl Input>) -> Result<(bool, u64), Error> {
         let complete = r.bool()?;
         let revision = r.u64()?;
         // The two client-only key and replay counts are reserved in service history.
@@ -69,23 +63,30 @@ impl EpochRecord {
     }
 }
 
-pub(super) struct ContactRecord<'archive> {
-    pub(super) at: Slot,
+pub(super) struct ContactRecord<B> {
+    pub(super) at: ContactKey,
     pub(super) key: PublicKey,
-    pub(super) name: Option<&'archive [u8]>,
+    pub(super) name: Option<B>,
     pub(super) anonymous_context: Option<Hash>,
     pub(super) canonical: bool,
 }
 
-impl<'archive> ContactRecord<'archive> {
-    pub(super) fn read(r: &mut Decoder<'archive>, l: Limits) -> Result<Self, Error> {
-        let at = r.slot(l.contacts)?;
+impl<B> ContactRecord<B> {
+    pub(super) fn read(
+        r: &mut InputDecoder<impl Input<Bytes = B>>,
+        l: Limits,
+        budget: usize,
+    ) -> Result<Self, Error> {
+        let at = r.contact()?;
+        if at.index >= l.contacts {
+            return Err(Fault::Capacity.into());
+        }
         let key = r.array()?;
         wire::PublicKey::new(&key)?;
         Ok(Self {
             at,
             key,
-            name: r.opt_bytes(l.name_bytes)?,
+            name: r.opt_bytes(l.name_bytes, budget)?,
             anonymous_context: r.opt_array()?,
             canonical: r.bool()?,
         })
@@ -103,7 +104,7 @@ pub(super) struct RoomRecord {
 }
 
 impl RoomRecord {
-    pub(super) fn read(r: &mut Decoder<'_>, l: Limits) -> Result<Self, Error> {
+    pub(super) fn read(r: &mut InputDecoder<impl Input>, l: Limits) -> Result<Self, Error> {
         Ok(Self {
             at: r.slot(l.rooms)?,
             key: r.array()?,
@@ -122,20 +123,35 @@ pub(super) struct SessionRecord {
 }
 
 impl SessionRecord {
-    pub(super) fn read(r: &mut Decoder<'_>, l: Limits, room: &RoomRecord) -> Result<Self, Error> {
+    pub(super) fn read(
+        r: &mut InputDecoder<impl Input>,
+        l: Limits,
+        room: &RoomRecord,
+    ) -> Result<Self, Error> {
         let at = r.slot(l.sessions_per_room)?;
-        let contact = r.slot(l.contacts)?;
+        let contact = r.contact()?;
         let id = r.array()?;
         let public = r.array()?;
         wire::PublicKey::new(&public)?;
         let hpke = r.array()?;
         wire::keys::HpkePublicKey::new(&hpke)?;
-        let lineage = r.u64()?;
-        let generation = r.u64()?;
+        let entry_hpke = r.array()?;
+        wire::keys::HpkePublicKey::new(&entry_hpke)?;
+        let key = SessionKey::from_parts(r.u64()?, r.u64()?)?;
         let known_from = r.u64()?;
-        if lineage == 0 || generation == 0 || lineage > room.lineage || known_from > room.sequence {
+        if key.lineage() > room.lineage || known_from > room.sequence {
             return Err(Fault::Malformed.into());
         }
+        let historical_phase = read_session_phase(r)?;
+        let first_bound = r.array()?;
+        let last_bound = r.array()?;
+        let transition = if r.bool()? {
+            Some(SessionTransition {
+                anchor: r.array()?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             at,
             row: SessionRow {
@@ -143,14 +159,14 @@ impl SessionRecord {
                 id,
                 public,
                 hpke,
-                lineage,
-                generation,
+                entry_hpke,
+                key,
                 known_from,
                 phase: SessionPhase::Completed,
-                historical_phase: read_session_phase(r)?,
-                first_bound: r.array()?,
-                last_bound: r.array()?,
-                successor: r.opt_slot(l.sessions_per_room)?,
+                historical_phase,
+                first_bound,
+                last_bound,
+                transition,
                 completed_at: r.opt_u64()?,
                 archived: true,
             },
@@ -212,15 +228,19 @@ impl<'row> AuthenticatedMessageRow<'row> {
             }
             w.archived_original(room, &node.hash, range)?;
         } else {
-            w.original(room, &node.hash, node.original(frames)?)?;
+            let original = node
+                .frame
+                .as_ref()
+                .map(|frame| ResidentOriginal::new(frames, frame))
+                .transpose()?;
+            w.original(room, &node.hash, original)?;
         }
         w.bool(auth.owner.is_some())?;
         if let Some(o) = auth.owner {
-            w.slot(o.contact)?;
-            w.u64(o.lineage)?;
-            w.u64(o.generation)?
+            w.contact(o.contact)?;
+            w.u64(o.session.lineage())?;
+            w.u64(o.session.generation())?
         }
-        w.opt_slot(auth.session)?;
         w.raw(&auth.public)?;
         w.opt_array(auth.peer.as_ref())?;
         w.u8(pad(node.padding))?;
@@ -317,14 +337,15 @@ impl<'row> AuthenticatedMessageRow<'row> {
     }
 }
 
-pub(super) struct MessageRecord<'archive> {
+pub(super) type MessageRecord<'archive> = MessageRow<&'archive [u8]>;
+
+pub(super) struct MessageRow<B> {
     pub(super) at: Slot,
     pub(super) hash: Hash,
     pub(super) provenance: SourceObservation,
     pub(super) phase: MessagePhase,
-    pub(super) frame: Option<(usize, &'archive [u8])>,
+    pub(super) frame: Option<(usize, B)>,
     pub(super) owner: Option<Owner>,
-    pub(super) session: Option<Slot>,
     pub(super) public: PublicKey,
     pub(super) peer: Option<ShortHash>,
     pub(super) padding: wire::padding::Decode,
@@ -363,7 +384,25 @@ pub(super) struct MessageOffsets {
     pub(super) after_delete: usize,
 }
 
-impl<'archive> MessageRecord<'archive> {
+impl<B> MessageRow<B> {
+    pub(super) const fn auth(&self) -> Authentication {
+        Authentication {
+            owner: self.owner,
+            session: None,
+            public: self.public,
+            peer: self.peer,
+        }
+    }
+
+    pub(super) fn pending_deletion(&self) -> Result<Option<(u64, Hash)>, Error> {
+        if self.phase == MessagePhase::Deleted {
+            return Ok(None);
+        }
+        self.delete_at
+            .map(|deadline| Ok((deadline, self.deleted_by.ok_or(Fault::Malformed)?)))
+            .transpose()
+    }
+
     pub(super) fn graph_facts(&self) -> crate::room_history::AcceptedFacts {
         crate::room_history::AcceptedFacts {
             hash: self.hash,
@@ -378,47 +417,60 @@ impl<'archive> MessageRecord<'archive> {
         }
     }
 
-    pub(super) fn read(
-        r: &mut Decoder<'archive>,
-        l: Limits,
-        room_sequence: u64,
-    ) -> Result<Self, Error> {
-        Self::read_indexed(r, l, room_sequence).map(|(row, _)| row)
+    fn check_discourse_projection(&self) -> Result<(), Error> {
+        let empty_meta = ReceiveMeta {
+            epoch: [0; 64],
+            flags: 0,
+            requested: false,
+            sender_hash: None,
+            context: None,
+        };
+        if self.phase != MessagePhase::Deleted
+            || !self.semantic_applied
+            || !self.frontier_applied
+            || self.discourse.is_some()
+            || self.epoch != [0; 64]
+            || self.meta != empty_meta
+            || self.requested
+            || self.local_sent
+            || self.delete_at.is_some()
+            || self.deleted_by.is_some()
+            || self.transcript.is_some()
+            || self.private_recipient.is_some()
+            || self.references != [[0; 64]; 3]
+            || self.parents[1] != [0; 64]
+            || self.semantic_kind != self.kind
+            || self.cipher_layout.is_some()
+            || self.plain_layout.is_some()
+            || self.transcript_layout.is_some()
+            || self.identifier_order.is_some()
+        {
+            return Err(Fault::Malformed.into());
+        }
+        Ok(())
     }
 
-    /// Decode the row and locate its existing canonical big-endian sequence.
-    /// The history index can then validate sequence uniqueness without decoding
-    /// every variable-width row again or keeping the complete row in memory.
-    pub(super) fn read_indexed(
-        r: &mut Decoder<'archive>,
+    pub(super) fn decode(
+        r: &mut InputDecoder<impl Input<Bytes = B>>,
         l: Limits,
         room_sequence: u64,
-    ) -> Result<(Self, usize), Error> {
-        Self::read_with_offsets(r, l, room_sequence).map(|(row, offsets)| (row, offsets.sequence))
-    }
-
-    pub(super) fn read_with_offsets(
-        r: &mut Decoder<'archive>,
-        l: Limits,
-        room_sequence: u64,
+        budget: usize,
     ) -> Result<(Self, MessageOffsets), Error> {
         let at = r.slot(l.messages_per_room)?;
         let hash = r.array()?;
         let provenance = r.source()?;
         let phase_offset = r.position();
         let phase = read_phase(r)?;
-        let frame = r.opt_range(l.frame_bytes)?;
+        let frame = r.opt_range(l.frame_bytes, budget)?;
         let after_frame = r.position();
         let owner = if r.bool()? {
             Some(Owner {
-                contact: r.slot(l.contacts)?,
-                lineage: r.u64()?,
-                generation: r.u64()?,
+                contact: r.contact()?,
+                session: SessionKey::from_parts(r.u64()?, r.u64()?)?,
             })
         } else {
             None
         };
-        let session = r.opt_slot(l.sessions_per_room)?;
         let public = r.array()?;
         wire::PublicKey::new(&public)?;
         let peer = r.opt_array()?;
@@ -491,42 +543,45 @@ impl<'archive> MessageRecord<'archive> {
         {
             return Err(Fault::Malformed.into());
         }
+        let row = Self {
+            at,
+            hash,
+            provenance,
+            phase,
+            frame,
+            owner,
+            public,
+            peer,
+            padding,
+            layout,
+            cipher_layout,
+            plain_layout,
+            transcript_layout,
+            identifier_order,
+            semantic_applied,
+            complete,
+            parents,
+            references,
+            frontier_applied,
+            epoch,
+            kind,
+            semantic_kind,
+            timestamp,
+            sequence,
+            requested,
+            delete_at,
+            deleted_by,
+            discourse,
+            local_sent,
+            transcript,
+            private_recipient,
+            meta,
+        };
+        if crate::graph::discourse_kind(row.kind) {
+            row.check_discourse_projection()?;
+        }
         Ok((
-            Self {
-                at,
-                hash,
-                provenance,
-                phase,
-                frame,
-                owner,
-                session,
-                public,
-                peer,
-                padding,
-                layout,
-                cipher_layout,
-                plain_layout,
-                transcript_layout,
-                identifier_order,
-                semantic_applied,
-                complete,
-                parents,
-                references,
-                frontier_applied,
-                epoch,
-                kind,
-                semantic_kind,
-                timestamp,
-                sequence,
-                requested,
-                delete_at,
-                deleted_by,
-                discourse,
-                local_sent,
-                transcript,
-                private_recipient,
-                meta,
-            },
+            row,
             MessageOffsets {
                 phase: phase_offset,
                 after_frame,
@@ -535,5 +590,50 @@ impl<'archive> MessageRecord<'archive> {
                 after_delete,
             },
         ))
+    }
+}
+
+impl<'a> MessageRecord<'a> {
+    pub(super) fn decode_original(&self) -> Result<Option<wire::message::Message<'a>>, Error> {
+        self.frame.map(|(_, raw)| {
+            wire::message::Message::decode_with_profiles(
+                raw, self.layout.body_profile(self.kind)?, self.layout.padding, self.padding,
+            ).map_err(Into::into)
+        }).transpose()
+    }
+
+    pub(super) fn transition_proof(&self) -> Result<Option<super::sessions::TransitionProof>, Error> {
+        if !matches!(self.kind, wire::envelope::Kind::KEY | wire::envelope::Kind::ID) {
+            return Ok(None);
+        }
+        Ok(self.decode_original()?.and_then(super::sessions::TransitionProof::from_message))
+    }
+}
+
+impl<'archive> MessageRecord<'archive> {
+    pub(super) fn read(
+        r: &mut Decoder<'archive>,
+        l: Limits,
+        room_sequence: u64,
+    ) -> Result<Self, Error> {
+        Self::read_with_offsets(r, l, room_sequence).map(|(row, _)| row)
+    }
+
+    /// Decode the row and locate its existing canonical big-endian sequence.
+    /// The history index can then check sequence uniqueness without rereading rows.
+    pub(super) fn read_indexed(
+        r: &mut Decoder<'archive>,
+        l: Limits,
+        room_sequence: u64,
+    ) -> Result<(Self, usize), Error> {
+        Self::read_with_offsets(r, l, room_sequence).map(|(row, offsets)| (row, offsets.sequence))
+    }
+
+    pub(super) fn read_with_offsets(
+        r: &mut Decoder<'archive>,
+        l: Limits,
+        room_sequence: u64,
+    ) -> Result<(Self, MessageOffsets), Error> {
+        Self::decode(r, l, room_sequence, 0)
     }
 }

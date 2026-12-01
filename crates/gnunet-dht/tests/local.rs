@@ -9,24 +9,39 @@ use gnunet_block::{
     plugins::{Context, Plugin, Work},
 };
 use gnunet_crypto::EddsaPrivateKey;
-use gnunet_dht::service::{BuiltinBlocks, Instance, Limits, LocalOwner};
+use gnunet_dht::service::{BuiltinBlocks, Instance, Limits, LocalOwner, Output};
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    AbsoluteTime,
-    dht::ipc::{Get, Hashes, Known, Monitor, Put, RequestId},
+    AbsoluteTime, FrameParts,
+    dht::ipc::{self, Get, Hashes, Known, Monitor, Put, RequestId},
 };
+
+fn wire_bytes(frame: FrameParts<'_>) -> Result<Vec<u8>, Error> {
+    let mut bytes = vec![0; frame.encoded_len()];
+    frame.encode(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn result_bytes(output: &Output<'_>) -> Result<Vec<u8>, Error> {
+    let mut replies = output.deliveries();
+    let wire = replies.next().ok_or(Error::NotFound)?.wire()?;
+    if replies.next().is_some() {
+        return Err(Error::Conflict);
+    }
+    wire_bytes(wire)
+}
 fn blocks<'a>(hello: &'a mut [u8]) -> BuiltinBlocks<'static, 'a> {
     BuiltinBlocks {
         context: Context::new(&[Plugin::Test], NativeEndian::native()),
         work: Work {
-            hello,
+            hello: gnunet_hello::Scratch::Fixed(hello),
             hello_limits: gnunet_hello::Limits {
                 maximum_input_bytes: 65535,
                 maximum_address_bytes: 65535,
                 maximum_addresses: 1024,
             },
             hello_profile: gnunet_hello::SignatureProfile::Gnunet029,
-            pow: &mut [],
+            pow: gnunet_block::revocation::Scratch::Fixed(&mut []),
         },
     }
 }
@@ -108,8 +123,11 @@ fn local_put_without_get_does_not_invent_a_get_result_event() -> Result<(), Erro
     owner.ingest(monitor, &wire, 0, &mut b)?;
     owner.ingest(c, &put(&key, b"data", 100, 8)?, 0, &mut b)?;
     let output = owner.take_output().ok_or(Error::NotFound)?;
-    assert_eq!(output.client(), monitor);
-    assert_eq!(&output.bytes()[2..4], &151u16.to_be_bytes());
+    assert!(output.clients().eq([monitor]));
+    assert_eq!(
+        &output.contiguous().ok_or(Error::NotFound)?[2..4],
+        &151u16.to_be_bytes()
+    );
     assert!(owner.take_output().is_none());
     Ok(())
 }
@@ -152,8 +170,9 @@ fn real_put_get_result_and_publisher_disconnect() -> Result<(), Error> {
     let c = o.connect()?;
     o.ingest(c, &get(&key, 9, 8)?, 1, &mut b)?;
     let frame = o.take_output().ok_or(Error::NotFound)?;
-    let result = ResultMessage::decode(frame.bytes())?;
-    assert_eq!(frame.client(), c);
+    let wire = result_bytes(&frame)?;
+    let result = ResultMessage::decode(&wire)?;
+    assert!(frame.clients().eq([c]));
     assert_eq!(result.id, RequestId([9; 8]));
     assert_eq!(result.key, &key);
     assert_eq!(result.payload, b"value");
@@ -182,7 +201,7 @@ fn stop_and_known_are_confined_to_original_client_and_key() -> Result<(), Error>
     known.encode(&mut wire)?;
     o.ingest(a, &wire, 0, &mut b)?;
     o.ingest(c, &put(&key, b"first", 100, 8)?, 0, &mut b)?;
-    assert_eq!(o.take_output().ok_or(Error::NotFound)?.client(), c);
+    assert!(o.take_output().ok_or(Error::NotFound)?.clients().eq([c]));
     assert!(o.take_output().is_none());
     let mut wire = [0; 80];
     Stop {
@@ -193,7 +212,7 @@ fn stop_and_known_are_confined_to_original_client_and_key() -> Result<(), Error>
     o.ingest(a, &wire, 0, &mut b)?;
     assert_eq!(o.snapshot().queries, 1);
     o.ingest(c, &put(&key, b"second", 100, 8)?, 0, &mut b)?;
-    assert_eq!(o.take_output().ok_or(Error::NotFound)?.client(), c);
+    assert!(o.take_output().ok_or(Error::NotFound)?.clients().eq([c]));
     assert!(o.take_output().is_none());
     Ok(())
 }
@@ -211,7 +230,7 @@ fn reconnect_and_transferred_output_do_not_acquire_new_mq_authority() -> Result<
     o.disconnect(old)?;
     let new = o.connect()?;
     assert_ne!(old, new);
-    assert_eq!(output.client(), old);
+    assert!(output.clients().eq([old]));
     let before = o.snapshot();
     assert_eq!(
         o.ingest(old, &get(&key, 1, 8)?, 0, &mut b),
@@ -219,7 +238,7 @@ fn reconnect_and_transferred_output_do_not_acquire_new_mq_authority() -> Result<
     );
     assert_eq!(o.snapshot(), before);
     o.ingest(new, &get(&key, 1, 8)?, 0, &mut b)?;
-    assert_eq!(o.take_output().ok_or(Error::NotFound)?.client(), new);
+    assert!(o.take_output().ok_or(Error::NotFound)?.clients().eq([new]));
     Ok(())
 }
 #[test]
@@ -243,32 +262,37 @@ fn foreign_brand_cannot_modify_an_owner() -> Result<(), Error> {
 }
 #[test]
 fn atomic_fanout_capacity_does_not_partially_publish_or_mark_seen() -> Result<(), Error> {
-    let mut i = Instance::new();
-    let mut o = LocalOwner::new(
-        &mut i,
+    let key = [6; 64];
+    let payload = [0x19; 4096];
+    let request = put(&key, &payload, 100, 8)?;
+    let frame_len = ipc::RESULT_FIXED_LEN + payload.len();
+    for limits in [
         Limits {
             output_frames: 1,
             ..Limits::default()
         },
-    )?;
-    let a = o.connect()?;
-    let c = o.connect()?;
-    let key = [6; 64];
-    let mut scratch = [];
-    let mut b = blocks(&mut scratch);
-    o.ingest(a, &get(&key, 1, 8)?, 0, &mut b)?;
-    o.ingest(c, &get(&key, 2, 8)?, 0, &mut b)?;
-    let before = o.snapshot();
-    assert_eq!(
-        o.ingest(a, &put(&key, b"payload", 100, 8)?, 0, &mut b),
-        Err(Error::Capacity)
-    );
-    assert_eq!(o.snapshot(), before);
-    assert!(o.take_output().is_none());
-    o.disconnect(c)?;
-    o.ingest(a, &put(&key, b"payload", 100, 8)?, 0, &mut b)?;
-    assert_eq!(o.snapshot().cache_records, 1);
-    assert_eq!(o.take_output().ok_or(Error::NotFound)?.client(), a);
+        Limits {
+            output_bytes: 2 * frame_len - 1,
+            ..Limits::default()
+        },
+    ] {
+        let mut i = Instance::new();
+        let mut o = LocalOwner::new(&mut i, limits)?;
+        let a = o.connect()?;
+        let c = o.connect()?;
+        let mut scratch = [];
+        let mut b = blocks(&mut scratch);
+        o.ingest(a, &get(&key, 1, 8)?, 0, &mut b)?;
+        o.ingest(c, &get(&key, 2, 8)?, 0, &mut b)?;
+        let before = o.snapshot();
+        assert_eq!(o.ingest(a, &request, 0, &mut b), Err(Error::Capacity));
+        assert_eq!(o.snapshot(), before);
+        assert!(o.take_output().is_none());
+        o.disconnect(c)?;
+        o.ingest(a, &request, 0, &mut b)?;
+        assert_eq!(o.snapshot().cache_records, 1);
+        assert!(o.take_output().ok_or(Error::NotFound)?.clients().eq([a]));
+    }
     Ok(())
 }
 #[test]
@@ -307,7 +331,9 @@ fn duplicate_cache_expiry_is_maximum_and_time_does_not_resurrect_evicted_data() 
     o.ingest(c, &get(&key, 1, 8)?, 100, &mut b)?;
     let f = o.take_output().ok_or(Error::NotFound)?;
     assert_eq!(
-        ResultMessage::decode(f.bytes())?.expiration.as_micros(),
+        ResultMessage::decode(&result_bytes(&f)?)?
+            .expiration
+            .as_micros(),
         100
     );
     o.tick(101)?;
@@ -349,8 +375,14 @@ fn cache_pressure_evicts_old_values_and_oversized_put_still_completes_live_get()
     owner.ingest(client, &get(&key, 1, 8)?, 1, &mut blocks)?;
     let first = owner.take_output().ok_or(Error::NotFound)?;
     let second = owner.take_output().ok_or(Error::NotFound)?;
-    assert_eq!(ResultMessage::decode(first.bytes())?.payload, b"new");
-    assert_eq!(ResultMessage::decode(second.bytes())?.payload, b"old1");
+    assert_eq!(
+        ResultMessage::decode(&result_bytes(&first)?)?.payload,
+        b"new"
+    );
+    assert_eq!(
+        ResultMessage::decode(&result_bytes(&second)?)?.payload,
+        b"old1"
+    );
     assert!(owner.take_output().is_none());
 
     let other = [9; 64];
@@ -361,7 +393,7 @@ fn cache_pressure_evicts_old_values_and_oversized_put_still_completes_live_get()
     );
     let delivered = owner.take_output().ok_or(Error::NotFound)?;
     assert_eq!(
-        ResultMessage::decode(delivered.bytes())?.payload,
+        ResultMessage::decode(&result_bytes(&delivered)?)?.payload,
         b"oversized"
     );
     assert_eq!(owner.snapshot().cache_records, 2);
@@ -420,7 +452,7 @@ fn concrete_last_and_any_query_have_different_lifetimes() -> Result<(), Error> {
     o.ingest(c, &get(&key, 1, 0)?, 0, &mut b)?;
     let mut types = Vec::new();
     while let Some(f) = o.take_output() {
-        types.push(ResultMessage::decode(f.bytes())?.block_type);
+        types.push(ResultMessage::decode(&result_bytes(&f)?)?.block_type);
     }
     types.sort_unstable();
     assert_eq!(types, vec![1, 8]);
@@ -428,7 +460,7 @@ fn concrete_last_and_any_query_have_different_lifetimes() -> Result<(), Error> {
     o.ingest(c, &get(&key, 2, 1)?, 0, &mut b)?;
     assert_eq!(o.snapshot().queries, 1);
     assert_eq!(
-        ResultMessage::decode(o.take_output().ok_or(Error::NotFound)?.bytes())?.block_type,
+        ResultMessage::decode(&result_bytes(&o.take_output().ok_or(Error::NotFound)?)?)?.block_type,
         1
     );
     Ok(())
@@ -452,7 +484,8 @@ fn approximate_lookup_considers_four_nearest_keys() -> Result<(), Error> {
     o.ingest(c, &wire, 0, &mut b)?;
     let mut values = Vec::new();
     while let Some(f) = o.take_output() {
-        let r = ResultMessage::decode(f.bytes())?;
+        let wire = result_bytes(&f)?;
+        let r = ResultMessage::decode(&wire)?;
         assert_eq!(r.key, &zero);
         values.push(r.payload[0]);
     }
@@ -483,13 +516,86 @@ fn duplicate_monitors_notify_once_and_stop_removes_one_exact_registration() -> R
     o.ingest(c, &put(&[1; 64], b"no", 100, 8)?, 0, &mut b)?;
     assert!(o.take_output().is_none());
     o.ingest(c, &put(&key, b"yes", 100, 8)?, 0, &mut b)?;
-    assert_eq!(o.take_output().ok_or(Error::NotFound)?.client(), m);
+    assert!(o.take_output().ok_or(Error::NotFound)?.clients().eq([m]));
     assert!(o.take_output().is_none());
     monitor.encode(true, &mut wire)?;
     o.ingest(m, &wire, 0, &mut b)?;
     assert_eq!(o.snapshot().monitors, 1);
     o.ingest(c, &put(&key, b"second", 100, 8)?, 0, &mut b)?;
-    assert_eq!(o.take_output().ok_or(Error::NotFound)?.client(), m);
+    assert!(o.take_output().ok_or(Error::NotFound)?.clients().eq([m]));
+    assert!(o.take_output().is_none());
+    Ok(())
+}
+
+#[test]
+fn monitor_batch_keeps_recipient_credit_and_prunes_stopped_registrations() -> Result<(), Error> {
+    let key = [0x56; 64];
+    let data = vec![0x7f; 32 * 1024];
+    let request = put(&key, &data, 100, 8)?;
+    let expected = gnunet_wire::official::dht::ipc::MonitorPut {
+        options: 0,
+        block_type: 8,
+        hop_count: 0,
+        replication: 1,
+        expiration: AbsoluteTime::from_micros(100),
+        key: &key,
+        truncated_peer: None,
+        put_path: gnunet_wire::official::dht::Path::empty(),
+        payload: &data,
+    };
+    let byte_count = expected.encoded_len()?;
+    let mut i = Instance::new();
+    let mut o = LocalOwner::new(
+        &mut i,
+        Limits {
+            output_frames: 3,
+            output_bytes: byte_count * 3 - 1,
+            ..Limits::default()
+        },
+    )?;
+    let publisher = o.connect()?;
+    let a = o.connect()?;
+    let b = o.connect()?;
+    let c = o.connect()?;
+    let monitor = Monitor {
+        block_type: 8,
+        get: 0,
+        get_response: 0,
+        put: 1,
+        key: Some(&key),
+    };
+    let mut start = [0; 80];
+    let mut stop = [0; 80];
+    monitor.encode(false, &mut start)?;
+    monitor.encode(true, &mut stop)?;
+    let mut scratch = [];
+    let mut registry = blocks(&mut scratch);
+    for client in [a, b, a, c] {
+        o.ingest(client, &start, 0, &mut registry)?;
+    }
+    let before = o.snapshot();
+    assert_eq!(
+        o.ingest(publisher, &request, 0, &mut registry),
+        Err(Error::Capacity)
+    );
+    assert_eq!(o.snapshot(), before);
+    assert!(o.take_output().is_none());
+
+    o.ingest(c, &stop, 0, &mut registry)?;
+    o.ingest(publisher, &request, 0, &mut registry)?;
+    assert_eq!(o.snapshot().output_frames, 2);
+    assert_eq!(o.snapshot().output_bytes, byte_count * 2);
+    o.ingest(a, &stop, 0, &mut registry)?;
+    assert_eq!(o.snapshot().output_frames, 2);
+    o.ingest(a, &stop, 0, &mut registry)?;
+    o.ingest(a, &start, 0, &mut registry)?;
+    assert_eq!(o.snapshot().output_frames, 1);
+    assert_eq!(o.snapshot().output_bytes, byte_count);
+    let output = o.take_output().ok_or(Error::NotFound)?;
+    assert!(output.clients().eq([b]));
+    let mut encoded = vec![0; byte_count];
+    expected.encode(&mut encoded)?;
+    assert_eq!(output.contiguous(), Some(encoded.as_slice()));
     assert!(o.take_output().is_none());
     Ok(())
 }
@@ -510,7 +616,7 @@ fn real_hello_scratch_resource_failure_is_not_invalid_data_or_success() -> Resul
     let mut o = LocalOwner::new(&mut i, Limits::default())?;
     let c = o.connect()?;
     o.ingest(c, &put(&key, hello, 100, 13)?, 0, &mut b)?;
-    b.work.hello = &mut [];
+    b.work.hello = gnunet_hello::Scratch::Fixed(&mut []);
     let before = o.snapshot();
     assert_eq!(
         o.ingest(c, &get(&key, 1, 13)?, 0, &mut b),
@@ -588,7 +694,7 @@ fn local_put_cannot_invent_a_truncated_route_predecessor() -> Result<(), Error> 
 #[test]
 fn approximate_filtering_does_not_expand_the_original_nearest_key_set() -> Result<(), Error> {
     use gnunet_block::ReplyEvaluation;
-    use gnunet_dht::service::{Blocks, Validity};
+    use gnunet_dht::service::{Blocks, ValidatedReply, Validity};
     struct Filter<'a>(BuiltinBlocks<'static, 'a>);
     impl Blocks for Filter<'_> {
         fn type_capability(&self, kind: u32) -> Result<gnunet_dht::service::TypeCapability, Error> {
@@ -604,13 +710,10 @@ fn approximate_filtering_does_not_expand_the_original_nearest_key_set() -> Resul
         fn reply(
             &mut self,
             r: u32,
-            q: &[u8; 64],
-            x: &[u8],
-            k: u32,
-            p: &[u8],
-            t: u64,
+            candidate: ValidatedReply<'_>,
         ) -> Result<ReplyEvaluation, Error> {
-            let actual = self.0.reply(r, q, x, k, p, t)?;
+            let p = candidate.input().block();
+            let actual = self.0.reply(r, candidate)?;
             Ok(if p[0] <= 4 {
                 ReplyEvaluation::Irrelevant
             } else {
@@ -653,53 +756,260 @@ fn zero_opaque_correlation_gets_original_cached_result() -> Result<(), Error> {
         "accepted zero opaque GET ID must receive its cached result"
     );
     let output = output.ok_or(Error::NotFound)?;
-    assert_eq!(output.client(), subscriber);
-    let result = gnunet_wire::official::dht::ipc::ResultMessage::decode(output.bytes())?;
+    assert!(output.clients().eq([subscriber]));
+    let wire = result_bytes(&output)?;
+    let result = ipc::ResultMessage::decode(&wire)?;
     assert_eq!(result.id, RequestId([0; 8]));
     assert_eq!(result.key, &key);
     assert_eq!(result.payload, b"cached-zero-id");
     assert!(owner.take_output().is_none());
     Ok(())
 }
+
+#[cfg(feature = "shared-frame")]
 #[test]
-fn zero_opaque_correlation_later_result_and_stop_stay_on_original_mq() -> Result<(), Error> {
+fn cache_hits_share_payload_and_keep_wire_credit_until_handoff() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let payload = vec![0x6b; 32 * 1024];
+    let len = ipc::RESULT_FIXED_LEN + payload.len();
+    let mut owner = LocalOwner::new(
+        &mut instance,
+        Limits {
+            output_bytes: 2 * len,
+            ..Limits::default()
+        },
+    )?;
+    let publisher = owner.connect()?;
+    let first = owner.connect()?;
+    let canceled = owner.connect()?;
+    let last = owner.connect()?;
+    let key = [0x61; 64];
+    let mut scratch = [];
+    let mut registry = blocks(&mut scratch);
+
+    owner.ingest(publisher, &put(&key, &payload, 50, 8)?, 10, &mut registry)?;
+    owner.ingest(first, &get(&key, 0, 8)?, 10, &mut registry)?;
+    owner.ingest(canceled, &get(&key, 1, 8)?, 10, &mut registry)?;
+    assert_eq!(owner.snapshot().output_bytes, 2 * len);
+    assert_eq!(
+        owner.ingest(last, &get(&key, 2, 8)?, 10, &mut registry),
+        Err(Error::Capacity),
+    );
+
+    let mut stop = [0; ipc::CONTROL_FIXED_LEN];
+    ipc::Stop {
+        key: &key,
+        id: RequestId([1; 8]),
+    }
+    .encode(&mut stop)?;
+    owner.ingest(canceled, &stop, 10, &mut registry)?;
+    assert_eq!(owner.snapshot().output_bytes, len);
+    owner.ingest(last, &get(&key, 2, 8)?, 10, &mut registry)?;
+    let first_reply = owner.take_output().ok_or(Error::NotFound)?;
+    assert_eq!(owner.snapshot().output_bytes, len);
+    owner.tick(51)?;
+    assert_eq!(owner.snapshot().cache_bytes, 0);
+    let last_reply = owner.take_output().ok_or(Error::NotFound)?;
+    assert!(owner.take_output().is_none());
+
+    let first_wire = first_reply
+        .deliveries()
+        .next()
+        .ok_or(Error::NotFound)?
+        .wire()?;
+    let last_wire = last_reply
+        .deliveries()
+        .next()
+        .ok_or(Error::NotFound)?
+        .wire()?;
+    let [_, first_body] = first_wire.slices();
+    let [_, last_body] = last_wire.slices();
+    assert_eq!(first_body.as_ptr(), last_body.as_ptr());
+    assert_eq!(first_body, payload);
+    for (client, id, reply) in [(first, 0, first_reply), (last, 2, last_reply)] {
+        assert!(reply.clients().eq([client]));
+        let wire = result_bytes(&reply)?;
+        let decoded = ipc::ResultMessage::decode(&wire)?;
+        assert_eq!(decoded.id, RequestId([id; 8]));
+        assert_eq!(decoded.payload, payload);
+    }
+    Ok(())
+}
+
+#[test]
+fn shared_results_keep_original_order_wire_ids_and_cancellation_credit() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut owner = LocalOwner::new(&mut instance, Limits::default())?;
     let a = owner.connect()?;
     let b_client = owner.connect()?;
+    let retired = owner.connect()?;
     let publisher = owner.connect()?;
     let key = [0x42; 64];
     let mut scratch = [];
     let mut b = blocks(&mut scratch);
-    owner.ingest(a, &get(&key, 0, 8)?, 0, &mut b)?;
-    owner.ingest(b_client, &get(&key, 0, 8)?, 0, &mut b)?;
-    owner.ingest(publisher, &put(&key, b"first-zero-id", 100, 8)?, 0, &mut b)?;
-    let outputs: Vec<_> = std::iter::from_fn(|| owner.take_output()).collect();
-    assert_eq!(
-        outputs.len(),
-        2,
-        "both original zero-ID MQs must receive the actual result"
-    );
-    assert!(outputs.iter().any(|output| output.client() == a));
-    assert!(outputs.iter().any(|output| output.client() == b_client));
-    for output in outputs {
-        let result = gnunet_wire::official::dht::ipc::ResultMessage::decode(output.bytes())?;
-        assert_eq!(result.id, RequestId([0; 8]));
-        assert_eq!(result.payload, b"first-zero-id");
+    let clients = [(a, 0), (b_client, 0), (a, 3), (retired, 7)];
+    for (client, id) in clients {
+        owner.ingest(client, &get(&key, id, 8)?, 0, &mut b)?;
     }
-    let mut stop = [0; 80];
-    gnunet_wire::official::dht::ipc::Stop {
+    let first = [0x95; 4096];
+    let second = [0x96; 4096];
+    let frame_len = ipc::RESULT_FIXED_LEN + first.len();
+    owner.ingest(publisher, &put(&key, &first, 100, 8)?, 0, &mut b)?;
+    assert_eq!(owner.snapshot().output_frames, clients.len());
+    assert_eq!(owner.snapshot().output_bytes, clients.len() * frame_len);
+    let output = owner.take_output().ok_or(Error::NotFound)?;
+    assert!(output.contiguous().is_none());
+    let mut replies = output.deliveries();
+    let body = output
+        .deliveries()
+        .next()
+        .ok_or(Error::NotFound)?
+        .wire()?
+        .slices()[1];
+    for (client, id) in clients {
+        let reply = replies.next().ok_or(Error::NotFound)?;
+        assert_eq!(reply.client(), client);
+        let wire = reply.wire()?;
+        assert_eq!(wire.slices()[1].as_ptr(), body.as_ptr());
+        let wire = wire_bytes(wire)?;
+        let result = ipc::ResultMessage::decode(&wire)?;
+        assert_eq!(result.key, &key);
+        assert_eq!(result.id, RequestId([id; 8]));
+        assert_eq!(result.payload, first);
+    }
+    assert!(replies.next().is_none());
+    assert!(owner.take_output().is_none());
+    assert_eq!(owner.snapshot().output_bytes, 0);
+
+    owner.ingest(publisher, &put(&key, &second, 100, 8)?, 0, &mut b)?;
+    let mut stop = [0; ipc::CONTROL_FIXED_LEN];
+    ipc::Stop {
         key: &key,
         id: RequestId([0; 8]),
     }
     .encode(&mut stop)?;
     owner.ingest(a, &stop, 0, &mut b)?;
-    owner.ingest(publisher, &put(&key, b"second-zero-id", 100, 8)?, 0, &mut b)?;
+    assert_eq!(owner.snapshot().output_frames, 3);
+    assert_eq!(owner.snapshot().output_bytes, 3 * frame_len);
+    owner.disconnect(retired)?;
+    assert_eq!(owner.snapshot().output_frames, 2);
+    assert_eq!(owner.snapshot().output_bytes, 2 * frame_len);
     let output = owner.take_output().ok_or(Error::NotFound)?;
-    assert_eq!(output.client(), b_client);
-    let result = gnunet_wire::official::dht::ipc::ResultMessage::decode(output.bytes())?;
-    assert_eq!(result.id, RequestId([0; 8]));
-    assert_eq!(result.payload, b"second-zero-id");
+    let mut replies = output.deliveries();
+    for (client, id) in [(b_client, 0), (a, 3)] {
+        let reply = replies.next().ok_or(Error::NotFound)?;
+        assert_eq!(reply.client(), client);
+        let wire = wire_bytes(reply.wire()?)?;
+        let result = ipc::ResultMessage::decode(&wire)?;
+        assert_eq!(result.id, RequestId([id; 8]));
+        assert_eq!(result.payload, second);
+    }
+    assert!(replies.next().is_none());
+    assert!(owner.take_output().is_none());
+    assert_eq!(owner.snapshot().output_bytes, 0);
+    Ok(())
+}
+
+#[test]
+fn put_replies_and_monitor_notice_share_one_block_and_cancel_independently() -> Result<(), Error> {
+    let key = [0x29; 64];
+    let first = [0x41; 4096];
+    let notice = ipc::MonitorPut {
+        options: 0,
+        block_type: 8,
+        hop_count: 0,
+        replication: 1,
+        expiration: AbsoluteTime::from_micros(100),
+        key: &key,
+        truncated_peer: None,
+        put_path: gnunet_wire::official::dht::Path::empty(),
+        payload: &first,
+    };
+    let reply_len = ipc::RESULT_FIXED_LEN + first.len();
+    let notice_len = notice.encoded_len()?;
+    let mut instance = Instance::new();
+    let mut owner = LocalOwner::new(
+        &mut instance,
+        Limits {
+            output_bytes: 2 * (reply_len + notice_len) - 1,
+            ..Limits::default()
+        },
+    )?;
+    let publisher = owner.connect()?;
+    let both = owner.connect()?;
+    let query = owner.connect()?;
+    let extra_monitor = owner.connect()?;
+    let mut scratch = [];
+    let mut blocks = blocks(&mut scratch);
+    for (client, id) in [(both, 1), (query, 2)] {
+        owner.ingest(client, &get(&key, id, 8)?, 0, &mut blocks)?;
+    }
+    let monitor = Monitor {
+        block_type: 8,
+        get: 0,
+        get_response: 0,
+        put: 1,
+        key: Some(&key),
+    };
+    let mut start = [0; ipc::CONTROL_FIXED_LEN];
+    let mut stop_monitor = [0; ipc::CONTROL_FIXED_LEN];
+    monitor.encode(false, &mut start)?;
+    monitor.encode(true, &mut stop_monitor)?;
+    for client in [both, extra_monitor] {
+        owner.ingest(client, &start, 0, &mut blocks)?;
+    }
+
+    let request = put(&key, &first, 100, 8)?;
+    let before = owner.snapshot();
+    assert_eq!(
+        owner.ingest(publisher, &request, 0, &mut blocks),
+        Err(Error::Capacity)
+    );
+    assert_eq!(owner.snapshot(), before);
+    assert!(owner.take_output().is_none());
+
+    owner.ingest(extra_monitor, &stop_monitor, 0, &mut blocks)?;
+    owner.ingest(publisher, &request, 0, &mut blocks)?;
+    assert_eq!(owner.snapshot().output_frames, 3);
+    assert_eq!(owner.snapshot().output_bytes, 2 * reply_len + notice_len);
+    let output = owner.take_output().ok_or(Error::NotFound)?;
+    assert!(output.clients().eq([both, query, both]));
+    let mut deliveries = output.deliveries();
+    let mut expected_notice = vec![0; notice_len];
+    notice.encode(&mut expected_notice)?;
+    let mut allocation = None;
+    for id in [1, 2] {
+        let wire = deliveries.next().ok_or(Error::NotFound)?.wire()?;
+        let ptr = wire.slices()[1].as_ptr();
+        assert_eq!(*allocation.get_or_insert(ptr), ptr);
+        let bytes = wire_bytes(wire)?;
+        let reply = ipc::ResultMessage::decode(&bytes)?;
+        assert_eq!(reply.id, RequestId([id; 8]));
+        assert_eq!(reply.payload, first);
+    }
+    let wire = deliveries.next().ok_or(Error::NotFound)?.wire()?;
+    assert_eq!(Some(wire.slices()[1].as_ptr()), allocation);
+    assert_eq!(wire_bytes(wire)?, expected_notice);
+    assert!(deliveries.next().is_none());
+    assert!(owner.take_output().is_none());
+
+    let second = [0x42; 4096];
+    owner.ingest(publisher, &put(&key, &second, 100, 8)?, 0, &mut blocks)?;
+    let mut stop_query = [0; ipc::CONTROL_FIXED_LEN];
+    ipc::Stop {
+        key: &key,
+        id: RequestId([1; 8]),
+    }
+    .encode(&mut stop_query)?;
+    owner.ingest(both, &stop_query, 0, &mut blocks)?;
+    assert_eq!(owner.snapshot().output_bytes, reply_len + notice_len);
+    owner.ingest(both, &stop_monitor, 0, &mut blocks)?;
+    assert_eq!(owner.snapshot().output_frames, 1);
+    assert_eq!(owner.snapshot().output_bytes, reply_len);
+    let output = owner.take_output().ok_or(Error::NotFound)?;
+    assert!(output.clients().eq([query]));
+    let bytes = result_bytes(&output)?;
+    assert_eq!(ipc::ResultMessage::decode(&bytes)?.payload, second);
     assert!(owner.take_output().is_none());
     Ok(())
 }

@@ -41,6 +41,18 @@ fn header(output: &mut [u8], kind: MessageType, n: usize, rid: u32) -> Result<()
     output[4..8].copy_from_slice(&rid.to_be_bytes());
     Ok(())
 }
+fn block_header(
+    output: &mut [u8],
+    kind: MessageType,
+    n: usize,
+    rid: u32,
+    expiration: AbsoluteTime,
+) -> Result<(), Error> {
+    let prefix = output.get_mut(..BLOCK_PREFIX).ok_or(Error::Capacity)?;
+    header(prefix, kind, n, rid)?;
+    prefix[PREFIX..].copy_from_slice(&expiration.to_be_bytes());
+    Ok(())
+}
 /// One operation on the original NAMECACHE service connection. Blocks are
 /// borrowed ciphertext bytes; cryptographic/structural checking is a higher layer.
 #[derive(Clone, Copy, Debug)]
@@ -74,20 +86,22 @@ impl<'a> Request<'a> {
     /// Decode exactly one frame without allocating or interpreting block bytes.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
         let frame = Frame::decode(input)?;
-        let id = rid(input)?;
-        match frame.header().message_type() {
+        let kind = frame.header().message_type();
+        match kind {
             mt::NAMECACHE_LOOKUP_BLOCK | mt::NAMECACHE_BLOCK_DELETE => {
+                let id = rid(input)?;
                 if input.len() != QUERY_MESSAGE_LEN {
                     return Err(Error::Malformed);
                 }
                 let query = input[PREFIX..].try_into().map_err(|_| Error::Malformed)?;
-                if frame.header().message_type() == mt::NAMECACHE_LOOKUP_BLOCK {
+                if kind == mt::NAMECACHE_LOOKUP_BLOCK {
                     Ok(Self::Lookup { rid: id, query })
                 } else {
                     Ok(Self::Delete { rid: id, query })
                 }
             }
             mt::NAMECACHE_BLOCK_CACHE => {
+                let id = rid(input)?;
                 let fixed = input.get(..BLOCK_PREFIX).ok_or(Error::Truncated)?;
                 Ok(Self::Cache {
                     rid: id,
@@ -125,19 +139,42 @@ impl<'a> Request<'a> {
         if output.len() < n {
             return Err(Error::Capacity);
         }
-        header(output, self.message_type(), n, self.request_id())?;
         match self {
-            Self::Lookup { query, .. } | Self::Delete { query, .. } => {
+            Self::Lookup { rid, query } | Self::Delete { rid, query } => {
+                header(output, self.message_type(), n, rid)?;
                 output[PREFIX..n].copy_from_slice(query)
             }
             Self::Cache {
-                expiration, block, ..
+                rid,
+                expiration,
+                block,
             } => {
-                output[8..16].copy_from_slice(&expiration.to_be_bytes());
+                block_header(output, self.message_type(), n, rid, expiration)?;
                 output[BLOCK_PREFIX..n].copy_from_slice(block);
             }
         }
         Ok(n)
+    }
+
+    /// Write just the official CACHE header, declaring the separate block bytes.
+    ///
+    /// # Errors
+    /// Rejects requests other than CACHE, an oversized frame or a short prefix buffer.
+    pub fn encode_cache_prefix(self, output: &mut [u8]) -> Result<usize, Error> {
+        let Self::Cache {
+            rid, expiration, ..
+        } = self
+        else {
+            return Err(Error::InvalidInput);
+        };
+        block_header(
+            output,
+            self.message_type(),
+            self.encoded_len()?,
+            rid,
+            expiration,
+        )?;
+        Ok(BLOCK_PREFIX)
     }
 }
 /// One response. The original signed result is preserved, including unknown
@@ -225,18 +262,41 @@ impl<'a> Response<'a> {
         if output.len() < n {
             return Err(Error::Capacity);
         }
-        header(output, self.message_type(), n, self.request_id())?;
         match self {
             Self::Lookup {
-                expiration, block, ..
+                rid,
+                expiration,
+                block,
             } => {
-                output[8..16].copy_from_slice(&expiration.to_be_bytes());
+                block_header(output, self.message_type(), n, rid, expiration)?;
                 output[BLOCK_PREFIX..n].copy_from_slice(block);
             }
-            Self::Cache { result, .. } | Self::Delete { result, .. } => {
+            Self::Cache { rid, result } | Self::Delete { rid, result } => {
+                header(output, self.message_type(), n, rid)?;
                 output[8..12].copy_from_slice(&result.to_be_bytes())
             }
         }
         Ok(n)
+    }
+
+    /// Write only the LOOKUP response prefix, declaring the complete frame size.
+    ///
+    /// # Errors
+    /// Rejects another response type, an oversized frame or a short prefix buffer.
+    pub fn encode_lookup_prefix(self, output: &mut [u8]) -> Result<usize, Error> {
+        let Self::Lookup {
+            rid, expiration, ..
+        } = self
+        else {
+            return Err(Error::InvalidInput);
+        };
+        block_header(
+            output,
+            self.message_type(),
+            self.encoded_len()?,
+            rid,
+            expiration,
+        )?;
+        Ok(BLOCK_PREFIX)
     }
 }

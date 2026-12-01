@@ -88,7 +88,7 @@ impl Epoch<'_> {
         self.brand == previous.brand && self.serial > previous.serial
     }
 }
-/// One original copied output frame. Cancellation does not revoke its byte lease.
+/// Lease for an admitted output frame. Cancellation does not revoke it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TransmitId<'a> {
     pub(super) serial: u64,

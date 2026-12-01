@@ -1,10 +1,19 @@
-//! Bounded caller-driven local DATASTORE client. No socket, task or allocation.
+//! Bounded caller-driven local DATASTORE client with borrowed or owned frames.
 //! The protocol has no request ID: one request owns the physical connection until
 //! its single STATUS/DATA/DATA_END. Native I/O must retain the original send token
 //! through partial writes and retire the physical connection before `retire`.
+mod request_buffer;
+#[cfg(all(test, feature = "alloc"))]
+mod tests;
+
 use gnunet_types::{Duration, Error, MonoInstant};
+#[cfg(feature = "alloc")]
+use gnunet_wire::official::OwnedFrame;
 pub use gnunet_wire::official::datastore::{Data, Request, Response, Status};
 use gnunet_wire::official::{AbsoluteTime, Frame, MAX_MESSAGE_SIZE, message_type as mt};
+#[cfg(feature = "alloc")]
+use request_buffer::Owned;
+use request_buffer::{Borrowed, RequestBuffer};
 
 /// Exclusive nonzero-sized identity storage for one client lifetime.
 #[derive(Debug, Default)]
@@ -94,6 +103,19 @@ impl<'a> Send<'a, '_> {
         self.bytes
     }
 }
+/// One leased request and its original owned wire bytes.
+#[cfg(feature = "alloc")]
+#[derive(Debug)]
+#[must_use = "write this original request or retire its physical connection"]
+#[non_exhaustive]
+pub struct OwnedSend<'a> {
+    /// Preserve this token through all partial native writes.
+    pub token: Transmission<'a>,
+    /// Original encoded request, transferred out of the protocol slot.
+    pub frame: OwnedFrame,
+    /// Original deadline for the request, including time already spent queued.
+    pub deadline: MonoInstant,
+}
 /// Actual service operation, retaining keyed/unkeyed query distinction.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Kind {
@@ -179,9 +201,9 @@ pub enum Outcome {
     },
     /// DATA_END: no value, possibly also a C backend error.
     NotFound,
-    /// Canceled before any send was leased; no request bytes were exposed.
+    /// Cancelled before any request bytes were written.
     Cancelled,
-    /// Expired before any send was leased.
+    /// Expired before any request bytes were written.
     TimedOut,
     /// Original leased bytes were actually removed before any physical write.
     NotSent,
@@ -246,10 +268,16 @@ enum State {
     Waiting,
     Done(Outcome),
 }
-/// One caller-owned frame buffer plus bounded operation metadata.
-pub struct Slot<'a> {
-    bytes: &'a mut [u8],
-    length: usize,
+
+/// One caller-owned frame buffer and its operation metadata.
+pub type Slot<'a> = RequestSlot<Borrowed<'a>>;
+/// Operation metadata with frame storage allocated only at request admission.
+#[cfg(feature = "alloc")]
+pub type OwnedSlot = RequestSlot<Owned>;
+
+/// One initialized admission slot for the selected request storage profile.
+pub struct RequestSlot<B> {
+    buffer: B,
     serial: u64,
     kind: Kind,
     state: State,
@@ -263,9 +291,27 @@ impl<'a> Slot<'a> {
     /// Supply a reusable buffer; requests never retain a borrow of caller payloads.
     #[must_use]
     pub fn new(bytes: &'a mut [u8]) -> Self {
+        Self::with_buffer(Borrowed::new(bytes))
+    }
+}
+#[cfg(feature = "alloc")]
+impl OwnedSlot {
+    /// Supply an empty slot without allocating a wire buffer.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::with_buffer(Owned::new())
+    }
+}
+#[cfg(feature = "alloc")]
+impl Default for OwnedSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl<B> RequestSlot<B> {
+    const fn with_buffer(buffer: B) -> Self {
         Self {
-            bytes,
-            length: 0,
+            buffer,
             serial: 0,
             kind: Kind::Get,
             state: State::Free,
@@ -277,6 +323,46 @@ impl<'a> Slot<'a> {
         }
     }
 }
+
+enum DataMatch {
+    Any,
+    Get { kind: u32, key: Option<[u8; 64]> },
+    ZeroAnonymity { kind: u32 },
+}
+
+impl DataMatch {
+    fn from_queued(kind: Kind, bytes: &[u8]) -> Result<Self, Error> {
+        // Only lookups inspect request fields after their original write. Keep
+        // the filter for the one active request, never a copy of a queued frame.
+        match kind {
+            Kind::Get | Kind::GetKey | Kind::ZeroAnonymity => match Request::decode(bytes)? {
+                Request::Get { kind, key, .. } => Ok(Self::Get {
+                    kind,
+                    key: key.copied(),
+                }),
+                Request::ZeroAnonymity { kind, .. } => Ok(Self::ZeroAnonymity { kind }),
+                _ => Err(Error::Malformed),
+            },
+            _ => Ok(Self::Any),
+        }
+    }
+
+    fn accepts(&self, data: Data<'_>) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Get { kind, key } => {
+                (*kind == 0 || *kind == data.kind) && key.as_ref().is_none_or(|key| key == data.key)
+            }
+            Self::ZeroAnonymity { kind } => *kind == data.kind && data.anonymity == 0,
+        }
+    }
+}
+
+struct Active {
+    index: usize,
+    data: DataMatch,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum ReservationState {
     #[default]
@@ -295,19 +381,25 @@ pub struct ReservationSlot {
     amount: u64,
     entries: u32,
 }
-/// FIFO request owner. Caller slots/frame buffers and reservation slots bound all
-/// memory; only one request can be exposed to a physical MQ. Unsent requests can
-/// survive reconnect, while every exposed mutation receives an explicit unknown
-/// outcome on loss. Reservation-dependent queued work cannot migrate epochs.
-pub struct Client<'a, 's, 'b> {
+/// Allocation-free DATASTORE owner using caller frame buffers.
+pub type Client<'a, 's, 'b> = ClientState<'a, 's, Borrowed<'b>>;
+/// DATASTORE owner that transfers admitted frames directly to its I/O host.
+#[cfg(feature = "alloc")]
+pub type OwnedClient<'a, 's> = ClientState<'a, 's, Owned>;
+
+/// FIFO protocol owner with caller-buffer or heap-backed request storage.
+/// Only one request can be exposed to the physical connection. Unsent requests
+/// can survive reconnect. Exposed mutations receive an explicit unknown outcome
+/// on loss, and reservation-dependent queued work cannot migrate epochs.
+pub struct ClientState<'a, 's, B> {
     owner: &'a Instance,
-    slots: &'s mut [Slot<'b>],
+    slots: &'s mut [RequestSlot<B>],
     reservations: &'s mut [ReservationSlot],
     limits: Limits,
     epoch: Option<Epoch<'a>>,
     connection_serial: u64,
     operation_serial: u64,
-    active: Option<usize>,
+    active: Option<Active>,
     queued: usize,
     pending: usize,
     now: MonoInstant,
@@ -315,11 +407,11 @@ pub struct Client<'a, 's, 'b> {
     dropping: bool,
     closed: bool,
 }
-impl<'a, 's, 'b> Client<'a, 's, 'b> {
+impl<'a, 's, B: RequestBuffer> ClientState<'a, 's, B> {
     /// Construct over initialized caller storage. No connection or I/O is implicit.
     pub fn new(
         instance: &'a mut Instance,
-        slots: &'s mut [Slot<'b>],
+        slots: &'s mut [RequestSlot<B>],
         reservations: &'s mut [ReservationSlot],
         limits: Limits,
     ) -> Result<Self, Error> {
@@ -333,7 +425,7 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
         }
         for slot in &mut *slots {
             slot.state = State::Free;
-            slot.length = 0;
+            slot.buffer.clear();
             slot.reservation = None;
         }
         reservations.fill(ReservationSlot::default());
@@ -404,18 +496,27 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
         self.limits
     }
     /// Oldest queued operation's exact frame length and original deadline.
-    /// This lends no send authority; the host must advance time and preflight
-    /// all frame/queue allocations before calling next_send on the same owner.
+    /// This lends no send authority. The host still preflights its destination
+    /// before leasing the request.
     #[must_use]
     pub fn next_request(&self) -> Option<(Operation<'a>, usize, MonoInstant)> {
         if self.active.is_some() || self.queued == 0 || self.poisoned || self.closed {
             return None;
         }
+        let slot = &self.slots[self.first_queued()?];
+        Some((
+            self.operation(slot.serial),
+            slot.buffer.bytes().len(),
+            slot.deadline,
+        ))
+    }
+    fn first_queued(&self) -> Option<usize> {
         self.slots
             .iter()
-            .filter(|slot| slot.state == State::Queued)
-            .min_by_key(|slot| slot.serial)
-            .map(|slot| (self.operation(slot.serial), slot.length, slot.deadline))
+            .enumerate()
+            .filter(|(_, slot)| slot.state == State::Queued)
+            .min_by_key(|(_, slot)| slot.serial)
+            .map(|(index, _)| index)
     }
     /// Attach one genuinely new physical connection. There is no START message.
     pub fn begin_connection(&mut self, now: MonoInstant) -> Result<Epoch<'a>, Error> {
@@ -483,7 +584,7 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
         let index = self
             .slots
             .iter()
-            .position(|slot| slot.state == State::Free && slot.bytes.len() >= length)
+            .position(|slot| slot.state == State::Free && slot.buffer.fits(length))
             .ok_or(Error::Capacity)?;
         let kind = Kind::request(request);
         if kind == Kind::Drop && self.pending != 0 {
@@ -529,7 +630,7 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
             .operation_serial
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        request.encode(self.slots[index].bytes)?;
+        self.slots[index].buffer.encode(request, length)?;
         if let Some(r) = reservation {
             match request {
                 Request::Reserve { amount, entries } => {
@@ -551,7 +652,6 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
             }
         }
         let slot = &mut self.slots[index];
-        slot.length = length;
         slot.serial = serial;
         slot.kind = kind;
         slot.state = State::Queued;
@@ -570,10 +670,15 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
         if self.slots[index].state == State::Queued {
             self.queued -= 1;
         }
-        if self.active == Some(index) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.index == index)
+        {
             self.active = None;
         }
         self.pending -= 1;
+        self.slots[index].buffer.clear();
         self.slots[index].state = State::Done(outcome);
     }
     fn undo_queued(&mut self, index: usize) -> Result<(), Error> {
@@ -655,8 +760,8 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
                 self.interrupt(index, Interruption::TimedOut, now)?;
             }
         }
-        if let Some(active) = self.active
-            && self.slots[active]
+        if let Some(active) = &self.active
+            && self.slots[active.index]
                 .drain
                 .is_some_and(|deadline| deadline <= now)
         {
@@ -681,13 +786,12 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
             })
             .min()
     }
-    /// Lease the oldest queued exact frame. While active/draining there is no
-    /// second send; a reply cannot be assigned to a later query accidentally.
-    pub fn next_send(
+    fn lease<T>(
         &mut self,
         epoch: Epoch<'a>,
         now: MonoInstant,
-    ) -> Result<Option<Send<'a, '_>>, Error> {
+        prepare: impl FnOnce(usize, &mut RequestSlot<B>) -> Result<T, Error>,
+    ) -> Result<Option<(Transmission<'a>, T)>, Error> {
         self.check_epoch(epoch)?;
         self.advance(now)?;
         if self.poisoned {
@@ -696,27 +800,29 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
         if self.active.is_some() || self.queued == 0 {
             return Ok(None);
         }
-        let index = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.state == State::Queued)
-            .min_by_key(|(_, slot)| slot.serial)
-            .map(|(index, _)| index)
-            .ok_or(Error::NotReady)?;
+        let index = self.first_queued().ok_or(Error::NotReady)?;
         let operation = self.operation(self.slots[index].serial);
-        if self.slots[index].kind == Kind::Reserve
-            && let Some(r) = self.slots[index].reservation
+        let slot = &mut self.slots[index];
+        let data = DataMatch::from_queued(slot.kind, slot.buffer.bytes())?;
+        let prepared = prepare(index, slot)?;
+        if slot.kind == Kind::Reserve
+            && let Some(r) = slot.reservation
         {
             self.reservations[r].epoch = epoch.serial;
         }
-        self.slots[index].state = State::Leased;
-        self.active = Some(index);
+        slot.state = State::Leased;
+        self.active = Some(Active { index, data });
         self.queued -= 1;
-        Ok(Some(Send {
-            token: Transmission { epoch, operation },
-            bytes: &self.slots[index].bytes[..self.slots[index].length],
-        }))
+        Ok(Some((Transmission { epoch, operation }, prepared)))
+    }
+    fn check_lease(&self, operation: Operation<'a>) -> Result<usize, Error> {
+        let index = self.active.as_ref().ok_or(Error::Stale)?.index;
+        let slot = &self.slots[index];
+        if slot.state == State::Leased && self.operation(slot.serial) == operation {
+            Ok(index)
+        } else {
+            Err(Error::Stale)
+        }
     }
     /// Confirm full original physical write. This is not a service commit.
     /// DROP has no reply: keep an unconfirmed result and require physical close.
@@ -725,10 +831,7 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
         if self.poisoned {
             return Err(Error::NotReady);
         }
-        let index = self.index(token.operation)?;
-        if self.active != Some(index) || self.slots[index].state != State::Leased {
-            return Err(Error::Stale);
-        }
+        let index = self.check_lease(token.operation)?;
         if self.slots[index].kind == Kind::Drop {
             self.finish(index, Outcome::DropUnconfirmed);
             self.poisoned = true;
@@ -749,10 +852,7 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
     ) -> Result<(), Error> {
         self.check_epoch(token.epoch)?;
         self.clock(now)?;
-        let index = self.index(token.operation)?;
-        if self.active != Some(index) || self.slots[index].state != State::Leased {
-            return Err(Error::Stale);
-        }
+        let index = self.check_lease(token.operation)?;
         let interruption = self.slots[index].interruption.or_else(|| {
             if now >= self.slots[index].deadline {
                 Some(Interruption::TimedOut)
@@ -820,7 +920,6 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
         let index = self.index(operation)?;
         let completion = self.completion(index)?;
         self.slots[index].state = State::Free;
-        self.slots[index].length = 0;
         self.slots[index].reservation = None;
         Ok(completion)
     }
@@ -860,7 +959,8 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
             return Ok(None);
         }
         let response = Response::decode(input)?;
-        let index = self.active.ok_or(Error::Malformed)?;
+        let active = self.active.as_ref().ok_or(Error::Malformed)?;
+        let index = active.index;
         if self.slots[index].state != State::Waiting {
             return Err(Error::NotReady);
         }
@@ -868,19 +968,10 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
         if kind.status() != matches!(response, Response::Status(_)) {
             return Err(Error::Malformed);
         }
-        if let Response::Data(data) = response {
-            match Request::decode(&self.slots[index].bytes[..self.slots[index].length])? {
-                Request::Get { key, kind, .. }
-                    if (kind != 0 && kind != data.kind)
-                        || key.is_some_and(|key| key != data.key) =>
-                {
-                    return Err(Error::Malformed);
-                }
-                Request::ZeroAnonymity { kind, .. } if kind != data.kind || data.anonymity != 0 => {
-                    return Err(Error::Malformed);
-                }
-                _ => {}
-            }
+        if let Response::Data(data) = response
+            && !active.data.accepts(data)
+        {
+            return Err(Error::Malformed);
         }
         if let Some(r) = self.slots[index].reservation {
             match (kind, response) {
@@ -955,5 +1046,48 @@ impl<'a, 's, 'b> Client<'a, 's, 'b> {
         }
         self.closed = true;
         Ok(())
+    }
+}
+
+impl<'a> Client<'a, '_, '_> {
+    /// Lease the oldest queued frame, borrowing its caller-owned bytes. While a
+    /// request is active or draining, no second request can be leased.
+    pub fn next_send(
+        &mut self,
+        epoch: Epoch<'a>,
+        now: MonoInstant,
+    ) -> Result<Option<Send<'a, '_>>, Error> {
+        let leased = self.lease(epoch, now, |index, _| Ok(index))?;
+        Ok(leased.map(|(token, index)| Send {
+            token,
+            bytes: self.slots[index].buffer.bytes(),
+        }))
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> OwnedClient<'a, '_> {
+    /// Lease and transfer the oldest queued frame after reserving its destination.
+    /// The callback receives the retained allocation size in bytes, including
+    /// any spare capacity, and is called only for an eligible request.
+    ///
+    /// # Errors
+    /// A reservation error keeps the original request queued with its original
+    /// bytes and deadline. A stale epoch or a connection awaiting retirement
+    /// cannot lease a frame.
+    pub fn next_send_owned(
+        &mut self,
+        epoch: Epoch<'a>,
+        now: MonoInstant,
+        reserve: impl FnOnce(usize) -> Result<(), Error>,
+    ) -> Result<Option<OwnedSend<'a>>, Error> {
+        let leased = self.lease(epoch, now, |_, slot| {
+            Ok((slot.buffer.transfer(reserve)?, slot.deadline))
+        })?;
+        Ok(leased.map(|(token, (frame, deadline))| OwnedSend {
+            token,
+            frame,
+            deadline,
+        }))
     }
 }

@@ -83,9 +83,12 @@ RustCrypto XChaCha wrapper. X25519 uses dalek's constant-time borrowed-bit ladde
 to avoid its separate Copy Scalar intermediate. Neither change introduces
 another curve or private protocol.
 
-AEAD authenticates before returning plaintext; invalid authentication erases
-the complete mutable range. Length preflight leaves it unchanged. The IETF
-payload bound includes counters1..2^32-1 inclusive. HKDF over8160 bytes is
+AEAD authenticates before decrypting. Session payloads can transform in place
+or write directly from immutable input to an equally sized destination.
+Authentication failure erases the destination, and length refusal leaves it
+unchanged. ChaCha processes full batches using its selected backend and erases
+the explicit batch keystream. The IETF payload bound includes counters
+1 through 2^32−1. HKDF over8160 bytes is
 rejected and erased. Public-key serialization capacity failures are atomic. These safe output policies differ from unspecified/retained C failed-output
 contents, which are never treated as valid outputs in the differential.
 

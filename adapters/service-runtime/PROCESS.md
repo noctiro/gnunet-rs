@@ -12,10 +12,13 @@ PID. Cloning it copies lookup identity only. Actions validate the complete live
 token before touching native resources; a numeric PID cannot reconstruct it.
 Retired tokens cannot target a replacement or another registry.
 
-Active children and untaken completions share bounded admission credit.
-Generation exhaustion refuses new admission without preventing existing cleanup.
-Each completed receipt releases credit exactly once when taken. Native errors
-preserve original records unless the OS proves ownership has already been lost.
+Active children and untaken completions share bounded admission credit. The
+registry grows on demand. Before creating a child, it reserves room for both
+the live record and its exit receipt, including optional resource observations.
+Taking the receipt releases the credit. Generation exhaustion refuses new
+admission without preventing existing cleanup.
+Native errors preserve original records unless the OS proves ownership has
+already been lost.
 Callers explicitly drain the final registry. Drop closes local resources without
 terminating children, inventing exit receipts or waiting for child exit.
 

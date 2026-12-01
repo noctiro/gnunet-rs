@@ -10,6 +10,7 @@ use gnunet_transport::{
     p2p::{Challenge, Validation},
 };
 use gnunet_types::Error;
+use gnunet_wire::official::FrameStorage;
 struct Key(EddsaPrivateKey);
 impl Signer for Key {
     fn identity(&self) -> PeerId {
@@ -125,7 +126,7 @@ impl Harness {
     fn wire(&mut self, b: &[u8]) -> Result<(), Error> {
         self.receive(false, &incoming(self.remote.identity(), b, self.now))
     }
-    fn drain(&mut self) -> Result<Vec<Vec<u8>>, Error> {
+    fn drain(&mut self) -> Result<Vec<FrameStorage>, Error> {
         let mut out = Vec::new();
         for _ in 0..8192 {
             let Some(effect) = self.engine.output() else {

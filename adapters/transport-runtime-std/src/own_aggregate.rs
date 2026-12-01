@@ -4,6 +4,7 @@
 //! record, renew a candidate or claim Node readiness. Keep the original owner
 //! until its completion is handled and actual native cursor quiescence is known.
 use crate::own::ObservedAuthority;
+use gnunet_hello::SIGNATURE_PURPOSE;
 use gnunet_pils::client as pc;
 use gnunet_pils_host::client::{Client as NativeClient, Error as NativeError};
 use gnunet_transport::own_hello::{HelloCandidate, HelloOfferId};
@@ -247,13 +248,11 @@ impl<'a> OriginalHelloSignature<'a> {
     /// Borrow only this exact actual completion. A foreign operation is refused
     /// before candidate state changes. Context loss first retires original intent;
     /// no later same-peer/new-MQ identity may adopt that old signature.
-    /// Insufficient common scratch leaves the original completion retryable.
     pub fn apply<const O: usize>(
         &mut self,
         candidate: &mut HelloCandidate,
         completion: &pc::Completion<'a>,
         client: &NativeClient<'a, O>,
-        scratch: &mut [u8],
     ) -> Result<HelloSignatureResult, NativeError> {
         self.check_candidate(candidate)?;
         if self.applied || !self.pure_admitted || completion.operation() != self.operation {
@@ -271,10 +270,10 @@ impl<'a> OriginalHelloSignature<'a> {
                     return Err(Error::Authentication.into());
                 }
                 if self.retiring {
-                    peer.verify(7, candidate.signed_region(), signature)?;
+                    peer.verify(SIGNATURE_PURPOSE, candidate.signed_region(), signature)?;
                     return self.retirement_result(candidate, client);
                 }
-                if candidate.signed(&self.plan.offer, *peer, *signature, scratch)? {
+                if candidate.signed(&self.plan.offer, *peer, *signature)? {
                     self.pure_admitted = false;
                     self.applied = true;
                     Ok(HelloSignatureResult::Verified)

@@ -2,7 +2,7 @@
 //! encoder; signed body/profile attribution belongs to its original signer/hash.
 //! This module never falls back by trying host byte orders or modifies signatures.
 use crate::core::{
-    self, BodyLayout, OriginalLayout, OriginalSigner,
+    self, BodyLayout, OriginalLayout, OriginalSigner, archive::CommittedRoomHistory,
     wire::{self, padding, profile::Profile},
 };
 use gnunet_types::Error as Fault;
@@ -226,6 +226,7 @@ impl Policy {
         core: &core::Core<'_>,
         source: core::Source<'_>,
         raw: &[u8],
+        archive: Option<CommittedRoomHistory<'_, '_>>,
     ) -> Result<OriginalLayout, core::Error> {
         let (public, _) = core.service_client(source)?;
         let header = Envelope::decode(raw)?.header()?;
@@ -236,7 +237,16 @@ impl Policy {
         let rule = self.rules.iter().find(
             |r| matches!(r.selector,Selector::Message{room:r,hash,..}if r==*key&&hash==digest),
         );
-        let body = if let Some(rule) = rule {
+        let body = if let Some((kind, layout)) = archive
+            .map(|archive| archive.detached_layout(&digest))
+            .transpose()?
+            .flatten()
+        {
+            if kind != header.kind || layout.signer.is_some_and(|actual| actual != signer) {
+                return Err(Fault::Authentication.into());
+            }
+            layout.body
+        } else if let Some(rule) = rule {
             if !matches!(rule.selector,Selector::Message{signer:expected,..}if expected==signer) {
                 return Err(Fault::Authentication.into());
             }
@@ -260,6 +270,7 @@ impl Policy {
         raw: &[u8],
         relay: [u8; 32],
         mode: padding::Decode,
+        archive: Option<CommittedRoomHistory<'_, '_>>,
     ) -> Result<OriginalLayout, core::Error> {
         let transport = self.transport(&relay).incoming_padding;
         let env = Envelope::decode(raw)?;
@@ -271,6 +282,19 @@ impl Policy {
             .ok_or(Fault::Malformed)?;
         let digest = gnunet_crypto::hash512(raw.get(68..end).ok_or(Fault::Truncated)?);
         let key = core.room_key(room)?;
+        if let Some((kind, layout)) = archive
+            .map(|archive| archive.detached_layout(&digest))
+            .transpose()?
+            .flatten()
+        {
+            if kind != header.kind {
+                return Err(Fault::Authentication.into());
+            }
+            return Ok(OriginalLayout {
+                padding: transport,
+                ..layout
+            });
+        }
         if let Some(rule) = self.rules.iter().find(
             |r| matches!(r.selector,Selector::Message{room:r,hash,..}if r==*key&&hash==digest),
         ) {

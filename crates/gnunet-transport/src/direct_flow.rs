@@ -185,32 +185,21 @@ impl<'scope> DirectFlow<'scope> {
         admit: impl FnOnce(&[u8]) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let size = self.payload_size(input)?;
-        self.send_charged_frame(input, size, admit)
-    }
-
-    pub(crate) fn send_fragment<T>(
-        &mut self,
-        encoded: &[u8],
-        admit: impl FnOnce(&[u8]) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        self.require_live()?;
-        self.send_charged_frame(encoded, encoded.len() as u64, admit)
+        self.send_charged(size, || admit(input))
     }
 
     pub(crate) fn send_classified<T>(
         &mut self,
-        input: &[u8],
-        admit: impl FnOnce(&[u8]) -> Result<T, Error>,
+        size: usize,
+        admit: impl FnOnce() -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let size = self.check_extent(input.len())?;
-        self.send_charged_frame(input, size, admit)
+        self.send_charged(self.check_extent(size)?, admit)
     }
 
-    fn send_charged_frame<T>(
+    fn send_charged<T>(
         &mut self,
-        input: &[u8],
         size: u64,
-        admit: impl FnOnce(&[u8]) -> Result<T, Error>,
+        admit: impl FnOnce() -> Result<T, Error>,
     ) -> Result<T, Error> {
         let debit = self
             .outbound_used
@@ -220,7 +209,7 @@ impl<'scope> DirectFlow<'scope> {
             self.dirty = true;
             return Err(Error::WouldBlock);
         }
-        let admitted = admit(input)?;
+        let admitted = admit()?;
         self.outbound_used = debit;
         Ok(admitted)
     }

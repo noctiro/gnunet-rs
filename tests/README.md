@@ -62,7 +62,9 @@ groups, pushes to `main`, version tags and manual dispatch.
 | Windows x86_64 / ARM64 | `verify native` |
 | FreeBSD 14.5 / 15.1 x86_64 | The same native contract, plus Python controls, as an unprivileged VM user |
 | Cortex-M0 / Cortex-M4 / RV32IMAC | Embedded compilation and no-allocation checks |
-| Android, iOS and OpenHarmony standard | Isolated Rust SDK cross-compilation checks for the documented application ABIs |
+| Android | SDK cross-compilation and app build from the Maven ZIP |
+| iOS | SDK cross-compilation and unsigned app and extension builds from the uploaded Swift package archive |
+| OpenHarmony standard | SDK cross-compilation and unsigned HAP build from the uploaded source HAR |
 
 Source policies run once before native and reference jobs. The native matrix
 keeps `fail-fast: false`, so one platform failure does not cancel the others.
@@ -131,8 +133,13 @@ cargo xtask verify daemon-reference
 
 The daemon group runs C client→Rust service and Rust client→C service, including
 absolute SET and selector GET through the standalone Rust `gnunet-statistics`,
-WATCH, persistence and selected restart/failure cases. Results identify their
-actual source, binary and reference inputs.
+numeric WATCH updates, persistence and selected restart/failure cases. Results
+identify their actual source, binary and reference inputs.
+
+The Linux CI job exports a separate
+[initial WATCH evidence bundle](../tools/external-contracts/README.md#statistics-watch)
+for the official C client against Rust STATISTICS and the standalone Rust client
+against the official C service.
 
 ## Specialized profiles
 

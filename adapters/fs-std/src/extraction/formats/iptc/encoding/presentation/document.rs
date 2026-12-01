@@ -12,7 +12,6 @@ pub(super) struct Document {
     index: usize,
     inactive: Vec<StoredPage>,
     inactive_bytes: usize,
-    home_row: usize,
     limit: usize,
     layout: Layout,
     page_paths: Paths,
@@ -30,7 +29,6 @@ impl Document {
             index: 0,
             inactive: Vec::new(),
             inactive_bytes: 0,
-            home_row: 0,
             limit,
             layout: Layout::default(),
             page_paths: Paths::default(),
@@ -74,16 +72,8 @@ impl Document {
         self.page_paths.set_from(self.index.checked_add(1)?, path)
     }
 
-    pub(super) fn set_home(&mut self, row: usize) -> Option<()> {
-        if row > self.limit {
-            return None;
-        }
-        self.home_row = row;
-        Some(())
-    }
-
     pub(super) fn form_feed(&mut self) -> Option<()> {
-        self.switch(self.index.checked_add(1)?, self.home_row)
+        self.switch(self.index.checked_add(1)?, self.active.page_home())
     }
 
     pub(super) fn move_to(&mut self, target: Coordinate) -> Option<()> {
@@ -112,7 +102,7 @@ impl Document {
             .map_or(target, |page| target.max(page.index));
         let last = if keep { last.max(self.index) } else { last };
         let available = self.limit.checked_sub(last)?.checked_sub(inactive_bytes)?;
-        if incoming.max(row.checked_add(self.active.cursor().1)?) > available {
+        if incoming > available || !self.active.permits_page_cursor(row, available) {
             return None;
         }
         if keep || stored.is_some() {

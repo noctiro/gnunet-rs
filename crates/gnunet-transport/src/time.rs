@@ -75,6 +75,31 @@ fn add(base: u64, duration: RelativeTime) -> Result<u64, Error> {
         .ok_or(Error::Overflow)
 }
 
+/// Lower bound on the next expiry in a bounded table. Removing or extending
+/// its earliest entry can leave the bound early until the next sweep.
+#[derive(Default)]
+pub(crate) struct DeadlineSweep(Option<MonoInstant>);
+
+impl DeadlineSweep {
+    pub(crate) fn include(&mut self, deadline: MonoInstant) {
+        self.0 = Some(self.0.map_or(deadline, |earliest| earliest.min(deadline)));
+    }
+
+    pub(crate) fn due(&self, now: MonoInstant) -> bool {
+        self.0.is_some_and(|earliest| earliest <= now)
+    }
+
+    /// Clear a due bound before rebuilding it from the remaining entries.
+    pub(crate) fn start(&mut self, now: MonoInstant) -> bool {
+        if self.due(now) {
+            self.0 = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(all(test, feature = "alloc"))]
 mod tests {
     use super::*;

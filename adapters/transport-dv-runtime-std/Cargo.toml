@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 [dependencies]
 gnunet-transport = { workspace = true, features = ["alloc"] }
-gnunet-transport-dv-crypto.workspace = true
+gnunet-transport-dv-crypto = { workspace = true, features = ["alloc"] }
 gnunet-transport-dv-crypto-host.workspace = true
 gnunet-transport-dv-store-host.workspace = true
 gnunet-pils = { workspace = true, features = ["alloc"] }
@@ -18,5 +18,7 @@ gnunet-types.workspace = true
 gnunet-crypto.workspace = true
 tokio = { workspace = true, features = ["time"] }
 zeroize = { workspace = true, features = ["alloc"] }
+[dev-dependencies]
+gnunet-session-crypto.workspace = true
 [lints]
 workspace = true

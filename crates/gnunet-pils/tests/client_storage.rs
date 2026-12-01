@@ -4,6 +4,8 @@
     clippy::panic_in_result_fn,
     reason = "Fallible storage/lifecycle regressions assert independent protocol and capacity facts"
 )]
+use gnunet_crypto::EddsaPrivateKey;
+use gnunet_hello::{BLOCK_HEADER_LEN, HelloBuilder, Scratch, Workspace};
 use gnunet_pils::{
     HelloLimits, MasterKey, Profile, Service,
     client::{
@@ -11,13 +13,71 @@ use gnunet_pils::{
     },
 };
 use gnunet_types::Error;
-use gnunet_wire::official::{AbsoluteTime, SignaturePurpose};
+use gnunet_wire::official::{
+    AbsoluteTime, SignaturePurpose,
+    pils::{PEER_UPDATE_PREFIX, PeerUpdate},
+};
 fn limits() -> HelloLimits {
     HelloLimits {
         maximum_input_bytes: 65535,
         maximum_address_bytes: 4096,
         maximum_addresses: 64,
     }
+}
+#[test]
+fn canonical_announcements_need_no_scratch_and_unordered_ones_keep_the_original_wire()
+-> Result<(), Error> {
+    let profile = Profile::ReferenceDeterministic;
+    let mut instance = Instance::new();
+    let mut client = HeapClient::<1>::new(&mut instance, profile, limits())?;
+    let now = AbsoluteTime::from_micros(100);
+    let epoch = client.begin_connection(now)?;
+
+    let mut addresses = [0; 64];
+    let mut builder = HelloBuilder::new(&mut addresses, limits());
+    let first = b"z://first";
+    builder.add_address(first)?;
+    builder.add_address(b"a://second")?;
+    let key = EddsaPrivateKey::from_seed([19; 32]);
+    let hello = builder.sign(&key, AbsoluteTime::NEVER, profile.hello())?;
+    let address_bytes = hello.address_bytes().len();
+    let hash = hello.address_hash(profile.hello());
+    let mut block = vec![0; hello.block_len()?];
+    hello.encode_block(&mut block)?;
+    let mut reordered = block.clone();
+    reordered[BLOCK_HEADER_LEN..].rotate_left(first.len() + 1);
+
+    let mut workspace = Workspace::default();
+    let mut frame = vec![0; PEER_UPDATE_PREFIX + block.len()];
+    for (wire_block, normalize) in [(block.as_slice(), false), (&reordered, true)] {
+        PeerUpdate {
+            hash,
+            block: wire_block,
+        }
+        .encode(&mut frame)?;
+        let Inbound::Identity { identity, .. } = client.receive_with_scratch(
+            epoch,
+            &mut frame,
+            Scratch::Growable(&mut workspace),
+            now,
+        )?
+        else {
+            return Err(Error::NotReady);
+        };
+        let announcement = client.announcement().ok_or(Error::NotReady)?;
+        assert_eq!(identity.address_hash(), hash);
+        assert_eq!(announcement.block(), wire_block);
+        if normalize {
+            assert!(
+                (address_bytes..=limits().maximum_address_bytes)
+                    .contains(&workspace.retained_bytes())
+            );
+        } else {
+            assert_eq!(workspace.retained_bytes(), 0);
+        }
+        assert!(frame.iter().all(|byte| *byte == 0));
+    }
+    Ok(())
 }
 #[test]
 fn exact_native_backing_handles_full_wire_request_without_embedding_payload_arrays()

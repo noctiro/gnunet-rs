@@ -166,7 +166,9 @@ fn actual_unix_partial_io_and_cached_hosts_do_not_open_udp() -> Result<(), E> {
         let p = path("partial");
         let listener = local::bind(&p)?;
         let l = Limits {
-            io_slice_bytes: 1,
+            // END fits only after the first address has partially drained.
+            max_pending_bytes: 17,
+            io_slice_bytes: 3,
             ..Limits::default()
         };
         setup!(host, l, 4, b"192.0.2.7 owned.example\n");
@@ -178,7 +180,9 @@ fn actual_unix_partial_io_and_cached_hosts_do_not_open_udp() -> Result<(), E> {
             let first = frame(&mut s).await?;
             assert_eq!(data(&first), [192, 0, 2, 7]);
             assert_eq!(&first[4..8], &7u32.to_ne_bytes());
-            assert!(data(&frame(&mut s).await?).is_empty());
+            let end = frame(&mut s).await?;
+            assert_eq!(&end[4..8], &7u32.to_ne_bytes());
+            assert!(data(&end).is_empty());
             Ok::<_, E>(())
         })
         .await??;
@@ -227,6 +231,69 @@ fn actual_tcp_any_a_then_aaaa_and_native_unicode_question() -> Result<(), E> {
         Ok(())
     })
 }
+
+#[test]
+fn tcp_idle_expiry_renews_on_io_and_reopens_capacity() -> Result<(), E> {
+    rt().block_on(async {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let address = listener.local_addr()?;
+        let port = Listener::Tcp(&listener);
+        let connect = async || {
+            let client = TcpStream::connect(address).await?;
+            let accepted = poll_fn(|cx| port.poll_canonical_connection(cx)).await?;
+            Ok::<_, E>((client, accepted))
+        };
+        let limits = Limits {
+            max_connections: 2,
+            idle_timeout: Duration::from_millis(500),
+            ..Limits::default()
+        };
+        tokio::time::pause();
+        setup!(host, limits, 4, b"192.0.2.7 owned.example\n");
+        let (mut active, accepted) = connect().await?;
+        assert!(host.admit(accepted, |_| {})?);
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let (mut idle, accepted) = connect().await?;
+        let idle_admitted = Instant::now();
+        assert!(host.admit(accepted, |_| {})?);
+        let (_rejected, accepted) = connect().await?;
+        assert!(!host.admit(accepted, |_| {})?);
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        let request = req(7, Family::V4, b"owned.example");
+        active.write_all(&request).await?;
+        driven(&mut host, &[], async {
+            assert_eq!(data(&frame(&mut active).await?), [192, 0, 2, 7]);
+            assert!(data(&frame(&mut active).await?).is_empty());
+            Ok::<_, E>(())
+        })
+        .await??;
+
+        // With no traffic or listener in the drive, the native idle alarm
+        // must close the second client while the refreshed first one remains.
+        let mut closed = [0; 1];
+        assert_eq!(driven(&mut host, &[], idle.read(&mut closed)).await??, 0);
+        assert!(idle_admitted.elapsed() >= limits.idle_timeout);
+        assert_eq!(host.connections(), 1);
+        assert_eq!(host.report().closed, 1);
+
+        let (mut replacement, accepted) = connect().await?;
+        assert!(host.admit(accepted, |_| {})?);
+        replacement.write_all(&request).await?;
+        driven(&mut host, &[], async {
+            assert_eq!(data(&frame(&mut replacement).await?), [192, 0, 2, 7]);
+            assert!(data(&frame(&mut replacement).await?).is_empty());
+            Ok::<_, E>(())
+        })
+        .await??;
+        assert_eq!(host.report().admitted, 3);
+        assert_eq!(host.report().rejected, 1);
+        host.shutdown(ShutdownMode::Immediate)?;
+        assert_eq!(host.report().closed, 3);
+        Ok(())
+    })
+}
+
 #[test]
 fn actual_ipv6_dns_transport_ptr_and_wrong_id_malformed_are_nonterminal() -> Result<(), E> {
     rt().block_on(async {
@@ -543,15 +610,35 @@ fn actual_ipc_no_upstream_uses_original_thirty_second_monotonic_deadline() -> Re
 }
 #[test]
 fn actual_consumed_dns_capacity_error_retains_datagram_and_original_owner() -> Result<(), E> {
+    // A compressed owner still consumes its full name in the expanded arena.
+    let name = b"capacity.example";
+    let one_answer_arena = 2 * (name.len() + 2) + 4;
+    dns_capacity_retains_datagram(
+        "expanded-resource",
+        Limits {
+            dns_arena_bytes: one_answer_arena - 1,
+            ..Limits::default()
+        },
+        name,
+        1,
+    )?;
+    dns_capacity_retains_datagram("cache-resource", Limits::default(), name, 129)
+}
+
+fn dns_capacity_retains_datagram(
+    label: &str,
+    limits: Limits,
+    name: &[u8],
+    count: u16,
+) -> Result<(), E> {
     rt().block_on(async {
-        let p = path("resource");
+        let p = path(label);
         let listener = local::bind(&p)?;
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-        setup!(host, Limits::default(), 4, b"");
+        setup!(host, limits, 4, b"");
         host.add_dns_endpoint(udp.local_addr()?)?;
         let mut s = UnixStream::connect(&p).await?;
-        s.write_all(&req(44, Family::V4, b"capacity.example"))
-            .await?;
+        s.write_all(&req(44, Family::V4, name)).await?;
         let mut q = [0; 512];
         let (n, peer) = driven(
             &mut host,
@@ -561,8 +648,8 @@ fn actual_consumed_dns_capacity_error_retains_datagram_and_original_owner() -> R
         .await??;
         let one = answer(&q[..n], 1, &[192, 0, 2, 44]);
         let mut response = one.clone();
-        response[6..8].copy_from_slice(&129u16.to_be_bytes());
-        for _ in 1..129 {
+        response[6..8].copy_from_slice(&count.to_be_bytes());
+        for _ in 1..count {
             response.extend_from_slice(&one[n..]);
         }
         udp.send_to(&response, peer).await?;

@@ -9,7 +9,6 @@ use crate::discovery::{Membership, Operation, Pending, Row};
 pub struct InterfaceUpdate<'communicator> {
     state: &'communicator mut discovery::State,
     sockets: &'communicator mut [DatagramSocket],
-    defaults: usize,
     rows: Vec<Row>,
 }
 impl std::fmt::Debug for InterfaceUpdate<'_> {
@@ -27,12 +26,11 @@ impl InterfaceUpdate<'_> {
         let Self {
             state,
             sockets,
-            defaults,
             rows,
         } = self;
         state.rows = rows;
         state.cursor = 0;
-        for (socket, owner) in sockets.iter_mut().take(defaults).enumerate() {
+        for (socket, owner) in sockets.iter_mut().enumerate() {
             let Some(pending) = state.pending[socket] else {
                 continue;
             };
@@ -138,8 +136,7 @@ impl<'id> Communicator<'id> {
         let state = self.discovery.as_mut().ok_or(Error::NotReady)?;
         Ok(InterfaceUpdate {
             state,
-            sockets: &mut self.sockets,
-            defaults: self.defaults,
+            sockets: self.sockets.defaults_mut(),
             rows,
         })
     }
@@ -162,9 +159,9 @@ impl<'id> Communicator<'id> {
         if let Some(failure) = self.burst_native_guard(cx) {
             return Some(failure);
         }
-        for index in 0..self.defaults {
-            if let Err(error) = self.sockets[index].poll_discovery_guard(cx) {
-                self.sockets[index].cancel_discovery();
+        for (index, socket) in self.sockets.defaults_mut().iter_mut().enumerate() {
+            if let Err(error) = socket.poll_discovery_guard(cx) {
+                socket.cancel_discovery();
                 let Some(state) = self.discovery.as_mut() else {
                     return Some(Error::Stale.into());
                 };
@@ -194,17 +191,18 @@ impl<'id> Communicator<'id> {
         let Some(state) = self.discovery.as_mut() else {
             return Ok(None);
         };
-        for index in 0..self.defaults {
+        let sockets = self.sockets.defaults_mut();
+        for (index, socket) in sockets.iter_mut().enumerate() {
             if let Some((operation, error)) = state.failures[index].take() {
                 return Ok(Some(failed(index, operation, error)));
             }
             let Some(pending) = state.pending[index] else {
                 continue;
             };
-            match self.sockets[index].poll_discovery_send(cx) {
+            match socket.poll_discovery_send(cx) {
                 Poll::Pending => {}
                 Poll::Ready(Err(error)) => {
-                    self.sockets[index].cancel_discovery();
+                    socket.cancel_discovery();
                     state.pending[index] = None;
                     if isolated(&error) {
                         return Ok(Some(failed(
@@ -232,10 +230,8 @@ impl<'id> Communicator<'id> {
                 }
             }
         }
-        let v6 = self
-            .sockets
+        let v6 = sockets
             .iter()
-            .take(self.defaults)
             .position(|socket| socket.profile() == Profile::Ipv6);
         if let Some(socket) = v6 {
             if let Some(at) = state.memberships.iter().position(|membership| {
@@ -246,7 +242,7 @@ impl<'id> Communicator<'id> {
             }) {
                 let index = state.memberships[at].index;
                 let retry = retry_at(state, now)?;
-                match self.sockets[socket].leave_discovery(&discovery::IPV6_GROUP, index) {
+                match sockets[socket].leave_discovery(&discovery::IPV6_GROUP, index) {
                     Ok(()) => {
                         state.memberships.swap_remove(at);
                         return Ok(Some(Activity::Discovery));
@@ -284,7 +280,7 @@ impl<'id> Communicator<'id> {
                 let result = if state.memberships.len() == state.configuration.interfaces {
                     Err(Error::Capacity.into())
                 } else {
-                    self.sockets[socket].join_discovery(&discovery::IPV6_GROUP, index)
+                    sockets[socket].join_discovery(&discovery::IPV6_GROUP, index)
                 };
                 match result {
                     Ok(()) => {
@@ -316,7 +312,7 @@ impl<'id> Communicator<'id> {
                 continue;
             }
             let interface = state.rows[index].interface;
-            let Some(socket) = self.sockets.iter().take(self.defaults).position(|socket| {
+            let Some(socket) = sockets.iter().position(|socket| {
                 matches!(
                     (socket.profile(), interface.source),
                     (Profile::Ipv4, SocketAddr::V4(_)) | (Profile::Ipv6, SocketAddr::V6(_))
@@ -324,7 +320,7 @@ impl<'id> Communicator<'id> {
             }) else {
                 continue;
             };
-            if self.sockets[socket].has_pending_send() {
+            if sockets[socket].has_pending_send() {
                 continue;
             }
             let hard = Instant::now()
@@ -332,10 +328,10 @@ impl<'id> Communicator<'id> {
                 .ok_or(Error::Overflow)?;
             let due = retry_at(state, now)?;
             let operation = state.sequence.checked_add(1).ok_or(Error::Overflow)?;
-            let target = interface.target(self.sockets[socket].local_address().port())?;
+            let target = interface.target(sockets[socket].local_address().port())?;
             let packet = state.packet(index, identity)?;
             // Check the original native budget again after synchronous signing.
-            let result = self.sockets[socket].queue_discovery(
+            let result = sockets[socket].queue_discovery(
                 interface.source,
                 interface.index,
                 target,

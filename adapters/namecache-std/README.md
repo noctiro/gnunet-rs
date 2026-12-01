@@ -10,14 +10,19 @@ writer lease for a private directory and restores structurally valid, unexpired
 query records before the caller signals readiness. The file backend stores one
 opaque encrypted block per query, synchronizes each replacement file before
 atomic publication and synchronizes directory changes where the platform supports
-that barrier. Windows supports normal restart recovery with native file flush and
-rename operations.
+that barrier. Recovery moves structurally checked file buffers into the cache. Windows
+supports normal restart recovery with native file flush and rename operations.
 
 Both backends derive query and expiration from the enclosed block and retain the
 greatest-expiring version. Lookups return the exact stored block and its expiry.
+Queued hits share compact cache buffers and keep their original bytes after a
+replacement or deletion. If a buffer has spare capacity, only the visible bytes
+are copied so the queue cannot pin more ciphertext than it charges.
 Consumers check the carried-key signature. Maintenance applies the strict
-`expiry < now` predicate using the process clock and removes files in bounded
-batches. Its logical clock target survives a clock rollback.
+`expiry < now` predicate using the process clock. The file worker selects
+and removes a bounded batch, then compacts the in-memory index. A sweep is
+rescheduled when no rows are expired at the sampled cutoff. The logical clock
+target survives a clock rollback.
 
 ## Interfaces and request lifetime
 
@@ -26,13 +31,14 @@ clock. `server::Limits` bounds admitted sources, framing, TX credits, syscall
 slices and source deadlines. The [normal service](../../apps/gnunet-service-namecache/README.md)
 maps its configuration onto the shared server across all supported platforms.
 
-The host reserves reply credit before dispatch. It keeps the original input
-deadline while waiting for output credit or a file operation. The Tokio blocking
-pool runs one file operation at a time. The host continues native socket I/O
-while preventing other requests from observing an uncommitted change. If storage
-returns an error the host closes the sources and returns the error. A committed
-reply belongs to its original connection and request ID, even if that connection
-closes before delivery.
+The host reserves reply credit before dispatch and keeps the original input
+deadline during output or storage waits. A blocking file operation owns the
+cache and writer lease until completion, and writes from the retained ciphertext.
+Source readiness and deadlines are indexed. Storage completion makes waiting
+requests eligible one at a time, and a completed write releases output credit.
+Socket I/O continues while the file operation runs. If storage fails, the host
+closes the sources and returns the error. A persistent change is acknowledged
+after its commit succeeds, on the original live connection.
 
 The caller drives the server and closes the original sockets on shutdown.
 `finish_storage` collects the outcome of any final file operation. Soft

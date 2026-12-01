@@ -415,8 +415,7 @@ pub(super) async fn run(
         closed: false,
     };
     let mut pools = settings.service.allocate()?;
-    let mut slots = pools.slots()?;
-    let (storage, channels) = slots.split();
+    let (storage, channels) = pools.split()?;
     let mut domain = core::Instance::new();
     let engine = core::Engine::new(&mut domain, storage, settings.service.core)?;
     let server = server::Server::new(
@@ -556,7 +555,7 @@ pub(super) async fn run(
             let actual_name = &actual.name;
             let actual_index = actual.index;
             let mut output=io::stdout().lock();
-            writeln!(output,"READY vpn wire=0.29.1 tun={} index={} mode={} native-plan=observed packet-source={} cadet=attached configured-exits={} automatic-regex={} shared-packet-bytes={} runtime=current-thread remote-reachability=unasserted",actual_name,actual_index,settings.mode.label(),if owners.vpn.uses_helper(){"helper-pipes"}else if cfg!(windows){"wintun-rings"}else{"native-fd"},settings.service.exits.len(),if settings.service.regex.is_some(){"on-demand-client"}else{"disabled"},settings.service.backing_bytes())?;
+            writeln!(output,"READY vpn wire=0.29.1 tun={} index={} mode={} native-plan=observed packet-source={} cadet=attached configured-exits={} automatic-regex={} shared-packet-limit-bytes={} runtime=current-thread remote-reachability=unasserted",actual_name,actual_index,settings.mode.label(),if owners.vpn.uses_helper(){"helper-pipes"}else if cfg!(windows){"wintun-rings"}else{"native-fd"},settings.service.exits.len(),if settings.service.regex.is_some(){"on-demand-client"}else{"disabled"},settings.service.packet_backing_limit())?;
             output.flush()?;
         }
         tokio::time::timeout_at(startup, gnunet_program_host::service::acknowledge_ready(

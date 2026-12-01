@@ -11,65 +11,136 @@ impl<'n, 'g> Server<'n, 'g> {
             .ok_or(Fault::Overflow)?
             .min(hard))
     }
-    fn maintain(&mut self, observe: &mut impl FnMut(Event)) -> Result<bool, Error> {
-        let mut changed = false;
-        let native = Instant::now();
-        let now = self.last_now;
-        for entry in self.jobs.iter_mut().flatten() {
-            entry.job.expire(now);
-            if native >= entry.hard {
-                entry.job.expire(entry.job.deadline());
-            }
-            if entry.job.response().is_some() && entry.output_until.is_none() {
+    fn reconcile_job(
+        &mut self,
+        tag: Tag,
+        native: Instant,
+        observe: &mut impl FnMut(Event),
+    ) -> Result<bool, Error> {
+        let entry = self.jobs.state_mut(tag).ok_or(Fault::StaleGeneration)?;
+        entry.job.expire(self.last_now);
+        if native >= entry.hard && entry.job.status().end.is_none() {
+            entry.job.expire(entry.job.deadline());
+        }
+        let status = entry.job.status();
+        if status.output_debt {
+            if entry.output_until.is_none() {
                 entry.output_until = Some(
                     native
                         .checked_add(self.limits.output_lifetime)
                         .ok_or(Fault::Overflow)?,
                 );
             }
+        } else {
+            entry.output_until = None;
         }
-        let mut close = None;
-        for (row, peer) in self.peers.iter().enumerate() {
-            let Some(peer) = peer else { continue };
-            if peer.first && native >= peer.first_until
-                || peer.input_until.is_some_and(|t| native >= t)
-            {
-                close = Some((row, CloseCause::Deadline));
-                break;
+        let (client, rid) = (entry.client, entry.rid);
+        let expired_output = entry.output_until.is_some_and(|due| native >= due);
+        let terminal = entry.close_reason();
+        let quiescent = entry.job.quiescent();
+        self.jobs.reindex_deadlines(tag);
+
+        if let Some(client) = client {
+            let peer = self
+                .peers
+                .get_mut(client.slot)
+                .filter(|peer| peer.client.id == client)
+                .ok_or(Fault::StaleGeneration)?;
+            if expired_output {
+                self.close_peer(client.slot, CloseCause::Deadline, observe);
+                return Ok(true);
             }
-            let mut has_jobs = false;
-            for entry in self
-                .jobs
-                .iter()
-                .flatten()
-                .filter(|e| e.client.as_ref() == Some(&peer.client))
-            {
-                has_jobs = true;
-                if entry.output_until.is_some_and(|t| native >= t) {
-                    close = Some((row, CloseCause::Deadline));
-                    break;
-                }
-                if !entry.stopped
-                    && entry.job.response().is_none()
-                    && let Some(end) = entry.job.status().end
-                    && end != End::Complete
-                {
-                    close = Some((row, CloseCause::Provider(end)));
-                    break;
-                }
+            if let Some(end) = terminal {
+                self.close_peer(client.slot, CloseCause::Provider(end), observe);
+                return Ok(true);
             }
-            if close.is_some() {
-                break;
-            }
-            if self.shutdown.is_some() && !has_jobs {
-                close = Some((row, CloseCause::Shutdown));
-                break;
+            if peer.mark_output(rid, tag, status.output_debt)? {
+                self.peers.schedule(client.slot);
             }
         }
-        if let Some((row, cause)) = close {
-            self.close_peer(row, cause, observe);
+        if quiescent && !self.owns_provider(tag) {
+            self.retire_job(tag, client, rid)?;
+            return Ok(true);
+        }
+
+        let can_offer = client.is_some()
+            && status.end.is_none()
+            && !status.provider_debt
+            && !status.output_debt;
+        self.jobs
+            .route(tag, can_offer.then_some(jobs::Lane::Ready))?;
+        Ok(false)
+    }
+
+    fn owns_provider(&self, tag: Tag) -> bool {
+        self.ns_active
+            .as_ref()
+            .is_some_and(|active| active.binding.tag == tag)
+            || self
+                .gns_active
+                .as_ref()
+                .is_some_and(|active| active.binding.tag == tag)
+            || self.scan.as_ref().is_some_and(|scan| scan.tag == tag)
+    }
+
+    fn retire_job(&mut self, tag: Tag, client: Option<ClientId>, rid: u32) -> Result<(), Error> {
+        if let Some(client) = client {
+            let peer = self
+                .peers
+                .get_mut(client.slot)
+                .filter(|peer| peer.client.id == client)
+                .ok_or(Fault::StaleGeneration)?;
+            peer.requests.unlink(rid, tag)?;
+            if self.shutdown.is_some() && peer.requests.is_empty() {
+                self.peers.schedule(client.slot);
+            }
+        }
+        let entry = self.jobs.remove(tag).ok_or(Fault::StaleGeneration)?;
+        if entry.job.status().outcome_unknown {
+            self.report.unknown = self.report.unknown.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn maintain(&mut self, observe: &mut impl FnMut(Event)) -> Result<bool, Error> {
+        let native = Instant::now();
+        let mut changed = false;
+        if let Some((due, slot)) = self.peers.first_deadline()
+            && native >= due
+        {
+            self.close_peer(slot, CloseCause::Deadline, observe);
             changed = true;
         }
+
+        // Refresh only jobs changed by admission, user input, or a real receipt.
+        // A detached job is still indexed until its original provider retires.
+        while let Some(tag) = self.jobs.take_dirty() {
+            changed |= self.reconcile_job(tag, native, observe)?;
+        }
+        let due = self
+            .jobs
+            .native_due()
+            .filter(|(due, _)| native >= *due)
+            .map(|(_, tag)| tag)
+            .or_else(|| {
+                self.jobs
+                    .logical_due()
+                    .filter(|(due, _)| self.last_now >= *due)
+                    .map(|(_, tag)| tag)
+            });
+        if let Some(tag) = due {
+            self.reconcile_job(tag, native, observe)?;
+            changed = true;
+        }
+        Ok(self.maintain_backends(native, observe)? || changed)
+    }
+
+    fn maintain_backends(
+        &mut self,
+        native: Instant,
+        observe: &mut impl FnMut(Event),
+    ) -> Result<bool, Error> {
+        let mut changed = false;
         if self.scan.as_ref().is_some_and(|scan| {
             self.entry(scan.tag)
                 .is_ok_and(|entry| entry.job.status().end.is_some())
@@ -159,27 +230,6 @@ impl<'n, 'g> Server<'n, 'g> {
                 changed = true;
             }
         }
-        for row in 0..self.jobs.len() {
-            let remove = self.jobs[row].as_ref().is_some_and(|e| {
-                e.job.quiescent()
-                    && !self
-                        .ns_active
-                        .as_ref()
-                        .is_some_and(|a| a.binding.tag == e.tag)
-                    && !self
-                        .gns_active
-                        .as_ref()
-                        .is_some_and(|a| a.binding.tag == e.tag)
-                    && !self.scan.as_ref().is_some_and(|s| s.tag == e.tag)
-            });
-            if remove {
-                let entry = self.jobs[row].take().ok_or(Fault::Stale)?;
-                if entry.job.status().outcome_unknown {
-                    self.report.unknown = self.report.unknown.saturating_add(1);
-                }
-                changed = true;
-            }
-        }
         Ok(changed)
     }
     fn stop_backends(&mut self, observe: &mut impl FnMut(Event)) {
@@ -251,27 +301,38 @@ impl<'n, 'g> Server<'n, 'g> {
             self.report.forced = self.report.forced.saturating_add(1);
         }
     }
+    /// Stop admission. Soft still accepts NEXT and STOP for existing iterators;
+    /// an outer finite grace can call close_all for physical shutdown.
+    pub fn request_shutdown(&mut self, mode: ShutdownMode) {
+        if self.shutdown == Some(ShutdownMode::Immediate) || self.shutdown == Some(mode) {
+            return;
+        }
+        self.shutdown = Some(mode);
+        if mode == ShutdownMode::Soft {
+            self.peers.schedule_all();
+        }
+    }
+
     /// Close every real app/provider owner independently of clock/Resolver health.
     /// Preserve proven/unknown original mutation outcomes; no remote rollback,
     /// GNS cache flush or successful consumer delivery is claimed.
     pub fn close_all(&mut self, observe: &mut impl FnMut(Event)) -> Report {
+        if self.closed {
+            return self.report;
+        }
         self.shutdown = Some(ShutdownMode::Immediate);
-        for row in 0..self.peers.len() {
-            self.close_peer(row, CloseCause::Shutdown, observe);
+        while let Some(slot) = self.peers.last_slot() {
+            self.close_peer(slot, CloseCause::Shutdown, observe);
         }
         self.stop_backends(observe);
-        for entry in self.jobs.iter_mut().flatten() {
-            entry.client = None;
+        while let Some(mut entry) = self.jobs.last().and_then(|tag| self.jobs.remove(tag)) {
             entry.job.output_lost();
-        }
-        for entry in &mut self.jobs {
-            if let Some(entry) = entry.take() {
-                if entry.job.status().outcome_unknown {
-                    self.report.unknown = self.report.unknown.saturating_add(1);
-                }
-                if entry.job.status().provider_debt {
-                    observe(Event::Cleanup(Fault::OutcomeUnknown));
-                }
+            let status = entry.job.status();
+            if status.outcome_unknown {
+                self.report.unknown = self.report.unknown.saturating_add(1);
+            }
+            if status.provider_debt {
+                observe(Event::Cleanup(Fault::OutcomeUnknown));
             }
         }
         self.identity.lost();
@@ -309,10 +370,7 @@ impl<'n, 'g> Server<'n, 'g> {
         if self.maintain(observe)? {
             return Poll::Ready(Ok(Progress::Activity));
         }
-        if self.shutdown.is_some()
-            && self.peers.iter().all(Option::is_none)
-            && self.jobs.iter().all(Option::is_none)
-        {
+        if self.shutdown.is_some() && self.peers.is_empty() && self.jobs.is_empty() {
             self.stop_backends(observe);
             self.closed = true;
             return Poll::Ready(Ok(Progress::Stopped));
@@ -326,40 +384,8 @@ impl<'n, 'g> Server<'n, 'g> {
                 0 => self.poll_namestore(cx, until, observe),
                 1 => self.poll_gns(cx, until, observe),
                 2 => self.poll_scan(cx, until, observe),
-                3 => {
-                    let mut result = Poll::Pending;
-                    for n in 0..self.jobs.len() {
-                        let row = (self.job_cursor + n) % self.jobs.len();
-                        match self.offer(row, observe) {
-                            Ok(true) => {
-                                self.job_cursor = (row + 1) % self.jobs.len();
-                                result = Poll::Ready(Ok(Progress::Activity));
-                                break;
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                result = Poll::Ready(Err(error));
-                                break;
-                            }
-                        }
-                    }
-                    result
-                }
-                4 => {
-                    let mut result = Poll::Pending;
-                    for n in 0..self.peers.len() {
-                        let row = (self.peer_cursor + n) % self.peers.len();
-                        if self.peers[row].is_some() {
-                            let step = self.peer(cx, row, observe);
-                            if step.is_ready() {
-                                self.peer_cursor = (row + 1) % self.peers.len();
-                                result = step;
-                                break;
-                            }
-                        }
-                    }
-                    result
-                }
+                3 => self.poll_jobs(observe),
+                4 => self.poll_peers(cx, observe),
                 _ => self.accept_peer(cx, listeners, observe),
             };
             if result.is_ready() {
@@ -371,21 +397,11 @@ impl<'n, 'g> Server<'n, 'g> {
         let mut add = |t: Instant| {
             target = Some(target.map_or(t, |old| old.min(t)));
         };
-        for peer in self.peers.iter().flatten() {
-            if peer.first {
-                add(peer.first_until)
-            }
-            if let Some(t) = peer.input_until {
-                add(t)
-            }
+        if let Some((due, _)) = self.peers.first_deadline() {
+            add(due);
         }
-        for entry in self.jobs.iter().flatten() {
-            if entry.job.status().end.is_none() {
-                add(entry.hard)
-            }
-            if let Some(t) = entry.output_until {
-                add(t)
-            }
+        if let Some((due, _)) = self.jobs.native_due() {
+            add(due);
         }
         for t in self
             .ns_retry

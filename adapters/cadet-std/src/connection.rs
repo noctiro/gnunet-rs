@@ -1,11 +1,14 @@
 //! Actual caller-driven CORE MQ to pure CADET connection ownership.
 //! No discovery, PILS signing, KX/session selection or application coordinator.
+mod bindings;
 mod types;
 use crate::{
     EndpointSource, Error,
     time::{Sample, Timebase},
 };
-use gnunet_cadet::connection::{Book, Neighbor, Phase as RoutePhase, ResetAuthority};
+use bindings::{Bindings, SendFrame};
+pub use bindings::{PeerSlot, SendSlot};
+use gnunet_cadet::connection::{Book, Frame, Neighbor, OutputCapacity, ResetAuthority};
 use gnunet_core_client_host::{
     self as core, Client, ConnectionEpoch, Inbound, Message, OwnedTraffic, PayloadState, Peer,
     Progress, SendId, SendOutcome,
@@ -13,21 +16,29 @@ use gnunet_core_client_host::{
 use gnunet_service_runtime::clock::{ClockSubscription, RuntimeClock};
 use gnunet_types::{Error as ProtocolError, MonoInstant};
 use gnunet_wire::official::{
+    FrameView, HEADER_LEN,
     cadet_peer::PeerMessage,
     core::{Direction, SEND_PREFIX},
 };
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
+    ptr,
     sync::Arc,
     task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
 pub use types::{
-    Binding, DropReason, Expiration, Limits, MAX_PEER_FRAME, MESSAGE_TYPES, Observer, PeerSlot,
-    Report, SendBudget, SendSlot, Source, Step,
+    Binding, DropReason, Expiration, Limits, MAX_PEER_FRAME, MESSAGE_TYPES, Observer, Report,
+    SendBudget, Source, Step,
 };
-use types::{BudgetState, PeerRecord, Phase, SendRecord};
+use types::{BudgetPhase, BudgetState};
+
+fn same_message(original: &[u8], returned: &Message) -> bool {
+    let returned = returned.as_ref();
+    ptr::eq(original, returned) || original == returned
+}
+
 /// Actual native CORE driver with bounded per-generation source/send records.
 /// The Book stays separately owned so coordinator/session/service layers remain
 /// distinct. Only this bridge drives this native client and CORE-neighbor facts.
@@ -35,15 +46,15 @@ pub struct Bridge<'core, 'book, 'slots, const C: usize = 64, const S: usize = 32
     native: Client<'core, C, S>,
     authority: ResetAuthority<'book>,
     timebase: Timebase,
-    peers: &'slots mut [PeerSlot<'core, 'book>],
-    sends: &'slots mut [SendSlot<'core, 'book>],
+    bindings: Bindings<'core, 'book, 'slots>,
     epoch: Option<ConnectionEpoch<'core>>,
     local: Option<Peer<'core>>,
     identity_ok: bool,
     fault: Option<ProtocolError>,
     pending_retirement: Option<Progress<'core>>,
+    readiness_wake: bool,
     offer: bool,
-    offered_frame: Option<gnunet_cadet::connection::Frame<'book>>,
+    offered_frame: Option<Frame<'book>>,
     last_now: MonoInstant,
     limits: Limits,
     report: Report,
@@ -56,7 +67,7 @@ pub struct Bridge<'core, 'book, 'slots, const C: usize = 64, const S: usize = 32
 }
 impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 'slots, C, S> {
     /// Bind the original Book, empty caller records and one real CORE client.
-    /// Peer storage covers current peers plus original sends' retiring peers.
+    /// Provide C peer rows and at least the configured number of send rows.
     /// The Book must have been initialized from this same Timebase's native
     /// sample; its elapsed coordinates are never logical absolute timestamps.
     pub fn new<const P: usize>(
@@ -68,16 +79,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         limits: Limits,
         timebase: Timebase,
     ) -> Result<Self, Error> {
-        let needed = C
-            .checked_add(limits.core.sends)
-            .ok_or(ProtocolError::Capacity)?;
-        if peers.len() < needed
-            || sends.len() < limits.core.sends
-            || peers.iter().any(|p| p.record.is_some())
-            || sends.iter().any(|s| s.record.is_some())
-        {
-            return Err(ProtocolError::Capacity.into());
-        }
+        let bindings = Bindings::new(peers, sends, C, limits.core.sends)?;
         if limits.send_budget.is_some_and(|budget| {
             budget.lifetime_micros == 0
                 || budget.lifetime_micros == u64::MAX
@@ -110,13 +112,13 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
             native,
             authority: book.reset_authority(),
             timebase,
-            peers,
-            sends,
+            bindings,
             epoch: None,
             local: None,
             identity_ok: false,
             fault: None,
             pending_retirement: None,
+            readiness_wake: false,
             offer: true,
             offered_frame: None,
             last_now: sample.monotonic,
@@ -151,15 +153,11 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
     pub fn neighbor(&self, peer: Peer<'core>) -> Option<Neighbor<'book>> {
         if !self.identity_ok
             || self.pending_retirement.is_some()
-            || self.native.peer(peer.identity()) != Some(peer)
+            || self.native.peer_request_available(peer).is_err()
         {
             return None;
         }
-        self.peers
-            .iter()
-            .filter_map(|p| p.record)
-            .find(|p| p.peer == peer && p.phase == Phase::Live)
-            .and_then(|p| p.neighbor)
+        self.bindings.peer(peer)?.neighbor()
     }
     fn check<const P: usize>(&self, book: &Book<'book, '_, '_, P>) -> Result<(), Error> {
         if book.reset_authority() != self.authority {
@@ -183,17 +181,9 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         if !self.identity_ok || self.pending_retirement.is_some() {
             return None;
         }
-        self.sends
-            .iter()
-            .filter_map(|slot| slot.record.and_then(|record| record.budget))
-            .map(|budget| {
-                if budget.expired {
-                    budget.hard_stop
-                } else {
-                    budget.expires
-                }
-            })
-            .min()
+        self.bindings
+            .next_budget()
+            .map(|(_, budget)| budget.next_deadline())
     }
     /// Independent actual physical cleanup refusal encountered after an original
     /// clock error. Taking it never restores/reconnects that stopped source.
@@ -293,7 +283,9 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         let timer = self
             .budget_timer
             .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(target)));
-        timer.as_mut().reset(target);
+        if timer.deadline() != target {
+            timer.as_mut().reset(target);
+        }
         if timer.as_mut().poll(cx).is_ready() {
             // Readiness only wakes this owner; the next coherent sample checks
             // the fixed original native target and actual logical-source state.
@@ -302,54 +294,32 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         }
         Ok(())
     }
-    fn peer_index(&self, epoch: ConnectionEpoch<'core>, peer: Peer<'core>) -> Option<usize> {
-        self.peers
-            .iter()
-            .position(|p| p.record.is_some_and(|p| p.epoch == epoch && p.peer == peer))
-    }
-    fn send_index(&self, send: SendId<'core>) -> Option<usize> {
-        self.sends
-            .iter()
-            .position(|s| s.record.is_some_and(|s| s.send == send))
-    }
-    fn active(&self, peer: Peer<'core>) -> bool {
-        self.sends
-            .iter()
-            .any(|s| s.record.is_some_and(|s| s.source.peer == peer))
-    }
     fn admit_peer<const P: usize>(
         &mut self,
-        index: usize,
+        peer: Peer<'core>,
         book: &mut Book<'book, '_, '_, P>,
     ) -> Result<Source<'core, 'book>, ProtocolError> {
-        let p = self.peers[index]
-            .record
+        let p = self
+            .bindings
+            .peer(peer)
             .ok_or(ProtocolError::StaleGeneration)?;
         if !self.identity_ok
             || self.pending_retirement.is_some()
-            || self.epoch != Some(p.epoch)
-            || self.native.peer(p.peer.identity()) != Some(p.peer)
+            || !p.waiting()
+            || self.epoch != Some(peer.epoch())
+            || self.native.peer_request_available(peer).is_err()
         {
             return Err(ProtocolError::NotReady);
         }
-        if self.peers.iter().enumerate().any(|(i, s)| {
-            i != index
-                && s.record
-                    .is_some_and(|r| r.peer.identity() == p.peer.identity() && r.neighbor.is_some())
-        }) {
-            return Err(ProtocolError::WouldBlock);
-        }
-        let neighbor = book.neighbor_up(p.peer.identity().0)?;
-        self.peers[index].record = Some(PeerRecord {
-            neighbor: Some(neighbor),
-            phase: Phase::Live,
-            ..p
-        });
-        Ok(Source {
-            epoch: p.epoch,
-            peer: p.peer,
-            neighbor,
-        })
+        let neighbor = match book.neighbor_up(peer.identity().0) {
+            // The Book owns the current neighbor until its original send drains.
+            Err(ProtocolError::Conflict) => return Err(ProtocolError::WouldBlock),
+            result => result?,
+        };
+        self.bindings.peer_mut(peer)?.attach(neighbor);
+        self.refresh_peer(peer, book)?;
+        self.offer = true;
+        Ok(Source { peer, neighbor })
     }
     /// Retry only already retained actual peer announcements after caller frees
     /// Book resources. No raw identity or synthetic Connected input is accepted.
@@ -359,14 +329,12 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         observer: &mut O,
     ) -> Result<usize, Error> {
         self.check(book)?;
-        let now = self.time()?;
+        let now = self.time().inspect_err(|_| self.fence_output(book))?;
+        self.refresh_output_capacity(book);
         let mut admitted = 0;
-        for i in 0..self.peers.len() {
-            if self.peers[i]
-                .record
-                .is_some_and(|p| p.phase == Phase::Waiting)
-            {
-                match self.admit_peer(i, book) {
+        for index in 0..self.bindings.peer_capacity() {
+            if let Some(peer) = self.bindings.waiting_at(index) {
+                match self.admit_peer(peer, book) {
                     Ok(source) => {
                         observer.neighbor(source, book, now);
                         admitted += 1;
@@ -378,78 +346,70 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         }
         Ok(admitted)
     }
-    fn availability<const P: usize>(
-        &mut self,
-        book: &mut Book<'book, '_, '_, P>,
-    ) -> Result<bool, Error> {
-        let mut became_ready = false;
-        for p in self.peers.iter().filter_map(|p| p.record) {
-            if let Some(neighbor) = p.neighbor {
-                let available = if self.identity_ok
-                    && p.phase == Phase::Live
-                    && !self.active(p.peer)
-                {
-                    match self.native.request_available(p.peer, 4, 4) {
-                        Ok(available) => available,
-                        // Native has already stopped/admission is unavailable;
-                        // only actual later Lost/peer notices authorize retirement.
-                        Err(Error::Protocol(
-                            ProtocolError::Closed | ProtocolError::NotReady | ProtocolError::Stale,
-                        )) => false,
-                        Err(error) => return Err(error),
-                    }
-                } else {
-                    false
-                };
-                let was_ready = book.neighbor_is_ready(neighbor)?;
-                book.neighbor_ready(neighbor, available)?;
-                became_ready |= available && !was_ready;
-            }
+    fn fence_output<const P: usize>(&mut self, book: &mut Book<'book, '_, '_, P>) {
+        book.observe_output_capacity(OutputCapacity::Blocked);
+        self.readiness_wake = false;
+    }
+    fn refresh_output_capacity<const P: usize>(&mut self, book: &mut Book<'book, '_, '_, P>) {
+        if !self.identity_ok
+            || self.closed
+            || self.pending_retirement.is_some()
+            || self.native.request_source_capacity() < HEADER_LEN
+        {
+            self.fence_output(book);
+        } else {
+            self.readiness_wake |= book.observe_output_capacity(OutputCapacity::Available);
         }
-        Ok(became_ready)
+    }
+    fn refresh_peer<const P: usize>(
+        &mut self,
+        peer: Peer<'core>,
+        book: &mut Book<'book, '_, '_, P>,
+    ) -> Result<(), ProtocolError> {
+        let p = self
+            .bindings
+            .peer(peer)
+            .ok_or(ProtocolError::StaleGeneration)?;
+        let Some(neighbor) = p.neighbor().filter(|_| self.identity_ok) else {
+            return Ok(());
+        };
+        let available = if !p.busy() {
+            match self.native.peer_request_available(peer) {
+                Ok(available) => available,
+                // Only actual retirement notices may release a stale neighbor.
+                Err(ProtocolError::Stale) => false,
+                Err(error) => return Err(error),
+            }
+        } else {
+            false
+        };
+        let was_ready = book.neighbor_is_ready(neighbor)?;
+        book.neighbor_ready(neighbor, available)?;
+        self.readiness_wake |= available && !was_ready && book.neighbor_is_ready(neighbor)?;
+        Ok(())
     }
     fn retire_peer<const P: usize, O: Observer<'core, 'book, P>>(
         &mut self,
-        index: usize,
+        peer: Peer<'core>,
         book: &mut Book<'book, '_, '_, P>,
         observer: &mut O,
         now: MonoInstant,
     ) -> Result<usize, Error> {
-        let p = self.peers[index]
-            .record
+        let p = self
+            .bindings
+            .peer(peer)
             .ok_or(ProtocolError::StaleGeneration)?;
-        if self.active(p.peer) {
+        if p.busy() {
             return Err(ProtocolError::WouldBlock.into());
         }
-        let routes = match p.neighbor {
-            Some(n) => book.neighbor_lost(n, now)?,
+        let source = p.source();
+        let routes = match source {
+            Some(source) => book.neighbor_lost(source.neighbor, now)?,
             None => 0,
         };
-        self.peers[index].record = None;
-        if let Some(neighbor) = p.neighbor {
-            observer.retired(
-                Source {
-                    epoch: p.epoch,
-                    peer: p.peer,
-                    neighbor,
-                },
-                routes,
-                book,
-                now,
-            );
-        }
-        // A new actual same-PID generation was retained while this old native
-        // payload drained; it may now mint its own distinct Neighbor allocation.
-        for i in 0..self.peers.len() {
-            if self.peers[i].record.is_some_and(|r| {
-                r.phase == Phase::Waiting && r.peer.identity() == p.peer.identity()
-            }) {
-                match self.admit_peer(i, book) {
-                    Ok(source) => observer.neighbor(source, book, now),
-                    Err(ProtocolError::Capacity | ProtocolError::WouldBlock) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
+        self.bindings.remove_peer(peer)?;
+        if let Some(source) = source {
+            observer.retired(source, routes, book, now);
         }
         Ok(routes)
     }
@@ -462,17 +422,22 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         let Some(done) = book.completion() else {
             return Ok(None);
         };
-        if self
-            .sends
-            .iter()
-            .any(|s| s.record.is_some_and(|s| s.frame == done.frame))
-        {
+        if self.bindings.sends().any(|s| s.frame() == done.frame) {
             return Ok(None);
         }
         observer.completed(done, None, None, book, now);
         self.report.completed = self.report.completed.saturating_add(1);
         book.release_frame(done.frame)?;
         Ok(Some(Step::BookCompleted(done)))
+    }
+    fn large_send_source<const P: usize>(
+        book: &mut Book<'book, '_, '_, P>,
+        frame: Frame<'book>,
+    ) -> Result<Message, ProtocolError> {
+        match book.try_share_frame(frame)? {
+            Some(shared) => Message::try_from_shared(shared).map_err(|rejected| rejected.reason),
+            None => Message::copy_from(book.frame_bytes(frame)?),
+        }
     }
     fn transmit<const P: usize, O: Observer<'core, 'book, P>>(
         &mut self,
@@ -483,46 +448,27 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         if !self.identity_ok {
             return Ok(None);
         }
-        if self.availability(book)? {
-            // The containing Node may already have tried to prepare a channel
-            // ACK/DATA before this bridge restored local CORE availability.
-            // Its next pure step is now enabled even if no Book frame exists
-            // yet and native CORE has no IO event. Wake this same owner once
-            // for the actual false-to-true transition; repeated ready samples
-            // do not spin and imply no wire permit or peer acknowledgement.
-            cx.waker().wake_by_ref();
-        }
         let Some(queued) = book.next_frame() else {
             return Ok(None);
         };
-        let Some(peer) = self
-            .peers
-            .iter()
-            .filter_map(|p| p.record)
-            .find(|p| p.phase == Phase::Live && p.neighbor == Some(queued.neighbor))
-        else {
-            return Err(ProtocolError::StaleGeneration.into());
-        };
-        let Some(slot) = self.sends.iter().position(|s| s.record.is_none()) else {
-            return Ok(None);
-        };
         let frame = queued.frame;
-        let source = Source {
-            epoch: peer.epoch,
-            peer: peer.peer,
-            neighbor: queued.neighbor,
-        };
-        let message = Message::copy_from(queued.bytes)?;
-        if queued.bytes.len() > MAX_PEER_FRAME {
+        let route = queued.route;
+        let length = queued.bytes.len();
+        let source = self
+            .native
+            .peer(core::PeerId(queued.neighbor.identity()))
+            .and_then(|peer| self.bindings.peer(peer))
+            .and_then(|record| record.source())
+            .filter(|source| source.neighbor == queued.neighbor)
+            .ok_or(ProtocolError::StaleGeneration)?;
+        if length > MAX_PEER_FRAME {
             return Ok(Some(Step::SendRefused {
                 frame,
                 reason: ProtocolError::TooLarge,
-                source: message,
+                source: Self::large_send_source(book, frame)?,
             }));
         }
-        let total = SEND_PREFIX
-            .checked_add(queued.bytes.len())
-            .ok_or(ProtocolError::Capacity)?;
+        let total = u16::try_from(SEND_PREFIX + length).map_err(|_| ProtocolError::TooLarge)?;
         // One coherent admission sample freezes independent native scheduling
         // targets and the public absolute CORE deadline. A later UTC adjustment
         // can change neither this send's age nor the deadline already on wire.
@@ -532,7 +478,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
             .create_deadline(frame)?
             .map(|deadline| deadline.0.saturating_sub(now.0));
         if route_remaining == Some(0) {
-            let route = queued.route.ok_or(ProtocolError::StaleGeneration)?;
+            let route = route.ok_or(ProtocolError::StaleGeneration)?;
             book.close_route(route)?;
             self.offer = true;
             cx.waker().wake_by_ref();
@@ -547,7 +493,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                     ..SendBudget::default()
                 })
             })
-            .map(|policy| -> Result<BudgetState, ProtocolError> {
+            .map(|policy| -> Result<_, ProtocolError> {
                 let lifetime = route_remaining.map_or(policy.lifetime_micros, |remaining| {
                     remaining.min(policy.lifetime_micros)
                 });
@@ -576,18 +522,29 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 } else {
                     wire_deadline
                 };
-                Ok(BudgetState {
-                    expires,
-                    hard_stop,
+                Ok((
+                    BudgetState {
+                        expires,
+                        hard_stop,
+                        phase: BudgetPhase::Active,
+                    },
                     wire_deadline,
-                    expired: false,
-                })
+                ))
             })
             .transpose()?;
-        let deadline = budget.map_or(self.limits.send_deadline, |budget| budget.wire_deadline);
+        let (budget, deadline) = budget
+            .map_or((None, self.limits.send_deadline), |(budget, deadline)| {
+                (Some(budget), deadline)
+            });
+        let claim = self.bindings.claim_send(source.peer)?;
+        let message = if Message::prefers_shared_output(length) {
+            Self::large_send_source(book, frame)?
+        } else {
+            Message::copy_from(queued.bytes)?
+        };
         let send = match self
             .native
-            .send(peer.peer, self.limits.priority, deadline, message)
+            .send(source.peer, self.limits.priority, deadline, message)
         {
             Ok(send) => send,
             Err(rejected) => {
@@ -598,25 +555,26 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 }));
             }
         };
-        self.sends[slot].record = Some(SendRecord {
-            source,
+        let start = book.start(frame);
+        claim.record(
             send,
-            frame,
-            attempt: None,
-            written: 0,
+            start.map_or(
+                SendFrame::StartRefused {
+                    frame,
+                    neighbor: source.neighbor,
+                },
+                SendFrame::Started,
+            ),
             total,
-            aborting: None,
             budget,
-        });
-        match book.start(frame) {
+        );
+        match start {
             Ok(attempt) => {
-                self.sends[slot]
-                    .record
-                    .as_mut()
-                    .ok_or(ProtocolError::StaleGeneration)?
-                    .attempt = Some(attempt);
+                // Starting spends the observation that authorized this exact
+                // request, which may have taken the last shared slot.
+                self.refresh_output_capacity(book);
                 let binding = Binding {
-                    source,
+                    peer: source.peer,
                     send,
                     attempt,
                 };
@@ -625,19 +583,16 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 Ok(Some(Step::Started(binding)))
             }
             Err(reason) => {
-                self.sends[slot]
-                    .record
-                    .as_mut()
-                    .ok_or(ProtocolError::StaleGeneration)?
-                    .aborting = Some(reason);
-                book.neighbor_ready(source.neighbor, false)?;
                 let (cancelled, cancellation_error) = match self.native.cancel(send) {
                     Ok(cancelled) => (cancelled, None),
                     Err(error) => (None, Some(error)),
                 };
+                let fenced = book.neighbor_ready(source.neighbor, false);
+                self.refresh_output_capacity(book);
                 if cancelled.is_some() {
-                    self.sends[slot].record = None;
+                    self.release_send(send, book, observer, now)?;
                 }
+                fenced?;
                 Ok(Some(Step::StartRefused {
                     send,
                     frame,
@@ -650,37 +605,58 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
     }
     fn cancelled<const P: usize, O: Observer<'core, 'book, P>>(
         &mut self,
-        index: usize,
+        send: SendId<'core>,
         completion: &core::SendCompletion<Message>,
         book: &mut Book<'book, '_, '_, P>,
         observer: &mut O,
         now: MonoInstant,
     ) -> Result<(), Error> {
-        let original = self.sends[index]
-            .record
-            .ok_or(ProtocolError::StaleGeneration)?;
+        let (original, source) = self.bindings.original(send)?;
+        let frame = original.frame();
         if original.written != 0
             || completion.outcome != SendOutcome::CancelledBeforePayload
-            || book.frame_bytes(original.frame)? != completion.source.as_ref()
+            || !same_message(book.frame_bytes(frame)?, &completion.source)
         {
             return Err(ProtocolError::Authentication.into());
         }
-        if let Some(binding) = original.binding() {
+        if let Some(binding) = original.binding(source) {
             let done = book.settle(binding.attempt, false, now)?;
             // No synthetic private PayloadState: actual synchronous SDK cancel
             // itself proves zero payload. Preserve that distinction to observers.
             observer.completed(done, Some(binding), None, book, now);
             self.report.completed = self.report.completed.saturating_add(1);
-            book.release_frame(original.frame)?;
+            book.release_frame(frame)?;
         }
-        self.sends[index].record = None;
-        if let Some(index) = self.peer_index(original.source.epoch, original.source.peer)
-            && self.peers[index]
-                .record
-                .is_some_and(|p| p.phase == Phase::Disconnected)
-            && !self.active(original.source.peer)
+        self.release_send(send, book, observer, now)
+    }
+    fn release_send<const P: usize, O: Observer<'core, 'book, P>>(
+        &mut self,
+        send: SendId<'core>,
+        book: &mut Book<'book, '_, '_, P>,
+        observer: &mut O,
+        now: MonoInstant,
+    ) -> Result<(), Error> {
+        let (original, source) = self.bindings.original(send)?;
+        if !original.detached() {
+            self.bindings.release_send(send)?;
+            self.refresh_peer(source.peer, book)?;
+            return Ok(());
+        }
+        let routes = book.neighbor_lost(source.neighbor, now)?;
+        self.bindings.release_send(send)?;
+        observer.retired(source, routes, book, now);
+        if self.identity_ok
+            && let Some(peer) = self.native.peer(source.peer.identity())
+            && self
+                .bindings
+                .peer(peer)
+                .is_some_and(bindings::PeerRecord::waiting)
         {
-            self.retire_peer(index, book, observer, now)?;
+            match self.admit_peer(peer, book) {
+                Ok(source) => observer.neighbor(source, book, now),
+                Err(ProtocolError::Capacity | ProtocolError::WouldBlock) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }
@@ -693,22 +669,23 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         if !self.identity_ok || self.pending_retirement.is_some() {
             return Ok(None);
         }
-        for index in 0..self.sends.len() {
-            let Some(original) = self.sends[index].record else {
-                continue;
-            };
-            let Some(budget) = original.budget else {
-                continue;
-            };
-            if budget.expired && now >= budget.hard_stop {
+        if let Some((send, budget)) = self.bindings.next_budget()
+            && now >= budget.next_deadline()
+        {
+            if budget.phase == BudgetPhase::Draining {
                 // Native may already be physically draining an earlier real
                 // loss before its receipt reached us. Let that actual receipt
                 // drain; never manufacture a second reconnect or Book outcome.
                 if matches!(
-                    self.native.request_available(original.source.peer, 4, 4),
+                    self.native.request_available(
+                        self.bindings.original(send)?.1.peer,
+                        HEADER_LEN,
+                        HEADER_LEN,
+                    ),
                     Err(Error::Protocol(ProtocolError::Closed))
                 ) {
                     self.identity_ok = false;
+                    self.fence_output(book);
                     self.budget_timer = None;
                     return Ok(None);
                 }
@@ -717,82 +694,70 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 self.budget_timer = None;
                 return self.progress(actual, book, observer, now).map(Some);
             }
-            if budget.expired {
-                continue;
+            return self.cancel_for_budget(send, book, observer, now).map(Some);
+        }
+        while let Some(attempt) = book.take_create_cancellation()? {
+            if let Some(send) = self.bindings.cancel_create(attempt)? {
+                return self.cancel_for_budget(send, book, observer, now).map(Some);
             }
-            let retired_create = if book.create_deadline(original.frame)?.is_some()
-                && let Some(route) = book.frame_route(original.frame)?
-            {
-                book.route_info(route)?.phase == RoutePhase::Retired
-            } else {
-                false
-            };
-            if now < budget.expires && !retired_create {
-                continue;
-            }
-            self.sends[index]
-                .record
-                .as_mut()
-                .ok_or(ProtocolError::StaleGeneration)?
-                .budget
-                .as_mut()
-                .ok_or(ProtocolError::StaleGeneration)?
-                .expired = true;
-            self.report.expired_sends = self.report.expired_sends.saturating_add(1);
-            let outcome = match self.native.cancel(original.send) {
-                Ok(Some(completion)) => {
-                    self.cancelled(index, &completion, book, observer, now)?;
-                    Expiration::Cancelled(completion)
-                }
-                Ok(None) => Expiration::Draining,
-                Err(error) => {
-                    self.report.cancellation_errors =
-                        self.report.cancellation_errors.saturating_add(1);
-                    Expiration::Refused(error)
-                }
-            };
-            self.offer = true;
-            return Ok(Some(Step::SendExpired {
-                binding: original.binding(),
-                send: original.send,
-                expires: budget.expires,
-                hard_stop: budget.hard_stop,
-                outcome,
-            }));
         }
         Ok(None)
     }
-    fn expose<const P: usize, O: Observer<'core, 'book, P>>(
+    fn cancel_for_budget<const P: usize, O: Observer<'core, 'book, P>>(
         &mut self,
-        index: usize,
-        state: PayloadState<'core>,
+        send: SendId<'core>,
         book: &mut Book<'book, '_, '_, P>,
         observer: &mut O,
         now: MonoInstant,
-    ) -> Result<Binding<'core, 'book>, Error> {
-        let r = self.sends[index]
-            .record
-            .ok_or(ProtocolError::StaleGeneration)?;
-        if state.epoch() != r.source.epoch
-            || state.peer() != r.source.peer
-            || state.send() != r.send
-            || state.frame_bytes() != r.total
-            || state.written() < r.written
-        {
-            return Err(ProtocolError::Authentication.into());
-        }
-        let binding = r.binding().ok_or(ProtocolError::StaleGeneration)?;
-        if r.written == 0 && state.exposed() {
+    ) -> Result<Step<'core, 'book>, Error> {
+        let (original, source) = self.bindings.original(send)?;
+        let binding = original.binding(source);
+        let budget = self.bindings.begin_drain(send)?;
+        self.report.expired_sends = self.report.expired_sends.saturating_add(1);
+        let cancelled = self.native.cancel(send);
+        self.refresh_output_capacity(book);
+        let outcome = match cancelled {
+            Ok(Some(completion)) => {
+                self.cancelled(send, &completion, book, observer, now)
+                    .inspect_err(|error| {
+                        if let Error::Protocol(reason) = error {
+                            self.fault = Some(*reason);
+                        }
+                    })?;
+                Expiration::Cancelled(completion)
+            }
+            Ok(None) => Expiration::Draining,
+            Err(error) => {
+                self.report.cancellation_errors = self.report.cancellation_errors.saturating_add(1);
+                Expiration::Refused(error)
+            }
+        };
+        self.offer = true;
+        Ok(Step::SendExpired {
+            binding,
+            send,
+            expires: budget.expires,
+            hard_stop: budget.hard_stop,
+            outcome,
+        })
+    }
+    fn expose<const P: usize, O: Observer<'core, 'book, P>>(
+        &mut self,
+        binding: Binding<'core, 'book>,
+        state: PayloadState<'core>,
+        written: u16,
+        book: &mut Book<'book, '_, '_, P>,
+        observer: &mut O,
+        now: MonoInstant,
+    ) -> Result<(), Error> {
+        let original = self.bindings.send_mut(binding.send)?;
+        if original.written == 0 && state.exposed() {
             book.exposed(binding.attempt)?;
             observer.exposed(binding, state, book, now);
             self.report.exposed = self.report.exposed.saturating_add(1);
         }
-        self.sends[index]
-            .record
-            .as_mut()
-            .ok_or(ProtocolError::StaleGeneration)?
-            .written = state.written();
-        Ok(binding)
+        original.written = written;
+        Ok(())
     }
     #[expect(
         clippy::too_many_arguments,
@@ -809,36 +774,25 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         observer: &mut O,
         now: MonoInstant,
     ) -> Result<Step<'core, 'book>, Error> {
-        let index = self
-            .send_index(send)
-            .ok_or(ProtocolError::StaleGeneration)?;
-        let r = self.sends[index]
-            .record
-            .ok_or(ProtocolError::StaleGeneration)?;
-        if epoch != r.source.epoch
-            || peer != r.source.peer
-            || state.epoch() != epoch
-            || state.peer() != peer
-            || state.send() != send
-            || state.frame_bytes() != r.total
-            || state.written() < r.written
-            || book.frame_bytes(r.frame)? != completion.source.as_ref()
+        let (original, source) = self.bindings.original(send)?;
+        let written = original.payload_cursor(source, state)?;
+        let frame = original.frame();
+        if epoch != source.epoch()
+            || peer != source.peer
+            || !same_message(book.frame_bytes(frame)?, &completion.source)
         {
             return Err(ProtocolError::Authentication.into());
         }
         if completion.outcome == SendOutcome::Written && !state.complete() {
             return Err(ProtocolError::InvalidInput.into());
         }
-        if r.attempt.is_none() && r.aborting.is_none() {
-            return Err(ProtocolError::StaleGeneration.into());
-        }
-        let binding = r.binding();
+        let binding = original.binding(source);
         if let Some(original) = binding {
-            self.expose(index, state, book, observer, now)?;
+            self.expose(original, state, written, book, observer, now)?;
             let done = book.settle(original.attempt, state.complete(), now)?;
             observer.completed(done, binding, Some(state), book, now);
             self.report.completed = self.report.completed.saturating_add(1);
-            book.release_frame(r.frame)?;
+            book.release_frame(frame)?;
         } else if state.exposed() {
             return Err(ProtocolError::Conflict.into());
         }
@@ -852,15 +806,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                     self.report.encrypted_partial_retirements.saturating_add(1);
             }
         }
-        self.sends[index].record = None;
-        if let Some(i) = self.peer_index(epoch, peer)
-            && self.peers[i]
-                .record
-                .is_some_and(|p| p.phase == Phase::Disconnected)
-            && !self.active(peer)
-        {
-            self.retire_peer(i, book, observer, now)?;
-        }
+        self.release_send(send, book, observer, now)?;
         Ok(Step::Finished {
             binding,
             state,
@@ -900,6 +846,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 if self.epoch != Some(epoch) || local.identity().0 != self.authority.local() {
                     self.fault = Some(ProtocolError::Authentication);
                     self.identity_ok = false;
+                    self.fence_output(book);
                     return Ok(Step::IdentityMismatch {
                         epoch,
                         actual: local,
@@ -908,24 +855,19 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 }
                 self.local = Some(local);
                 self.identity_ok = true;
+                self.refresh_output_capacity(book);
                 Ok(Step::Identity(local))
             }
             Inbound::Connected(peer) => {
-                if !self.identity_ok || self.epoch != Some(epoch) || Some(peer) == self.local {
+                if !self.identity_ok
+                    || self.epoch != Some(epoch)
+                    || peer.epoch() != epoch
+                    || Some(peer) == self.local
+                {
                     return Err(ProtocolError::Authentication.into());
                 }
-                let index = self
-                    .peers
-                    .iter()
-                    .position(|p| p.record.is_none())
-                    .ok_or(ProtocolError::Capacity)?;
-                self.peers[index].record = Some(PeerRecord {
-                    epoch,
-                    peer,
-                    neighbor: None,
-                    phase: Phase::Waiting,
-                });
-                match self.admit_peer(index, book) {
+                self.bindings.add_peer(peer)?;
+                match self.admit_peer(peer, book) {
                     Ok(source) => {
                         observer.neighbor(source, book, now);
                         Ok(Step::Neighbor(source))
@@ -941,40 +883,52 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 }
             }
             Inbound::Disconnected(peer) => {
-                let index = self
-                    .peer_index(epoch, peer)
-                    .ok_or(ProtocolError::StaleGeneration)?;
-                if let Some(p) = self.peers[index].record.as_mut() {
-                    p.phase = Phase::Disconnected;
-                    if let Some(n) = p.neighbor {
-                        book.neighbor_ready(n, false)?;
-                    }
+                if peer.epoch() != epoch {
+                    return Err(ProtocolError::Authentication.into());
                 }
-                if !self.active(peer) {
-                    let routes = self.retire_peer(index, book, observer, now)?;
-                    Ok(Step::Retired { peer, routes })
-                } else {
+                let record = self
+                    .bindings
+                    .peer(peer)
+                    .ok_or(ProtocolError::StaleGeneration)?;
+                if let Some(n) = record.neighbor() {
+                    book.neighbor_ready(n, false)?;
+                }
+                if self.bindings.detach_send(peer)? {
                     Ok(Step::Waiting {
                         epoch,
                         peer,
                         reason: None,
                     })
+                } else {
+                    let routes = self.retire_peer(peer, book, observer, now)?;
+                    Ok(Step::Retired { peer, routes })
                 }
             }
             Inbound::SendReady { send, capacity } => {
-                let index = self
-                    .send_index(send)
-                    .ok_or(ProtocolError::StaleGeneration)?;
+                let (original, source) = self.bindings.original(send)?;
                 Ok(Step::Permit {
-                    binding: self.sends[index].record.and_then(SendRecord::binding),
+                    binding: original.binding(source),
                     capacity,
                 })
+            }
+            Inbound::IgnoredReady { peer, request_id } => {
+                // A delayed reply can advance this peer's request frontier
+                // after cancellation, even with no outstanding send to finish.
+                if let Some(current) = self.native.peer(peer).filter(|current| {
+                    current.epoch() == epoch && self.bindings.peer(*current).is_some()
+                }) {
+                    self.refresh_peer(current, book)?;
+                }
+                Ok(Step::Core(Progress::Inbound {
+                    epoch,
+                    event: Inbound::IgnoredReady { peer, request_id },
+                }))
             }
             Inbound::Traffic {
                 peer,
                 connection,
                 direction,
-                traffic,
+                mut traffic,
             } => {
                 if self.local.is_some_and(|p| p.identity() == peer) {
                     return Ok(self.dropped(
@@ -998,28 +952,28 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                         DropReason::Observation,
                     ));
                 }
-                let Some(record) = connection
-                    .and_then(|p| self.peer_index(epoch, p))
-                    .and_then(|i| self.peers[i].record)
-                    .filter(|p| p.phase == Phase::Live && p.peer.identity() == peer)
+                let Some(source) = connection
+                    .filter(|p| p.epoch() == epoch && p.identity() == peer)
+                    .and_then(|p| self.bindings.peer(p))
+                    .and_then(|p| p.source())
                 else {
                     return Ok(self.dropped(epoch, peer, connection, traffic, DropReason::Source));
                 };
-                let source = Source {
-                    epoch,
-                    peer: record.peer,
-                    neighbor: record.neighbor.ok_or(ProtocolError::StaleGeneration)?,
-                };
-                let OwnedTraffic::Full(message) = &traffic else {
+                let OwnedTraffic::Full(message) = &mut traffic else {
                     return Err(ProtocolError::InvalidInput.into());
                 };
-                let bytes = message.as_ref();
+                let input = if Message::prefers_shared_output(message.as_ref().len()) {
+                    message.frame_view()
+                } else {
+                    FrameView::borrowed(message.as_ref())
+                };
                 let result =
-                    PeerMessage::decode(bytes).and_then(|m| book.receive(source.neighbor, m, now));
+                    book.receive_frame(source.neighbor, input, now, |book, event, wire| {
+                        observer.input(source, event, wire, book, now);
+                        wire.len()
+                    });
                 match result {
-                    Ok(event) => {
-                        let length = bytes.len();
-                        observer.input(source, event, bytes, book, now);
+                    Ok(length) => {
                         self.report.inputs = self.report.inputs.saturating_add(1);
                         Ok(Step::Input {
                             source,
@@ -1030,7 +984,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                         if reason == ProtocolError::Capacity {
                             // This original input is actually consumed below;
                             // never count a local enqueue retry as a dropped packet.
-                            if let Ok(message) = PeerMessage::decode(bytes) {
+                            if let Ok(message) = PeerMessage::decode(message.as_ref()) {
                                 book.discarded_full_buffer(source.neighbor, message);
                             }
                         }
@@ -1074,17 +1028,15 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 if epoch != state.epoch() {
                     return Err(ProtocolError::Authentication.into());
                 }
-                let index = self
-                    .send_index(state.send())
-                    .ok_or(ProtocolError::StaleGeneration)?;
-                let previous = self.sends[index]
-                    .record
-                    .ok_or(ProtocolError::StaleGeneration)?
-                    .written;
-                if receipt.previous() != previous {
+                let (original, source) = self.bindings.original(state.send())?;
+                if receipt.previous() != usize::from(original.written) {
                     return Err(ProtocolError::InvalidInput.into());
                 }
-                let binding = self.expose(index, state, book, observer, now)?;
+                let written = original.payload_cursor(source, state)?;
+                let binding = original
+                    .binding(source)
+                    .ok_or(ProtocolError::StaleGeneration)?;
+                self.expose(binding, state, written, book, observer, now)?;
                 Ok(Step::Writing { binding, receipt })
             }
             Progress::Finished {
@@ -1096,27 +1048,15 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
             } => self.finish(epoch, peer, send, payload, completion, book, observer, now),
             Progress::Lost { epoch, cause } => {
                 self.identity_ok = false;
-                for p in self
-                    .peers
-                    .iter_mut()
-                    .filter_map(|slot| slot.record.as_mut())
-                    .filter(|p| p.epoch == epoch)
-                {
-                    // An older disconnected generation may not be in CORE's
-                    // current PeerLost list after same-PID reuse. Its own
-                    // terminal sends must still retire it.
-                    if p.phase != Phase::Disconnected {
-                        p.phase = Phase::MqLost;
-                    }
-                    if let Some(n) = p.neighbor {
-                        book.neighbor_ready(n, false)?;
-                    }
+                self.fence_output(book);
+                for source in self.bindings.sources().filter(|s| s.epoch() == epoch) {
+                    book.neighbor_ready(source.neighbor, false)?;
                 }
                 Ok(Step::Lost { epoch, cause })
             }
             Progress::PeerLost { epoch, peer } => {
-                if let Some(index) = self.peer_index(epoch, peer) {
-                    let routes = self.retire_peer(index, book, observer, now)?;
+                if peer.epoch() == epoch && self.bindings.peer(peer).is_some() {
+                    let routes = self.retire_peer(peer, book, observer, now)?;
                     Ok(Step::Retired { peer, routes })
                 } else {
                     Ok(Step::Core(Progress::PeerLost { epoch, peer }))
@@ -1136,6 +1076,27 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
     ) -> Poll<Result<Step<'core, 'book>, Error>> {
         self.native_failed = false;
         self.check(book)?;
+        if !self.identity_ok {
+            self.fence_output(book);
+        }
+        let result = self.poll_step(cx, book, observer, deadline);
+        if self.closed || self.fault.is_some() {
+            self.fence_output(book);
+        }
+        // The Node can already have tried to prepare an ACK or DATA while
+        // this port was busy. Schedule that work even without a queued frame.
+        if std::mem::take(&mut self.readiness_wake) {
+            cx.waker().wake_by_ref();
+        }
+        result
+    }
+    fn poll_step<const P: usize, O: Observer<'core, 'book, P>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        book: &mut Book<'book, '_, '_, P>,
+        observer: &mut O,
+        deadline: Option<Instant>,
+    ) -> Poll<Result<Step<'core, 'book>, Error>> {
         if let Some(error) = self.fault {
             return Poll::Ready(Err(error.into()));
         }
@@ -1161,7 +1122,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
         // PILS/application progress while CORE itself remains quiet. Retry a
         // newly eligible frame without repeatedly copying the same refused one.
         let queued = book.next_frame().map(|frame| frame.frame);
-        if !self.closed && (self.offer || queued != self.offered_frame) {
+        if !self.closed && queued.is_some() && (self.offer || queued != self.offered_frame) {
             self.offer = false;
             let submitted = self.transmit(cx, book, observer)?;
             self.offered_frame = book.next_frame().map(|frame| frame.frame);
@@ -1169,7 +1130,10 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
                 return Poll::Ready(Ok(step));
             }
         }
-        match self.native.poll(cx, deadline) {
+        let progress = self.native.poll(cx, deadline);
+        // A payload may have been staged even if physical I/O is pending.
+        self.refresh_output_capacity(book);
+        match progress {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => {
                 self.native_failed = true;
@@ -1203,6 +1167,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
     ) -> Result<Step<'core, 'book>, Error> {
         self.check(book)?;
         let actual = self.native.reconnect()?;
+        self.fence_output(book);
         self.fault = None;
         self.pending_retirement = Some(actual);
         let now = self.native_time()?;
@@ -1221,6 +1186,7 @@ impl<'core, 'book, 'slots, const C: usize, const S: usize> Bridge<'core, 'book, 
     ) -> Result<Option<Step<'core, 'book>>, Error> {
         self.check(book)?;
         self.closed = true;
+        self.fence_output(book);
         let actual = self.native.close()?;
         self.fault = None;
         if let Some(actual) = actual {

@@ -7,8 +7,9 @@ license.workspace = true
 
 [dependencies]
 gnunet-config.workspace = true
-gnunet-hello.workspace = true
-gnunet-peerstore.workspace = true
+gnunet-hello = { workspace = true, features = ["alloc"] }
+gnunet-peerstore = { workspace = true, features = ["alloc"] }
+gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

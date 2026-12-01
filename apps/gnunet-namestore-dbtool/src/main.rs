@@ -106,6 +106,6 @@ fn run() -> Result<(), Failure> {
     } else {
         Maintenance::Reset
     };
-    Options::read(main.config)?.open()?.maintain(action)?;
+    Options::read(main.config)?.maintain(action)?;
     Ok(())
 }

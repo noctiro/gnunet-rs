@@ -20,6 +20,7 @@ gnunet-crypto.workspace = true
 gnunet-types.workspace = true
 gnunet-native.workspace = true
 gnunet-resolver-broker = { workspace = true, optional = true }
+gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime = { workspace = true, optional = true }
 gnunet-service-startup = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "time", "sync"] }

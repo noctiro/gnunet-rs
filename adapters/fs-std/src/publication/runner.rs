@@ -221,7 +221,7 @@ impl Run<'_> {
             }
             if let Some(reason)=self.check(&mut work,clock.as_ref(),deadline,&mut last,&mut control)?{return Ok(reason);}
             if self.state.counts.accepted==self.state.manifest.plan.puts.len(){check_sources(&self.state.manifest.plan)?;return Ok(StopReason::Complete);}
-            let mut identity=Instance::new();let mut frame=vec![0;65_535];let mut slots=[Slot::new(&mut frame)];let mut reservations=[];
+            let mut identity=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];
             let protocol=ProtocolClient::new(&mut identity,&mut slots,&mut reservations,ProtocolLimits {max_pending:1,..Default::default()})?;
             let mut client=Client::new(protocol,source,NativeLimits {reply_frames:1,reply_bytes:65_535,..Default::default()})?;
             let operation:Result<StopReason,Abort>=async {

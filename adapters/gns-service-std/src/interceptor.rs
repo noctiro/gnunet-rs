@@ -1,9 +1,10 @@
-//! Ordinary DNS PRE_RESOLUTION callbacks bound to this same GNS Manager.
-//! No UDP listener, self-RPC, worker, second resolver or replacement receipt.
-use crate::{Bounds, Manager, Provider, QueryId};
+//! DNS PRE_RESOLUTION callbacks resolved by the service's GNS manager.
+use crate::{Bounds, Manager, Provider, manager};
+use callbacks::{Callbacks, Delivery, QueryNotice, State};
 use gnunet_config::Configuration;
+use gnunet_dns::MAX_NATIVE_NAME_BYTES;
 use gnunet_dns_client_host as dns;
-use gnunet_gns::{Lookup, Policy, ZoneKey};
+use gnunet_gns::ZoneKey;
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::{AbsoluteTime, Error as Fault};
 use std::{
@@ -16,7 +17,11 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+mod callbacks;
 mod packet;
+#[cfg(test)]
+mod tests;
+mod work;
 pub use dns::{Cause as SourceCause, Progress as SourceProgress};
 
 /// Independent finite callback, packet and actual source queue budgets.
@@ -173,31 +178,35 @@ struct Route {
     zone: ZoneKey,
     name: String,
 }
+
+impl Route {
+    fn new(zone: ZoneKey, name: &str) -> Result<Self, Fault> {
+        let name = if name.is_empty() { "@" } else { name };
+        let mut relative = String::new();
+        relative
+            .try_reserve_exact(name.len())
+            .map_err(|_| Fault::Capacity)?;
+        relative.push_str(name);
+        Ok(Self {
+            zone,
+            name: relative,
+        })
+    }
+}
+
 enum Decision {
     Forward,
     Drop,
     Answer(packet::Reply),
 }
-struct Row<'d, 'q> {
-    token: dns::Request<'d>,
-    live: bool,
-    bounds: Bounds,
-    question: Option<packet::Question>,
-    route: Option<Route>,
-    query: Option<QueryId<'q>>,
-    decision: Option<Decision>,
-    admitted: bool,
-    cancelled: bool,
-    cancel_error: Option<Fault>,
-}
 /// Bounded caller-driven composition; all lookup work belongs to the same Manager.
-pub struct Interceptor<'d, 'q> {
+pub(super) struct Interceptor<'d, 'q> {
     client: dns::Client<'d>,
     configuration: Configuration,
     limits: Limits,
-    rows: Vec<Row<'d, 'q>>,
-    cursor: usize,
+    callbacks: Callbacks<'d, 'q>,
     read_first: bool,
+    start_first: bool,
     stopping: bool,
     closed: bool,
     stopped: bool,
@@ -207,7 +216,7 @@ pub struct Interceptor<'d, 'q> {
 }
 impl<'d, 'q> Interceptor<'d, 'q> {
     /// Configure the actual PRE_RESOLUTION CLIENT; construction performs no IO.
-    pub fn new(
+    pub(super) fn new(
         domain: &'d dns::Instance,
         source: dns::EndpointSource,
         clock: &Arc<dyn RuntimeClock>,
@@ -233,16 +242,13 @@ impl<'d, 'q> Interceptor<'d, 'q> {
             },
         )
         .map_err(Error::Source)?;
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(limits.requests)
-            .map_err(|_| Fault::Capacity)?;
         Ok(Self {
             client,
             configuration,
             limits,
-            rows,
-            cursor: 0,
+            callbacks: Callbacks::new(limits.requests)?,
             read_first: false,
+            start_first: false,
             stopping: false,
             closed: false,
             stopped: false,
@@ -252,41 +258,37 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         })
     }
     /// Actual complete local retirement, not merely a requested stop.
-    pub fn is_stopped(&self) -> bool {
-        self.closed && self.rows.is_empty() && self.pending.is_none()
+    pub(super) fn is_stopped(&self) -> bool {
+        self.closed && self.callbacks.is_empty() && self.pending.is_none()
     }
-    fn cancel<P: Provider>(row: &mut Row<'d, 'q>, manager: &mut Manager<'q, P>) {
-        if !row.cancelled
-            && let Some(query) = row.query
-        {
-            row.cancelled = true;
-            if let Err(e) = manager.cancel(query) {
-                row.cancel_error.get_or_insert(e);
+
+    pub(super) fn manager_event<E, R>(&mut self, event: &manager::Event<'q, E, R>) {
+        match event {
+            manager::Event::Ready { query } => {
+                self.callbacks.observe_query(*query, QueryNotice::Ready)
             }
+            // Cleanup can run without a canonical sample. Retirement may be
+            // the final manager event for this query on the clock-free path.
+            manager::Event::Retired { query, .. } => {
+                self.callbacks.observe_query(*query, QueryNotice::Retired)
+            }
+            _ => {}
         }
     }
+
     fn invalidate<P: Provider>(&mut self, manager: &mut Manager<'q, P>) {
-        for row in &mut self.rows {
-            row.live = false;
-            row.decision = None;
-            row.route = None;
-            row.question = None;
-            Self::cancel(row, manager);
-        }
+        self.callbacks
+            .end_source(Delivery::Gone, |query| manager.cancel(query));
     }
     /// Fence new work and cancel only original lookups. Soft drains admitted
     /// decisions; immediate physically closes this MQ before discarding suffixes.
-    pub fn begin_close<P: Provider>(&mut self, manager: &mut Manager<'q, P>, immediate: bool) {
+    pub(super) fn begin_close<P: Provider>(
+        &mut self,
+        manager: &mut Manager<'q, P>,
+        immediate: bool,
+    ) {
         self.stopping = true;
         self.retry = None;
-        for row in &mut self.rows {
-            Self::cancel(row, manager);
-            row.route = None;
-            row.question = None;
-            if !row.admitted && row.live {
-                row.decision = Some(Decision::Drop);
-            }
-        }
         if immediate && !self.closed {
             let closed = self.client.close();
             // A prior explicit retirement already owns the real old epoch and
@@ -297,6 +299,9 @@ impl<'d, 'q> Interceptor<'d, 'q> {
             }
             self.closed = true;
             self.invalidate(manager);
+        } else if !self.closed {
+            self.callbacks
+                .end_source(Delivery::Drop, |query| manager.cancel(query));
         }
     }
     fn source<P: Provider>(
@@ -306,18 +311,19 @@ impl<'d, 'q> Interceptor<'d, 'q> {
     ) -> Event<'d> {
         match &progress {
             SourceProgress::Written(token) => {
-                if let Some(row) = self.rows.iter_mut().find(|r| r.token == *token) {
-                    row.live = false;
+                if let Some(slot) = self.callbacks.request(*token) {
+                    self.callbacks
+                        .end(slot, Delivery::Gone, |query| manager.cancel(query));
                 }
+                self.callbacks.release_output();
             }
             SourceProgress::Dropping(token) => {
-                if let Some(row) = self.rows.iter_mut().find(|r| r.token == *token) {
-                    row.admitted = true;
-                    row.decision = None;
-                    row.route = None;
-                    row.question = None;
-                    Self::cancel(row, manager);
+                if let Some(slot) = self.callbacks.request(*token) {
+                    self.callbacks
+                        .end(slot, Delivery::Queued, |query| manager.cancel(query));
                 }
+                // Expiry can replace a larger unwritten answer with a drop.
+                self.callbacks.release_output();
             }
             SourceProgress::Lost { .. } => {
                 self.invalidate(manager);
@@ -342,7 +348,7 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         Event::Source(progress)
     }
     /// Original DNS native deadlines precede any canonical clock capability use.
-    pub fn poll_native_guard<P: Provider>(
+    pub(super) fn poll_native_guard<P: Provider>(
         &mut self,
         cx: &mut Context<'_>,
         manager: &mut Manager<'q, P>,
@@ -354,27 +360,15 @@ impl<'d, 'q> Interceptor<'d, 'q> {
             .poll_native_guard(cx)
             .map(|p| self.source(p, manager))
     }
-    fn receive(&mut self, n: dns::Notification<'d>, now: AbsoluteTime) -> Result<Event<'d>, Error> {
+    fn receive(&mut self, n: dns::Notification<'d>) -> Result<Event<'d>, Error> {
         let token = n.request();
         let bounds = Bounds::new(AbsoluteTime::from_micros(n.expires()), n.hard())?;
-        if self.rows.len() == self.limits.requests {
+        if self.callbacks.is_full() {
             return Err(Fault::Capacity.into());
         }
-        let mut row = Row {
-            token,
-            live: true,
-            bounds,
-            question: None,
-            route: None,
-            query: None,
-            decision: None,
-            admitted: false,
-            cancelled: false,
-            cancel_error: None,
-        };
         let mut failure = None;
-        if self.stopping {
-            row.decision = Some(Decision::Drop);
+        let state = if self.stopping {
+            State::Reply(Decision::Drop)
         } else {
             let mut workspace = gnunet_idna::Workspace::new();
             let idna = gnunet_idna::Backend::new(
@@ -382,22 +376,20 @@ impl<'d, 'q> Interceptor<'d, 'q> {
                 gnunet_idna::Limits::GNUNET,
                 gnunet_idna::NativeProfile::Libunistring1_5Unicode18_0,
             );
-            match packet::Question::parse(n.dns(), now.as_micros(), self.limits.packet(), &idna) {
-                Err(_) => row.decision = Some(Decision::Forward),
-                Ok(question) => match route(&self.configuration, question.name()) {
-                    Ok(Some(route)) => {
-                        row.question = Some(question);
-                        row.route = Some(route);
-                    }
-                    Ok(None) => row.decision = Some(Decision::Forward),
+            let mut name = [0; MAX_NATIVE_NAME_BYTES];
+            match packet::Question::parse(n.dns(), self.limits.packet(), &idna, &mut name) {
+                Err(_) => State::Reply(Decision::Forward),
+                Ok((question, name)) => match route(&self.configuration, name) {
+                    Ok(Some(route)) => State::Start { route, question },
+                    Ok(None) => State::Reply(Decision::Forward),
                     Err(error) => {
-                        row.decision = Some(Decision::Drop);
                         failure = Some(Error::Mapping(error));
+                        State::Reply(Decision::Drop)
                     }
                 },
             }
-        }
-        self.rows.push(row);
+        };
+        self.callbacks.insert(token, bounds, state)?;
         Ok(match failure {
             Some(error) => Event::Failed {
                 request: Some(token),
@@ -406,137 +398,8 @@ impl<'d, 'q> Interceptor<'d, 'q> {
             None => Event::Received(token),
         })
     }
-    fn rows<P: Provider>(
-        &mut self,
-        manager: &mut Manager<'q, P>,
-        now: Option<AbsoluteTime>,
-    ) -> Result<Option<Event<'d>>, Error> {
-        for _ in 0..self.rows.len() {
-            let i = self.cursor % self.rows.len();
-            self.cursor = (i + 1) % self.rows.len();
-            let row = &mut self.rows[i];
-            if let Some(error) = row.cancel_error.take() {
-                return Ok(Some(Event::Failed {
-                    request: Some(row.token),
-                    error: Error::Protocol(error),
-                }));
-            }
-            let expired =
-                Instant::now() >= row.bounds.hard() || now.is_some_and(|n| n >= row.bounds.until());
-            if !row.live || self.stopping || expired {
-                Self::cancel(row, manager);
-                row.route = None;
-                row.question = None;
-                if !row.admitted && row.live {
-                    row.decision = Some(Decision::Drop);
-                }
-            }
-            if let Some(query) = row.query
-                && (now.is_some() || row.cancelled || !row.live || self.stopping)
-                && let Some(outcome) = manager.take_result(query)?
-            {
-                row.query = None;
-                if row.live && !row.cancelled && !expired && !self.stopping {
-                    let question = row.question.take().ok_or(Fault::Conflict)?;
-                    let Some(now) = now else {
-                        return Err(Fault::Conflict.into());
-                    };
-                    match question.reply(&outcome, now.as_micros(), self.limits.packet()) {
-                        Ok(reply) => row.decision = Some(Decision::Answer(reply)),
-                        Err(error) => {
-                            row.decision = Some(Decision::Drop);
-                            return Ok(Some(Event::Failed {
-                                request: Some(row.token),
-                                error: Error::Response(error),
-                            }));
-                        }
-                    }
-                }
-            }
-            if !row.live && row.query.is_none() {
-                let token = row.token;
-                self.rows.swap_remove(i);
-                return Ok(Some(Event::Retired(token)));
-            }
-            let Some(now) = now else {
-                continue;
-            };
-            if expired {
-                continue;
-            }
-            if row.query.is_none()
-                && row.decision.is_none()
-                && let Some(route) = row.route.as_ref()
-            {
-                let question = row.question.as_ref().ok_or(Fault::Conflict)?;
-                let kind = if question.kind() == 255 {
-                    gnunet_gns::RecordType::ANY
-                } else {
-                    gnunet_gns::RecordType::new(u32::from(question.kind()))
-                };
-                match manager.lookup(
-                    Lookup {
-                        zone: route.zone,
-                        name: &route.name,
-                        record_type: kind,
-                        policy: Policy::CacheThenRemote,
-                        recursion_limit: 256,
-                    },
-                    row.bounds,
-                    now,
-                ) {
-                    Ok(query) => {
-                        row.query = Some(query);
-                        row.route = None;
-                        return Ok(Some(Event::Lookup(row.token)));
-                    }
-                    Err(Fault::WouldBlock) => {}
-                    Err(error) => {
-                        row.route = None;
-                        row.question = None;
-                        row.decision = Some(Decision::Drop);
-                        return Ok(Some(Event::Failed {
-                            request: Some(row.token),
-                            error: Error::Protocol(error),
-                        }));
-                    }
-                }
-            }
-            if row.admitted {
-                continue;
-            }
-            let Some(decision) = row.decision.as_ref() else {
-                continue;
-            };
-            let (wire, action) = match decision {
-                Decision::Forward => (dns::ipc::Decision::Forward, Action::Forward),
-                Decision::Drop => (dns::ipc::Decision::Drop, Action::Drop),
-                Decision::Answer(reply) => (
-                    dns::ipc::Decision::Answer(&reply.bytes),
-                    Action::Answer {
-                        rcode: reply.rcode,
-                        truncated: reply.truncated,
-                        omitted: reply.omitted,
-                    },
-                ),
-            };
-            match self.client.reply(row.token, wire) {
-                Ok(()) => {
-                    row.admitted = true;
-                    row.decision = None;
-                    return Ok(Some(Event::Admitted {
-                        request: row.token,
-                        action,
-                    }));
-                }
-                Err(dns::Error::Protocol(Fault::Capacity | Fault::WouldBlock)) => {}
-                Err(error) => return Err(Error::Source(error)),
-            }
-        }
-        Ok(None)
-    }
-    /// One fair original-source/business turn; Manager polling remains with Server.
-    pub fn poll<P: Provider>(
+    /// One fair source or business turn; the server routes manager observations.
+    pub(super) fn poll<P: Provider>(
         &mut self,
         cx: &mut Context<'_>,
         manager: &mut Manager<'q, P>,
@@ -551,7 +414,7 @@ impl<'d, 'q> Interceptor<'d, 'q> {
                 error: Error::Source(error),
             });
         }
-        if self.stopping && !self.closed && self.rows.iter().all(|r| !r.live) {
+        if self.stopping && !self.closed && self.callbacks.source_is_empty() {
             self.closed = true;
             let progress = self.client.close();
             return Poll::Ready(self.source(progress, manager));
@@ -566,7 +429,7 @@ impl<'d, 'q> Interceptor<'d, 'q> {
         self.read_first = !self.read_first;
         for offset in 0..2 {
             if (usize::from(self.read_first) + offset) % 2 == 0 {
-                match self.rows(manager, now) {
+                match self.work(manager, now) {
                     Ok(Some(event)) => return Poll::Ready(event),
                     Ok(None) => {}
                     Err(error) => {
@@ -588,20 +451,18 @@ impl<'d, 'q> Interceptor<'d, 'q> {
                 }
                 match self.client.poll(cx, None) {
                     Poll::Pending => {}
-                    Poll::Ready(Ok(SourceProgress::Request(n))) => {
-                        match self.receive(n, now.unwrap_or(AbsoluteTime::from_micros(0))) {
-                            Ok(event) => return Poll::Ready(event),
-                            Err(error) => {
-                                let progress = self.client.retire(SourceCause::Cancelled);
-                                self.invalidate(manager);
-                                self.pending = Some(progress);
-                                return Poll::Ready(Event::Failed {
-                                    request: None,
-                                    error,
-                                });
-                            }
+                    Poll::Ready(Ok(SourceProgress::Request(n))) => match self.receive(n) {
+                        Ok(event) => return Poll::Ready(event),
+                        Err(error) => {
+                            let progress = self.client.retire(SourceCause::Cancelled);
+                            self.invalidate(manager);
+                            self.pending = Some(progress);
+                            return Poll::Ready(Event::Failed {
+                                request: None,
+                                error,
+                            });
                         }
-                    }
+                    },
                     Poll::Ready(Ok(progress)) => {
                         return Poll::Ready(self.source(progress, manager));
                     }
@@ -623,35 +484,25 @@ impl<'d, 'q> Interceptor<'d, 'q> {
 fn route(configuration: &Configuration, name: &str) -> Result<Option<Route>, Fault> {
     let (relative, last) = name.rsplit_once('.').unwrap_or(("", name));
     if let Ok(zone) = ZoneKey::from_ztld(last) {
-        return Ok(Some(Route {
-            zone,
-            name: if relative.is_empty() {
-                "@".into()
-            } else {
-                relative.into()
-            },
-        }));
+        return Route::new(zone, relative).map(Some);
     }
+    let mut scratch = [0; MAX_NATIVE_NAME_BYTES + 1];
+    let keys = scratch.get_mut(..=name.len()).ok_or(Fault::TooLarge)?;
+    keys[0] = b'.';
+    keys[1..].copy_from_slice(name.as_bytes());
     let mut offset = 0;
     loop {
         let suffix = &name[offset..];
-        let mut key = Vec::new();
-        key.try_reserve_exact(suffix.len() + 1)
-            .map_err(|_| Fault::Capacity)?;
-        key.push(b'.');
-        key.extend_from_slice(suffix.as_bytes());
-        if let Some(value) = configuration.get(b"gns", &key) {
+        // Each suffix starts just after the dot that prefixes its config key.
+        if let Some(value) = configuration.get(b"gns", &keys[offset..]) {
             let zone =
                 ZoneKey::from_ztld(std::str::from_utf8(value).map_err(|_| Fault::Malformed)?)?;
             let relative = if suffix.len() == name.len() {
-                "@"
+                ""
             } else {
                 &name[..name.len() - suffix.len() - 1]
             };
-            return Ok(Some(Route {
-                zone,
-                name: relative.to_owned(),
-            }));
+            return Route::new(zone, relative).map(Some);
         }
         let Some(dot) = suffix.find('.') else {
             return Ok(None);

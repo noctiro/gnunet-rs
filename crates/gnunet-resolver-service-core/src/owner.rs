@@ -1,28 +1,44 @@
 //! Borrowed-buffer Resolver owner. Metadata/payload storage belongs to the caller;
 //! no maximum-width record arrays or allocator are hidden in this core.
-//! All fallible business transitions use a distinct typed Scratch. Errors leave
-//! the owner unchanged; scratch may be dirty. Effects retain local byte leases
-//! until release after host copying/admission; release is never a remote ACK.
+//! Transitions that need rollback use a distinct typed Scratch. Admission checks
+//! finish before lookup metadata is updated in place. Effects retain local byte
+//! leases until release after host copying or admission.
 use crate::{
     cache::{Cache, CacheBuffers, Hit, NameRef},
-    pool::{BlobId, BlobSlot, BytePool},
-    storage::{Limits, TextScratch},
+    pool::{BlobId, BlobStorage, BytePool, ByteStorage},
+    storage::{BoundedStorage, Limits, TextScratch},
 };
 use core::net::IpAddr;
 use gnunet_client::resolver::{Family, Query as ResolverQuery, Request, WireId};
-use gnunet_dns::{
-    AbsoluteTime, Arena, Idna, Limits as DnsLimits, Name as DnsName, Packet, Query, Type,
-};
+use gnunet_dns::{AbsoluteTime, Idna, Packet, Type};
 use gnunet_dnsstub::{Admission, RequestId as StubId};
 use gnunet_types::{Error, GenerationalId, MonoInstant};
-use gnunet_wire::official::{MessageHeader, message_type};
+use gnunet_wire::official::{HEADER_LEN, MessageHeader, message_type};
+mod admission;
+mod cache_reply;
+mod cancellations;
+mod client;
+mod clients;
+mod datagram;
+mod deadline;
+mod lookups;
+mod questions;
+mod queue;
+pub use clients::ClientSlot;
+use clients::Clients;
 mod system;
+use admission::first_question_kind;
+use cache_reply::CachedRequest;
+use cancellations::Cancellations;
+pub use lookups::LookupSlot;
+use lookups::Lookups;
+pub use questions::{QUERY_BYTES, QuestionBuffers};
+use questions::{Question, Questions};
+use queue::Effects;
 pub use system::{SystemAnswer, SystemQuery, SystemQuestion};
 
 /// Official service lookup duration, microseconds.
 pub const DNS_TIMEOUT: u64 = 30_000_000;
-/// Maximum complete uncompressed DNS query bytes, independently of RDATA width.
-pub const QUERY_BYTES: usize = 271;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PairId {
     epoch: u64,
@@ -62,41 +78,7 @@ pub struct EffectTicket {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeDnsId {
     lookup: LookupId,
-    ticket: EffectTicket,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Slot {
-    current: u32,
-    next: Option<u32>,
-    active: bool,
-}
-impl Slot {
-    const EMPTY: Self = Self {
-        current: 0,
-        next: Some(0),
-        active: false,
-    };
-    fn allocate(&mut self) -> Result<u32, Error> {
-        let n = self.next.ok_or(Error::Capacity)?;
-        self.current = n;
-        self.next = n.checked_add(1);
-        self.active = true;
-        Ok(n)
-    }
-}
-/// Small caller-owned client slot. Closing has reserved capacity independent of
-/// ordinary output backpressure, and prevents reuse before physical close release.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ClientSlot {
-    id: Slot,
-    closing: Option<Error>,
-}
-impl ClientSlot {
-    /// Vacant metadata for Vec::resize_with or a static slice.
-    pub const EMPTY: Self = Self {
-        id: Slot::EMPTY,
-        closing: None,
-    };
+    attempt: DnsAttempt,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UdpPhase {
@@ -108,14 +90,25 @@ enum UdpPhase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DnsOwner {
     Stub(StubId),
-    Native(NativeDnsId),
+    Native(DnsAttempt),
+}
+
+// The containing lookup supplies scope and generation. Only the attempt needs
+// to be stored in its phase to fence an earlier native exchange.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DnsAttempt(u64);
+
+enum DnsAdmission {
+    Stub(Admission),
+    Native(DnsAttempt),
+    Unavailable,
 }
 
 impl DnsOwner {
-    const fn cancellation(self) -> QueryCancellation {
+    const fn cancellation(self, lookup: LookupId) -> QueryCancellation {
         match self {
             Self::Stub(id) => QueryCancellation::Stub(id),
-            Self::Native(id) => QueryCancellation::NativeDns(id),
+            Self::Native(attempt) => QueryCancellation::NativeDns(NativeDnsId { lookup, attempt }),
         }
     }
 }
@@ -148,15 +141,40 @@ impl LookupName {
         }
         Ok(())
     }
-    fn release(mut self, pool: &mut BytePool<'_>) -> Result<(), Error> {
-        self.forget_target(pool)?;
-        pool.release(self.original())
+    const fn pins(self) -> [Option<BlobId>; 2] {
+        match self {
+            Self::Original(name) => [Some(name), None],
+            Self::Cname { original, target } => [Some(target), Some(original)],
+        }
+    }
+    fn release(self, pool: &mut BytePool<'_>) -> Result<(), Error> {
+        pool.reserve_releases(self.pins())?.publish();
+        Ok(())
     }
 }
 #[derive(Clone, Copy)]
+enum InitialCache {
+    Check,
+    OriginalMiss,
+}
+
+#[derive(Clone, Copy)]
 enum LookupStart<'a> {
-    Client(&'a [u8]),
+    Client { name: &'a [u8], cache: InitialCache },
     Cname { original: BlobId, target: BlobId },
+}
+
+enum Expansion {
+    Original(usize),
+    Search(usize),
+}
+
+impl Expansion {
+    fn len(self) -> usize {
+        match self {
+            Self::Original(len) | Self::Search(len) => len,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct UdpLookup {
@@ -180,17 +198,31 @@ enum LookupSource {
     },
 }
 impl LookupSource {
-    fn release(self, pool: &mut BytePool<'_>) -> Result<(), Error> {
+    const fn pins(self) -> [Option<BlobId>; 2] {
         match self {
-            Self::Udp(udp) => udp.name.release(pool),
+            Self::Udp(udp) => udp.name.pins(),
             Self::System {
                 question: StoredSystemQuestion::Forward { hostname, .. },
                 ..
-            } => pool.release(hostname),
+            } => [Some(hostname), None],
             Self::System {
                 question: StoredSystemQuestion::Reverse(_),
                 ..
-            } => Ok(()),
+            } => [None; 2],
+        }
+    }
+
+    const fn cancellation(self, lookup: LookupId) -> Option<QueryCancellation> {
+        match self {
+            Self::Udp(UdpLookup {
+                phase: UdpPhase::Active(Some(owner)),
+                ..
+            }) => Some(owner.cancellation(lookup)),
+            Self::System {
+                phase: SystemPhase::Active,
+                ..
+            } => Some(QueryCancellation::System(lookup)),
+            _ => None,
         }
     }
 
@@ -219,6 +251,16 @@ impl LookupSource {
             }
         )
     }
+
+    const fn stub(&self) -> Option<StubId> {
+        match self {
+            Self::Udp(UdpLookup {
+                phase: UdpPhase::Active(Some(DnsOwner::Stub(stub))),
+                ..
+            }) => Some(*stub),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Active {
@@ -226,32 +268,16 @@ struct Active {
     wire: WireId,
     source: LookupSource,
     deadline: MonoInstant,
-    order: u64,
-}
-/// Small caller-owned lookup metadata, without an inline native-name buffer.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LookupSlot {
-    id: Slot,
-    value: Option<Active>,
-}
-impl LookupSlot {
-    /// Vacant metadata for safe caller initialization.
-    pub const EMPTY: Self = Self {
-        id: Slot::EMPTY,
-        value: None,
-    };
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StoredPayload {
     End,
     Raw(BlobId),
     Hostname(BlobId),
+    Ipv4([u8; 4]),
+    Ipv6([u8; 16]),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Only the fixed271-byte DNS question is inline; variable RDATA/native text are spans, not maximum-width arrays."
-)]
 enum StoredEffect {
     Output {
         client: ClientId,
@@ -260,17 +286,9 @@ enum StoredEffect {
     },
     Query {
         lookup: LookupId,
-        client: ClientId,
-        name: BlobId,
-        kind: u16,
-        deadline: MonoInstant,
-        bytes: [u8; QUERY_BYTES],
-        len: usize,
+        question: Question,
     },
-    SystemQuery {
-        lookup: LookupId,
-        client: ClientId,
-    },
+    SystemQuery(LookupId),
     Cancel(QueryCancellation),
     Close {
         client: ClientId,
@@ -279,14 +297,31 @@ enum StoredEffect {
     Stop,
 }
 impl StoredEffect {
-    fn query_lookup(self) -> Option<LookupId> {
+    fn query_lookup(&self) -> Option<LookupId> {
         match self {
-            Self::Query { lookup, .. } | Self::SystemQuery { lookup, .. } => Some(lookup),
+            Self::Query { lookup, .. } | Self::SystemQuery(lookup) => Some(*lookup),
+            _ => None,
+        }
+    }
+
+    fn payload_pin(&self) -> Option<BlobId> {
+        match self {
+            Self::Output {
+                payload: StoredPayload::Raw(id) | StoredPayload::Hostname(id),
+                ..
+            } => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn question_pin(&self) -> Option<Question> {
+        match self {
+            Self::Query { question, .. } => Some(*question),
             _ => None,
         }
     }
 }
-/// Small fixed-question/effect metadata slot. No per-record RDATA reservation.
+/// Storage for one effect. Variable data stays in the associated byte pool.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EffectSlot {
     value: Option<StoredEffect>,
@@ -321,30 +356,43 @@ pub struct Output<'a> {
     pub payload: Payload<'a>,
 }
 impl Output<'_> {
+    /// Borrow the encoded prefix, original payload and optional hostname NUL
+    /// for one write into caller-owned storage. Invalid lengths never call the
+    /// writer; no payload bytes are copied before the writer runs.
+    pub fn with_wire_slices<T>(
+        &self,
+        write: impl FnOnce([&[u8]; 3]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let (payload, suffix): (&[u8], &[u8]) = match self.payload {
+            Payload::End => (&[], &[]),
+            Payload::Raw(bytes) => (bytes, &[]),
+            Payload::Hostname(bytes) => (bytes, &[0]),
+        };
+        let mut prefix = [0; 8];
+        let size = prefix
+            .len()
+            .checked_add(payload.len())
+            .and_then(|size| size.checked_add(suffix.len()))
+            .ok_or(Error::Overflow)?;
+        MessageHeader::from_total_size(message_type::RESOLVER_RESPONSE, size)?
+            .encode(&mut prefix)?;
+        prefix[HEADER_LEN..].copy_from_slice(&self.wire_id.0);
+        write([&prefix, payload, suffix])
+    }
+
     /// Preflight frame length before any mutation; oversized/short-output errors
     /// leave destination unchanged. No application status/cancel field is added.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
-        let n = match self.payload {
-            Payload::End => 0,
-            Payload::Raw(b) => b.len(),
-            Payload::Hostname(b) => b.len().checked_add(1).ok_or(Error::Overflow)?,
-        };
-        let size = 8usize.checked_add(n).ok_or(Error::Overflow)?;
-        let h = MessageHeader::from_total_size(message_type::RESOLVER_RESPONSE, size)?;
-        if out.len() < size {
-            return Err(Error::Capacity);
-        }
-        h.encode(out)?;
-        out[4..8].copy_from_slice(&self.wire_id.0);
-        match self.payload {
-            Payload::End => {}
-            Payload::Raw(b) => out[8..size].copy_from_slice(b),
-            Payload::Hostname(b) => {
-                out[8..size - 1].copy_from_slice(b);
-                out[size - 1] = 0;
+        self.with_wire_slices(|slices| {
+            let size = slices.into_iter().map(<[u8]>::len).sum();
+            let mut out = out.get_mut(..size).ok_or(Error::Capacity)?;
+            for slice in slices {
+                let (part, rest) = out.split_at_mut(slice.len());
+                part.copy_from_slice(slice);
+                out = rest;
             }
-        }
-        Ok(size)
+            Ok(size)
+        })
     }
 }
 /// Borrowed official DNS query view. Stub resolve copies these bytes before host
@@ -429,35 +477,49 @@ pub enum Disposition {
 pub struct Buffers<'a> {
     /// At least one physical client metadata slot.
     pub clients: &'a mut [ClientSlot],
-    /// At least one active lookup metadata slot.
-    pub lookups: &'a mut [LookupSlot],
+    /// Lookup backing with a logical capacity of at least one.
+    pub lookups: BoundedStorage<'a, LookupSlot>,
     /// Hosts/bucket/record metadata.
     pub cache: CacheBuffers<'a>,
-    /// At least one ordinary effect metadata slot.
-    pub effects: &'a mut [EffectSlot],
+    /// Ordinary effect backing with a logical capacity of at least one.
+    pub effects: BoundedStorage<'a, EffectSlot>,
+    /// Independent DNS question backing; `None` disallows starting datagram queries.
+    pub questions: Option<QuestionBuffers<'a>>,
     /// Reserved cancel slots, at least lookup count.
     pub cleanups: &'a mut [Option<QueryCancellation>],
     /// Variable-byte object metadata, independent from max RDATA width.
-    pub blobs: &'a mut [BlobSlot],
-    /// Aggregate initialized byte storage, not per-record capacity.
-    pub bytes: &'a mut [u8],
+    pub blobs: BlobStorage<'a>,
+    /// Aggregate byte backing with a fixed logical capacity.
+    pub bytes: ByteStorage<'a>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifecycle {
+    Open,
+    Draining,
+    StopPending,
+    Closed,
+}
+
+impl Lifecycle {
+    const fn is_closed(self) -> bool {
+        matches!(self, Self::StopPending | Self::Closed)
+    }
+}
+
 #[derive(PartialEq, Eq)]
 struct State<'a> {
-    clients: &'a mut [ClientSlot],
-    lookups: &'a mut [LookupSlot],
+    clients: Clients<'a>,
+    lookups: Lookups<'a>,
     cache: Cache<'a>,
-    effects: &'a mut [EffectSlot],
-    used: usize,
-    cleanups: &'a mut [Option<QueryCancellation>],
-    cleanup_used: usize,
+    questions: Questions<'a>,
+    // Pending queues are dense prefixes. The leased effect is stored separately.
+    effects: Effects<'a>,
+    cleanups: Cancellations<'a>,
     current: Option<InFlight>,
     ticket_serial: u64,
     search: Option<BlobId>,
     search_ignored: bool,
-    order: u64,
-    soft: bool,
-    closed: bool,
+    lifecycle: Lifecycle,
 }
 /// Small logical owner borrowing all metadata/byte buffers. The caller keeps
 /// backing vectors/static arrays alive outside the host driver/reactor.
@@ -503,230 +565,159 @@ impl PartialEq for Scratch<'_> {
     }
 }
 impl Eq for Scratch<'_> {}
+
 impl<'a> State<'a> {
     fn new(b: Buffers<'a>, limits: Limits, epoch: u64) -> Result<Self, Error> {
-        if b.clients.is_empty()
-            || b.lookups.is_empty()
-            || b.effects.is_empty()
-            || b.cleanups.len() < b.lookups.len()
-            || b.clients.len() > u32::MAX as usize
-            || b.lookups.len() > u32::MAX as usize
-        {
+        if b.cleanups.len() < b.lookups.capacity() {
             return Err(Error::Capacity);
         }
-        b.clients.fill(ClientSlot::EMPTY);
-        b.lookups.fill(LookupSlot::EMPTY);
-        b.effects.fill(EffectSlot::EMPTY);
-        b.cleanups.fill(None);
-        let pool = BytePool::new(b.blobs, b.bytes, epoch)?;
+        let clients = Clients::new(b.clients)?;
+        let lookups = Lookups::new(b.lookups)?;
+        let effects = Effects::new(b.effects)?;
+        let pool = BytePool::with_storage(b.blobs, b.bytes, epoch)?;
         let cache = Cache::new(b.cache, pool, limits)?;
+        let questions = Questions::new(b.questions, epoch)?;
         Ok(Self {
-            clients: b.clients,
-            lookups: b.lookups,
+            clients,
+            lookups,
             cache,
-            effects: b.effects,
-            used: 0,
-            cleanups: b.cleanups,
-            cleanup_used: 0,
+            questions,
+            effects,
+            cleanups: Cancellations::new(b.cleanups),
             current: None,
             ticket_serial: 0,
             search: None,
             search_ignored: false,
-            order: 0,
-            soft: false,
-            closed: false,
+            lifecycle: Lifecycle::Open,
         })
     }
     fn same_geometry(&self, o: &Self) -> bool {
-        self.clients.len() == o.clients.len()
-            && self.lookups.len() == o.lookups.len()
-            && self.effects.len() == o.effects.len()
-            && self.cleanups.len() == o.cleanups.len()
+        self.clients.capacity() == o.clients.capacity()
+            && self.lookups.capacity() == o.lookups.capacity()
+            && self.effects.capacity() == o.effects.capacity()
+            && self.cleanups.capacity() == o.cleanups.capacity()
             && self.cache.same_geometry(&o.cache)
+            && self.questions.same_geometry(&o.questions)
     }
 
     fn reset_epoch(&mut self, epoch: u64) {
-        self.clients.fill(ClientSlot::EMPTY);
-        self.lookups.fill(LookupSlot::EMPTY);
+        self.clients.reset();
+        self.lookups.reset();
         self.cache.reset_epoch(epoch);
-        self.effects.fill(EffectSlot::EMPTY);
-        self.used = 0;
-        self.cleanups.fill(None);
-        self.cleanup_used = 0;
+        self.questions.reset_epoch(epoch);
+        self.effects.clear();
+        self.cleanups.clear();
         self.current = None;
         self.ticket_serial = 0;
         self.search = None;
         self.search_ignored = false;
-        self.order = 0;
-        self.soft = false;
-        self.closed = false;
+        self.lifecycle = Lifecycle::Open;
     }
     fn copy_from(&mut self, o: &Self) -> Result<(), Error> {
         if !self.same_geometry(o) {
             return Err(Error::Capacity);
         }
         self.cache.copy_from(&o.cache)?;
-        self.clients.copy_from_slice(o.clients);
-        self.lookups.copy_from_slice(o.lookups);
-        self.effects.copy_from_slice(o.effects);
-        self.cleanups.copy_from_slice(o.cleanups);
-        self.used = o.used;
-        self.cleanup_used = o.cleanup_used;
+        self.questions.copy_from(&o.questions)?;
+        self.effects.copy_from(&o.effects)?;
+        self.lookups.copy_from(&o.lookups)?;
+        self.clients.copy_from(&o.clients);
+        self.cleanups.copy_from(&o.cleanups);
         self.current = o.current;
         self.ticket_serial = o.ticket_serial;
         self.search = o.search;
         self.search_ignored = o.search_ignored;
-        self.order = o.order;
-        self.soft = o.soft;
-        self.closed = o.closed;
+        self.lifecycle = o.lifecycle;
         Ok(())
     }
     fn open(&self) -> Result<(), Error> {
-        if self.closed {
+        if self.lifecycle.is_closed() {
             Err(Error::Closed)
         } else {
             Ok(())
         }
     }
-    fn client(&self, scope: PairId, id: ClientId) -> Result<usize, Error> {
-        let i = id.id.index as usize;
-        if !self.closed
-            && scope == id.scope
-            && self
-                .clients
-                .get(i)
-                .is_some_and(|s| s.id.active && s.id.current == id.id.generation)
-        {
-            Ok(i)
+    fn client(&self, scope: PairId, id: ClientId) -> Result<(), Error> {
+        if !self.lifecycle.is_closed() && scope == id.scope && self.clients.is_active(id.id) {
+            Ok(())
         } else {
             Err(Error::StaleGeneration)
         }
     }
-    fn known_client(&self, scope: PairId, id: ClientId) -> Result<usize, Error> {
-        let i = id.id.index as usize;
-        if !self.closed
-            && scope == id.scope
-            && self.clients.get(i).is_some_and(|s| {
-                (s.id.active || s.closing.is_some()) && s.id.current == id.id.generation
-            })
-        {
-            Ok(i)
+    fn known_client(&self, scope: PairId, id: ClientId) -> Result<clients::Index, Error> {
+        if self.lifecycle.is_closed() || scope != id.scope {
+            return Err(Error::StaleGeneration);
+        }
+        self.clients.present(id.id).ok_or(Error::StaleGeneration)
+    }
+    fn check_lookup_scope(&self, scope: PairId, id: LookupId) -> Result<(), Error> {
+        if !self.lifecycle.is_closed() && scope == id.scope {
+            Ok(())
         } else {
             Err(Error::StaleGeneration)
         }
     }
-    fn lookup(&self, scope: PairId, id: LookupId) -> Result<usize, Error> {
-        let i = id.id.index as usize;
-        if !self.closed
-            && scope == id.scope
-            && self.lookups.get(i).is_some_and(|s| {
-                s.id.active && s.id.current == id.id.generation && s.value.is_some()
-            })
-        {
-            Ok(i)
-        } else {
-            Err(Error::StaleGeneration)
-        }
+    fn lookup(&self, scope: PairId, id: LookupId) -> Result<&Active, Error> {
+        self.check_lookup_scope(scope, id)?;
+        self.lookups.get(id.id)
     }
     fn active(&self, scope: PairId, id: LookupId) -> Result<Active, Error> {
-        self.lookups[self.lookup(scope, id)?]
-            .value
-            .ok_or(Error::StaleGeneration)
+        self.lookup(scope, id).copied()
     }
-    fn push(&mut self, e: StoredEffect) -> Result<(), Error> {
-        let i = self
-            .effects
-            .iter()
-            .position(|s| s.value.is_none())
-            .ok_or(Error::Capacity)?;
-        self.effects[i].value = Some(e);
-        self.used += 1;
-        Ok(())
+    fn source_mut(&mut self, scope: PairId, id: LookupId) -> Result<&mut LookupSource, Error> {
+        self.check_lookup_scope(scope, id)?;
+        self.lookups.source_mut(id.id)
     }
     fn cancel(&mut self, id: QueryCancellation) -> Result<(), Error> {
-        if self.cleanups.iter().flatten().any(|t| *t == id)
-            || self
-                .current
-                .is_some_and(|c| matches!(c.effect,StoredEffect::Cancel(t)if t==id))
-        {
-            return Err(Error::Conflict);
-        }
-        let i = self
-            .cleanups
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
-        self.cleanups[i] = Some(id);
-        self.cleanup_used += 1;
+        self.cleanups
+            .reserve([id], self.current.as_ref())?
+            .publish();
         Ok(())
     }
-    fn release_stored(&mut self, e: StoredEffect) -> Result<(), Error> {
-        match e {
-            StoredEffect::Output {
-                payload: StoredPayload::Raw(id) | StoredPayload::Hostname(id),
-                ..
-            }
-            | StoredEffect::Query { name: id, .. } => self.cache.pool.release(id),
-            _ => Ok(()),
+    fn release_stored(
+        pool: &mut BytePool<'_>,
+        questions: &mut Questions<'_>,
+        e: StoredEffect,
+    ) -> Result<(), Error> {
+        if let Some(id) = e.payload_pin() {
+            pool.release(id)?;
         }
-    }
-    fn remove_effect(&mut self, index: usize) -> Option<StoredEffect> {
-        let value = self.effects.get_mut(index)?.value.take()?;
-        for i in index + 1..self.used {
-            self.effects[i - 1].value = self.effects[i].value.take();
-        }
-        self.used -= 1;
-        Some(value)
-    }
-    fn is_client(e: StoredEffect, id: ClientId) -> bool {
-        matches!(
-            e,
-            StoredEffect::Output { client, .. }
-                | StoredEffect::Query { client, .. }
-                | StoredEffect::SystemQuery { client, .. }
-                | StoredEffect::Close { client, .. } if client == id
-        )
-    }
-    fn purge(&mut self, predicate: impl Fn(StoredEffect) -> bool) -> Result<(), Error> {
-        let mut write = 0;
-        for i in 0..self.effects.len() {
-            if let Some(e) = self.effects[i].value.take() {
-                if predicate(e) {
-                    self.release_stored(e)?;
-                } else {
-                    self.effects[write].value = Some(e);
-                    write += 1;
-                }
-            }
-        }
-        self.used = write;
-        if self.current.is_some_and(|c| predicate(c.effect)) {
-            let c = self.current.take().ok_or(Error::Malformed)?;
-            self.release_stored(c.effect)?;
+        if let Some(question) = e.question_pin() {
+            questions.release(question)?;
         }
         Ok(())
+    }
+    fn discard_queries(&mut self, matches: impl Fn(&StoredEffect) -> bool) -> Result<(), Error> {
+        let questions = self
+            .effects
+            .including_lease(&self.current)
+            .filter(|effect| matches(effect))
+            .filter_map(StoredEffect::question_pin);
+        if let Some(questions) = self.questions.reserve_release_batch(questions)? {
+            questions.publish();
+        }
+        self.effects.discard(&mut self.current, matches);
+        Ok(())
+    }
+    fn take_lookup(&mut self, scope: PairId, id: LookupId) -> Result<Active, Error> {
+        self.check_lookup_scope(scope, id)?;
+        Ok(self.lookups.reserve_retirement(id.id)?.publish())
     }
     fn remove_lookup(&mut self, scope: PairId, id: LookupId) -> Result<Active, Error> {
-        let i = self.lookup(scope, id)?;
-        let active = self.lookups[i].value.take().ok_or(Error::StaleGeneration)?;
-        self.lookups[i].id.active = false;
-        self.purge(|effect| effect.query_lookup() == Some(id))?;
+        let active = self.take_lookup(scope, id)?;
+        self.discard_queries(|effect| effect.query_lookup() == Some(id))?;
         Ok(active)
     }
     fn retire(&mut self, scope: PairId, id: LookupId) -> Result<Active, Error> {
         let active = self.remove_lookup(scope, id)?;
-        match active.source {
-            LookupSource::Udp(UdpLookup {
-                phase: UdpPhase::Active(Some(owner)),
-                ..
-            }) => self.cancel(owner.cancellation())?,
-            LookupSource::System {
-                phase: SystemPhase::Active,
-                ..
-            } => self.cancel(QueryCancellation::System(id))?,
-            _ => {}
-        }
+        self.cancel_lookup(id, active.source)?;
         Ok(active)
+    }
+    fn cancel_lookup(&mut self, id: LookupId, source: LookupSource) -> Result<(), Error> {
+        if let Some(cancel) = source.cancellation(id) {
+            self.cancel(cancel)?;
+        }
+        Ok(())
     }
     fn output(
         &mut self,
@@ -734,56 +725,11 @@ impl<'a> State<'a> {
         wire: WireId,
         payload: StoredPayload,
     ) -> Result<(), Error> {
-        self.push(StoredEffect::Output {
+        self.effects.push(StoredEffect::Output {
             client,
             wire,
             payload,
         })
-    }
-    fn cached(
-        &mut self,
-        client: ClientId,
-        wire: WireId,
-        name: NameRef<'_>,
-        desired: u16,
-        utc: AbsoluteTime,
-    ) -> Result<Hit, Error> {
-        let slots = &mut self.effects;
-        let used = &mut self.used;
-        let hit = self.cache.lookup(name, desired, utc, |r, pool| {
-            let payload = if r.kind == 5 || r.kind == 12 {
-                StoredPayload::Hostname(r.target.ok_or(Error::Malformed)?)
-            } else {
-                StoredPayload::Raw(r.data)
-            };
-            let (id, extra) = match payload {
-                StoredPayload::Raw(id) => (id, 0usize),
-                StoredPayload::Hostname(id) => (id, 1),
-                StoredPayload::End => return Err(Error::Malformed),
-            };
-            let size = pool
-                .get(id)?
-                .len()
-                .checked_add(extra + 8)
-                .ok_or(Error::Overflow)?;
-            MessageHeader::from_total_size(message_type::RESOLVER_RESPONSE, size)?;
-            pool.retain(id)?;
-            let i = slots
-                .iter()
-                .position(|s| s.value.is_none())
-                .ok_or(Error::Capacity)?;
-            slots[i].value = Some(StoredEffect::Output {
-                client,
-                wire,
-                payload,
-            });
-            *used += 1;
-            Ok(())
-        })?;
-        if hit == Hit::Rows {
-            self.output(client, wire, StoredPayload::End)?;
-        }
-        Ok(hit)
     }
     fn draw(random: &mut impl FnMut(u32) -> Result<u32, Error>) -> Result<[u8; 2], Error> {
         let n = random(65535)?;
@@ -792,108 +738,10 @@ impl<'a> State<'a> {
         }
         Ok((n as u16).to_be_bytes())
     }
-    fn pack(
-        &self,
-        name: BlobId,
-        kind: u16,
-        id: [u8; 2],
-        idna: &impl Idna,
-        text: &mut TextScratch<'_>,
-    ) -> Result<([u8; QUERY_BYTES], usize), Error> {
-        let input = self.cache.pool.get(name)?;
-        let mut arena = Arena::new(text.wire_name);
-        let name = DnsName::from_native_text(input, idna, text.work, &mut arena, DnsLimits::DNS)?;
-        let q = [Query {
-            name,
-            kind: Type(kind),
-            class: 1,
-        }];
-        let packet = Packet::new(id, 0x0100, &q, &[], &[], &[]);
-        let mut bytes = [0; QUERY_BYTES];
-        let len = packet.encode(AbsoluteTime::from_micros(0), &mut bytes)?;
-        Ok((bytes, len))
-    }
     fn content(e: Error) -> bool {
         matches!(e, Error::Malformed | Error::InvalidInput | Error::TooLarge)
     }
-    fn allocate_lookup(
-        &mut self,
-        scope: PairId,
-        client: ClientId,
-        wire: WireId,
-        source: LookupSource,
-        deadline: MonoInstant,
-    ) -> Result<LookupId, Error> {
-        let i = self
-            .lookups
-            .iter()
-            .position(|l| !l.id.active && l.id.next.is_some())
-            .ok_or(Error::Capacity)?;
-        let order = self
-            .order
-            .checked_add(1)
-            .filter(|o| *o != u64::MAX)
-            .ok_or(Error::Overflow)?;
-        let generation = self.lookups[i].id.allocate()?;
-        self.lookups[i].value = Some(Active {
-            client,
-            wire,
-            source,
-            deadline,
-            order,
-        });
-        self.order = order;
-        Ok(LookupId {
-            scope,
-            id: GenerationalId {
-                index: i as u32,
-                generation,
-            },
-        })
-    }
-    fn start<I: Idna, R: FnMut(u32) -> Result<u32, Error>>(
-        &mut self,
-        scope: PairId,
-        client: ClientId,
-        wire: WireId,
-        name: LookupName,
-        desired: u16,
-        p: &mut Evaluation<'_, I, R>,
-    ) -> Result<Option<LookupId>, Error> {
-        let id = Self::draw(p.random)?;
-        let kind = if desired == 255 { 1 } else { desired };
-        let current = name.current();
-        let (bytes, len) = match self.pack(current, kind, id, p.idna, &mut p.text) {
-            Ok(v) => v,
-            Err(e) if Self::content(e) => {
-                self.output(client, wire, StoredPayload::End)?;
-                name.release(&mut self.cache.pool)?;
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        };
-        let deadline = MonoInstant(p.mono.0.checked_add(DNS_TIMEOUT).ok_or(Error::Overflow)?);
-        let source = LookupSource::Udp(UdpLookup {
-            name,
-            desired,
-            second: false,
-            dns_id: id,
-            phase: UdpPhase::Queued,
-        });
-        let lookup = self.allocate_lookup(scope, client, wire, source, deadline)?;
-        self.cache.pool.retain(current)?;
-        self.push(StoredEffect::Query {
-            lookup,
-            client,
-            name: current,
-            kind,
-            deadline,
-            bytes,
-            len,
-        })?;
-        Ok(Some(lookup))
-    }
-    fn expanded(&self, name: NameRef<'_>, out: &mut [u8]) -> Result<usize, Error> {
+    fn expanded(&self, name: NameRef<'_>, out: &mut [u8]) -> Result<Expansion, Error> {
         let name = self.cache.name(name)?;
         let search = self.search.map(|id| self.cache.pool.get(id)).transpose()?;
         if let Some(search) = search
@@ -910,7 +758,7 @@ impl<'a> State<'a> {
             out[..name.len()].copy_from_slice(name);
             out[name.len()] = b'.';
             out[name.len() + 1..n].copy_from_slice(search);
-            Ok(n)
+            Ok(Expansion::Search(n))
         } else {
             if name.len() >= 255 {
                 return Err(Error::TooLarge);
@@ -919,7 +767,7 @@ impl<'a> State<'a> {
                 return Err(Error::Capacity);
             }
             out[..name.len()].copy_from_slice(name);
-            Ok(name.len())
+            Ok(Expansion::Original(name.len()))
         }
     }
     #[expect(
@@ -936,30 +784,35 @@ impl<'a> State<'a> {
         p: &mut Evaluation<'_, I, R>,
         limits: Limits,
     ) -> Result<Option<LookupId>, Error> {
-        let (mut name, mut owned) = match start {
-            LookupStart::Client(name) => (NameRef::External(name), None),
-            LookupStart::Cname { target, .. } => (NameRef::Stored(target), Some(target)),
+        let (mut name, mut owned, mut initial) = match start {
+            LookupStart::Client { name, cache } => (NameRef::External(name), None, cache),
+            LookupStart::Cname { target, .. } => {
+                (NameRef::Stored(target), Some(target), InitialCache::Check)
+            }
         };
         for _ in 0..=limits.cname_hops {
-            match self.cached(client, wire, name, desired, p.utc)? {
-                Hit::Rows => {
-                    if let Some(id) = owned {
-                        self.cache.pool.release(id)?;
+            let cache = core::mem::replace(&mut initial, InitialCache::Check);
+            if matches!(cache, InitialCache::Check) {
+                match self.cached(client, wire, name, desired, p.utc)? {
+                    Hit::Rows => {
+                        if let Some(id) = owned {
+                            self.cache.pool.release(id)?;
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
-                }
-                Hit::Follow(id) => {
-                    if let Some(old) = owned {
-                        self.cache.pool.release(old)?;
+                    Hit::Follow(id) => {
+                        if let Some(old) = owned {
+                            self.cache.pool.release(old)?;
+                        }
+                        owned = Some(id);
+                        name = NameRef::Stored(id);
+                        continue;
                     }
-                    owned = Some(id);
-                    name = NameRef::Stored(id);
-                    continue;
+                    Hit::Miss => {}
                 }
-                Hit::Miss => {}
             }
-            let n = match self.expanded(name, p.text.native) {
-                Ok(n) => n,
+            let expanded = match self.expanded(name, p.text.work) {
+                Ok(expanded) => expanded,
                 Err(Error::TooLarge) => {
                     if let Some(id) = owned {
                         self.cache.pool.release(id)?;
@@ -969,39 +822,41 @@ impl<'a> State<'a> {
                 }
                 Err(e) => return Err(e),
             };
-            match self.cached(
-                client,
-                wire,
-                NameRef::External(&p.text.native[..n]),
-                desired,
-                p.utc,
-            )? {
-                Hit::Rows => {
-                    if let Some(id) = owned {
-                        self.cache.pool.release(id)?;
+            if let Expansion::Search(n) = expanded {
+                match self.cached(
+                    client,
+                    wire,
+                    NameRef::External(&p.text.work[..n]),
+                    desired,
+                    p.utc,
+                )? {
+                    Hit::Rows => {
+                        if let Some(id) = owned {
+                            self.cache.pool.release(id)?;
+                        }
+                        return Ok(None);
                     }
-                    return Ok(None);
-                }
-                Hit::Follow(id) => {
-                    if let Some(old) = owned {
-                        self.cache.pool.release(old)?;
+                    Hit::Follow(id) => {
+                        if let Some(old) = owned {
+                            self.cache.pool.release(old)?;
+                        }
+                        owned = Some(id);
+                        name = NameRef::Stored(id);
+                        continue;
                     }
-                    owned = Some(id);
-                    name = NameRef::Stored(id);
-                    continue;
+                    Hit::Miss => {}
                 }
-                Hit::Miss => {}
             }
-            let effective = self.cache.text(&p.text.native[..n])?;
+            let effective = self.cache.text(&p.text.work[..expanded.len()])?;
             let name = match start {
-                LookupStart::Client(original) if owned.is_some() => {
-                    let n = self.expanded(NameRef::External(original), p.text.native)?;
+                LookupStart::Client { name: original, .. } if owned.is_some() => {
+                    let expanded = self.expanded(NameRef::External(original), p.text.work)?;
                     LookupName::Cname {
-                        original: self.cache.text(&p.text.native[..n])?,
+                        original: self.cache.text(&p.text.work[..expanded.len()])?,
                         target: effective,
                     }
                 }
-                LookupStart::Client(_) => LookupName::Original(effective),
+                LookupStart::Client { .. } => LookupName::Original(effective),
                 LookupStart::Cname { original, .. } => {
                     self.cache.pool.retain(original)?;
                     LookupName::Cname {
@@ -1013,7 +868,7 @@ impl<'a> State<'a> {
             if let Some(id) = owned {
                 self.cache.pool.release(id)?;
             }
-            return self.start(scope, client, wire, name, desired, p);
+            return self.start(client, wire, name, desired, p);
         }
         Err(Error::Capacity)
     }
@@ -1051,13 +906,49 @@ impl<'a> State<'a> {
         }
         udp.name.release(&mut self.cache.pool)
     }
+    fn admit_dns(
+        &mut self,
+        scope: PairId,
+        id: LookupId,
+        admission: DnsAdmission,
+    ) -> Result<(), Error> {
+        let LookupSource::Udp(
+            mut udp @ UdpLookup {
+                phase: UdpPhase::AwaitAdmission,
+                ..
+            },
+        ) = self.lookup(scope, id)?.source
+        else {
+            return Err(Error::InvalidInput);
+        };
+        let owner = match admission {
+            DnsAdmission::Stub(Admission { request, evicted }) => {
+                if evicted == Some(request) {
+                    return Err(Error::InvalidInput);
+                }
+                if self
+                    .lookups
+                    .iter()
+                    .any(|(_, live)| live.source.stub() == Some(request))
+                {
+                    return Err(Error::Conflict);
+                }
+                if let Some(old) = evicted {
+                    self.detach(old);
+                }
+                Some(DnsOwner::Stub(request))
+            }
+            DnsAdmission::Native(native) => Some(DnsOwner::Native(native)),
+            DnsAdmission::Unavailable => None,
+        };
+        udp.phase = UdpPhase::Active(owner);
+        *self.lookups.source_mut(id.id)? = LookupSource::Udp(udp);
+        Ok(())
+    }
     fn detach(&mut self, stub: StubId) -> usize {
         let mut count = 0;
-        for l in &mut *self.lookups {
-            if let Some(Active {
-                source: LookupSource::Udp(udp),
-                ..
-            }) = l.value.as_mut()
+        for source in self.lookups.sources_mut() {
+            if let LookupSource::Udp(udp) = source
                 && udp.phase == UdpPhase::Active(Some(DnsOwner::Stub(stub)))
             {
                 udp.phase = UdpPhase::Active(None);
@@ -1081,68 +972,9 @@ impl<'a> State<'a> {
             _ => Err(Error::StaleGeneration),
         }
     }
-    fn disconnect(
-        &mut self,
-        scope: PairId,
-        client: ClientId,
-        reason: Option<Error>,
-    ) -> Result<(), Error> {
-        let i = self.known_client(scope, client)?;
-        self.purge(|e| Self::is_client(e, client))?;
-        loop {
-            let next = self
-                .lookups
-                .iter()
-                .enumerate()
-                .filter_map(|(i, l)| l.value.filter(|v| v.client == client).map(|v| (v.order, i)))
-                .max();
-            let Some((_, n)) = next else { break };
-            let id = LookupId {
-                scope,
-                id: GenerationalId {
-                    index: n as u32,
-                    generation: self.lookups[n].id.current,
-                },
-            };
-            let v = self.retire(scope, id)?;
-            v.source.release(&mut self.cache.pool)?;
-        }
-        self.clients[i].id.active = false;
-        self.clients[i].closing = reason;
-        if self.soft
-            && !self
-                .clients
-                .iter()
-                .any(|c| c.id.active || c.closing.is_some())
-        {
-            self.shutdown()?;
-        }
-        Ok(())
-    }
-    fn shutdown(&mut self) -> Result<(), Error> {
-        self.effects.fill(EffectSlot::EMPTY);
-        self.used = 0;
-        self.cleanups.fill(None);
-        self.cleanup_used = 0;
-        self.current = None;
-        for c in &mut *self.clients {
-            c.id.active = false;
-            c.closing = None;
-        }
-        for l in &mut *self.lookups {
-            l.id.active = false;
-            l.value = None;
-        }
-        self.cache.clear()?;
-        self.cache.pool.clear();
-        self.search = None;
-        self.search_ignored = false;
-        self.closed = true;
-        self.push(StoredEffect::Stop)
-    }
 }
 impl<'a> Resolver<'a> {
-    /// Borrow fully initialized caller storage. Epoch must be nonzero and never
+    /// Borrow caller storage. Epoch must be nonzero and never
     /// reused for a reset of the same backing; no OS entropy is consumed here.
     pub fn new(buffers: Buffers<'a>, limits: Limits, epoch: u64) -> Result<Self, Error> {
         let limits = limits.validate()?;
@@ -1173,17 +1005,28 @@ impl<'a> Resolver<'a> {
             state,
         })
     }
-    fn stage<T>(
-        &mut self,
-        scratch: &mut Scratch<'a>,
-        f: impl FnOnce(&mut State<'a>, PairId, Limits) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+    fn check_scratch(&self, scratch: &Scratch<'a>) -> Result<(), Error> {
         if scratch.scope != self.scope
             || scratch.limits != self.limits
             || !self.state.same_geometry(&scratch.state)
         {
             return Err(Error::InvalidInput);
         }
+        Ok(())
+    }
+    fn stage<T>(
+        &mut self,
+        scratch: &mut Scratch<'a>,
+        f: impl FnOnce(&mut State<'a>, PairId, Limits) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.check_scratch(scratch)?;
+        self.stage_matching(scratch, f)
+    }
+    fn stage_matching<T>(
+        &mut self,
+        scratch: &mut Scratch<'a>,
+        f: impl FnOnce(&mut State<'a>, PairId, Limits) -> Result<T, Error>,
+    ) -> Result<T, Error> {
         scratch.state.copy_from(&self.state)?;
         let value = f(&mut scratch.state, self.scope, self.limits)?;
         core::mem::swap(&mut self.state, &mut scratch.state);
@@ -1218,7 +1061,7 @@ impl<'a> Resolver<'a> {
     }
     /// Active lookup count; queued output has separate ownership.
     pub fn lookup_count(&self) -> usize {
-        self.state.lookups.iter().filter(|l| l.id.active).count()
+        self.state.lookups.len()
     }
     /// Current original deadline, not the caller drive wait budget.
     pub fn lookup_deadline(&self, id: LookupId) -> Result<MonoInstant, Error> {
@@ -1226,39 +1069,25 @@ impl<'a> Resolver<'a> {
     }
     /// Exact associated current real stub generation.
     pub fn lookup_stub(&self, id: LookupId) -> Result<Option<StubId>, Error> {
-        Ok(match self.state.active(self.scope, id)?.source {
-            LookupSource::Udp(UdpLookup {
-                phase: UdpPhase::Active(Some(DnsOwner::Stub(stub))),
-                ..
-            }) => Some(stub),
-            _ => None,
-        })
+        Ok(self.state.active(self.scope, id)?.source.stub())
     }
     /// Earliest service timer, including still-due callbacks after bounded tick.
     pub fn next_wakeup(&self) -> Option<MonoInstant> {
-        if self.state.closed {
+        if self.is_closed() {
             return None;
         }
-        self.state
-            .lookups
-            .iter()
-            .filter_map(|l| l.value.map(|v| v.deadline))
-            .min()
+        self.state.lookups.next_deadline()
     }
     /// Dedicated cleanup tokens not yet moved into the current effect lease.
     pub const fn pending_cleanups(&self) -> usize {
-        self.state.cleanup_used
+        self.state.cleanups.len()
     }
     /// Total pending logical obligations; closing and in-flight close count once.
     pub fn effect_count(&self) -> usize {
-        self.state.used
-            + self.state.cleanup_used
-            + self
-                .state
-                .clients
-                .iter()
-                .filter(|c| c.closing.is_some())
-                .count()
+        self.state.effects.len()
+            + self.state.cleanups.len()
+            + usize::from(self.state.lifecycle == Lifecycle::StopPending)
+            + self.state.clients.closing_count()
             + usize::from(
                 self.state
                     .current
@@ -1267,28 +1096,18 @@ impl<'a> Resolver<'a> {
     }
     /// Whether final shutdown revoked every original authority.
     pub const fn is_closed(&self) -> bool {
-        self.state.closed
+        self.state.lifecycle.is_closed()
     }
     /// Admit one actual connection generation. Pending physical close prevents
     /// slot reuse, independently from output/effect queue capacity.
     pub fn connect(&mut self) -> Result<ClientId, Error> {
         self.state.open()?;
-        if self.state.soft {
+        if self.state.lifecycle == Lifecycle::Draining {
             return Err(Error::Closed);
         }
-        let i = self
-            .state
-            .clients
-            .iter()
-            .position(|c| !c.id.active && c.closing.is_none() && c.id.next.is_some())
-            .ok_or(Error::Capacity)?;
-        let generation = self.state.clients[i].id.allocate()?;
         Ok(ClientId {
             scope: self.scope,
-            id: GenerationalId {
-                index: i as u32,
-                generation,
-            },
+            id: self.state.clients.connect()?,
         })
     }
     /// Parse owned machine-file bytes; only search/hosts are logical state. The
@@ -1332,8 +1151,14 @@ impl<'a> Resolver<'a> {
             Ok(())
         })
     }
-    /// Admit one decoded request. Distinct internal lookup IDs preserve duplicate
-    /// WireIds. No DNS/NSS/socket operation occurs in this pure transition.
+    /// Admit one decoded request, preserving each original wire ID.
+    ///
+    /// Complete cache responses and starts on an unchanged cache publish without
+    /// a snapshot. Cache expiry and alias traversal can use scratch.
+    ///
+    /// # Errors
+    /// Foreign scratch, stale clients and failed storage or evaluation leave
+    /// the owner unchanged.
     pub fn request<I: Idna, R: FnMut(u32) -> Result<u32, Error>>(
         &mut self,
         s: &mut Scratch<'a>,
@@ -1341,123 +1166,112 @@ impl<'a> Resolver<'a> {
         request: Request<'_>,
         p: &mut Evaluation<'_, I, R>,
     ) -> Result<Option<LookupId>, Error> {
-        self.stage(s, |v, scope, limits| {
-            v.client(scope, client)?;
-            match request.query() {
-                ResolverQuery::Forward { family, hostname } => v.process(
-                    scope,
-                    client,
-                    request.id(),
-                    LookupStart::Client(hostname),
-                    match family {
-                        Family::Any => 255,
-                        Family::V4 => 1,
-                        Family::V6 => 28,
-                    },
-                    p,
-                    limits,
-                ),
-                ResolverQuery::Reverse(address) => {
-                    let mut bytes = [0; 80];
-                    let n = crate::lookup::reverse_name(address, &mut bytes)?;
-                    v.process(
-                        scope,
+        self.check_scratch(s)?;
+        self.state.client(self.scope, client)?;
+        let wire = request.id();
+        let mut reverse = [0; 80];
+        let (name, desired) = match request.query() {
+            ResolverQuery::Forward { family, hostname } => (
+                hostname,
+                match family {
+                    Family::Any => Type::ALL.0,
+                    Family::V4 => Type::A.0,
+                    Family::V6 => Type::AAAA.0,
+                },
+            ),
+            ResolverQuery::Reverse(address) => {
+                let n = crate::lookup::reverse_name(address, &mut reverse)?;
+                (&reverse[..n], Type::PTR.0)
+            }
+        };
+
+        let original = NameRef::External(name);
+        let cache = match self
+            .state
+            .try_cached_request(client, wire, original, desired, p.utc)?
+        {
+            CachedRequest::Answered => return Ok(None),
+            CachedRequest::Deferred => InitialCache::Check,
+            CachedRequest::Miss => {
+                let expanded = match self.state.expanded(original, p.text.work) {
+                    Ok(expanded) => expanded,
+                    Err(Error::TooLarge) => {
+                        self.state
+                            .disconnect(self.scope, client, Some(Error::TooLarge))?;
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Expansion::Search(n) = expanded {
+                    match self.state.try_cached_request(
                         client,
-                        request.id(),
-                        LookupStart::Client(&bytes[..n]),
-                        12,
-                        p,
-                        limits,
-                    )
+                        wire,
+                        NameRef::External(&p.text.work[..n]),
+                        desired,
+                        p.utc,
+                    )? {
+                        CachedRequest::Answered => return Ok(None),
+                        CachedRequest::Deferred => InitialCache::OriginalMiss,
+                        CachedRequest::Miss => {
+                            return self.state.start_uncached(client, wire, n, desired, p);
+                        }
+                    }
+                } else {
+                    return self
+                        .state
+                        .start_uncached(client, wire, expanded.len(), desired, p);
                 }
             }
+        };
+        self.stage_matching(s, |v, scope, limits| {
+            v.process(
+                scope,
+                client,
+                wire,
+                LookupStart::Client { name, cache },
+                desired,
+                p,
+                limits,
+            )
         })
     }
     /// Report actual copied stub admission after Start was leased. Rejected
     /// admission leaves original state unchanged; caller still owns its actual
     /// returned token and must cancel it if it cannot be adopted.
-    pub fn query_admitted(
-        &mut self,
-        s: &mut Scratch<'a>,
-        id: LookupId,
-        a: Admission,
-    ) -> Result<(), Error> {
-        self.stage(s, |v, scope, _| {
-            let i = v.lookup(scope, id)?;
-            let active = v.active(scope, id)?;
-            if !matches!(
-                active.source,
-                LookupSource::Udp(UdpLookup {
-                    phase: UdpPhase::AwaitAdmission,
-                    ..
-                })
-            ) || a.evicted == Some(a.request)
-            {
-                return Err(Error::InvalidInput);
-            }
-            if let Some(old) = a.evicted {
-                v.detach(old);
-            }
-            if v.lookups.iter().filter_map(|l| l.value).any(|l| {
-                matches!(
-                    l.source,
-                    LookupSource::Udp(UdpLookup {
-                        phase: UdpPhase::Active(Some(DnsOwner::Stub(stub))),
-                        ..
-                    }) if stub == a.request
-                )
-            }) {
-                return Err(Error::Conflict);
-            }
-            let active = v.lookups[i].value.as_mut().ok_or(Error::StaleGeneration)?;
-            let LookupSource::Udp(udp) = &mut active.source else {
-                return Err(Error::InvalidInput);
-            };
-            udp.phase = UdpPhase::Active(Some(DnsOwner::Stub(a.request)));
-            Ok(())
-        })
+    ///
+    /// # Errors
+    /// Returns `StaleGeneration` for a stale lookup, `InvalidInput` for a wrong
+    /// phase or self-eviction, and `Conflict` if the new stub token is in use.
+    pub fn query_admitted(&mut self, id: LookupId, admission: Admission) -> Result<(), Error> {
+        self.state
+            .admit_dns(self.scope, id, DnsAdmission::Stub(admission))
     }
     /// Bind a real native transport to the original currently leased DNS start.
     /// The returned generation distinguishes every attempt phase of one lookup.
-    pub fn query_admitted_native(
-        &mut self,
-        s: &mut Scratch<'a>,
-        ticket: EffectTicket,
-    ) -> Result<NativeDnsId, Error> {
-        let Effect::StartQuery(original) = self.effect(ticket)? else {
+    ///
+    /// # Errors
+    /// Returns `StaleGeneration` for an expired ticket or lookup and
+    /// `InvalidInput` if the lease is not a DNS start awaiting admission.
+    pub fn query_admitted_native(&mut self, ticket: EffectTicket) -> Result<NativeDnsId, Error> {
+        let StoredEffect::Query { lookup, .. } = self.leased_effect(ticket)? else {
             return Err(Error::InvalidInput);
         };
         let id = NativeDnsId {
-            lookup: original.lookup,
-            ticket,
+            lookup: *lookup,
+            attempt: DnsAttempt(ticket.serial),
         };
-        self.stage(s, |v, scope, _| {
-            let i = v.lookup(scope, id.lookup)?;
-            let active = v.lookups[i].value.as_mut().ok_or(Error::StaleGeneration)?;
-            let LookupSource::Udp(udp) = &mut active.source else {
-                return Err(Error::InvalidInput);
-            };
-            if udp.phase != UdpPhase::AwaitAdmission {
-                return Err(Error::InvalidInput);
-            }
-            udp.phase = UdpPhase::Active(Some(DnsOwner::Native(id)));
-            Ok(id)
-        })
+        self.state
+            .admit_dns(self.scope, id.lookup, DnsAdmission::Native(id.attempt))?;
+        Ok(id)
     }
-    /// Actual failed/unavailable stub admission keeps the original30s deadline.
-    pub fn query_unavailable(&mut self, s: &mut Scratch<'a>, id: LookupId) -> Result<(), Error> {
-        self.stage(s, |v, scope, _| {
-            let i = v.lookup(scope, id)?;
-            let active = v.lookups[i].value.as_mut().ok_or(Error::StaleGeneration)?;
-            let LookupSource::Udp(udp) = &mut active.source else {
-                return Err(Error::InvalidInput);
-            };
-            if udp.phase != UdpPhase::AwaitAdmission {
-                return Err(Error::InvalidInput);
-            }
-            udp.phase = UdpPhase::Active(None);
-            Ok(())
-        })
+    /// Report an unavailable DNS transport while keeping the original deadline.
+    ///
+    /// # Errors
+    /// Returns `StaleGeneration` for a stale lookup and `InvalidInput` if it
+    /// is not a DNS lookup awaiting admission.
+    pub fn query_unavailable(&mut self, id: LookupId) -> Result<(), Error> {
+        self.state
+            .admit_dns(self.scope, id, DnsAdmission::Unavailable)
     }
     /// Original NULL/0 eviction detaches only that old generation, without END.
     pub fn stub_evicted(&mut self, id: StubId) -> usize {
@@ -1472,17 +1286,13 @@ impl<'a> Resolver<'a> {
         has_servers: bool,
     ) -> Result<(), Error> {
         self.stage(scratch, |state, _, _| {
-            if state.closed {
+            if state.lifecycle.is_closed() {
                 return Err(Error::Closed);
             }
             state.cache.clear_dynamic()?;
-            state.purge(|effect| matches!(effect, StoredEffect::Query { .. }))?;
-            for active in state
-                .lookups
-                .iter_mut()
-                .filter_map(|slot| slot.value.as_mut())
-            {
-                if let LookupSource::Udp(udp) = &mut active.source {
+            state.discard_queries(|effect| matches!(effect, StoredEffect::Query { .. }))?;
+            for source in state.lookups.sources_mut() {
+                if let LookupSource::Udp(udp) = source {
                     udp.name.forget_target(&mut state.cache.pool)?;
                     udp.second = false;
                     udp.phase = if has_servers {
@@ -1496,8 +1306,11 @@ impl<'a> Resolver<'a> {
         })
     }
     /// Prepare one previous lookup for the current upstream set with a fresh
-    /// DNS transaction draw and its original absolute deadline. Capacity stays
-    /// with the existing effect queue.
+    /// DNS transaction draw and its original absolute deadline.
+    ///
+    /// # Errors
+    /// Returns an error if encoding or question storage fails. The lookup
+    /// stays eligible for retry, with its original deadline.
     pub fn resume_upstream_lookup(
         &mut self,
         now: MonoInstant,
@@ -1506,36 +1319,28 @@ impl<'a> Resolver<'a> {
         text: &mut TextScratch<'_>,
     ) -> Result<bool, Error> {
         let state = &mut self.state;
-        if state.closed || state.used == state.effects.len() {
+        if state.lifecycle.is_closed() || state.effects.is_full() {
             return Ok(false);
         }
         let candidate = state
             .lookups
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                let active = slot.value?;
-                match active.source {
-                    LookupSource::Udp(udp)
-                        if udp.phase == UdpPhase::UpstreamChanged && now < active.deadline =>
-                    {
-                        Some((index, active, udp))
-                    }
-                    _ => None,
+            .oldest_first()
+            .find_map(|(id, active)| match active.source {
+                LookupSource::Udp(udp)
+                    if udp.phase == UdpPhase::UpstreamChanged && now < active.deadline =>
+                {
+                    Some((id, udp))
                 }
-            })
-            .min_by_key(|(_, active, _)| active.order);
-        let Some((index, mut active, mut udp)) = candidate else {
+                _ => None,
+            });
+        let Some((id, mut udp)) = candidate else {
             return Ok(false);
         };
         let lookup = LookupId {
             scope: self.scope,
-            id: GenerationalId {
-                index: index as u32,
-                generation: state.lookups[index].id.current,
-            },
+            id,
         };
-        let kind = if udp.desired == 255 { 1 } else { udp.desired };
+        let kind = first_question_kind(udp.desired);
         // Exclude the old wire ID even when the new network uses the same
         // server addresses. Each old UDP socket is retired independently.
         let draw = random(65534)?;
@@ -1544,27 +1349,14 @@ impl<'a> Resolver<'a> {
         }
         let previous = u32::from(u16::from_be_bytes(udp.dns_id));
         let dns_id = ((draw + u32::from(draw >= previous)) as u16).to_be_bytes();
-        let name = udp.name.original();
-        let (bytes, len) = state.pack(name, kind, dns_id, idna, text)?;
-        let slot = &mut state.effects[state.used];
-        if slot.value.is_some() {
-            return Err(Error::Conflict);
-        }
-        state.cache.pool.retain(name)?;
-        slot.value = Some(StoredEffect::Query {
-            lookup,
-            client: active.client,
-            name,
-            kind,
-            deadline: active.deadline,
-            bytes,
-            len,
-        });
-        state.used += 1;
+        let effect = state.effects.reserve()?;
+        let source = state.lookups.source_mut(id)?;
+        let name = state.cache.pool.get(udp.name.original())?;
+        let question = state.questions.pack(name, kind, dns_id, idna, text)?;
+        effect.publish(StoredEffect::Query { lookup, question });
         udp.dns_id = dns_id;
         udp.phase = UdpPhase::Queued;
-        active.source = LookupSource::Udp(udp);
-        state.lookups[index].value = Some(active);
+        *source = LookupSource::Udp(udp);
         Ok(true)
     }
     /// Parser failure is ignored only for the exact original live association.
@@ -1593,128 +1385,13 @@ impl<'a> Resolver<'a> {
         packet: Packet<'_, '_>,
         p: &mut Evaluation<'_, I, R>,
     ) -> Result<Disposition, Error> {
-        self.network_result(s, original.lookup, DnsOwner::Native(original), packet, p)
-    }
-
-    fn network_result<I: Idna, R: FnMut(u32) -> Result<u32, Error>>(
-        &mut self,
-        s: &mut Scratch<'a>,
-        id: LookupId,
-        owner: DnsOwner,
-        packet: Packet<'_, '_>,
-        p: &mut Evaluation<'_, I, R>,
-    ) -> Result<Disposition, Error> {
-        self.stage(s, |v, scope, limits| {
-            let (active, udp) = v.authority(scope, id, owner)?;
-            if packet.id != udp.dns_id {
-                return Ok(Disposition::Ignored);
-            }
-            let name = udp.name.current();
-            let incoming = packet.answers.len() + packet.authority.len() + packet.additional.len();
-            if incoming != 0 {
-                match owner {
-                    DnsOwner::Native(_) => v.cache.begin_native_batch(name, incoming)?,
-                    DnsOwner::Stub(_) => v.cache.begin_batch()?,
-                }
-                for r in packet
-                    .answers
-                    .iter()
-                    .chain(packet.authority)
-                    .chain(packet.additional)
-                {
-                    let record = v.cache.project(*r, p.idna, &mut p.text)?;
-                    v.cache.insert(name, record)?;
-                }
-            }
-            // No A records does not establish the absence of IPv6 records.
-            // AF_UNSPEC still owes its original AAAA phase before final END.
-            if udp.desired == 255 && !udp.second {
-                let dns_id = State::draw(p.random)?;
-                match v.pack(name, 28, dns_id, p.idna, &mut p.text) {
-                    Ok((bytes, len)) => {
-                        v.cancel(owner.cancellation())?;
-                        let i = v.lookup(scope, id)?;
-                        let a = v.lookups[i].value.as_mut().ok_or(Error::StaleGeneration)?;
-                        a.source = LookupSource::Udp(UdpLookup {
-                            second: true,
-                            dns_id,
-                            phase: UdpPhase::Queued,
-                            ..udp
-                        });
-                        v.cache.pool.retain(name)?;
-                        v.push(StoredEffect::Query {
-                            lookup: id,
-                            client: active.client,
-                            name,
-                            kind: 28,
-                            deadline: active.deadline,
-                            bytes,
-                            len,
-                        })?;
-                        return Ok(Disposition::AwaitingAaaa);
-                    }
-                    Err(e) if State::content(e) => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            let active = v.retire(scope, id)?;
-            v.complete_cache(scope, active, udp, p, limits)?;
-            Ok(Disposition::Completed)
-        })
-    }
-    /// Execute one earliest due callback. Dedicated cancels permit progress after
-    /// ordinary queue draining, even with many equal deadlines and E=1.
-    pub fn tick(&mut self, s: &mut Scratch<'a>, now: MonoInstant) -> Result<usize, Error> {
-        self.stage(s, |v, scope, _| {
-            v.open()?;
-            let next = v
-                .lookups
-                .iter()
-                .enumerate()
-                .filter_map(|(i, l)| {
-                    l.value
-                        .filter(|a| a.deadline <= now)
-                        .map(|a| (a.deadline, a.order, i))
-                })
-                .min();
-            let Some((_, _, i)) = next else { return Ok(0) };
-            let id = LookupId {
-                scope,
-                id: GenerationalId {
-                    index: i as u32,
-                    generation: v.lookups[i].id.current,
-                },
-            };
-            let active = v.retire(scope, id)?;
-            v.output(active.client, active.wire, StoredPayload::End)?;
-            active.source.release(&mut v.cache.pool)?;
-            Ok(1)
-        })
-    }
-    /// Actual EOF revokes authority immediately and queues all original cancels
-    /// in dedicated lookup-sized capacity; ordinary output cannot block cleanup.
-    pub fn disconnect(&mut self, s: &mut Scratch<'a>, id: ClientId) -> Result<(), Error> {
-        self.stage(s, |v, scope, _| v.disconnect(scope, id, None))
-    }
-    /// Optional generic Soft; Resolver process default remains immediate NONE.
-    pub fn begin_soft_shutdown(&mut self, s: &mut Scratch<'a>) -> Result<(), Error> {
-        self.stage(s, |v, _, _| {
-            v.open()?;
-            v.soft = true;
-            if !v.clients.iter().any(|c| c.id.active || c.closing.is_some()) {
-                v.shutdown()?;
-            }
-            Ok(())
-        })
-    }
-    /// Immediate final shutdown produces a host Stop obligation, not flush success.
-    pub fn shutdown(&mut self, s: &mut Scratch<'a>) -> Result<(), Error> {
-        self.stage(s, |v, _, _| {
-            if !v.closed {
-                v.shutdown()?;
-            }
-            Ok(())
-        })
+        self.network_result(
+            s,
+            original.lookup,
+            DnsOwner::Native(original.attempt),
+            packet,
+            p,
+        )
     }
 
     /// Reopen the original backing with no clients, lookups, hosts or cache.
@@ -1727,13 +1404,11 @@ impl<'a> Resolver<'a> {
     ///
     /// Rejects a foreign scratch pair, an unsettled shutdown or exhausted epochs.
     pub fn restart(&mut self, s: &mut Scratch<'a>) -> Result<(), Error> {
-        if s.scope != self.scope || s.limits != self.limits || !self.state.same_geometry(&s.state) {
-            return Err(Error::InvalidInput);
-        }
-        if !self.state.closed
+        self.check_scratch(s)?;
+        if self.state.lifecycle != Lifecycle::Closed
             || self.state.current.is_some()
-            || self.state.used != 0
-            || self.state.cleanup_used != 0
+            || !self.state.effects.is_empty()
+            || !self.state.cleanups.is_empty()
         {
             return Err(Error::NotReady);
         }
@@ -1768,19 +1443,17 @@ impl<'a> Resolver<'a> {
         if let Some(t) = self.current_effect() {
             return Ok(Some(t));
         }
-        let closing = self.state.clients.iter().position(|c| c.closing.is_some());
-        let ordinary = (self.state.cleanup_used == 0 && closing.is_none())
+        let stop = self.state.lifecycle == Lifecycle::StopPending;
+        let closing = self.state.clients.first_close();
+        let ordinary = (self.state.cleanups.is_empty() && closing.is_none())
             .then(|| {
-                self.state.effects[..self.state.used]
-                    .iter()
-                    .position(|slot| match slot.value.as_ref() {
-                        Some(StoredEffect::Output { client, .. }) => can_write(*client),
-                        Some(_) => true,
-                        None => false,
-                    })
+                self.state.effects.position(|effect| match effect {
+                    StoredEffect::Output { client, .. } => can_write(*client),
+                    _ => true,
+                })
             })
             .flatten();
-        if self.state.cleanup_used == 0 && closing.is_none() && ordinary.is_none() {
+        if self.state.cleanups.is_empty() && closing.is_none() && ordinary.is_none() && !stop {
             return Ok(None);
         }
         let serial = self
@@ -1788,35 +1461,28 @@ impl<'a> Resolver<'a> {
             .ticket_serial
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        let effect = if let Some(id) = self.state.cleanups.first_mut().and_then(Option::take) {
-            for i in 1..self.state.cleanups.len() {
-                self.state.cleanups[i - 1] = self.state.cleanups[i].take();
-            }
-            self.state.cleanup_used -= 1;
-            StoredEffect::Cancel(id)
-        } else if let Some(i) = closing {
+        let effect = if !self.state.cleanups.is_empty() {
+            StoredEffect::Cancel(self.state.cleanups.pop_front()?)
+        } else if let Some((id, reason)) = closing {
             StoredEffect::Close {
                 client: ClientId {
                     scope: self.scope,
-                    id: GenerationalId {
-                        index: i as u32,
-                        generation: self.state.clients[i].id.current,
-                    },
+                    id,
                 },
-                reason: self.state.clients[i].closing.ok_or(Error::Malformed)?,
+                reason,
             }
+        } else if stop {
+            self.state.lifecycle = Lifecycle::Closed;
+            StoredEffect::Stop
         } else {
             self.state
-                .remove_effect(ordinary.ok_or(Error::Malformed)?)
+                .effects
+                .remove(ordinary.ok_or(Error::Malformed)?)
                 .ok_or(Error::Malformed)?
         };
         if let Some(lookup) = effect.query_lookup() {
-            let i = self.state.lookup(self.scope, lookup)?;
-            self.state.lookups[i]
-                .value
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .source
+            self.state
+                .source_mut(self.scope, lookup)?
                 .await_admission()?;
         }
         self.state.ticket_serial = serial;
@@ -1826,6 +1492,19 @@ impl<'a> Resolver<'a> {
             serial,
         }))
     }
+
+    fn leased_effect(&self, ticket: EffectTicket) -> Result<&StoredEffect, Error> {
+        if ticket.scope != self.scope {
+            return Err(Error::StaleGeneration);
+        }
+        self.state
+            .current
+            .as_ref()
+            .filter(|current| current.serial == ticket.serial)
+            .map(|current| &current.effect)
+            .ok_or(Error::StaleGeneration)
+    }
+
     /// Borrow pinned effect bytes only for synchronous execution/copy. End this
     /// borrow before any await or subsequent mutable core operation.
     ///
@@ -1858,55 +1537,40 @@ impl<'a> Resolver<'a> {
     /// }
     /// ```
     pub fn effect(&self, ticket: EffectTicket) -> Result<Effect<'_>, Error> {
-        if ticket.scope != self.scope {
-            return Err(Error::StaleGeneration);
-        }
-        let c = self
-            .state
-            .current
-            .filter(|c| c.serial == ticket.serial)
-            .ok_or(Error::StaleGeneration)?;
-        Ok(match c.effect {
+        Ok(match self.leased_effect(ticket)? {
             StoredEffect::Output {
                 client,
                 wire,
                 payload,
             } => Effect::Output(Output {
-                client,
-                wire_id: wire,
+                client: *client,
+                wire_id: *wire,
                 payload: match payload {
                     StoredPayload::End => Payload::End,
-                    StoredPayload::Raw(id) => Payload::Raw(self.state.cache.pool.get(id)?),
+                    StoredPayload::Raw(id) => Payload::Raw(self.state.cache.pool.get(*id)?),
+                    StoredPayload::Ipv4(address) => Payload::Raw(address),
+                    StoredPayload::Ipv6(address) => Payload::Raw(address),
                     StoredPayload::Hostname(id) => {
-                        Payload::Hostname(self.state.cache.pool.get(id)?)
+                        Payload::Hostname(self.state.cache.pool.get(*id)?)
                     }
                 },
             }),
-            StoredEffect::Query {
-                lookup,
-                client,
-                name,
-                kind,
-                deadline,
-                ..
-            } => {
-                let Some(InFlight {
-                    effect: StoredEffect::Query { bytes, len, .. },
-                    ..
-                }) = self.state.current.as_ref()
-                else {
+            StoredEffect::Query { lookup, question } => {
+                let active = self.state.active(self.scope, *lookup)?;
+                let LookupSource::Udp(udp) = active.source else {
                     return Err(Error::Malformed);
                 };
                 Effect::StartQuery(StartQuery {
-                    lookup,
-                    client,
-                    hostname: self.state.cache.pool.get(name)?,
-                    kind,
-                    deadline,
-                    bytes: &bytes[..*len],
+                    lookup: *lookup,
+                    client: active.client,
+                    hostname: self.state.cache.pool.get(udp.name.current())?,
+                    kind: question.kind,
+                    deadline: active.deadline,
+                    bytes: self.state.questions.bytes(*question)?,
                 })
             }
-            StoredEffect::SystemQuery { lookup, .. } => {
+            StoredEffect::SystemQuery(lookup) => {
+                let lookup = *lookup;
                 let active = self.state.active(self.scope, lookup)?;
                 let LookupSource::System { question, .. } = active.source else {
                     return Err(Error::Malformed);
@@ -1927,10 +1591,13 @@ impl<'a> Resolver<'a> {
                     },
                 })
             }
-            StoredEffect::Cancel(QueryCancellation::Stub(id)) => Effect::CancelQuery(id),
-            StoredEffect::Cancel(QueryCancellation::NativeDns(id)) => Effect::CancelNativeDns(id),
-            StoredEffect::Cancel(QueryCancellation::System(id)) => Effect::CancelSystemQuery(id),
-            StoredEffect::Close { client, reason } => Effect::DropClient { client, reason },
+            StoredEffect::Cancel(QueryCancellation::Stub(id)) => Effect::CancelQuery(*id),
+            StoredEffect::Cancel(QueryCancellation::NativeDns(id)) => Effect::CancelNativeDns(*id),
+            StoredEffect::Cancel(QueryCancellation::System(id)) => Effect::CancelSystemQuery(*id),
+            StoredEffect::Close { client, reason } => Effect::DropClient {
+                client: *client,
+                reason: *reason,
+            },
             StoredEffect::Stop => Effect::Stop,
         })
     }
@@ -1938,15 +1605,8 @@ impl<'a> Resolver<'a> {
     /// never OS send success, remote processing or DNS completion. Query lease
     /// cannot be released before actual admission/unavailability was reported.
     pub fn release_effect(&mut self, ticket: EffectTicket) -> Result<(), Error> {
-        if ticket.scope != self.scope {
-            return Err(Error::StaleGeneration);
-        }
-        let c = self
-            .state
-            .current
-            .filter(|c| c.serial == ticket.serial)
-            .ok_or(Error::StaleGeneration)?;
-        if let Some(lookup) = c.effect.query_lookup()
+        let effect = *self.leased_effect(ticket)?;
+        if let Some(lookup) = effect.query_lookup()
             && self
                 .state
                 .active(self.scope, lookup)?
@@ -1955,22 +1615,17 @@ impl<'a> Resolver<'a> {
         {
             return Err(Error::NotReady);
         }
-        self.state.release_stored(c.effect)?;
-        if let StoredEffect::Close { client, .. } = c.effect {
-            let i = self.state.known_client(self.scope, client)?;
-            self.state.clients[i].closing = None;
+        State::release_stored(
+            &mut self.state.cache.pool,
+            &mut self.state.questions,
+            effect,
+        )?;
+        if let StoredEffect::Close { client, .. } = effect {
+            let index = self.state.known_client(self.scope, client)?;
+            self.state.clients.retire(index, None);
         }
         self.state.current = None;
-        if self.state.soft
-            && !self
-                .state
-                .clients
-                .iter()
-                .any(|c| c.id.active || c.closing.is_some())
-            && !self.state.closed
-        {
-            self.state.shutdown()?;
-        }
+        self.state.finish_draining();
         Ok(())
     }
 }
@@ -1979,7 +1634,8 @@ impl<'a> Resolver<'a> {
 mod tests {
     extern crate std;
     use super::*;
-    use crate::cache::{BucketMeta, RecordEntry, RecordMeta};
+    use crate::cache::{BucketSlot, HostSlot, RecordSlot};
+    use crate::pool::BlobSlot;
     use std::{format, vec::Vec};
     fn vector<T>(n: usize, mut value: impl FnMut() -> T) -> Result<Vec<T>, Error> {
         let mut v = Vec::new();
@@ -1990,9 +1646,9 @@ mod tests {
     struct Backing {
         clients: Vec<ClientSlot>,
         lookups: Vec<LookupSlot>,
-        hosts: Vec<Option<RecordMeta>>,
-        buckets: Vec<Option<BucketMeta>>,
-        records: Vec<Option<RecordEntry>>,
+        hosts: Vec<HostSlot>,
+        buckets: Vec<BucketSlot>,
+        records: Vec<RecordSlot>,
         effects: Vec<EffectSlot>,
         cleanups: Vec<Option<QueryCancellation>>,
         blobs: Vec<BlobSlot>,
@@ -2004,8 +1660,8 @@ mod tests {
                 clients: vector(1, || ClientSlot::EMPTY)?,
                 lookups: vector(2, || LookupSlot::EMPTY)?,
                 hosts: Vec::new(),
-                buckets: vector(1026, || None)?,
-                records: vector(1026, || None)?,
+                buckets: vector(1026, || BucketSlot::EMPTY)?,
+                records: vector(1026, || RecordSlot::EMPTY)?,
                 effects: vector(8, || EffectSlot::EMPTY)?,
                 cleanups: vector(2, || None)?,
                 blobs: vector(5000, || BlobSlot::EMPTY)?,
@@ -2015,18 +1671,77 @@ mod tests {
         fn buffers(&mut self) -> Buffers<'_> {
             Buffers {
                 clients: &mut self.clients,
-                lookups: &mut self.lookups,
-                cache: CacheBuffers {
-                    hosts: &mut self.hosts,
-                    buckets: &mut self.buckets,
-                    records: &mut self.records,
-                },
-                effects: &mut self.effects,
+                lookups: BoundedStorage::fixed(&mut self.lookups),
+                cache: CacheBuffers::fixed(&mut self.hosts, &mut self.buckets, &mut self.records),
+                effects: BoundedStorage::fixed(&mut self.effects),
+                questions: None,
                 cleanups: &mut self.cleanups,
-                blobs: &mut self.blobs,
-                bytes: &mut self.bytes,
+                blobs: BlobStorage::fixed(&mut self.blobs),
+                bytes: ByteStorage::fixed(&mut self.bytes),
             }
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Verify a partial reservation leaves the whole owner unchanged"
+    )]
+    fn failed_client_retirement_keeps_older_cancellation_and_live_lookups() -> Result<(), Error> {
+        let mut live = Backing::new()?;
+        let mut staging = Backing::new()?;
+        let mut checkpoint = Backing::new()?;
+        let mut core = Resolver::new(
+            live.buffers(),
+            Limits {
+                max_name_bytes: 255,
+                max_record_bytes: 65535,
+                cname_hops: 4,
+            },
+            1,
+        )?;
+        let mut scratch = core.make_scratch(staging.buffers())?;
+        let mut before = core.make_scratch(checkpoint.buffers())?;
+        let client = core.connect()?;
+        let mut admit = |tag, mono| -> Result<LookupId, Error> {
+            let request = Request::forward(WireId([tag; 4]), Family::V4, b"system.example")?;
+            let lookup = core
+                .request_system(&mut scratch, client, request, MonoInstant(mono))?
+                .ok_or(Error::NotReady)?;
+            let ticket = core.take_effect()?.ok_or(Error::NotReady)?;
+            core.system_admitted(lookup)?;
+            core.release_effect(ticket)?;
+            Ok(lookup)
+        };
+        let first = admit(1, 20)?;
+        let second = admit(2, 10)?;
+        // Represent a previously retired lookup with cancellation still pending.
+        let old = LookupId {
+            scope: core.scope,
+            id: GenerationalId {
+                index: 0,
+                generation: 5,
+            },
+        };
+        core.state.cancel(QueryCancellation::System(old))?;
+        core.copy_logical_state_to(&mut before)?;
+
+        assert_eq!(core.disconnect(client), Err(Error::Capacity));
+        assert!(core == before);
+        let ticket = core.take_effect()?.ok_or(Error::NotReady)?;
+        assert_eq!(core.effect(ticket)?, Effect::CancelSystemQuery(old));
+        core.release_effect(ticket)?;
+
+        core.disconnect(client)?;
+        assert!(!core.owns_client(client));
+        assert_eq!(core.lookup_count(), 0);
+        assert_eq!(core.cache().live_bytes(), 0);
+        for lookup in [second, first] {
+            let ticket = core.take_effect()?.ok_or(Error::NotReady)?;
+            assert_eq!(core.effect(ticket)?, Effect::CancelSystemQuery(lookup));
+            core.release_effect(ticket)?;
+        }
+        Ok(())
     }
     #[test]
     #[expect(
@@ -2070,7 +1785,7 @@ mod tests {
             }),
         );
         assert_eq!(core.release_effect(ticket), Err(Error::NotReady));
-        core.system_admitted(&mut stage, lookup)?;
+        core.system_admitted(lookup)?;
         core.release_effect(ticket)?;
 
         let v4 = core::net::Ipv4Addr::new(192, 0, 2, 1);
@@ -2132,7 +1847,7 @@ mod tests {
             core.effect(ticket)?,
             Effect::StartSystemQuery(q) if q.question == SystemQuestion::Reverse(addr)
         ));
-        core.system_admitted(&mut stage, lookup)?;
+        core.system_admitted(lookup)?;
         core.release_effect(ticket)?;
         assert_eq!(core.tick(&mut stage, MonoInstant(DNS_TIMEOUT))?, 1);
 
@@ -2204,7 +1919,6 @@ mod tests {
             v.cache
                 .insert_raw(b"q", b"q", 1, 1, u64::MAX, &[7, 8, 9, 10], None)
         })?;
-        let mut native = [0; 1024];
         let mut work = [0; 1024];
         let mut wire = [0; 255];
         let mut rng = |_| Err(Error::Entropy);
@@ -2214,7 +1928,6 @@ mod tests {
             idna: &UnavailableText,
             random: &mut rng,
             text: TextScratch {
-                native: &mut native,
                 work: &mut work,
                 wire_name: &mut wire,
             },

@@ -15,7 +15,7 @@ gnunet-resolver-broker.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-types.workspace = true
 gnunet-crypto.workspace = true
-gnunet-hello.workspace = true
+gnunet-hello = { workspace = true, features = ["alloc"] }
 gnunet-wire.workspace = true
 getrandom.workspace = true
 tokio = { workspace = true, features = ["net", "time", "rt", "io-util"] }

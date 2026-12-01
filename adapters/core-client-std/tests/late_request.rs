@@ -71,7 +71,9 @@ async fn event<'i>(
                         previous_identity,
                     },
                     Event::Connected(p) => Event::Connected(p),
-                    Event::Disconnected(p) => Event::Disconnected(p),
+                    Event::Disconnected { peer, terminal } => {
+                        Event::Disconnected { peer, terminal }
+                    }
                     Event::SendReady { send, capacity } => Event::SendReady { send, capacity },
                     Event::IgnoredReady { peer, request_id } => {
                         Event::IgnoredReady { peer, request_id }
@@ -210,7 +212,10 @@ fn retained_partial_old_request_cannot_grant_new_generation()
             assert!(!first.complete);
             assert_eq!(
                 event(&mut core, &mut framed, epoch).await?,
-                Event::Disconnected(old_peer)
+                Event::Disconnected {
+                    peer: old_peer,
+                    terminal: Some(old.id()),
+                }
             );
             assert_eq!(
                 core.finish(old).map_err(|r| r.reason)?.outcome,

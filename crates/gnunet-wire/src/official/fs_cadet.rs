@@ -7,7 +7,7 @@
 //! These codecs check layout only. They neither authenticate blocks nor make
 //! local FS CLIENT metadata or native CADET delivery acknowledgements.
 use super::fs::BlockType;
-use super::{AbsoluteTime, Frame, MessageHeader, message_type as mt};
+use super::{AbsoluteTime, Frame, HEADER_LEN, MessageHeader, message_type as mt};
 use gnunet_types::Error;
 
 /// Official application-port preimage. Hash these exact bytes with GNUnet's
@@ -80,21 +80,26 @@ impl<'a> Reply<'a> {
     /// Decode exactly one FS_CADET_REPLY, retaining its original payload bytes.
     /// ANY is a request wildcard and cannot identify an actual returned block.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
-        let frame = Frame::decode(bytes)?;
+        Self::from_frame(Frame::decode(bytes)?)
+    }
+
+    /// Check the reply fields of an already framed CADET application message.
+    pub fn from_frame(frame: Frame<'a>) -> Result<Self, Error> {
         if frame.header().message_type() != mt::FS_CADET_REPLY {
             return Err(Error::Unsupported);
         }
-        if bytes.len() < REPLY_PREFIX {
-            return Err(Error::Malformed);
-        }
-        let block_type = BlockType::new(number(bytes, 4)?);
+        let payload = frame.payload();
+        let block = payload
+            .get(REPLY_PREFIX - HEADER_LEN..)
+            .ok_or(Error::Malformed)?;
+        let block_type = BlockType::new(number(payload, 0)?);
         if block_type == BlockType::ANY {
             return Err(Error::Malformed);
         }
         Ok(Self {
             block_type,
-            expiration: AbsoluteTime::decode(&bytes[8..REPLY_PREFIX])?,
-            block: &bytes[REPLY_PREFIX..],
+            expiration: AbsoluteTime::decode(&payload[4..REPLY_PREFIX - HEADER_LEN])?,
+            block,
         })
     }
     /// Check the actual returned type and complete BE16 framing capacity.

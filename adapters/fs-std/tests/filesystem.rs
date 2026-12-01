@@ -229,11 +229,12 @@ fn directory_plan_streams_large_raw_and_compressed_metadata_with_real_parent() -
         &mut Inflate::new(),
         md::Limits::default(),
     )?;
-    let mut raw_arena = vec![0; raw.bytes().len() + 512];
-    let mut compressed_arena = vec![0; compressed.bytes().len() + 512];
+    let width = dir::PreparedEntry::prefix_bytes(child.uri())?;
+    let mut raw_prefix = vec![0; width];
+    let mut compressed_prefix = vec![0; width];
     let entries = [
-        dir::PreparedEntry::prepare(child.uri(), raw, &mut raw_arena)?,
-        dir::PreparedEntry::prepare(child.uri(), compressed, &mut compressed_arena)?,
+        dir::PreparedEntry::prepare(child.uri(), raw, &mut raw_prefix)?,
+        dir::PreparedEntry::prepare(child.uri(), compressed, &mut compressed_prefix)?,
     ];
     let mut placements = [dir::Placement::default(); 2];
     let plan = dir::plan(

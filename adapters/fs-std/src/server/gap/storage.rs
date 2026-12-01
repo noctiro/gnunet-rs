@@ -109,16 +109,16 @@ struct Active<'id> {
     cause: Option<Failure>,
 }
 /// Actual unmodified Rust native DATASTORE client, with one original request.
-pub struct Datastore<'id, 'slots, 'bytes> {
-    client: Client<'id, 'slots, 'bytes>,
+pub struct Datastore<'id, 'slots> {
+    client: Client<'id, 'slots>,
     timeout: Timeout,
     active: Option<Active<'id>>,
     closed: bool,
     retiring: bool,
 }
-impl<'id, 'slots, 'bytes> Datastore<'id, 'slots, 'bytes> {
+impl<'id, 'slots> Datastore<'id, 'slots> {
     /// Consume one explicit idle native client, without opening an extra worker.
-    pub fn new(client: Client<'id, 'slots, 'bytes>, timeout: Timeout) -> Result<Self, Failure> {
+    pub fn new(client: Client<'id, 'slots>, timeout: Timeout) -> Result<Self, Failure> {
         if client.pending() != 0
             || client.retained_replies() != (0, 0)
             || timeout.0 == 0
@@ -173,7 +173,7 @@ impl<'id, 'slots, 'bytes> Datastore<'id, 'slots, 'bytes> {
         }
     }
 }
-impl Datastore<'_, '_, '_> {
+impl Datastore<'_, '_> {
     fn poll_original(
         &mut self,
         cx: &mut Context<'_>,
@@ -225,7 +225,7 @@ impl Datastore<'_, '_, '_> {
         }
     }
 }
-impl Port for Datastore<'_, '_, '_> {
+impl Port for Datastore<'_, '_> {
     fn clock(&self) -> Arc<dyn RuntimeClock> {
         self.client.clock()
     }

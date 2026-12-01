@@ -2,8 +2,9 @@
 use super::{Event, Flow, HostError, ProviderUpstreamLimits, UpstreamRetirement};
 use crate::{UPSTREAM_SOCKETS, core};
 use gnunet_dnsstub::{
-    Action, Admission, AttemptId, Family, HeapDnsStub, RequestId, ServerId, SocketId, Stopped,
+    Action, AttemptId, Family, HeapDnsStub, RequestId, ServerId, SocketId, Stopped,
 };
+use gnunet_dnsstub_host::resolve_vacant_with_system_entropy;
 use gnunet_native::dns_proxy::{Connection, provider::Session};
 use gnunet_types::{Error, MonoInstant};
 use std::{io, net::SocketAddr, pin::Pin};
@@ -136,29 +137,11 @@ impl Provider {
     pub fn pending_requests(&self) -> usize {
         self.core.pending_requests()
     }
-    pub fn resolve(&mut self, bytes: &[u8]) -> Result<Admission, HostError> {
-        let now = clock(self.epoch)?;
-        let mut entropy_error = None;
-        let admission = self.core.resolve(bytes, now, |bound| {
-            let threshold = bound.wrapping_neg() % bound;
-            loop {
-                let value = getrandom::u32().map_err(|error| {
-                    entropy_error = Some(error);
-                    Error::Io
-                })?;
-                if value >= threshold {
-                    return Ok(value % bound);
-                }
-            }
-        });
-        if let Some(error) = entropy_error {
-            return Err(HostError::Entropy(error));
-        }
-        let admission = admission?;
-        if let Some(old) = admission.evicted {
-            self.forget_send(old);
-        }
-        Ok(admission)
+    pub fn resolve_vacant(&mut self, bytes: &[u8]) -> Result<RequestId, HostError> {
+        resolve_vacant_with_system_entropy(&mut self.core, bytes, clock(self.epoch)?)
+    }
+    pub fn vacant_admission_blocked(&self) -> bool {
+        self.core.vacant_admission_blocked()
     }
     pub fn resolve_cancel(&mut self, request: RequestId) -> Result<(), Error> {
         self.core.resolve_cancel(request)?;
@@ -301,9 +284,8 @@ fn connect(
     let until = Instant::now()
         .checked_add(readiness)
         .ok_or_else(|| io::Error::other("DNS peer readiness deadline overflow"))?;
-    let lease = session.lease()?;
     Ok(Peer {
-        connection: Connection::udp_in_provider(address, lease)?,
+        connection: Connection::udp_in_provider(address, session)?,
         ready: false,
         ready_until: Some(until),
         receiving: false,

@@ -20,11 +20,6 @@ impl Resolver {
             done: false,
         }
     }
-    pub fn retain_report(&self, report: crate::server::Report) {
-        if report.pending != 0 || report.unresolved != 0 {
-            self.deferred.borrow_mut().report = Some(report);
-        }
-    }
     pub fn close(&mut self) -> Result<(), BrokerError> {
         if self.done {
             return Ok(());

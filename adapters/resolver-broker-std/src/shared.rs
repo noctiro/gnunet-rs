@@ -2,17 +2,18 @@
 use crate::{
     BrokerError, ClockSample, Family, FamilyProfile, Limits, LiveConfiguration,
     Reply as PublicReply, RuntimeClock,
+    mq::{Admission, Mq},
 };
 use gnunet_client::{
-    resolver::MAX_HOSTNAME_LEN,
+    resolver::{RESPONSE_LEN, Request},
     resolver_handle::{
         Completion, Event as CoreEvent, HeapResolverHandle as Core, Hostname, RequestId,
     },
 };
 use gnunet_config::Configuration;
+use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::{AbsoluteTime, Duration, Error, GenerationalId};
 use std::{
-    collections::VecDeque,
     fmt,
     future::poll_fn,
     marker::PhantomData,
@@ -83,42 +84,51 @@ pub(crate) struct Route {
 }
 pub(crate) enum Value {
     Address(IpAddr),
-    Name(Vec<u8>),
+    Name(ReceivedName),
     Numeric(IpAddr),
     Complete(Completion),
 }
-pub(crate) struct Envelope {
-    pub(crate) bytes: Vec<u8>,
-    pub(crate) len: usize,
-    pub(crate) written: usize,
-    pub(crate) request: RequestId,
+
+pub(crate) struct ReceivedName {
+    frame: OwnedFrame,
+    end: usize,
 }
-pub(crate) struct Mq {
-    pub(crate) free: Vec<Vec<u8>>,
-    pub(crate) queue: VecDeque<Envelope>,
+
+impl ReceivedName {
+    fn bytes(&self) -> &[u8] {
+        &self.frame[RESPONSE_LEN..self.end]
+    }
 }
-impl Mq {
-    fn new(limits: Limits) -> Result<Self, Error> {
-        limits
-            .max_frame_bytes
-            .checked_mul(limits.max_queued_frames)
-            .ok_or(Error::Overflow)?;
-        let mut free = Vec::new();
-        free.try_reserve_exact(limits.max_queued_frames)
-            .map_err(|_| Error::Capacity)?;
-        for _ in 0..limits.max_queued_frames {
-            let mut bytes = Vec::new();
-            bytes
-                .try_reserve_exact(limits.max_frame_bytes)
-                .map_err(|_| Error::Capacity)?;
-            bytes.resize(limits.max_frame_bytes, 0);
-            free.push(bytes);
-        }
-        let mut queue = VecDeque::new();
-        queue
-            .try_reserve_exact(limits.max_queued_frames)
-            .map_err(|_| Error::Capacity)?;
-        Ok(Self { free, queue })
+
+enum CallbackKind {
+    Value(Value),
+    NameLen(usize),
+}
+
+pub(crate) struct Callback {
+    request: RequestId,
+    kind: CallbackKind,
+}
+
+impl From<CoreEvent<'_>> for Callback {
+    fn from(event: CoreEvent<'_>) -> Self {
+        let (request, kind) = match event {
+            CoreEvent::Address { request, address } => {
+                (request, CallbackKind::Value(Value::Address(address)))
+            }
+            CoreEvent::Hostname {
+                request,
+                hostname: Hostname::Numeric(address),
+            } => (request, CallbackKind::Value(Value::Numeric(address))),
+            CoreEvent::Hostname {
+                request,
+                hostname: Hostname::Resolved(name),
+            } => (request, CallbackKind::NameLen(name.len())),
+            CoreEvent::Complete { request, reason } => {
+                (request, CallbackKind::Value(Value::Complete(reason)))
+            }
+        };
+        Self { request, kind }
     }
 }
 pub(crate) struct Pending {
@@ -127,19 +137,13 @@ pub(crate) struct Pending {
     pub(crate) value: Option<Value>,
     pub(crate) block_process: bool,
 }
-pub(crate) struct Credit {
-    pub(crate) id: RequestId,
-    pub(crate) pending_tx: bool,
-}
 pub(crate) struct State<const R: usize, const N: usize> {
     pub(crate) core: Core<R, N>,
     pub(crate) mq: Mq,
     pub(crate) pending_error: Option<Error>,
-    pub(crate) credits: Vec<Credit>,
     pub(crate) selected: LiveConfiguration,
     pub(crate) routes: Vec<Route>,
     pub(crate) pending: Option<Pending>,
-    pub(crate) scratch: Vec<u8>,
     pub(crate) driver_waker: Option<Waker>,
     pub(crate) alive: bool,
     pub(crate) serial: u64,
@@ -148,16 +152,10 @@ pub(crate) struct State<const R: usize, const N: usize> {
 impl<const R: usize, const N: usize> State<R, N> {
     pub(crate) fn reconcile_credits(&mut self) {
         let core = &self.core;
-        self.credits
-            .retain(|credit| credit.pending_tx || core.owns_request(credit.id));
+        self.mq.reconcile(|request| core.owns_request(request));
     }
     pub(crate) fn clear_mq(&mut self) {
-        while let Some(envelope) = self.mq.queue.pop_front() {
-            self.mq.free.push(envelope.bytes);
-        }
-        for credit in &mut self.credits {
-            credit.pending_tx = false;
-        }
+        self.mq.clear();
         self.reconcile_credits();
     }
     pub(crate) fn pump(&mut self, now: AbsoluteTime) {
@@ -175,33 +173,13 @@ impl<const R: usize, const N: usize> State<R, N> {
             }
             return;
         };
-        let Some(mut bytes) = self.mq.free.pop() else {
-            return;
-        };
-        match self.core.next_request_inline(epoch, &mut bytes) {
-            Ok(frame) => {
-                self.mq.queue.push_back(Envelope {
-                    bytes,
-                    len: frame.len,
-                    written: 0,
-                    request: frame.request,
-                });
-                if let Some(credit) = self
-                    .credits
-                    .iter_mut()
-                    .find(|credit| credit.id == frame.request)
-                {
-                    credit.pending_tx = true;
-                } else {
-                    self.pending_error = Some(Error::Stale);
-                }
-            }
-            Err(error) => {
-                self.mq.free.push(bytes);
-                if error != Error::WouldBlock {
-                    self.pending_error = Some(error);
-                }
-            }
+        if let Err(error) = self
+            .core
+            .next_request_inline(epoch, |request| self.mq.output(request))
+            .and_then(|frame| self.mq.submit(frame))
+            && error != Error::WouldBlock
+        {
+            self.pending_error = Some(error);
         }
     }
 }
@@ -245,25 +223,15 @@ impl<const R: usize, const N: usize> Context<R, N> {
         let last_now = clock.sample()?.now;
         let mut routes = Vec::new();
         routes.try_reserve_exact(R).map_err(|_| Error::Capacity)?;
-        let mut credits = Vec::new();
-        credits
-            .try_reserve_exact(limits.max_queued_frames)
-            .map_err(|_| Error::Capacity)?;
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(limits.max_frame_bytes)
-            .map_err(|_| Error::Capacity)?;
         Ok(Self {
             shared: Arc::new(Shared {
                 state: Mutex::new(State {
                     core: Core::new_heap(profile, configured)?,
-                    mq: Mq::new(limits)?,
+                    mq: Mq::new(limits.max_queued_frames)?,
                     pending_error: None,
-                    credits,
                     selected,
                     routes,
                     pending: None,
-                    scratch,
                     driver_waker: None,
                     alive: true,
                     serial: 0,
@@ -311,7 +279,7 @@ impl<const R: usize, const N: usize> Context<R, N> {
         &self,
         operation: impl FnOnce(&mut Core<R, N>, AbsoluteTime) -> Result<RequestId, Error>,
         needs_config: bool,
-        remote: bool,
+        remote_size: Option<usize>,
         inline: bool,
     ) -> Result<Query<R, N>, BrokerError> {
         let now = self.sample()?.now;
@@ -322,10 +290,7 @@ impl<const R: usize, const N: usize> Context<R, N> {
                 return Err(BrokerError::OwnerLost);
             }
             state.reconcile_credits();
-            let credit_limit = self.shared.limits.max_queued_frames - usize::from(!inline);
-            if remote && state.credits.len() >= credit_limit {
-                return Err(Error::Capacity.into());
-            }
+            let remote = remote_size.is_some();
             let inline_live = state
                 .routes
                 .iter()
@@ -338,13 +303,18 @@ impl<const R: usize, const N: usize> Context<R, N> {
                 let configured = check_config(&state.selected.snapshot()?);
                 state.core.update_configuration_admissibility(configured);
             }
-            let id = operation(&mut state.core, now)?;
-            if remote {
-                state.credits.push(Credit {
-                    id,
-                    pending_tx: false,
-                });
-            }
+            let State { core, mq, .. } = &mut *state;
+            let id = match remote_size {
+                Some(size) => {
+                    let class = if inline {
+                        Admission::Inline
+                    } else {
+                        Admission::External
+                    };
+                    mq.admit(size, class, || operation(core, now))?
+                }
+                None => operation(core, now)?,
+            };
             state.routes.push(Route {
                 id,
                 receipt: receipt.clone(),
@@ -375,21 +345,7 @@ impl<const R: usize, const N: usize> Context<R, N> {
         family: Family,
         timeout: Duration,
     ) -> Result<Query<R, N>, BrokerError> {
-        if !local(name, family)
-            && name.len().checked_add(17).ok_or(Error::Overflow)?
-                > self.shared.limits.max_frame_bytes
-        {
-            return Err(Error::Capacity.into());
-        }
-        if name.len() > MAX_HOSTNAME_LEN {
-            return Err(Error::TooLarge.into());
-        }
-        self.admit(
-            |core, now| core.ip_get(name, family, timeout, now),
-            !local(name, family),
-            !local(name, family),
-            false,
-        )
+        self.client_query_family(name, timeout, false, family)
     }
     pub(crate) fn client_query(
         &self,
@@ -406,17 +362,19 @@ impl<const R: usize, const N: usize> Context<R, N> {
         inline: bool,
         family: Family,
     ) -> Result<Query<R, N>, BrokerError> {
-        let local = local(name, family);
-        if !local
-            && name.len().checked_add(17).ok_or(Error::Overflow)?
-                > self.shared.limits.max_frame_bytes
-        {
-            return Err(Error::Capacity.into());
-        }
+        let size = if local(name, family) {
+            None
+        } else {
+            let bytes = Request::forward_encoded_len(name.len()).map_err(|_| Error::Capacity)?;
+            if name.len() > N || bytes > self.shared.limits.max_frame_bytes {
+                return Err(Error::Capacity.into());
+            }
+            Some(bytes)
+        };
         self.admit(
             |core, now| core.ip_get(name, family, timeout, now),
-            !local,
-            !local,
+            size.is_some(),
+            size,
             inline,
         )
     }
@@ -428,14 +386,14 @@ impl<const R: usize, const N: usize> Context<R, N> {
         resolve: bool,
         timeout: Duration,
     ) -> Result<Query<R, N>, BrokerError> {
-        let size = if address.is_ipv4() { 20 } else { 32 };
-        if resolve && size > self.shared.limits.max_frame_bytes {
+        let size = resolve.then_some(Request::reverse_encoded_len(address));
+        if size.is_some_and(|bytes| bytes > self.shared.limits.max_frame_bytes) {
             return Err(Error::Capacity.into());
         }
         self.admit(
             |core, now| core.hostname_get(address, resolve, timeout, now),
             true,
-            resolve,
+            size,
             false,
         )
     }
@@ -499,12 +457,10 @@ impl<const R: usize, const N: usize> Context<R, N> {
                 .pending
                 .as_ref()
                 .is_some_and(|p| p.id == token.id && p.value.is_some())
-                && let Some(pending) = state.pending.take()
-                && let Some(Value::Name(mut bytes)) = pending.value
             {
-                bytes.clear();
-                state.scratch = bytes;
+                state.pending = None;
             }
+            state.reconcile_credits();
             (state.driver_waker.take(), receipt)
         };
         if let Some(receipt) = receipt {
@@ -519,22 +475,27 @@ impl<const R: usize, const N: usize> Context<R, N> {
     pub fn pending_requests(&self) -> Result<usize, BrokerError> {
         Ok(self.lock()?.core.pending_requests())
     }
-    pub(crate) fn publish(&self, event: CoreEvent<'_>) -> Result<(), BrokerError> {
+    pub(crate) fn publish_local(&self, event: CoreEvent<'static>) -> Result<(), BrokerError> {
+        self.publish(event.into(), || None)
+    }
+
+    pub(crate) fn publish(
+        &self,
+        callback: Callback,
+        take_frame: impl FnOnce() -> Option<OwnedFrame>,
+    ) -> Result<(), BrokerError> {
         let mut state = self.lock()?;
         state.reconcile_credits();
         if state.pending.is_some() {
             return Err(Error::WouldBlock.into());
         }
-        let id = match event {
-            CoreEvent::Address { request, .. }
-            | CoreEvent::Hostname { request, .. }
-            | CoreEvent::Complete { request, .. } => request,
-        };
+        let Callback { request: id, kind } = callback;
+        let complete = matches!(kind, CallbackKind::Value(Value::Complete(_)));
         let Some(route) = state.routes.iter().find(|route| route.id == id) else {
             return Ok(());
         };
         if route.auto_drain {
-            if matches!(event, CoreEvent::Complete { .. }) {
+            if complete {
                 let receipt = route.receipt.clone();
                 receipt.status.store(DONE, Ordering::Release);
                 let remote = route.remote;
@@ -551,24 +512,15 @@ impl<const R: usize, const N: usize> Context<R, N> {
         let receipt = route.receipt.clone();
         let remote = route.remote;
         let next_serial = state.serial.wrapping_add(1);
-        let value = match event {
-            CoreEvent::Address { address, .. } => Value::Address(address),
-            CoreEvent::Hostname {
-                hostname: Hostname::Numeric(address),
-                ..
-            } => Value::Numeric(address),
-            CoreEvent::Complete { reason, .. } => Value::Complete(reason),
-            CoreEvent::Hostname {
-                hostname: Hostname::Resolved(name),
-                ..
-            } => {
-                if name.len() > state.scratch.capacity() {
-                    return Err(Error::Capacity.into());
+        let value = match kind {
+            CallbackKind::Value(value) => value,
+            CallbackKind::NameLen(len) => {
+                let frame = take_frame().ok_or(Error::Stale)?;
+                let end = RESPONSE_LEN.checked_add(len).ok_or(Error::Stale)?;
+                if frame.get(end).copied() != Some(0) {
+                    return Err(Error::Stale.into());
                 }
-                let mut bytes = std::mem::take(&mut state.scratch);
-                bytes.clear();
-                bytes.extend_from_slice(name);
-                Value::Name(bytes)
+                Value::Name(ReceivedName { frame, end })
             }
         };
         state.serial = next_serial;
@@ -576,7 +528,7 @@ impl<const R: usize, const N: usize> Context<R, N> {
             id,
             serial: state.serial,
             value: Some(value),
-            block_process: remote && matches!(event, CoreEvent::Complete { .. }),
+            block_process: remote && complete,
         });
         drop(state);
         receipt.wake();
@@ -604,6 +556,7 @@ impl<const R: usize, const N: usize> Context<R, N> {
                 route.receipt.status.store(LOST, Ordering::Release);
             }
             let _result = state.core.disconnect();
+            state.clear_mq();
             state.pending = None;
             drop(state);
             for route in routes {
@@ -686,7 +639,7 @@ impl<const R: usize, const N: usize> Query<R, N> {
             }
         };
         if let Some(event) = continuation {
-            self.context.publish(event)?;
+            self.context.publish_local(event)?;
         }
         match self.poll_value(cx) {
             Poll::Pending => Poll::Pending,
@@ -721,16 +674,9 @@ impl<const R: usize, const N: usize> Query<R, N> {
             && let Some(pending) = state.pending.take()
         {
             returned_remote_terminal = pending.block_process;
-            match pending.value {
-                Some(Value::Name(mut bytes)) => {
-                    bytes.clear();
-                    state.scratch = bytes;
-                }
-                Some(Value::Complete(_)) => {
-                    state.routes.retain(|route| route.id != self.token.id);
-                    self.receipt.status.store(DONE, Ordering::Release);
-                }
-                _ => {}
+            if matches!(pending.value, Some(Value::Complete(_))) {
+                state.routes.retain(|route| route.id != self.token.id);
+                self.receipt.status.store(DONE, Ordering::Release);
             }
         }
         if returned_remote_terminal {
@@ -836,7 +782,7 @@ impl<const R: usize, const N: usize> Delivery<'_, R, N> {
     pub fn reply(&self) -> Result<PublicReply<'_>, Error> {
         Ok(match self.value.as_ref() {
             Some(Value::Address(a)) => Reply::Address(*a),
-            Some(Value::Name(bytes)) => Reply::Hostname(Hostname::Resolved(bytes)),
+            Some(Value::Name(name)) => Reply::Hostname(Hostname::Resolved(name.bytes())),
             Some(Value::Numeric(a)) => Reply::Hostname(Hostname::Numeric(*a)),
             Some(Value::Complete(reason)) => Reply::Complete(*reason),
             None => return Err(Error::NotReady),
@@ -851,13 +797,10 @@ fn return_callback<const R: usize, const N: usize>(
     value: &mut Option<Value>,
 ) {
     let complete = matches!(&*value, Some(Value::Complete(_)));
+    *value = None;
     let sample = context.shared.clock.sample().ok();
     if let Ok(mut state) = context.lock() {
         let mut returned_remote_terminal = false;
-        if let Some(Value::Name(mut bytes)) = value.take() {
-            bytes.clear();
-            state.scratch = bytes;
-        }
         if state
             .pending
             .as_ref()

@@ -6,6 +6,7 @@
 mod clock;
 mod driver;
 mod lookup;
+mod mq;
 mod profile;
 pub use profile::{check_config, native_profile};
 mod shared;
@@ -99,7 +100,7 @@ pub fn broker<const R: usize, const N: usize>(
         return Err(Error::InvalidInput.into());
     }
     let context = Context::build(configuration, limits, profile, clock)?;
-    let driver = Driver::build(context.clone(), limits)?;
+    let driver = Driver::build(context.clone())?;
     Ok((context, driver))
 }
 

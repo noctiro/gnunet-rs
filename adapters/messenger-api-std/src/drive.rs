@@ -1,8 +1,11 @@
 //! Actual bounded crypto/provider execution and domain-to-native work transfer.
 use crate::{clock::Span, types::*, *};
-use domain::{OperationPhase, RoomPhase, Work};
+use domain::{DecryptionStep, OperationPhase, RoomPhase, Work};
 use gnunet_types::Error as Fault;
 use wire::{body::Body, padding};
+
+mod recipient;
+
 impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     fn binding(work: &Work<'a, domain::OwnedBytes>) -> Binding<'a> {
         match work {
@@ -15,125 +18,6 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
     }
     pub(crate) fn free_jobs(&self) -> usize {
         self.capacity().ordinary_free()
-    }
-    pub(crate) fn reset_decryption(&mut self) {
-        self.decrypt_remaining = self
-            .rooms
-            .iter()
-            .map(|r| {
-                self.core
-                    .pending_decryption(r.room)
-                    .map(|v| v.count())
-                    .unwrap_or(0)
-            })
-            .fold(0, usize::saturating_add);
-    }
-    pub(crate) fn observe_rooms(&mut self) -> Result<(), Error> {
-        let mut keys_changed = false;
-        for index in 0..self.rooms.len() {
-            let room = self.rooms[index].room;
-            let member = self.core.local_member(room)?;
-            self.rooms[index].member = member;
-            if let Some(member) = member {
-                let public = *self.core.member_public(member)?;
-                if let Some(identity) = self.rooms[index].pending_identity {
-                    let selected = self.signer(identity)?;
-                    if self.signers[selected].public == public {
-                        if let Some(key) = self.rooms[index].replacement_key.take() {
-                            let original = self.rooms[index]
-                                .identity_operation
-                                .ok_or(Fault::Conflict)?;
-                            let span = self
-                                .leases
-                                .iter()
-                                .find(|l| l.operation == original)
-                                .ok_or(Fault::StaleGeneration)?
-                                .span;
-                            let source = self.rooms[index].source.ok_or(Fault::StaleGeneration)?;
-                            if let Err(error) =
-                                self.store_recipient(room, source, identity, &key, span)
-                            {
-                                if matches!(
-                                    error,
-                                    Error::Local(Fault::WouldBlock | Fault::Capacity)
-                                        | Error::Native(native::Error::Protocol(
-                                            Fault::WouldBlock | Fault::Capacity
-                                        ))
-                                ) {
-                                    self.rooms[index].replacement_key = Some(key);
-                                    continue;
-                                }
-                                return Err(error);
-                            }
-                            let mut hpke = [0; 36];
-                            key.public_key().encode_hpke(&mut hpke)?;
-                            self.rooms[index].recipient_public = Some(hpke);
-                            self.core.retain_recipient_key(member, key)?;
-                            keys_changed = true;
-                        }
-                        self.rooms[index].identity_operation = None;
-                        self.rooms[index].signer = identity;
-                        self.rooms[index].pending_identity = None;
-                    }
-                }
-                if let Some(join) = self.rooms[index].join.as_ref() {
-                    let matching = self.core.members(room)?.any(|(s, _, id, phase)| {
-                        s == member && id == join.id && phase == domain::SessionPhase::Active
-                    });
-                    if matching
-                        && match self.rooms[index].source {
-                            Some(source) => self.core.source_joined(source)?,
-                            None => false,
-                        }
-                    {
-                        let span = join.span;
-                        if let Some(key) = self.rooms[index]
-                            .join
-                            .as_mut()
-                            .and_then(|j| j.recipient.take())
-                        {
-                            let source = self.rooms[index].source.ok_or(Fault::StaleGeneration)?;
-                            let identity = self.rooms[index].signer;
-                            if let Err(error) =
-                                self.store_recipient(room, source, identity, &key, span)
-                            {
-                                if matches!(
-                                    error,
-                                    Error::Local(Fault::WouldBlock | Fault::Capacity)
-                                        | Error::Native(native::Error::Protocol(
-                                            Fault::WouldBlock | Fault::Capacity
-                                        ))
-                                ) {
-                                    self.rooms[index]
-                                        .join
-                                        .as_mut()
-                                        .ok_or(Fault::Conflict)?
-                                        .recipient = Some(key);
-                                    continue;
-                                }
-                                return Err(error);
-                            }
-                            self.core.retain_recipient_key(member, key)?;
-                            keys_changed = true;
-                        }
-                        self.rooms[index].join = None;
-                    }
-                }
-            }
-        }
-        if let Some(identity) = self.changing
-            && self
-                .rooms
-                .iter()
-                .all(|r| r.source.is_none() || r.pending_identity.is_none() && r.signer == identity)
-        {
-            self.selected = identity;
-            self.changing = None;
-        }
-        if keys_changed {
-            self.reset_decryption();
-        }
-        Ok(())
     }
     pub(crate) fn initialize_room(&mut self, index: usize, now: u64) -> Result<bool, Error> {
         if self.free_jobs() == 0
@@ -389,7 +273,6 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                 }
                 let observed = self.sample()?;
                 self.core.complete_shared_key(binding, key, observed)?;
-                self.reset_decryption();
             }
             Work::EphemeralKey { .. } => {
                 // Official epoch announcement recipient uses raw ECDHE32;
@@ -479,55 +362,41 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         }
         Ok(None)
     }
-    fn decrypt_some(&mut self) -> Result<bool, Error> {
-        if self.decrypt_remaining == 0 {
+    fn decrypt_room(&mut self, index: usize) -> Result<bool, Error> {
+        let room = &self.rooms[index];
+        if room.source.is_none() {
             return Ok(false);
         }
-        let mut total: usize = 0;
-        for r in &self.rooms {
-            total = total
-                .checked_add(self.core.pending_decryption(r.room)?.count())
-                .ok_or(Fault::Overflow)?;
-        }
-        if total == 0 {
-            self.decrypt_remaining = 0;
-            return Ok(false);
-        }
-        let mut offset = self.decrypt_cursor % total;
-        self.decrypt_cursor = self.decrypt_cursor.checked_add(1).ok_or(Fault::Overflow)?;
-        self.decrypt_remaining -= 1;
-        let mut candidate = None;
-        for r in &self.rooms {
-            let count = self.core.pending_decryption(r.room)?.count();
-            if offset < count {
-                candidate = self
-                    .core
-                    .pending_decryption(r.room)?
-                    .nth(offset)
-                    .map(|hash| (r.room, *hash));
-                break;
-            }
-            offset -= count;
-        }
-        let Some((room, hash)) = candidate else {
-            return Ok(false);
-        };
         let scratch = self.buffers.first_mut().ok_or(Fault::Conflict)?;
-        match self.core.decrypt_message(room, &hash, scratch) {
-            Ok(()) => {
-                // Opening queues plaintext back into Core. If this was the
-                // final crypto step after room scans drained, schedule that
-                // queued semantic work without waiting for another socket.
+        match self.core.advance_decryption(room.room, scratch)? {
+            DecryptionStep::Idle => Ok(false),
+            DecryptionStep::Deferred => Ok(true),
+            DecryptionStep::PlaintextReady => {
                 self.wake_domain();
-                self.reset_decryption();
                 Ok(true)
             }
-            Err(domain::Error::Protocol(
-                Fault::NotReady | Fault::Authentication | Fault::InvalidInput,
-            )) => Ok(false),
-            Err(domain::Error::Crypto(crypto::Error::Protocol(Fault::Authentication))) => Ok(false),
-            Err(e) => Err(e.into()),
         }
+    }
+
+    fn decrypt_next_room(&mut self) -> Result<(), Error> {
+        let count = self.rooms.len();
+        for _ in 0..count {
+            let index = self.decrypt_cursor % count;
+            self.decrypt_cursor = index + 1;
+            if self.decrypt_room(index)? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn decryption_runnable(&self) -> Result<bool, Error> {
+        for room in &self.rooms {
+            if room.source.is_some() && self.core.has_ready_decryption(room.room)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub(crate) fn drive_domain(&mut self, now: u64) -> Result<(), Error> {
         self.observe_rooms()?;
@@ -559,7 +428,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             }
             match self.core.advance(self.rooms[i].room, now) {
                 Ok(steps) => {
-                    if steps == self.limits.core.work_per_turn {
+                    if steps >= self.limits.core.work_per_turn {
                         self.scan_remaining = self.rooms.len();
                     }
                 }
@@ -637,7 +506,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                 self.scan_remaining = self.rooms.len();
             }
             self.execute_work(now)?;
-            self.decrypt_some()?;
+            self.decrypt_room(i)?;
             self.observe_rooms()?;
             self.observe_frontier_need(i, now)?;
         }
@@ -664,7 +533,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             .map_err(|(_, error)| Error::Domain(error))?;
         self.drive_subscriptions(now)?;
         self.execute_work(now)?;
-        self.decrypt_some()?;
+        self.decrypt_next_room()?;
         Ok(())
     }
     pub(crate) fn local_runnable(&self) -> Result<bool, Error> {
@@ -672,7 +541,7 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             && (self.scan_remaining > 0
                 || self.subscription_scan_remaining > 0 && self.free_jobs() > 0))
             || self.frontier_runnable()?
-            || self.decrypt_remaining > 0
+            || self.decryption_runnable()?
             || self.work_index().is_some())
     }
 }

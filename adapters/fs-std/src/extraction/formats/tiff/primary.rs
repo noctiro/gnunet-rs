@@ -134,17 +134,14 @@ pub(super) fn select<E>(
     }
     directories.seen.insert(root_offset);
     directories.push_children(tiff, root, 1)?;
-    let samsung = if matches!(family, Family::Tiff) {
-        samsung::Camera::read(tiff, root)?
-    } else {
-        None
-    };
+    let samsung = matches!(family, Family::Tiff) && samsung::is_camera(tiff, root)?;
     let mut fallback = None;
     while let Some((offset, depth)) = directories.pending.pop_front() {
         let word_aligned = offset.is_multiple_of(2);
         let directory = if word_aligned {
             tiff.directory(offset)?
-        } else if depth == 1 && matches!(samsung, Some(samsung::Camera::ByteAlignedChildren)) {
+        } else if depth == 1 && samsung {
+            // Some SRW writers do not pad the direct sensor IFD to a word boundary.
             tiff.byte_aligned_child(offset)?
         } else {
             None
@@ -153,13 +150,13 @@ pub(super) fn select<E>(
             continue;
         };
         let Some(image) = Selection::read_directory(tiff, directory, |tag| {
-            is_image_tag(tag) || samsung.is_some() && samsung::is_sensor_tag(tag)
+            is_image_tag(tag) || samsung && samsung::is_sensor_tag(tag)
         })?
         else {
             continue;
         };
         let full_image = family.full_image(tiff, &image)?;
-        if full_image && samsung.is_some() && samsung::is_sensor(tiff, &image)? {
+        if full_image && samsung && samsung::is_sensor(tiff, &image)? {
             return Ok(Some(Alternate::SamsungSensor(image)));
         }
         if !word_aligned {

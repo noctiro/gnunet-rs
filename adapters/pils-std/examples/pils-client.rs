@@ -175,7 +175,7 @@ async fn direct<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<()> 
     let mut builder = HelloBuilder::new(&mut address_storage, hello_limits());
     builder.add_address(b"tcp://127.0.0.1:1234")?;
     builder.add_address(b"udp://127.0.0.1:1235")?;
-    let feed = client.feed_addresses(&builder)?;
+    let feed = client.feed_addresses(builder.address_set())?;
     let mut submitted = false;
     let updated = loop {
         match step(client, counts).await? {
@@ -197,13 +197,11 @@ async fn direct<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Result<()> 
         updated.peer() == first.peer(),
         "normal feed changed peer unexpectedly",
     )?;
-    let hello = gnunet_wire::official::pils::PeerUpdate::decode(
-        client
-            .announcement()
-            .ok_or_else(|| io::Error::other("announcement absent"))?,
-    )?;
+    let hello = client
+        .announcement()
+        .ok_or_else(|| io::Error::other("announcement absent"))?;
     let mut scratch = [0; 1024];
-    let parsed = Hello::parse_block(hello.block, &mut scratch, hello_limits())?;
+    let parsed = Hello::parse_block(hello.block(), &mut scratch, hello_limits())?;
     require(parsed.address_count() == 2, "fed addresses absent")?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
     let expiration = AbsoluteTime::from_micros(u64::try_from(now)?.saturating_add(60_000_000));
@@ -357,7 +355,7 @@ async fn initial_feed<'a>(client: &mut Client<'a>, counts: &mut Counts) -> Resul
     let mut builder = HelloBuilder::new(&mut storage, hello_limits());
     builder.add_address(b"tcp://127.0.0.1:1234")?;
     builder.add_address(b"udp://127.0.0.1:1235")?;
-    let operation = client.feed_addresses(&builder)?;
+    let operation = client.feed_addresses(builder.address_set())?;
     let mut written = false;
     loop {
         match step(client, counts).await? {
@@ -500,14 +498,12 @@ fn recovery_profile<'a>(
         client.local_key_status() == LocalKeyStatus::Matched,
         "same-key replay lost local key match",
     )?;
-    let update = gnunet_wire::official::pils::PeerUpdate::decode(
-        client
-            .announcement()
-            .ok_or_else(|| io::Error::other("resumed announcement absent"))?,
-    )?;
+    let update = client
+        .announcement()
+        .ok_or_else(|| io::Error::other("resumed announcement absent"))?;
     let mut scratch = [0; 1024];
     require(
-        Hello::parse_block(update.block, &mut scratch, hello_limits())?.address_count() == 0,
+        Hello::parse_block(update.block(), &mut scratch, hello_limits())?.address_count() == 0,
         "old written feed was silently replayed/inferred applied",
     )?;
     runtime.block_on(initial_feed(client, counts))?;

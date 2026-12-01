@@ -294,6 +294,7 @@ fn incoming_private_keeps_the_actual_key_owner_after_identity_rotation_and_faile
     let old_hpke = old_key.public_key();
     let mut instance = Instance::new();
     let mut core = Core::new(&mut instance, Mode::Client, limits(), PROFILE)?;
+    let initial = core.charged_bytes();
     let (room, source) = open(&mut core, &local)?;
     let (local_join, local_member, recipient) = join(
         &mut core,
@@ -313,7 +314,6 @@ fn incoming_private_keeps_the_actual_key_owner_after_identity_rotation_and_faile
         local_join,
         &remote_key,
     )?;
-    core.retain_recipient_key(local_member, old_key)?;
     let encrypted = private(old_hpke, b"before identity rotation")?;
     let message = receive(
         &mut core,
@@ -326,11 +326,37 @@ fn incoming_private_keeps_the_actual_key_owner_after_identity_rotation_and_faile
     )?;
     assert!(core.recipient(room, &message)?.is_none());
     assert!(core.pending_decryption(room)?.any(|hash| hash == &message));
-    core.decrypt_message(room, &message, &mut SensitiveBuffer::<8192>::new())?;
+    let mut scratch = SensitiveBuffer::<8192>::new();
+    assert_eq!(
+        core.advance_decryption(room, &mut scratch)?,
+        DecryptionStep::Deferred
+    );
+    assert!(!core.has_ready_decryption(room)?);
+
+    let before = core.charged_bytes();
+    core.retain_recipient_key(local_member, old_key)?;
+    let key_bytes = core.charged_bytes() - before;
+    assert!(key_bytes > 0);
+    let limit = core.limits.total_bytes;
+    let charged = core.charged_bytes();
+    core.limits.total_bytes = charged;
+    assert_eq!(
+        core.advance_decryption(room, &mut scratch),
+        Err(Fault::Capacity.into())
+    );
+    assert!(scratch.is_empty());
+    assert!(core.has_ready_decryption(room)?);
+    assert!(core.recipient(room, &message)?.is_none());
+    assert_eq!(core.charged_bytes(), charged);
+    core.limits.total_bytes = limit;
+    assert_eq!(
+        core.advance_decryption(room, &mut scratch)?,
+        DecryptionStep::PlaintextReady
+    );
     drain(&mut core, room)?;
     assert!(!core.pending_decryption(room)?.any(|hash| hash == &message));
-    assert!(core.message(room, &message)?.sender() == Some(sender));
-    assert!(core.recipient(room, &message)? == Some(recipient));
+    assert!(core.message(room, &message)?.sender() == Some(sender.identity()));
+    assert!(core.recipient(room, &message)? == Some(recipient.identity()));
     assert!(sender != recipient);
     let lineage = core
         .message(room, &message)?
@@ -353,7 +379,33 @@ fn incoming_private_keeps_the_actual_key_owner_after_identity_rotation_and_faile
         },
     )?;
     let current = core.local_member(room)?.ok_or(Fault::NotReady)?;
-    core.retain_recipient_key(current, next_key)?;
+    let mut original_key = Zeroizing::new([0; 36]);
+    next_key.encode_hpke_private(original_key.as_mut())?;
+    let before = core.charged_bytes();
+    let limit = core.limits.total_bytes;
+    core.limits.total_bytes = before + key_bytes - 1;
+    let Err(refused) = core.stage_recipient_key(current, next_key) else {
+        return Err(Fault::Conflict.into());
+    };
+    assert_eq!(refused.error, Fault::Capacity.into());
+    assert_eq!(core.charged_bytes(), before);
+    let mut returned_key = Zeroizing::new([0; 36]);
+    refused.key.encode_hpke_private(returned_key.as_mut())?;
+    assert_eq!(&returned_key[..], &original_key[..]);
+
+    core.limits.total_bytes = before + key_bytes;
+    let next_key = core
+        .stage_recipient_key(current, refused.key)
+        .map_err(|refused| refused.error)?
+        .into_key();
+    assert_eq!(core.charged_bytes(), before);
+    assert!(
+        core.stage_recipient_key(current, next_key)
+            .map_err(|r| r.error)?
+            .commit()
+    );
+    assert_eq!(core.charged_bytes(), before + key_bytes);
+    core.limits.total_bytes = limit;
     assert_eq!(core.contact_public(recipient)?, &next_public);
     assert_eq!(
         core.message(room, &message)?.private_recipient(),
@@ -376,9 +428,12 @@ fn incoming_private_keeps_the_actual_key_owner_after_identity_rotation_and_faile
         remote_join,
         crypto::message::private_body(&encrypted),
     )?;
-    core.decrypt_message(room, &second, &mut SensitiveBuffer::<8192>::new())?;
+    assert_eq!(
+        core.advance_decryption(room, &mut scratch)?,
+        DecryptionStep::PlaintextReady
+    );
     drain(&mut core, room)?;
-    assert!(core.recipient(room, &second)? == Some(recipient));
+    assert!(core.recipient(room, &second)? == Some(recipient.identity()));
     assert_eq!(
         core.message(room, &second)?.private_recipient(),
         Some(&old_public)
@@ -401,6 +456,10 @@ fn incoming_private_keeps_the_actual_key_owner_after_identity_rotation_and_faile
         core.decrypt_message(room, &rejected, &mut SensitiveBuffer::<8192>::new()),
         Err(Fault::Authentication.into())
     );
+    assert_eq!(
+        core.advance_decryption(room, &mut scratch)?,
+        DecryptionStep::Deferred
+    );
     assert_eq!(core.charged_bytes(), charged);
     assert!(
         core.message(room, &rejected)?
@@ -408,11 +467,67 @@ fn incoming_private_keeps_the_actual_key_owner_after_identity_rotation_and_faile
             .is_none()
     );
     assert!(core.message(room, &rejected)?.is_private());
+    let encrypted = private(old_hpke, b"new ciphertext does not retry the unrelated one")?;
+    let next = receive(
+        &mut core,
+        (room, source),
+        &remote,
+        &REMOTE,
+        &rejected,
+        remote_join,
+        crypto::message::private_body(&encrypted),
+    )?;
+    assert_eq!(
+        core.advance_decryption(room, &mut scratch)?,
+        DecryptionStep::PlaintextReady
+    );
+    assert_eq!(
+        core.advance_decryption(room, &mut scratch)?,
+        DecryptionStep::Idle
+    );
+    let encrypted = private(old_hpke, b"deleted before scheduled decryption")?;
+    let deleted = receive(
+        &mut core,
+        (room, source),
+        &remote,
+        &REMOTE,
+        &next,
+        remote_join,
+        crypto::message::private_body(&encrypted),
+    )?;
+    assert!(core.has_ready_decryption(room)?);
+    receive(
+        &mut core,
+        (room, source),
+        &remote,
+        &REMOTE,
+        &deleted,
+        remote_join,
+        Body::Deletion {
+            hash: &deleted,
+            delay: gnunet_wire::official::RelativeTime::ZERO,
+        },
+    )?;
+    assert_eq!(core.message(room, &deleted)?.phase(), MessagePhase::Deleted);
+    assert_eq!(
+        core.advance_decryption(room, &mut scratch)?,
+        DecryptionStep::Idle
+    );
+    core.source_stopped(source)?;
+    core.forget_room(room)?;
+    assert_eq!(core.contacts.len(), 0);
+    assert_eq!(core.charged_bytes(), initial + core.contacts.bytes()?);
+    assert_eq!(
+        core.contact_public(recipient),
+        Err(Fault::StaleGeneration.into())
+    );
     Ok(())
 }
 
 #[test]
 fn recovered_zone_resolves_only_after_the_real_matching_join_arrives() -> Result<(), Error> {
+    use wire::records::Record;
+
     let local = identity(51)?;
     let remote = identity(52)?;
     let recovered = crypto::EcdheSecret::from_bytes([53; 32]);
@@ -432,13 +547,44 @@ fn recovered_zone_resolves_only_after_the_real_matching_join_arrives() -> Result
         [0; 64],
         &remote_key,
     )?;
-    assert!(core.recover_encryption_record(source, local.public_key()?, &root, record.record())?);
-    assert!(!core.recover_encryption_record(
-        source,
-        local.public_key()?,
-        &root,
-        record.record()
-    )?);
+    let zone = local.public_key()?;
+    let record = record.record();
+    let before = core.charged_bytes();
+    assert!(core.recover_encryption_record(source, zone, &root, record)?);
+    let charged = core.charged_bytes();
+    assert!(charged > before);
+    let limit = core.limits.total_bytes;
+    core.limits.total_bytes = charged;
+    assert!(!core.recover_encryption_record(source, zone, &root, record)?);
+    let Record::EncryptionKey {
+        room_key,
+        nonce,
+        mac,
+        encrypted_key_length,
+        encrypted_private_data,
+    } = record
+    else {
+        return Err(Fault::Conflict.into());
+    };
+    let mut tampered = *encrypted_private_data;
+    *tampered.last_mut().ok_or(Fault::Conflict)? ^= 1;
+    assert_eq!(
+        core.recover_encryption_record(
+            source,
+            zone,
+            &root,
+            Record::EncryptionKey {
+                room_key,
+                nonce,
+                mac,
+                encrypted_key_length,
+                encrypted_private_data: &tampered,
+            }
+        ),
+        Err(crypto::Error::from(Fault::Authentication).into()),
+    );
+    assert_eq!(core.charged_bytes(), charged);
+    core.limits.total_bytes = limit;
     let encrypted = private(recovered.public_key(), b"historical recipient material")?;
     let message = receive(
         &mut core,
@@ -461,7 +607,7 @@ fn recovered_zone_resolves_only_after_the_real_matching_join_arrives() -> Result
         RecipientEvidence::RecoveredZone
     );
     assert_eq!(core.members(room)?.count(), 1);
-    let (_, _, recipient) = join(
+    let (local_join, member, recipient) = join(
         &mut core,
         (room, source),
         &local,
@@ -470,10 +616,36 @@ fn recovered_zone_resolves_only_after_the_real_matching_join_arrives() -> Result
         remote_join,
         &recovered,
     )?;
-    assert!(core.recipient(room, &message)? == Some(recipient));
+    assert!(core.recipient(room, &message)? == Some(recipient.identity()));
     assert_eq!(
         core.decrypt_message(room, &message, &mut SensitiveBuffer::<8192>::new()),
         Err(Fault::NotReady.into())
+    );
+    let charged = core.charged_bytes();
+    let hpke = recovered.public_key();
+    let already_retained = core
+        .stage_recipient_key(member, recovered)
+        .map_err(|r| r.error)?;
+    assert!(!already_retained.commit());
+    assert_eq!(core.charged_bytes(), charged);
+    let encrypted = private(hpke, b"recipient material with member provenance")?;
+    let message = receive(
+        &mut core,
+        (room, source),
+        &remote,
+        &REMOTE,
+        &local_join,
+        local_join,
+        crypto::message::private_body(&encrypted),
+    )?;
+    core.decrypt_message(room, &message, &mut SensitiveBuffer::<8192>::new())?;
+    drain(&mut core, room)?;
+    assert_eq!(
+        core.message(room, &message)?
+            .recipient_attribution()
+            .ok_or(Fault::NotReady)?
+            .evidence(),
+        RecipientEvidence::LocalMember
     );
     Ok(())
 }
@@ -616,9 +788,9 @@ fn original_outgoing_target_and_own_transcript_recipient_stay_distinct() -> Resu
     let own_copy = submit(&mut core, room, source, &local, epoch)?;
     core.decrypt_message(room, &own_copy, &mut SensitiveBuffer::<8192>::new())?;
     drain(&mut core, room)?;
-    assert!(core.recipient(room, &original)? == Some(recipient));
-    assert!(core.recipient(room, &own_copy)? == Some(self_contact));
-    assert!(core.message(room, &original)?.sender() == Some(self_contact));
+    assert!(core.recipient(room, &original)? == Some(recipient.identity()));
+    assert!(core.recipient(room, &own_copy)? == Some(self_contact.identity()));
+    assert!(core.message(room, &original)?.sender() == Some(self_contact.identity()));
     assert!(core.message(room, &original)?.transcript() == Some(&own_copy));
     assert_eq!(
         core.message(room, &original)?.private_recipient(),

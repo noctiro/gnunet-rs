@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the unmodified pinned GNUnet STATISTICS daemon, client and libraries.
+"""Build the normal GNUnet STATISTICS programs from pinned Git or a signed release.
 
 This is an external test reference, never a production Rust FFI backend. The
 Meson build graph is unchanged; selecting two executable targets builds their
@@ -19,9 +19,11 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from reference_policy import POLICY, reference_target
+from reference_policy import POLICY, published_target, reference_target
 
 TAG, REVISION = reference_target()
+GIT_BUILD = "unmodified-official-c-reference-build"
+PUBLISHED_BUILD = "unmodified-signed-gnu-c-reference-build"
 TARGETS = {
     "client": "src/cli/statistics/gnunet-statistics",
     "service": "src/service/statistics/gnunet-service-statistics",
@@ -67,6 +69,25 @@ def source_state(source):
         files += 1
     return {"revision": revision, "tag": TAG, "tracked_files": files,
             "tracked_input_sha256": digest.hexdigest(), "gitlinks": gitlinks, "tracked_sources_clean": True}
+
+
+def recorded_source_state(receipt):
+    source = Path(receipt["source"])
+    if receipt["kind"] == GIT_BUILD and "published_inputs" not in receipt:
+        return source_state(source)
+    if receipt["kind"] == PUBLISHED_BUILD:
+        import published_source
+
+        return published_source.source_state(source, receipt["published_inputs"])
+    raise ValueError("unknown official C build source")
+
+
+def check_reference_config(path, version):
+    macro = f'#define PACKAGE_VERSION "{version}"'
+    definitions = [line for line in path.read_text(encoding="utf-8").splitlines()
+                   if line.startswith("#define PACKAGE_VERSION ")]
+    if definitions != [macro]:
+        raise ValueError("generated C configuration does not identify the reference version")
 
 
 def run_logged(output, name, argv, env, timeout=1200):
@@ -121,22 +142,31 @@ def stage_outputs(build, prefix):
 
 
 def build_reference(args):
-    source, output, prefix = args.source.resolve(), args.output.resolve(), args.prefix.resolve()
+    published = args.published_inputs is not None
+    source = None if published else args.source.resolve()
+    output, prefix = args.output.resolve(), args.prefix.resolve()
     if output.exists() or prefix.exists():
         raise ValueError("output and staging prefix must both be new directories")
     output.mkdir(parents=True)
     build = output / "build"
-    report = {"schema": 1, "kind": "unmodified-official-c-reference-build", "status": "failed",
+    report = {"schema": 1, "kind": PUBLISHED_BUILD if published else GIT_BUILD, "status": "failed",
               "builder_sha256": sha256(__file__),
-              "source": str(source), "prefix": str(prefix), "build": str(build), "commands": [],
+              "source": str(source) if source is not None else None,
+              "prefix": str(prefix), "build": str(build), "commands": [],
               "host": {"system": platform.system(), "machine": platform.machine()},
               "scope": "Full upstream STATISTICS executables and normal util/statistics shared libraries; other GNUnet services are not built by this target selection."}
     try:
         policy_sha256 = sha256(POLICY)
-        if reference_target() != (TAG, REVISION):
+        if published:
+            import published_source
+
+            source, inputs = published_source.stage(args.published_inputs.resolve(), output)
+            report.update(source=str(source), published_inputs=inputs,
+                          published_verifier_sha256=sha256(published_source.__file__))
+        elif reference_target() != (TAG, REVISION):
             raise ValueError("reference policy changed before building")
         report["reference_policy_sha256"] = policy_sha256
-        report["upstream"] = source_state(source)
+        report["upstream"] = recorded_source_state(report)
         env = dict(os.environ)
         if args.deps_prefix:
             dependencies = args.deps_prefix.resolve()
@@ -155,6 +185,8 @@ def build_reference(args):
         setup = [str(args.meson), "setup", str(build), str(source), "--prefix=" + str(prefix), "--libdir=lib",
                  "--buildtype=debugoptimized", "-Ddisable-autostart=true", "-Dexclude-manpages=true",
                  "-Dinstall-rpath=true", "-Dtestbed=false", "-Dexperimental=false"]
+        if published:
+            setup.append("--wrap-mode=nodownload")
         if args.ninja:
             env["NINJA"] = str(args.ninja.resolve())
         for name, command in (("meson-setup", setup), ("meson-build", [str(args.meson), "compile", "-C", str(build), "-j", str(args.jobs), "gnunet-statistics", "gnunet-service-statistics"])):
@@ -162,9 +194,12 @@ def build_reference(args):
             report["commands"].append(row)
             if row["exit_code"]:
                 raise ValueError("reference command failed: " + name + "; see " + row["log"])
+        generated = build / "gnunet_private_config.h"
+        version = report["upstream"]["version"] if published else TAG.removeprefix("v")
+        check_reference_config(generated, version)
         report["artifacts"], report["libraries"], report["default_configurations"] = stage_outputs(build, prefix)
-        report["generated_config"] = {"path": str(build / "gnunet_private_config.h"), "sha256": sha256(build / "gnunet_private_config.h")}
-        report["source_unchanged"] = source_state(source) == report["upstream"]
+        report["generated_config"] = {"path": str(generated), "sha256": sha256(generated)}
+        report["source_unchanged"] = recorded_source_state(report) == report["upstream"]
         if not report["source_unchanged"] or sha256(POLICY) != policy_sha256:
             raise ValueError("reference source or compatibility policy changed during build")
         report["runtime_environment"] = {"GNUNET_PREFIX": str(prefix), "LD_LIBRARY_PATH": str(prefix / "lib"), "DYLD_LIBRARY_PATH": str(prefix / "lib")}
@@ -179,8 +214,10 @@ def build_reference(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--print-target", choices=("release", "revision"))
-    parser.add_argument("--source", type=Path)
+    parser.add_argument("--print-target", choices=("release", "revision", "archive", "signature", "signing-key"))
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument("--source", type=Path, help="unmodified checkout of the pinned C comparison tag")
+    sources.add_argument("--published-inputs", type=Path, help="directory with the GNU archive, detached signature and release-key.asc")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--deps-prefix", type=Path)
@@ -189,10 +226,13 @@ def main():
     parser.add_argument("--jobs", default=4, type=int)
     args = parser.parse_args()
     if args.print_target:
-        print(TAG if args.print_target == "release" else REVISION)
+        if args.print_target in ("release", "revision"):
+            print(TAG if args.print_target == "release" else REVISION)
+        else:
+            print(getattr(published_target(), args.print_target.replace("-", "_")))
         return 0
-    if None in (args.source, args.output, args.prefix):
-        parser.error("--source, --output and --prefix are required to build the reference")
+    if None in (args.output, args.prefix) or (args.source is None and args.published_inputs is None):
+        parser.error("choose --source or --published-inputs and specify --output and --prefix")
     if not 1 <= args.jobs <= 64:
         parser.error("--jobs must be 1..64")
     return build_reference(args)

@@ -20,13 +20,6 @@ pub(crate) struct Growth<T> {
     marker: PhantomData<T>,
 }
 impl<T> Growth<T> {
-    pub(crate) fn capacity_after(&self, old: usize) -> usize {
-        #[cfg(feature = "alloc")]
-        if let Some(replacement) = &self.replacement {
-            return replacement.capacity();
-        }
-        old
-    }
     pub(crate) fn extra_bytes(&self, old: usize) -> Result<usize, Error> {
         #[cfg(feature = "alloc")]
         if let Some(replacement) = &self.replacement {

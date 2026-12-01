@@ -23,9 +23,11 @@ frame buffer bounds the actual SEC and element wire sizes.
 
 An optional `fixed::Differential` workspace enables differential negotiation
 with explicit bucket and round limits. It reuses the estimator cells after
-negotiation, receives contiguous IBF slices, and binds offers, demands and
-elements to the exact channel and admitted output. A stalled filter retries
-with a larger bounded IBF. With symmetric reporting enabled, an outbound
+negotiation and uses `Buffers::raw` for its peel index. Size the raw workspace
+for both `fixed::ESTIMATOR_BYTES` and `Differential::peel_index_bytes(max_buckets)`.
+The session receives contiguous IBF slices and binds offers, demands and elements
+to the exact channel and admitted output. A stalled filter retries with a larger
+bounded IBF. With symmetric reporting enabled, an outbound
 lease identifies the original element for ADD_REMOTE when the peer demanded
 it or the full return leg proved it missing. Publish the result after
 admitting the matching transmission.
@@ -37,16 +39,14 @@ The protocol reference is official v0.29.1, commit
 `gnunet-service-setu_strata_estimator.h}`, `src/include/gnunet_setu_service.h`
 and `src/include/gnunet_common.h`.
 
-## Install boundary
+## Features
 
-The new gnunet-setu crate has default=[] and uses core plus caller-owned slices
-for IBF/strata and the Codec interface. Explicit alloc adds set, union and
-service modules. Explicit zlib additionally enables the already pinned
-miniz_oxide 0.9.1 with-alloc implementation. No other registry version is added. SDK default embedded graphs must not implicitly enable alloc/zlib.
+The default build uses caller-owned slices for IBF, strata and the codec.
+`alloc` enables the set, union and service modules. `zlib` supplies the hosted
+codec, and `fixed-zlib` supplies a codec with caller-owned storage.
 
-The crate exposes pure reconciliation engines and host ports. The
-[native SETU service](../../apps/gnunet-service-setu/README.md) composes MQ,
-CADET and clock ownership. Pure model execution does not qualify that service.
+The [native SETU service](../../apps/gnunet-service-setu/README.md) composes MQ,
+CADET and clock ownership.
 
 ## Implemented behavior
 
@@ -63,9 +63,10 @@ CADET and clock ownership. Pure model execution does not qualify that service.
   and directional difference estimates with extrapolation and caller79-cell
   peel scratch. An estimate never substitutes for reconciliation completion.
 - set.rs creates exact native16 size/type + data SHA512 element fingerprints and
-  uses sorted immutable Rc<Element> owners for deduplication and stable snapshots.
-  Later add/remove cannot mutate an operation's original membership. Active C
-  has no REMOVE IPC/public function: remove is an internal Rust method only.
+  keeps immutable elements in hash order. `Set::snapshot` shares the current
+  index without copying it. Mutations detach the index only when another caller
+  retains its membership. Duplicate adds need no element copy. Active C has no
+  REMOVE IPC: `Set::remove` is an internal Rust operation.
 - union.rs and union/work.rs implement zlib strata exchange, checked
   full/differential mode selection, incremental filter generation, contiguous
   receive slices, subtraction/peeling, full64-byte hash offers/demands, exact
@@ -145,9 +146,9 @@ physical retirement even if a peer or local partial write stalls permanently.
 - Outgoing strata uses zlib SEC count1. C's raw SE checker wrongly expects
   the all8 size for variable counts; raw receive accepts an exact declared count
   but new output does not depend on that C raw-checker defect.
-- Largest outgoing IBF slice is3275 buckets so 16+20*N fits65535; C's3276 macro
-  crosses that framing limit. Bucket growth/round limits and finite index
-  trials turn pathological filters into failures, never synthetic success.
+- Outgoing IBF slices include a 16-byte header and 20 bytes per bucket. The
+  slice size follows CADET's application message limit. Bucket growth, round
+  limits and finite index trials bound recovery from stalled filters.
 - Empty IBFs choose width1 instead of C clz(0); malformed signed overflows are
   refused. Keys with >32 trailing ones stop at strata storage. Internal
   remove is the defined inverse of insertion, instead of the C unused remove bug.
@@ -161,9 +162,9 @@ physical retirement even if a peer or local partial write stalls permanently.
   before any filter or remote-size state changes. The normal original close
   obligation remains after peer rejection. This enforces the public option
   contract in Rust; it does not repair the official C chooser's unused delta flag.
-- Active C full-mode SYMMETRIC does not produce ADD_REMOTE; this core preserves
-  that observable limitation. It does not invent remote-difference reports from
-  a full transfer where the sender cannot know the receiver's initial overlap.
+- Active C full mode does not produce symmetric ADD_REMOTE reports. Rust
+  reports them on the full return leg only, where the first transfer proved
+  which local elements were missing remotely.
 - Peer element data can fit65527 while ABI Result wrappers are larger. Codec
   encode checks the complete result length and returns TooLarge when a
   particular app result cannot fit. A native host must fail/retire that original
@@ -176,17 +177,25 @@ not replace them with a hash of a public key or a locally constructed ACK.
 
 ## Resources and scheduling
 
-All growing resources have explicit independent bounds. Default per-set limits
-are4096 elements/16MiB; per-union8192 known elements,32MiB fresh received payload,
-16384 received records,8192 reports,1024 output frames/8MiB,1048576 maximum IBF
-buckets and32 rounds. Service defaults32 client slots/8 operation slots. These
-are configurable local capacities, not wire promises. Payloads/cells allocate
-only when needed; no thread or per-peer runtime is hidden. Immutable Rc snapshots
-share payload bytes and use bounded metadata instead of copying data. One caller-owned Zlib state can serve sequential operations. advance(budget)
-handles one element, one original IBF peel/slice, or the fixed bounded estimator
-calculation per action. A peel scans at most the configured filter shape;
-estimation scans the fixed32*79 prefix per estimator. Explicit bounds remain
-necessary when choosing a scheduling budget; this is not a constant-time claim.
+The default set holds up to 4,096 elements and 16 MiB of payload. Each union
+allows 8,192 known elements, 32 MiB of fresh received payload, 16,384 received
+records, 8,192 reports, 1,024 output frames totaling up to 8 MiB, 1,048,576 IBF
+buckets and 32 rounds. The service defaults to 32 client slots and 8 operation
+slots. These are configurable local limits.
+
+Each union retains the original set snapshot and a separate index of newly
+received members. A bitmap tracks local members seen from the peer. An IBF
+build retains both indexes as they were when that round began, then visits keys
+in hash order. Output and result queues grow on demand. The hosted responder
+builds one estimator; the initiator builds the prefix it received and compares
+it one stratum at a time. Incoming IBF cells also serve as the difference filter.
+
+One caller-owned `Zlib` state can serve sequential operations. `advance(budget)`
+bounds work actions. Filter setup scans the admitted buckets once to find the
+send width or index the difference. Other actions handle one element, one IBF
+peel or slice, or one estimator step. Peeling updates only the buckets touched
+by the removed key and tests candidates in bucket order. The index uses one
+bit per bucket plus summary bits for groups of 64.
 
 ## Checks
 

@@ -1,16 +1,18 @@
 //! Full Elligator initial packet authentication. Replay/admission remain explicit.
 use crate::{
     Identity, PeerId, identity,
+    plaintext::Plaintext,
     wire::{self, Confirmation},
 };
 use core::num::NonZeroUsize;
 use gnunet_crypto::Entropy;
 use gnunet_session_crypto::{
     Prk,
+    aead::Payload,
     elligator::{self, Representative},
     exchange::EcdhePublic,
     session,
-    udp::{DatagramKey, InitialView},
+    udp::{InitialView, PayloadKey},
 };
 use gnunet_types::Error;
 use zeroize::Zeroize;
@@ -59,7 +61,7 @@ pub fn seal(
     let region = wire::handshake_region(identity.peer(), target, enc.as_bytes(), monotonic);
     let signature = identity.sign(33, &region)?;
     let cmac = session::udp_cmac(&master)?;
-    let key = DatagramKey::derive(&master, 0)?;
+    let key = PayloadKey::derive(&master, 0)?;
     Confirmation {
         sender: identity.peer(),
         signature,
@@ -67,7 +69,7 @@ pub fn seal(
     }
     .encode(&mut out[wire::PREFIX..])?;
     out[wire::PREFIX + wire::CONFIRMATION..needed].copy_from_slice(body);
-    let tag = key.seal_body(&mut out[wire::PREFIX..needed])?;
+    let tag = key.seal(Payload::in_place(&mut out[wire::PREFIX..needed]))?;
     out[..32].copy_from_slice(enc.as_bytes());
     out[32..wire::PREFIX].copy_from_slice(&tag);
     Ok((
@@ -90,10 +92,10 @@ pub struct Opened<'a> {
     authenticated_receiver: PeerId,
     authenticated_monotonic: u64,
     packet_bytes: usize,
-    pub(crate) secret: Option<InitialSecret>,
-    plaintext: &'a mut [u8],
+    secret: Option<InitialSecret>,
+    plaintext: Plaintext<'a>,
 }
-impl Opened<'_> {
+impl<'scratch> Opened<'scratch> {
     /// Sender from the verified transcript. The public confirmation is only a
     /// diagnostic copy; changing it cannot change this immutable binding.
     #[must_use]
@@ -118,7 +120,7 @@ impl Opened<'_> {
     /// Exact following payload/control and padding, still before replay admission.
     #[must_use]
     pub fn body(&self) -> &[u8] {
-        &self.plaintext[wire::CONFIRMATION..]
+        &self.plaintext.bytes()[wire::CONFIRMATION..]
     }
     /// Master acknowledgement marker, not proof of durable replay admission.
     #[must_use]
@@ -127,13 +129,13 @@ impl Opened<'_> {
     }
     /// Transfer the authenticated secret after the caller's replay/durable gate.
     /// Dropping this guard still erases its complete used plaintext range.
-    pub fn into_secret(mut self) -> Result<InitialSecret, Error> {
-        self.secret.take().ok_or(Error::Stale)
+    pub fn into_secret(self) -> Result<InitialSecret, Error> {
+        self.secret.ok_or(Error::Stale)
     }
-}
-impl Drop for Opened<'_> {
-    fn drop(&mut self) {
-        self.plaintext.zeroize();
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn into_parts(self) -> Result<(InitialSecret, Plaintext<'scratch>), Error> {
+        Ok((self.secret.ok_or(Error::Stale)?, self.plaintext))
     }
 }
 /// Authenticate the exact receiver/enc/time transcript before exposing sender.
@@ -157,38 +159,33 @@ pub fn open<'a>(
         }
     };
     let cmac = session::udp_cmac(&master)?;
-    let key = DatagramKey::derive(&master, 0)?;
-    key.open_initial_payload(packet, &mut scratch[..n])?;
+    let key = PayloadKey::derive(&master, 0)?;
+    let plaintext = key.open(
+        Payload::separate(view.ciphertext, &mut scratch[..n])?,
+        view.tag,
+    )?;
     let receiver = identity.peer();
-    let checked = (|| {
-        let confirmation = Confirmation::decode(&scratch[..n])?;
-        let region = wire::handshake_region(
-            confirmation.sender,
-            receiver,
-            view.enc,
-            confirmation.monotonic,
-        );
-        identity::verify(confirmation.sender, 33, &region, confirmation.signature)?;
-        wire::Body::decode(&scratch[wire::CONFIRMATION..n])?;
-        Ok::<_, Error>(confirmation)
-    })();
-    match checked {
-        Ok(confirmation) => Ok(Opened {
-            authenticated_sender: confirmation.sender,
-            authenticated_receiver: receiver,
-            authenticated_monotonic: confirmation.monotonic,
-            packet_bytes: packet.len(),
-            confirmation,
-            secret: Some(InitialSecret {
-                master,
-                cmac,
-                encapsulation: *view.enc,
-            }),
-            plaintext: &mut scratch[..n],
+    let plaintext = Plaintext::new(plaintext);
+    let confirmation = Confirmation::decode(plaintext.bytes())?;
+    let region = wire::handshake_region(
+        confirmation.sender,
+        receiver,
+        view.enc,
+        confirmation.monotonic,
+    );
+    identity::verify(confirmation.sender, 33, &region, confirmation.signature)?;
+    wire::Body::decode(&plaintext.bytes()[wire::CONFIRMATION..])?;
+    Ok(Opened {
+        authenticated_sender: confirmation.sender,
+        authenticated_receiver: receiver,
+        authenticated_monotonic: confirmation.monotonic,
+        packet_bytes: packet.len(),
+        confirmation,
+        secret: Some(InitialSecret {
+            master,
+            cmac,
+            encapsulation: *view.enc,
         }),
-        Err(error) => {
-            scratch[..n].zeroize();
-            Err(error)
-        }
-    }
+        plaintext,
+    })
 }

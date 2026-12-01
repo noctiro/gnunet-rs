@@ -287,15 +287,15 @@ fn mutable_name_capability_issue_consume_and_partial_revoke_keep_original_receip
     let token = admitted(&mut consume, &gns)?;
     let foreign = factory.bind(Provider::Gns)?;
     assert!(matches!(
-        consume.complete(&token, &foreign, Completion::Records(auth), 10),
+        consume.complete(&token, &foreign, Completion::Records(auth.records()), 10),
         Err(Error::StaleGeneration)
     ));
-    consume.complete(&token, &gns, Completion::Records(auth), 10)?;
+    consume.complete(&token, &gns, Completion::Records(auth.records()), 10)?;
     assert!(consume.response().is_none());
     complete(
         &mut consume,
         &gns,
-        Completion::Records(attribute_row.view()?),
+        Completion::Records(attribute_row.view()?.records()),
     )?;
     let Response::Consumed {
         rid: 3,

@@ -10,6 +10,15 @@ rustup-init -y --profile minimal --default-toolchain none
 # Repository selection must include the manifest's components, not just its channel.
 unset RUSTUP_TOOLCHAIN
 EXPECTED_RUST_HOST=x86_64-unknown-freebsd sh tools/ci/setup-rust.sh
+case "${1:-native}" in
+    native) ;;
+    package)
+        export CARGO_BUILD_JOBS=1 CARGO_PROFILE_RELEASE_STRIP=symbols
+        exec python3 -B tools/ci/desktop-package.py package --target x86_64-unknown-freebsd \
+            --output "target/ci/desktop/gnunet-node-x86_64-unknown-freebsd-${2:?FreeBSD release required}.tar.gz"
+        ;;
+    *) exit 2 ;;
+esac
 # Keep native snapshot context with the copied test diagnostics. Probe failures
 # remain visible without replacing the result of the actual workspace checks.
 platform_probe() {

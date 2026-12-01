@@ -2,6 +2,14 @@
 use crate::{BlockType, GroupState, Hash, ReturnValue};
 use gnunet_crypto::{hash512, hash512_parts};
 use gnunet_types::Error;
+
+#[cfg(feature = "alloc")]
+mod owned;
+#[cfg(feature = "alloc")]
+pub use owned::OwnedBloomGroup;
+
+const NONCE_LEN: usize = size_of::<u32>();
+
 /// Native unsigned32 serialization profile; it is not network byte order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NativeEndian {
@@ -51,18 +59,58 @@ pub fn compute_size(entry_count: u32, k: u32) -> usize {
     }
     size as usize
 }
+
+#[derive(Clone, Copy, Debug)]
+struct Format {
+    kind: BlockType,
+    rounds: u32,
+    profile: NativeEndian,
+}
+
+impl Format {
+    const fn active(self, bit_bytes: usize) -> bool {
+        self.rounds != 0 && bit_bytes != 0
+    }
+}
+
+struct Seed<'a> {
+    nonce: [u8; NONCE_LEN],
+    bits: Option<&'a [u8]>,
+}
+
+impl<'a> Seed<'a> {
+    fn restore(
+        size: usize,
+        raw: Option<&'a [u8]>,
+        fresh_nonce: u32,
+        profile: NativeEndian,
+    ) -> Result<Self, Error> {
+        u32::try_from(size).map_err(|_| Error::Capacity)?;
+        let Some(raw) = raw else {
+            return Ok(Self {
+                nonce: profile.encode(fresh_nonce),
+                bits: None,
+            });
+        };
+        let (nonce, bits) = raw
+            .split_first_chunk::<NONCE_LEN>()
+            .ok_or(Error::Truncated)?;
+        Ok(Self {
+            nonce: *nonce,
+            bits: (bits.len() == size).then_some(bits),
+        })
+    }
+}
+
 /// A native Bloom-backed group borrowing only the caller's exact filter bytes.
 /// k0 or size0 retains source's group-with-NULL-filter semantics. Values k above
 /// INT32_MAX follow the observed two's-complement signed iteration profile:
 /// zero rounds, test true, add no-op. No file-counter mode is used by BLOCK.
 #[derive(Debug)]
 pub struct BloomGroup<'a> {
-    kind: BlockType,
+    format: Format,
     bytes: &'a mut [u8],
     nonce: u32,
-    k: u32,
-    profile: NativeEndian,
-    active: bool,
 }
 impl<'a> BloomGroup<'a> {
     /// Restore optional serialized state or clear a fresh group. Short raw<4 is
@@ -77,29 +125,20 @@ impl<'a> BloomGroup<'a> {
         fresh_nonce: u32,
         profile: NativeEndian,
     ) -> Result<Self, Error> {
-        let _size = u32::try_from(storage.len()).map_err(|_| Error::Capacity)?;
-        let nonce = if let Some(raw) = raw {
-            if raw.len() < 4 {
-                return Err(Error::Truncated);
-            }
-            profile.decode(raw[..4].try_into().map_err(|_| Error::Truncated)?)
+        let seed = Seed::restore(storage.len(), raw, fresh_nonce, profile)?;
+        if let Some(bits) = seed.bits {
+            storage.copy_from_slice(bits);
         } else {
-            fresh_nonce
-        };
-        storage.fill(0);
-        if let Some(raw) = raw
-            && raw.len() - 4 == storage.len()
-        {
-            storage.copy_from_slice(&raw[4..]);
+            storage.fill(0);
         }
-        let active = k != 0 && !storage.is_empty();
         Ok(Self {
-            kind,
+            format: Format {
+                kind,
+                rounds: k,
+                profile,
+            },
             bytes: storage,
-            nonce,
-            k,
-            profile,
-            active,
+            nonce: profile.decode(seed.nonce),
         })
     }
     /// Borrow the current actual filter bits without clearing or restoring them.
@@ -112,15 +151,15 @@ impl<'a> BloomGroup<'a> {
         nonce: u32,
         profile: NativeEndian,
     ) -> Result<Self, Error> {
-        let _size = u32::try_from(storage.len()).map_err(|_| Error::Capacity)?;
-        let active = k != 0 && !storage.is_empty();
+        u32::try_from(storage.len()).map_err(|_| Error::Capacity)?;
         Ok(Self {
-            kind,
+            format: Format {
+                kind,
+                rounds: k,
+                profile,
+            },
             bytes: storage,
             nonce,
-            k,
-            profile,
-            active,
         })
     }
     /// Imported or caller-selected native nonce.
@@ -136,86 +175,37 @@ impl<'a> BloomGroup<'a> {
     /// Address count as the source unsigned C field.
     #[must_use]
     pub const fn rounds(&self) -> u32 {
-        self.k
+        self.format.rounds
     }
-    fn each_bit(&self, key: &Hash, mut visit: impl FnMut(usize) -> bool) {
-        if !self.active {
-            return;
-        }
-        let rounds = self.k as i32;
-        if rounds <= 0 {
-            return;
-        }
-        let mut hash = *key;
-        let mut slot = 0;
-        let mut left = rounds;
-        while left > 0 {
-            if slot == 16 {
-                hash = hash512(&hash);
-                slot = 0;
-            }
-            let start = slot * 4;
-            let word = u32::from_be_bytes([
-                hash[start],
-                hash[start + 1],
-                hash[start + 2],
-                hash[start + 3],
-            ]);
-            let bit = (u64::from(word) % (self.bytes.len() as u64 * 8)) as usize;
-            if !visit(bit) {
-                return;
-            }
-            slot += 1;
-            left -= 1;
-        }
+
+    fn is_active(&self) -> bool {
+        self.format.active(self.bytes.len())
     }
     fn contains_mingled(&self, key: &Hash) -> bool {
-        if !self.active {
-            return true;
-        }
         let mut yes = true;
-        self.each_bit(key, |bit| {
+        each_bit(self.bytes.len(), self.format.rounds, key, |bit| {
             yes = self.bytes[bit / 8] & (1u8 << (bit % 8)) != 0;
             yes
         });
         yes
     }
     fn add_mingled(&mut self, key: &Hash) {
-        // Copy only fixed public metadata so each bit can mutate disjoint storage.
-        if !self.active {
-            return;
-        }
-        let rounds = self.k as i32;
-        if rounds <= 0 {
-            return;
-        }
-        let mut hash = *key;
-        let mut slot = 0;
-        let mut left = rounds;
-        while left > 0 {
-            if slot == 16 {
-                hash = hash512(&hash);
-                slot = 0;
-            }
-            let s = slot * 4;
-            let word = u32::from_be_bytes([hash[s], hash[s + 1], hash[s + 2], hash[s + 3]]);
-            let bit = (u64::from(word) % (self.bytes.len() as u64 * 8)) as usize;
+        each_bit(self.bytes.len(), self.format.rounds, key, |bit| {
             self.bytes[bit / 8] |= 1u8 << (bit % 8);
-            slot += 1;
-            left -= 1;
-        }
+            true
+        });
     }
     /// Test an actual whole-result hash without changing this group's bits.
     /// This uses the same native nonce mingling and bit addresses as insertion.
     #[must_use]
     pub fn contains(&self, hash: &Hash) -> bool {
-        let key = mingle_hash(hash, self.nonce, self.profile);
+        let key = mingle_hash(hash, self.nonce, self.format.profile);
         self.contains_mingled(&key)
     }
     /// A real group with NULL internal filter reports duplicate. A NULL group is
     /// a different state handled by test_and_set(None), which reports not seen.
     pub fn test_and_set(&mut self, hash: &Hash) -> bool {
-        let key = mingle_hash(hash, self.nonce, self.profile);
+        let key = mingle_hash(hash, self.nonce, self.format.profile);
         if self.contains_mingled(&key) {
             true
         } else {
@@ -223,26 +213,78 @@ impl<'a> BloomGroup<'a> {
             false
         }
     }
+
+    fn merge_bits(
+        &mut self,
+        nonce: u32,
+        format: Format,
+        bits: &[u8],
+    ) -> Result<ReturnValue, Error> {
+        if self.nonce != nonce || self.bytes.len() != bits.len() {
+            return Ok(ReturnValue::No);
+        }
+        if !self.is_active() {
+            return Ok(ReturnValue::Yes);
+        }
+        if !format.active(bits.len()) {
+            return Err(Error::InvalidInput);
+        }
+        for (left, right) in self.bytes.iter_mut().zip(bits) {
+            *left |= *right;
+        }
+        Ok(ReturnValue::Yes)
+    }
+}
+
+fn each_bit(bit_bytes: usize, rounds: u32, key: &Hash, mut visit: impl FnMut(usize) -> bool) {
+    if bit_bytes == 0 {
+        return;
+    }
+    let bit_count = bit_bytes as u64 * 8;
+    let mut hash = *key;
+    let mut slot = 0;
+    for _ in 0..rounds as i32 {
+        if slot == 16 {
+            hash = hash512(&hash);
+            slot = 0;
+        }
+        let start = slot * 4;
+        let word = u32::from_be_bytes([
+            hash[start],
+            hash[start + 1],
+            hash[start + 2],
+            hash[start + 3],
+        ]);
+        let bit = (u64::from(word) % bit_count) as usize;
+        if !visit(bit) {
+            return;
+        }
+        slot += 1;
+    }
 }
 impl GroupState for BloomGroup<'_> {
     fn block_type(&self) -> BlockType {
-        self.kind
+        self.format.kind
     }
     fn serialize_into(&self, output: &mut [u8]) -> Result<Option<usize>, Error> {
-        if !self.active {
+        if !self.is_active() {
             return Err(Error::NotReady);
         }
-        let len = self.bytes.len().checked_add(4).ok_or(Error::Overflow)?;
+        let len = self
+            .bytes
+            .len()
+            .checked_add(NONCE_LEN)
+            .ok_or(Error::Overflow)?;
         if output.len() < len {
             return Err(Error::Capacity);
         }
-        output[..4].copy_from_slice(&self.profile.encode(self.nonce));
-        output[4..len].copy_from_slice(self.bytes);
+        output[..NONCE_LEN].copy_from_slice(&self.format.profile.encode(self.nonce));
+        output[NONCE_LEN..len].copy_from_slice(self.bytes);
         Ok(Some(len))
     }
     fn mark_seen(&mut self, hashes: &[Hash]) -> crate::MarkSeen {
         for hash in hashes {
-            let key = mingle_hash(hash, self.nonce, self.profile);
+            let key = mingle_hash(hash, self.nonce, self.format.profile);
             self.add_mingled(&key);
         }
         crate::MarkSeen::Marked
@@ -251,19 +293,7 @@ impl GroupState for BloomGroup<'_> {
         true
     }
     fn merge_from(&mut self, other: &Self) -> Result<ReturnValue, Error> {
-        if self.nonce != other.nonce || self.bytes.len() != other.bytes.len() {
-            return Ok(ReturnValue::No);
-        }
-        if !self.active {
-            return Ok(ReturnValue::Yes);
-        }
-        if !other.active {
-            return Err(Error::InvalidInput);
-        }
-        for (a, b) in self.bytes.iter_mut().zip(other.bytes.iter()) {
-            *a |= *b;
-        }
-        Ok(ReturnValue::Yes)
+        self.merge_bits(other.nonce, other.format, other.bytes)
     }
 }
 /// A NULL group is definitively not a duplicate and stores no state.

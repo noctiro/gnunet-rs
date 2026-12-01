@@ -1,4 +1,4 @@
-//! Native local DATASTORE IPC over the pure caller-buffer owner and shared
+//! Native local DATASTORE IPC over the pure owned-frame protocol and shared
 //! CLIENT channel. No service process or background driver is created.
 #![forbid(unsafe_code)]
 #[cfg(feature = "server")]
@@ -7,15 +7,17 @@ pub mod backend;
 pub mod server;
 use gnunet_client::datastore::{self as pure, Transmission, UnwrittenCause};
 pub use gnunet_client::datastore::{
-    Client as ProtocolClient, Completion, Instance, Limits as ProtocolLimits, Operation,
-    ReservationSlot, Response, Slot,
+    Completion, Instance, Limits as ProtocolLimits, Operation, OwnedClient as ProtocolClient,
+    OwnedSlot as Slot, ReservationSlot, Response,
 };
 pub use gnunet_client::datastore::{Interruption, Outcome, Request, Reservation};
 use gnunet_client_host::channel::{Channel, ConnectionStep};
 pub use gnunet_client_host::{ConnectError as Error, EndpointSource};
 use gnunet_service_runtime::{
     clock::RuntimeClock,
-    framing::{Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{
+        Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveStorage,
+    },
 };
 use gnunet_types::{Duration as Timeout, Error as ProtocolError, MonoInstant};
 use std::{
@@ -35,7 +37,7 @@ pub struct Limits {
     pub frame_bytes: usize,
     /// Maximum retained actual reply frames, freed only by take().
     pub reply_frames: usize,
-    /// Maximum complete bytes of those retained frames.
+    /// Maximum backing allocation bytes of those retained frames.
     pub reply_bytes: usize,
     /// Nonzero maximum bytes in one native read/write syscall.
     pub io_slice_bytes: usize,
@@ -155,18 +157,22 @@ pub enum Step<'a> {
     /// Permanent close, or full unacknowledged DROP followed by physical closure.
     Closed,
 }
-struct Outbound<'a> {
-    token: Transmission<'a>,
-    deadline: MonoInstant,
+enum Exchange<'a> {
+    Idle,
+    Writing {
+        token: Transmission<'a>,
+        deadline: MonoInstant,
+    },
+    WaitingForReply,
 }
-/// Movable host consuming an externally constructed borrowed pure owner. All
+/// Movable host consuming an externally constructed protocol owner. All
 /// partial writes/reads, original request tags and accepted replies survive a
 /// dropped drive future. Exposed mutations never migrate to a replacement MQ.
-pub struct Client<'id, 'slots, 'buffers> {
-    core: pure::Client<'id, 'slots, 'buffers>,
+pub struct Client<'id, 'slots> {
+    core: ProtocolClient<'id, 'slots>,
     channel: Channel<Transmission<'id>>,
     epoch: Option<pure::Epoch<'id>>,
-    outbound: Option<Outbound<'id>>,
+    exchange: Exchange<'id>,
     clock: Arc<dyn RuntimeClock>,
     anchor: Instant,
     now: MonoInstant,
@@ -174,17 +180,16 @@ pub struct Client<'id, 'slots, 'buffers> {
     limits: Limits,
     answers: Vec<Answer<'id>>,
     answer_bytes: usize,
-    awaiting_reply: bool,
     rx_idle: bool,
     closed: bool,
 }
-impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
+impl<'id, 'slots> Client<'id, 'slots> {
     /// Reserve retained reply records and CLIENT clock ownership. Adopt only an
     /// empty, unattached pure owner at its native origin; submit requests through
     /// this host after construction so their original native deadlines are bound
     /// to this owner's fixed epoch.
     pub fn new(
-        mut core: pure::Client<'id, 'slots, 'buffers>,
+        mut core: ProtocolClient<'id, 'slots>,
         source: EndpointSource,
         limits: Limits,
     ) -> Result<Self, Error> {
@@ -212,7 +217,7 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
             core,
             channel,
             epoch: None,
-            outbound: None,
+            exchange: Exchange::Idle,
             clock,
             anchor,
             now,
@@ -220,7 +225,6 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
             limits,
             answers,
             answer_bytes: 0,
-            awaiting_reply: false,
             rx_idle: false,
             closed: false,
         })
@@ -238,7 +242,7 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
         self.now = now;
         Ok(now)
     }
-    /// Admit copied request bytes under both native and pure limits. The returned
+    /// Encode one owned request frame under both native and pure limits. The returned
     /// ID remains owned even while endpoint selection/connection is unavailable.
     pub fn submit(
         &mut self,
@@ -296,9 +300,8 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
             self.retire(now, Loss::Requested).map(Some)
         } else {
             self.channel.detach();
-            self.outbound = None;
+            self.exchange = Exchange::Idle;
             self.timer = None;
-            self.awaiting_reply = false;
             self.rx_idle = false;
             Ok(None)
         }
@@ -313,7 +316,7 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
             .position(|answer| answer.operation == operation)
             .map(|index| {
                 let answer = self.answers.swap_remove(index);
-                self.answer_bytes -= answer.frame.len();
+                self.answer_bytes -= answer.frame.retained_bytes();
                 answer.frame
             });
         Ok(Taken { completion, frame })
@@ -323,7 +326,7 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
     pub fn pending(&self) -> usize {
         self.core.pending()
     }
-    /// Number/bytes of actual immutable service replies retained for take().
+    /// Count and backing allocation bytes of actual replies retained for take().
     #[must_use]
     pub fn retained_replies(&self) -> (usize, usize) {
         (self.answers.len(), self.answer_bytes)
@@ -354,7 +357,7 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
         }
         if let Some(tag) = removed {
             self.core.discard_unwritten(tag, now, cause)?;
-            self.outbound = None;
+            self.exchange = Exchange::Idle;
             Ok(true)
         } else {
             Ok(false)
@@ -364,9 +367,8 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
         let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
         let unwritten = self.remove_unwritten(None, now, UnwrittenCause::ConnectionLost);
         self.channel.detach();
-        self.outbound = None;
+        self.exchange = Exchange::Idle;
         self.timer = None;
-        self.awaiting_reply = false;
         self.rx_idle = false;
         let retired = self.core.retire(epoch, now);
         self.epoch = None;
@@ -386,13 +388,10 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
         })
     }
     fn maintain(&mut self, now: MonoInstant) -> Result<Option<Step<'id>>, Error> {
-        if let Some(operation) = self
-            .outbound
-            .as_ref()
-            .filter(|out| out.deadline <= now)
-            .map(|out| out.token.operation())
+        if let Exchange::Writing { token, deadline } = self.exchange
+            && deadline <= now
         {
-            self.remove_unwritten(Some(operation), now, UnwrittenCause::TimedOut)?;
+            self.remove_unwritten(Some(token.operation()), now, UnwrittenCause::TimedOut)?;
         }
         self.core.advance(now)?;
         if self.core.needs_retire() {
@@ -418,9 +417,8 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
         }
         let unwritten = self.remove_unwritten(None, self.now, UnwrittenCause::ConnectionLost);
         self.channel.close();
-        self.outbound = None;
+        self.exchange = Exchange::Idle;
         self.timer = None;
-        self.awaiting_reply = false;
         self.rx_idle = false;
         let retired = self
             .epoch
@@ -460,31 +458,21 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
         }
     }
     fn queue(&mut self, now: MonoInstant) -> Result<Option<Operation<'id>>, Error> {
-        let Some((operation, length, deadline)) = self.core.next_request() else {
+        let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
+        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
+        let Some(send) = self
+            .core
+            .next_send_owned(epoch, now, |bytes| framed.reserve(bytes, Class::Ordinary))?
+        else {
             return Ok(None);
         };
-        let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
-        framed.reserve(length, Class::Ordinary)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| ProtocolError::Capacity)?;
-        bytes.resize(length, 0);
-        let tag = {
-            let send = self
-                .core
-                .next_send(self.epoch.ok_or(ProtocolError::NotReady)?, now)?
-                .ok_or(ProtocolError::NotReady)?;
-            bytes.copy_from_slice(send.bytes());
-            send.token()
-        };
-        match framed.enqueue_owned(OwnedFrame::new(bytes), tag, Class::Ordinary) {
+        match framed.enqueue_owned(send.frame, send.token, Class::Ordinary) {
             Ok(()) => {
-                self.outbound = Some(Outbound {
-                    token: tag,
-                    deadline,
-                });
-                Ok(Some(operation))
+                self.exchange = Exchange::Writing {
+                    token: send.token,
+                    deadline: send.deadline,
+                };
+                Ok(Some(send.token.operation()))
             }
             Err(rejected) => {
                 let reason = rejected.reason;
@@ -499,29 +487,27 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
     fn dispatch(&mut self, now: MonoInstant) -> Result<Option<Operation<'id>>, Error> {
         let framed = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
         let bytes = framed.frame().ok_or(ProtocolError::NotReady)?;
-        if self.answers.len() >= self.limits.reply_frames
-            || bytes.len() > self.limits.reply_bytes.saturating_sub(self.answer_bytes)
-        {
+        let remaining = self.limits.reply_bytes.saturating_sub(self.answer_bytes);
+        if self.answers.len() >= self.limits.reply_frames || bytes.len() > remaining {
             return Err(ProtocolError::Capacity.into());
         }
         // Reserve all owned delivery resources before receive commits terminal state.
         self.answers
             .try_reserve(1)
             .map_err(|_| ProtocolError::Capacity)?;
-        let frame = OwnedFrame::copy_from(bytes)?;
-        let operation = self
-            .core
-            .receive(
-                self.epoch.ok_or(ProtocolError::NotReady)?,
-                frame.bytes(),
-                now,
-            )?
-            .map(|reply| reply.completion.operation);
-        framed.release_frame();
+        let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
+        let core = &mut self.core;
+        let (frame, operation) = framed
+            .try_retain_frame(remaining, |wire| {
+                Ok(core
+                    .receive(epoch, wire, now)?
+                    .map(|reply| reply.completion.operation))
+            })?
+            .ok_or(ProtocolError::NotReady)?;
         self.rx_idle = false;
         if let Some(operation) = operation {
-            self.awaiting_reply = false;
-            self.answer_bytes += frame.len();
+            self.exchange = Exchange::Idle;
+            self.answer_bytes += frame.retained_bytes();
             self.answers.push(Answer { operation, frame });
         }
         Ok(operation)
@@ -584,7 +570,10 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
             return Poll::Ready(Ok(Step::WaitDeadline));
         }
         if self.core.connection_needed() && self.core.pending() != 0 {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, ReceiveStorage::TransferLarge)
+            {
                 Poll::Pending => self.wait(cx, observation_deadline),
                 Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
                 Poll::Ready(Ok(ConnectionStep::Attached)) => {
@@ -619,6 +608,8 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
         // A partial unsolicited idle frame must be completed/rejected before
         // leasing another request; it cannot become that new request's reply.
         if !self.rx_idle
+            && matches!(self.exchange, Exchange::Idle)
+            && self.core.pending() != 0
             && let Some(operation) = self.queue(now)?
         {
             return Poll::Ready(Ok(Step::Queued(operation)));
@@ -631,15 +622,14 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
                     // Do not read or dispatch anything between actual full write
                     // and reporting the exact original token to its pure owner.
                     self.core.written(progress.origin)?;
-                    self.outbound = None;
-                    self.awaiting_reply = true;
+                    self.exchange = Exchange::WaitingForReply;
                     if self.core.needs_retire() {
                         self.channel.detach();
                         let epoch = self.epoch.take().ok_or(ProtocolError::NotReady)?;
                         self.core.retire(epoch, now)?;
                         self.channel.close();
                         self.timer = None;
-                        self.awaiting_reply = false;
+                        self.exchange = Exchange::Idle;
                         self.closed = true;
                     }
                 }
@@ -667,7 +657,7 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
                 )),
             )),
             Poll::Ready(Ok(ReadStep::Progress { bytes, .. })) => {
-                if !self.awaiting_reply {
+                if !matches!(self.exchange, Exchange::WaitingForReply) {
                     self.rx_idle = true;
                 }
                 Poll::Ready(Ok(Step::Read { bytes }))
@@ -684,7 +674,7 @@ impl<'id, 'slots, 'buffers> Client<'id, 'slots, 'buffers> {
         poll_fn(|cx| self.poll_drive(cx, observation_deadline)).await
     }
 }
-impl Drop for Client<'_, '_, '_> {
+impl Drop for Client<'_, '_> {
     fn drop(&mut self) {
         let _closed = self.close();
     }

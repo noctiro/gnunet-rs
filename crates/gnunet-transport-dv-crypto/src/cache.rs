@@ -5,6 +5,8 @@
 //! real AEAD authentication, and authenticated output keeps its packet deadline.
 use super::*;
 use gnunet_wire::official::Frame;
+#[cfg(feature = "alloc")]
+use gnunet_wire::official::FrameBuffer;
 
 fn source_eq(a: &Source<'_>, b: &Source<'_>) -> bool {
     core::ptr::eq(a.instance, b.instance) && a.allocation == b.allocation
@@ -26,6 +28,25 @@ pub struct Packet<'a> {
     /// One complete non-nested inner GNUnet frame.
     pub message: &'a [u8],
 }
+
+/// One uncommitted BOX whose inner frame is already at its final offset.
+pub struct StagedBox<'a> {
+    /// Route excludes the source and first receiver.
+    pub route: &'a [PeerId],
+    /// Original flow-control flag.
+    pub without_fc: bool,
+    /// Exact BOX extent with the original message after the envelope space.
+    pub bytes: &'a mut [u8],
+}
+impl fmt::Debug for StagedBox<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StagedBox")
+            .field("hops", &self.route.len())
+            .field("len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
 pub(super) fn layout(
     local: PeerId,
     target: PeerId,
@@ -39,9 +60,8 @@ pub(super) fn layout(
     ) {
         return Err(Error::Malformed);
     }
-    if packet.route.len() > dv::MAX_HOPS
-        || (!packet.route.is_empty() && packet.route.last() != Some(&target))
-    {
+    let overhead = dv::box_overhead(packet.route.len())?;
+    if !packet.route.is_empty() && packet.route.last() != Some(&target) {
         return Err(Error::InvalidInput);
     }
     for (i, p) in packet.route.iter().enumerate() {
@@ -52,9 +72,8 @@ pub(super) fn layout(
     let plain = dv::PAYLOAD_PREFIX
         .checked_add(packet.message.len())
         .ok_or(Error::Overflow)?;
-    let size = dv::BOX_PREFIX
-        .checked_add(packet.route.len() * 32)
-        .and_then(|n| n.checked_add(plain))
+    let size = overhead
+        .checked_add(packet.message.len())
         .filter(|n| *n <= u16::MAX as usize)
         .ok_or(Error::TooLarge)?;
     if out < size {
@@ -169,7 +188,7 @@ impl<'source, 'id> SendMaterial<'source, 'id> {
         }
         Ok(())
     }
-    fn nonce(&mut self) -> Result<[u8; 24], Error> {
+    fn nonce(&self) -> Result<[u8; 24], Error> {
         let next = self.next.ok_or(Error::Overflow)?;
         if self.remaining == 0 {
             return Err(Error::Capacity);
@@ -177,9 +196,36 @@ impl<'source, 'id> SendMaterial<'source, 'id> {
         let mut nonce = [0; 24];
         nonce[..16].copy_from_slice(&self.prefix);
         nonce[16..].copy_from_slice(&next.to_be_bytes());
-        self.next = next.checked_add(1);
-        self.remaining -= 1;
         Ok(nonce)
+    }
+    fn commit_nonce(&mut self) {
+        self.next = self.next.and_then(|next| next.checked_add(1));
+        self.remaining -= 1;
+    }
+    fn check_use(&self, task: &Task<'source, 'id>, now: u64) -> Result<(), Error> {
+        self.check(now)?;
+        check_packet_use(&self.original, task, now)?;
+        if task.stamp != self.original.stamp {
+            return Err(Error::InvalidInput);
+        }
+        Ok(())
+    }
+    fn header(&self, without_fc: bool, nonce: [u8; 24], mac: [u8; 16]) -> BoxHeader {
+        BoxHeader {
+            without_fc,
+            encapsulation: self.encapsulation,
+            nonce,
+            mac,
+        }
+    }
+    fn receipt(&self, task: &Task<'source, 'id>, bytes: usize) -> Sealed<'id> {
+        Sealed {
+            token: task.token(),
+            source: task.local(),
+            target: self.target,
+            stamp: self.original.stamp,
+            bytes,
+        }
     }
     /// Encrypt one new original packet with its own task and unique24-byte nonce.
     /// The randomly seeded nonce counter never wraps. Preflight refuses before
@@ -196,16 +242,13 @@ impl<'source, 'id> SendMaterial<'source, 'id> {
         out: &mut [u8],
     ) -> Result<Sealed<'id>, Error> {
         let work = Scratch::new(scratch);
-        self.check(now)?;
-        check_packet_use(&self.original, &task, now)?;
-        if task.stamp != self.original.stamp {
-            return Err(Error::InvalidInput);
-        }
+        self.check_use(&task, now)?;
         let (plain, bytes) = layout(task.local(), self.target, &packet, out.len())?;
         if work.0.len() < plain {
             return Err(Error::Capacity);
         }
         let nonce = self.nonce()?;
+        self.commit_nonce();
         dv::encode_plaintext(
             task.local(),
             self.original.stamp,
@@ -214,20 +257,52 @@ impl<'source, 'id> SendMaterial<'source, 'id> {
             &mut work.0[..plain],
         )?;
         let mac = xchacha20poly1305_seal(&self.key, &nonce, &[], &mut work.0[..plain])?;
-        BoxHeader {
-            without_fc: packet.without_fc,
-            encapsulation: self.encapsulation,
-            nonce,
-            mac,
-        }
-        .encode(packet.route, &work.0[..plain], out)?;
-        Ok(Sealed {
-            token: task.token(),
-            source: task.local(),
-            target: self.target,
-            stamp: self.original.stamp,
-            bytes,
-        })
+        self.header(packet.without_fc, nonce, mac)
+            .encode(packet.route, &work.0[..plain], out)?;
+        Ok(self.receipt(&task, bytes))
+    }
+
+    /// Seal in the final BOX allocation with no payload copy or scratch loan.
+    /// An error leaves the original inner frame and nonce counter unchanged.
+    /// The uncommitted prefix may change and must not be published.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an expired or unrelated task, invalid BOX layout or exhausted key.
+    pub fn seal_staged(
+        &mut self,
+        task: Task<'source, 'id>,
+        now: u64,
+        packet: StagedBox<'_>,
+    ) -> Result<Sealed<'id>, Error> {
+        self.check_use(&task, now)?;
+        let overhead = dv::box_overhead(packet.route.len())?;
+        let message = packet.bytes.get(overhead..).ok_or(Error::Truncated)?;
+        let (plain, size) = layout(
+            task.local(),
+            self.target,
+            &Packet {
+                route: packet.route,
+                without_fc: packet.without_fc,
+                message,
+            },
+            packet.bytes.len(),
+        )?;
+        let nonce = self.nonce()?;
+        let mut draft = self
+            .header(packet.without_fc, nonce, [0; 16])
+            .encode_draft(packet.route, plain, packet.bytes)?;
+        let body = draft.body_mut();
+        body[..dv::PAYLOAD_PREFIX].copy_from_slice(&dv::plaintext_prefix(
+            task.local(),
+            self.original.stamp,
+            self.signature.as_bytes(),
+        ));
+        // AEAD rejects only during its preflight, before changing the inner bytes.
+        let mac = xchacha20poly1305_seal(&self.key, &nonce, &[], body)?;
+        self.commit_nonce();
+        draft.finish(&mac);
+        Ok(self.receipt(&task, size))
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -355,13 +430,31 @@ impl<'slots, 'source, 'id> SendCache<'slots, 'source, 'id> {
         out: &mut [u8],
     ) -> Result<Sealed<'id>, Error> {
         let work = Scratch::new(scratch);
-        let material = self
-            .slots
+        self.material_mut(id)?
+            .seal(task, now, packet, &mut *work.0, out)
+    }
+
+    /// Seal an existing BOX allocation under the exact live cache epoch.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a stale slot or any error from [`SendMaterial::seal_staged`].
+    pub fn seal_staged(
+        &mut self,
+        id: SendId<'id>,
+        task: Task<'source, 'id>,
+        now: u64,
+        packet: StagedBox<'_>,
+    ) -> Result<Sealed<'id>, Error> {
+        self.material_mut(id)?.seal_staged(task, now, packet)
+    }
+
+    fn material_mut(&mut self, id: SendId<'id>) -> Result<&mut SendMaterial<'source, 'id>, Error> {
+        self.slots
             .get_mut(id.0.index)
             .and_then(|s| s.value.as_mut())
             .filter(|m| m.token() == id.0.epoch)
-            .ok_or(Error::Stale)?;
-        material.seal(task, now, packet, &mut *work.0, out)
+            .ok_or(Error::Stale)
     }
     /// Revoke exactly this original slot/epoch, without touching its replacement.
     pub fn revoke(&mut self, id: SendId<'id>) -> Result<(), Error> {
@@ -509,10 +602,9 @@ impl<'source, 'id> ReceiveMaterial<'source, 'id> {
         &mut self,
         request: OpenRequest<'source, 'id, '_>,
         now: u64,
-        scratch: &mut [u8],
-        out: &'out mut [u8],
+        buffers: OpenBuffers<'_, 'out>,
     ) -> Result<Opened<'source, 'id, 'out>, Error> {
-        self.open_recover(request, now, scratch, out)
+        self.open_recover(request, now, buffers)
             .map_err(|failure| failure.error())
     }
     /// Same authentication and fixed material cache, preserving the COMPLETE
@@ -521,63 +613,94 @@ impl<'source, 'id> ReceiveMaterial<'source, 'id> {
         &mut self,
         request: OpenRequest<'source, 'id, '_>,
         now: u64,
-        scratch: &mut [u8],
-        out: &'out mut [u8],
+        mut buffers: OpenBuffers<'_, 'out>,
     ) -> Result<Opened<'source, 'id, 'out>, OpenFailure<'out>> {
-        let work = Scratch::new(scratch);
         let checked = (|| {
-            self.check(now)?;
-            check_packet_use(&self.original, &request.task, now)?;
-            if request.encapsulation()? != self.encapsulation {
-                return Err(Error::Stale);
-            }
-            let n = request.packet.ciphertext().len();
-            let used = n.checked_sub(dv::PAYLOAD_PREFIX).ok_or(Error::Truncated)?;
-            if work.0.len() < n || out.len() < used {
-                return Err(Error::Capacity);
-            }
-            work.0[..n].copy_from_slice(request.packet.ciphertext());
-            let encapsulation = request.packet.encapsulation()?;
-            let nonce = request.packet.nonce()?;
-            xchacha20poly1305_open(
-                &self.key,
-                &nonce,
-                &[],
-                &mut work.0[..n],
-                &request.packet.mac()?,
-            )?;
-            let plain = Plaintext::decode(&work.0[..n])?;
-            let sender = plain.sender()?;
-            let stamp = plain.stamp()?;
-            let mut signature = [0; 64];
-            signature.copy_from_slice(&work.0[32..96]);
-            let reused = self.proof.is_some_and(|p| {
-                p.sender == sender && p.stamp == stamp && p.signature == signature
-            });
-            if !reused {
-                plain.verify_signature(request.local(), &self.encapsulation)?;
-            }
-            Ok((encapsulation, nonce, sender, stamp, signature, used))
+            let header = self.check_open(&request, now)?;
+            let payload = buffers.payload(request.packet.ciphertext())?;
+            let (proof, used) = self.authenticate(&header, request.local(), payload)?;
+            Ok((header, proof, used))
         })();
-        let (encapsulation, nonce, sender, stamp, signature, used) = match checked {
+        let (header, proof, used) = match checked {
             Ok(parts) => parts,
-            Err(error) => return Err(OpenFailure::new(error, out)),
+            Err(error) => return Err(OpenFailure::new(error, buffers)),
         };
-        out[..used].copy_from_slice(&work.0[dv::PAYLOAD_PREFIX..dv::PAYLOAD_PREFIX + used]);
-        self.proof = Some(SignatureProof {
-            sender,
-            stamp,
-            signature,
+        Ok(self.opened(request.task, header, proof, buffers.authenticated(used)))
+    }
+
+    /// Authenticate the original owned final-hop frame in place. On success the
+    /// receipt owns that frame; on refusal the frame is erased and dropped.
+    #[cfg(feature = "alloc")]
+    pub fn open_frame(
+        &mut self,
+        task: Task<'source, 'id>,
+        now: u64,
+        mut frame: FrameBuffer,
+    ) -> Result<Opened<'source, 'id, 'static>, Error> {
+        let (task, header) = {
+            let request = task.prepare_open(BoxPacket::decode(&frame)?, now)?;
+            let header = self.check_open(&request, now)?;
+            (request.task, header)
+        };
+        let payload = Payload::in_place(&mut frame[dv::BOX_PREFIX..]);
+        let (proof, _) = self.authenticate(&header, task.local(), payload)?;
+        let output = PlaintextBuffer::owned(frame, dv::BOX_PREFIX + dv::PAYLOAD_PREFIX)?;
+        Ok(self.opened(task, header, proof, output))
+    }
+
+    fn check_open(
+        &self,
+        request: &OpenRequest<'source, 'id, '_>,
+        now: u64,
+    ) -> Result<OpenHeader, Error> {
+        self.check(now)?;
+        check_packet_use(&self.original, &request.task, now)?;
+        let header = OpenHeader::decode(request.packet)?;
+        if header.encapsulation != self.encapsulation {
+            return Err(Error::Stale);
+        }
+        Ok(header)
+    }
+
+    fn authenticate(
+        &self,
+        header: &OpenHeader,
+        target: PeerId,
+        payload: Payload<'_, '_>,
+    ) -> Result<(SignatureProof, usize), Error> {
+        let plain = header.decrypt(&self.key, payload)?;
+        let proof = SignatureProof {
+            sender: plain.sender()?,
+            stamp: plain.stamp()?,
+            signature: *plain.signature()?.as_bytes(),
+        };
+        let reused = self.proof.is_some_and(|original| {
+            original.sender == proof.sender
+                && original.stamp == proof.stamp
+                && original.signature == proof.signature
         });
-        Ok(Opened {
-            encapsulation,
-            nonce,
-            task: request.task,
-            source: sender,
-            stamp,
-            output: out,
-            used,
-        })
+        if !reused {
+            plain.verify_signature(target, &header.encapsulation)?;
+        }
+        Ok((proof, plain.message().len()))
+    }
+
+    fn opened<'out>(
+        &mut self,
+        task: Task<'source, 'id>,
+        header: OpenHeader,
+        proof: SignatureProof,
+        output: PlaintextBuffer<'out>,
+    ) -> Opened<'source, 'id, 'out> {
+        self.proof = Some(proof);
+        Opened {
+            encapsulation: header.encapsulation,
+            nonce: header.nonce,
+            task,
+            source: proof.sender,
+            stamp: proof.stamp,
+            output,
+        }
     }
 }
 /// Original occupied receive slot and actual material epoch, never an IO/replay id.
@@ -587,6 +710,33 @@ impl<'id> ReceiveId<'id> {
     /// Original provider/KEM task epoch.
     pub const fn token(self) -> Token<'id> {
         self.0.epoch
+    }
+}
+
+/// Exclusive access to the exact occupied cache generation. The caller cannot
+/// replace the selected material through this loan.
+pub struct ReceiveEpoch<'slot, 'source, 'id>(&'slot mut ReceiveMaterial<'source, 'id>);
+
+impl<'source, 'id> ReceiveEpoch<'_, 'source, 'id> {
+    /// Authenticate a borrowed frame and return the output slice on failure.
+    pub fn open_recover<'out>(
+        self,
+        request: OpenRequest<'source, 'id, '_>,
+        now: u64,
+        buffers: OpenBuffers<'_, 'out>,
+    ) -> Result<Opened<'source, 'id, 'out>, OpenFailure<'out>> {
+        self.0.open_recover(request, now, buffers)
+    }
+
+    /// Authenticate in the original owned frame. A refusal erases that frame.
+    #[cfg(feature = "alloc")]
+    pub fn open_frame(
+        self,
+        task: Task<'source, 'id>,
+        now: u64,
+        frame: FrameBuffer,
+    ) -> Result<Opened<'source, 'id, 'static>, Error> {
+        self.0.open_frame(task, now, frame)
     }
 }
 /// One fixed caller-provided erased-on-owner-drop receive slot.
@@ -670,10 +820,9 @@ impl<'slots, 'source, 'id> ReceiveCache<'slots, 'source, 'id> {
         id: ReceiveId<'id>,
         request: OpenRequest<'source, 'id, '_>,
         now: u64,
-        scratch: &mut [u8],
-        out: &'out mut [u8],
+        buffers: OpenBuffers<'_, 'out>,
     ) -> Result<Opened<'source, 'id, 'out>, Error> {
-        self.open_recover(id, request, now, scratch, out)
+        self.open_recover(id, request, now, buffers)
             .map_err(|failure| failure.error())
     }
     /// Authenticate under the exact original cache slot, returning the complete
@@ -683,19 +832,22 @@ impl<'slots, 'source, 'id> ReceiveCache<'slots, 'source, 'id> {
         id: ReceiveId<'id>,
         request: OpenRequest<'source, 'id, '_>,
         now: u64,
-        scratch: &mut [u8],
-        out: &'out mut [u8],
+        buffers: OpenBuffers<'_, 'out>,
     ) -> Result<Opened<'source, 'id, 'out>, OpenFailure<'out>> {
-        let Some(material) = self
-            .slots
+        match self.opener(id) {
+            Ok(opener) => opener.open_recover(request, now, buffers),
+            Err(error) => Err(OpenFailure::new(error, buffers)),
+        }
+    }
+
+    /// Borrow only the occupied original generation for a synchronous open.
+    pub fn opener(&mut self, id: ReceiveId<'id>) -> Result<ReceiveEpoch<'_, 'source, 'id>, Error> {
+        self.slots
             .get_mut(id.0.index)
             .and_then(|s| s.value.as_mut())
             .filter(|m| m.token() == id.0.epoch)
-        else {
-            scratch.zeroize();
-            return Err(OpenFailure::new(Error::Stale, out));
-        };
-        material.open_recover(request, now, scratch, out)
+            .map(ReceiveEpoch)
+            .ok_or(Error::Stale)
     }
     /// Revoke this exact original epoch; a reused/replaced index is left untouched.
     pub fn revoke(&mut self, id: ReceiveId<'id>) -> Result<(), Error> {

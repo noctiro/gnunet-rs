@@ -15,12 +15,8 @@ impl<'id> Engine<'id, '_, '_> {
         }
         if !old.dead
             || old.routing.is_some()
-            || self.store.flows.iter().any(|flow| flow.state.is_some())
-            || self
-                .store
-                .packets
-                .iter()
-                .any(|packet| packet.state.is_some())
+            || !self.store.flows.is_empty()
+            || !self.store.packets.is_empty()
         {
             return Err(Error::WouldBlock);
         }

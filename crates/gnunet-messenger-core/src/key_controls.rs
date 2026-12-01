@@ -18,18 +18,18 @@ struct Scope {
 }
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// Verify the carried epoch against the original authenticated predecessor
-    /// chain, not native epoch metadata alone. The room's fixed node table is
-    /// the finite walk bound; no recursion, allocation or epoch fallback exists.
+    /// chain, not native epoch metadata alone. The number of resident nodes
+    /// bounds the walk without recursion, allocation or epoch fallback.
     pub(crate) fn verified_key_control_epoch(&self, r: Slot, start: Slot) -> Result<Slot, Error> {
         let row = self.rooms.get(r)?;
-        let target = row.nodes.get(start)?.epoch;
+        let target = row.history.get(start)?.epoch;
         let epoch = row.find_epoch(&target).ok_or(Fault::NotReady)?;
-        if !row.epochs.get(epoch)?.complete {
+        if !row.epochs.get(epoch)?.is_complete() {
             return Err(Fault::NotReady.into());
         }
         let mut at = start;
-        for _ in 0..row.nodes.limit() {
-            let node = row.nodes.get(at)?;
+        for _ in 0..row.history.len() {
+            let node = row.history.get(at)?;
             if node.auth.is_none() || !node.complete {
                 return Err(Fault::NotReady.into());
             }
@@ -61,7 +61,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let (public, sender) = self.local_sender(source, member)?;
         let row = self.rooms.get(source.room)?;
         let slot = row.find_node(&event).ok_or(Fault::NotFound)?;
-        let node = row.nodes.get(slot)?;
+        let node = row.history.get(slot)?;
         if node.auth.is_none()
             || matches!(node.phase, MessagePhase::Deleted | MessagePhase::Rejected)
         {
@@ -76,7 +76,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let epoch = self.available_epoch(source.room, slot)?;
         if node.epoch != row.current_epoch {
             let original = row
-                .nodes
+                .history
                 .get(row.find_node(&node.epoch).ok_or(Fault::NotReady)?)?;
             if original.auth.is_none()
                 || !original.complete
@@ -125,7 +125,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let scope = self.key_control_scope(source, member, event)?;
         let row = self.rooms.get(source.room)?;
         let node = row
-            .nodes
+            .history
             .get(row.find_node(&event).ok_or(Fault::NotFound)?)?;
         if !matches!(node.body(&self.frames)?, Body::Announcement { identifier, .. } if !self.identifier_bits(source.room, identifier)?.0)
         {
@@ -166,7 +166,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let scope = self.key_control_scope(source, member, event)?;
         let row = self.rooms.get(source.room)?;
         let node = row
-            .nodes
+            .history
             .get(row.find_node(&event).ok_or(Fault::NotFound)?)?;
         let epoch = row.epochs.get(scope.epoch)?;
         let contact = row.sessions.get(member.slot)?.contact;
@@ -176,7 +176,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 event, public_key, ..
             } => {
                 let original = row
-                    .nodes
+                    .history
                     .get(row.find_node(event).ok_or(Fault::NotReady)?)?;
                 let Body::Announcement { identifier, .. } = original.body(&self.frames)? else {
                     return Err(Fault::Malformed.into());
@@ -222,7 +222,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     return Err(Fault::Timeout.into());
                 }
                 let partner = row
-                    .nodes
+                    .history
                     .get(row.find_node(partner).ok_or(Fault::NotReady)?)?;
                 let Body::Announcement {
                     public_key,

@@ -7,6 +7,7 @@ mod graph_runner;
 mod graph_state;
 mod index_runner;
 mod model;
+mod parked;
 pub mod plan;
 mod registration;
 mod runner;
@@ -25,6 +26,7 @@ pub use graph_runner::{GraphOutcome, GraphResult};
 pub use graph_state::{GraphTarget, Recorded as GraphRecorded};
 pub use index_runner::NativeIndexResult;
 pub use model::{Attempt, Counts, Disposition, Manifest, ModelError, NoEffect, Pending, Phase};
+pub use parked::ParkedTask;
 pub use registration::{Disposition as IndexDisposition, Pending as IndexPending};
 use std::{ffi::OsStr, fmt, fs::File, path::Path};
 
@@ -442,6 +444,12 @@ pub struct Task {
     state: model::State,
     active: bool,
 }
+
+struct PersistedTask {
+    store: Store,
+    manifest: codec::CheckedManifest,
+}
+
 impl Task {
     pub(crate) fn directory_identity(&self) -> std::io::Result<crate::FileIdentity> {
         crate::FileIdentity::of(self.store.directory())
@@ -455,13 +463,22 @@ impl Task {
         Self::prepare_graph(path, blocks, limits, None, build)
     }
     fn prepare_admitted(
-        path: impl AsRef<Path>,
+        parent: &File,
+        name: &OsStr,
         blocks: BlockOptions,
         limits: Limits,
         build: impl FnOnce(&mut Repository) -> Result<plan::Plan, plan::Error>,
         admit: impl FnOnce(&Manifest, usize) -> Result<(), plan::Error>,
     ) -> Result<Self, Box<Failure>> {
-        Self::prepare_graph_admitted(path, blocks, limits, None, build, admit)
+        Self::persist(
+            || Store::create_at(parent, name, limits.storage),
+            blocks,
+            limits.plan,
+            None,
+            build,
+            admit,
+        )?
+        .activate()
     }
     fn prepare_graph(
         path: impl AsRef<Path>,
@@ -470,31 +487,39 @@ impl Task {
         graph: Option<&mut crate::namespace::graph::Graph>,
         build: impl FnOnce(&mut Repository) -> Result<plan::Plan, plan::Error>,
     ) -> Result<Self, Box<Failure>> {
-        Self::prepare_graph_admitted(path, blocks, limits, graph, build, |_, _| Ok(()))
+        Self::persist(
+            || Store::create(path, limits.storage),
+            blocks,
+            limits.plan,
+            graph,
+            build,
+            |_, _| Ok(()),
+        )?
+        .activate()
     }
-    fn prepare_graph_admitted(
-        path: impl AsRef<Path>,
+    fn persist(
+        create: impl FnOnce() -> Result<Store, store::Error>,
         blocks: BlockOptions,
-        limits: Limits,
+        limits: plan::Limits,
         graph: Option<&mut crate::namespace::graph::Graph>,
         build: impl FnOnce(&mut Repository) -> Result<plan::Plan, plan::Error>,
         admit: impl FnOnce(&Manifest, usize) -> Result<(), plan::Error>,
-    ) -> Result<Self, Box<Failure>> {
-        let result = (|| -> Result<Self, Cause> {
-            let mut store = Store::create(path, limits.storage)?;
+    ) -> Result<PersistedTask, Box<Failure>> {
+        let result = (|| -> Result<_, Cause> {
+            let mut store = create()?;
             let mut repo = Repository::open_child(store.directory(), OsStr::new("objects"))
                 .map_err(plan::Error::Host)?;
             let plan = build(&mut repo)?;
-            let manifest = Manifest {
+            let manifest = codec::CheckedManifest::new(Manifest {
                 graph: graph.as_ref().map(|g| GraphTarget {
                     binding: g.binding(),
                 }),
                 plan,
                 blocks,
-                limits: limits.plan,
-            };
-            manifest.validate()?;
+                limits,
+            })?;
             if let Some(graph) = graph {
+                let manifest = manifest.get();
                 let plan::Artifact::Namespace {
                     identifier,
                     update,
@@ -518,24 +543,13 @@ impl Task {
                     },
                 )?;
             }
-            let event = model::Event::Manifest(Box::new(manifest));
-            let (kind, bytes) = codec::encode_event(&event)?;
-            let model::Event::Manifest(manifest) = &event else {
-                return Err(Cause::State("expected original preparation manifest"));
-            };
+            let (kind, bytes) = codec::encode_manifest(&manifest)?;
             // Admission uses the real prepared plan and the existing canonical
             // WAL codec's exact body length. No task manifest becomes durable
             // or escapes to its group before the original owner grants credit.
-            admit(manifest, bytes.len())?;
+            admit(manifest.get(), bytes.len())?;
             store.append(kind, &bytes)?;
-            drop(event);
-            drop(bytes);
-            let state = model::State::load(&mut store)?;
-            Ok(Self {
-                store,
-                state,
-                active: false,
-            })
+            Ok(PersistedTask { store, manifest })
         })();
         result.map_err(empty_failure)
     }
@@ -666,7 +680,13 @@ impl Task {
         limits: Limits,
     ) -> Result<Self, Box<Failure>> {
         Self::prepare(path, blocks, limits, |repo| {
-            plan::prepare_keywords(repo, query, target, metadata, limits.plan)
+            plan::prepare_keywords(
+                repo,
+                query,
+                target,
+                metadata.map(metadata::Encoding::Planned),
+                limits.plan,
+            )
         })
     }
     /// Seal one exact namespace payload using the original validated key file.
@@ -686,7 +706,15 @@ impl Task {
         limits: Limits,
     ) -> Result<Self, Box<Failure>> {
         Self::prepare(path, blocks, limits, |repo| {
-            plan::prepare_namespace(repo, key, identifier, update, target, metadata, limits.plan)
+            plan::prepare_namespace(
+                repo,
+                key,
+                identifier,
+                update,
+                target,
+                metadata.map(metadata::Encoding::Planned),
+                limits.plan,
+            )
         })
     }
     /// Seal a namespace publication and retain its optional graph selection.
@@ -720,7 +748,7 @@ impl Task {
                 identifier,
                 update.unwrap_or_default(),
                 target,
-                metadata,
+                metadata.map(metadata::Encoding::Planned),
                 limits.plan,
             )
         })
@@ -728,6 +756,14 @@ impl Task {
     /// Lock and structurally replay the original journal, without payload/native I/O.
     pub fn open(path: impl AsRef<Path>, limits: store::Limits) -> Result<Self, Box<Failure>> {
         Self::open_with(|| Store::open(path, limits))
+    }
+    #[cfg(feature = "auto-share")]
+    pub(crate) fn open_at(
+        parent: &File,
+        name: &OsStr,
+        limits: store::Limits,
+    ) -> Result<Self, Box<Failure>> {
+        Self::open_with(|| Store::open_at(parent, name, limits))
     }
     /// Open only the catalog's original directory before journal recovery can
     /// touch any replacement. The original typed history is then loaded normally.
@@ -740,16 +776,20 @@ impl Task {
         Self::open_with(|| Store::open_registered(path, limits, expected))
     }
     fn open_with(open: impl FnOnce() -> Result<Store, store::Error>) -> Result<Self, Box<Failure>> {
-        let result = (|| -> Result<Self, Cause> {
-            let mut store = open()?;
-            let state = model::State::load(&mut store)?;
-            Ok(Self {
-                store,
-                state,
-                active: false,
-            })
-        })();
-        result.map_err(empty_failure)
+        Self::from_store(open().map_err(|e| empty_failure(e.into()))?)
+    }
+    fn from_store(mut store: Store) -> Result<Self, Box<Failure>> {
+        let state = model::State::load(&mut store).map_err(empty_failure)?;
+        Ok(Self {
+            store,
+            state,
+            active: false,
+        })
+    }
+    /// Release decoded state while retaining the original journal authority.
+    /// Parking writes no records and preserves any existing storage fence.
+    pub fn park(self) -> ParkedTask {
+        ParkedTask::from_task(self)
     }
     /// Original immutable prepared artifacts and exact weighted policy.
     #[must_use]

@@ -16,7 +16,7 @@ use gnunet_tcp_communicator_core::{
 };
 use gnunet_transport::direct::{self, Link, Reassembled, Received, RoutingFrame, Scope, Status};
 use gnunet_types::{AbsoluteTime, Error, MonoInstant};
-use zeroize::Zeroize;
+use gnunet_wire::official::FrameParts;
 
 #[cfg(test)]
 mod tests;
@@ -24,6 +24,8 @@ mod tests;
 mod hello;
 use hello::Discovery;
 pub use hello::{DiscoveryBuffers, DiscoveryChange};
+mod input;
+use input::Input;
 mod routing;
 use routing::Routing;
 pub use routing::{RoutingOffer, RoutingReceipt};
@@ -80,7 +82,7 @@ pub trait Application {
         Delivery::Dropped
     }
     /// Borrow one original DV offer. Preserve its identity, receipt mode and
-    /// exact bytes across retries until `routing_admitted` settles it.
+    /// exact byte owner across retries until `routing_admitted` settles it.
     /// Use the current carrier turn's elapsed sample to check its ownership.
     fn routing_offer(&mut self, _now: MonoInstant) -> Result<Option<RoutingOffer<'_>>, Error> {
         Ok(None)
@@ -155,12 +157,11 @@ pub struct Buffers<'buf, const N: usize = { direct::DEFAULT_REASSEMBLIES }> {
     /// Exact CORE record retained across lower backpressure.
     /// Capacity covers the smaller of the carrier and the CORE record limit.
     pub outbound: &'buf mut [u8],
-    /// Decryption storage for one incoming CORE record's plaintext.
-    pub plaintext: &'buf mut [u8],
-    /// Space for one original incoming CORE record while a reply is staged.
+    /// Space for an original incoming CORE frame while a reply is staged.
+    /// When empty, it provides scratch for opening a reassembled frame.
     pub pending_input: &'buf mut [u8],
-    /// Original TRANSPORT fragment and coverage storage.
-    pub fragments: direct::FragmentBuffers<'buf, N>,
+    /// Original inbound TRANSPORT fragments and their coverage storage.
+    pub reassembly: [direct::FragmentLane<'buf>; N],
     /// Retained and temporary storage for the authenticated peer's HELLO.
     pub discovery: DiscoveryBuffers<'buf>,
 }
@@ -171,11 +172,6 @@ enum Phase {
     Validating,
     Validated,
     Closed,
-}
-
-struct Pending<'buf> {
-    len: usize,
-    delivery: direct::Delivery<'buf>,
 }
 
 /// Binds one configured peer across TCP, direct TRANSPORT and CORE. The
@@ -195,8 +191,7 @@ pub struct Peer<
     core: CorePeer<'key, 'buf, F>,
     discovery: Discovery<'buf>,
     control: [u8; direct::MAX_CONTROL_SIZE],
-    pending_input: &'buf mut [u8],
-    held: Option<Pending<'buf>>,
+    input: Input<'buf>,
     application: A,
     application_pending: bool,
     routing: Routing,
@@ -227,10 +222,6 @@ impl<'key, 'buf, A: Application, const F: usize, const N: usize> Peer<'key, 'buf
             .outbound
             .get_mut(..core_size)
             .ok_or(Error::Capacity)?;
-        let plaintext = buffers
-            .plaintext
-            .get_mut(..core_size.saturating_sub(RECORD_PREFIX))
-            .ok_or(Error::Capacity)?;
         let pending_input = buffers
             .pending_input
             .get_mut(..core_size)
@@ -244,13 +235,12 @@ impl<'key, 'buf, A: Application, const F: usize, const N: usize> Peer<'key, 'buf
                 local,
                 settings.remote,
                 settings.link,
-                buffers.fragments,
+                buffers.reassembly,
             )?,
-            core: CorePeer::new(settings.core, outbound, plaintext)?,
+            core: CorePeer::new(settings.core, outbound)?,
             discovery: Discovery::new(settings.remote, buffers.discovery)?,
             control: [0; direct::MAX_CONTROL_SIZE],
-            pending_input,
-            held: None,
+            input: Input::new(pending_input),
             application,
             application_pending: false,
             routing: Routing::default(),
@@ -276,7 +266,7 @@ impl<'key, 'buf, A: Application, const F: usize, const N: usize> Peer<'key, 'buf
             last_validation,
             next_validation,
             flow: self.link.observe_flow(),
-            core_receive_window: i32::from(self.held.is_none()),
+            core_receive_window: i32::from(self.input.is_available()),
             application_pending: self.application_pending,
         }
     }
@@ -302,9 +292,9 @@ impl<'key, 'buf, A: Application, const F: usize, const N: usize> Peer<'key, 'buf
                 }
                 self.retire_core();
                 self.phase = Phase::Validating;
-                if let Some(held) = self.held.take() {
-                    self.pending_input[..held.len].zeroize();
-                    self.link.release(held.delivery).map_err(|e| e.reason)?;
+                if let Some((held, delivery)) = self.input.take() {
+                    drop(held);
+                    self.link.release(delivery).map_err(|e| e.reason)?;
                 }
             }
             (_, Status::Closed) => return Err(Error::Closed),
@@ -343,9 +333,7 @@ impl<'key, 'buf, A: Application, const F: usize, const N: usize> Peer<'key, 'buf
             self.set_reachability(None);
             self.retire_core();
             self.link.cancel();
-            if let Some(held) = self.held.take() {
-                self.pending_input[..held.len].zeroize();
-            }
+            drop(self.input.take());
             self.phase = Phase::Closed;
         }
     }
@@ -357,17 +345,16 @@ impl<'key, 'buf, A: Application, const F: usize, const N: usize> Peer<'key, 'buf
         if self.core.has_pending() {
             return Ok(());
         }
-        if let Some(held) = self.held.take() {
-            let frame = &mut self.pending_input[..held.len];
+        if let Some((mut held, delivery)) = self.input.take() {
             let outcome = consume(
                 &mut self.core,
                 &mut self.application,
                 &mut self.discovery,
-                frame,
+                OpenInput::InPlace(held.bytes_mut()),
                 context,
             );
-            frame.zeroize();
-            self.link.release(held.delivery).map_err(|e| e.reason)?;
+            drop(held);
+            self.link.release(delivery).map_err(|e| e.reason)?;
             let _delivery = outcome?;
             return Ok(());
         }
@@ -379,7 +366,7 @@ impl<'key, 'buf, A: Application, const F: usize, const N: usize> Peer<'key, 'buf
         let result = self.core.tick(now, context.entropy);
         notify_core_transition(&mut self.application, before, self.core.monitor());
         result?;
-        let application_limit = self.pending_input.len() - RECORD_PREFIX;
+        let application_limit = self.input.capacity() - RECORD_PREFIX;
         if self.core.established()
             && !self.core.has_pending()
             && let Some(message) = self.application.outgoing_at(context.sample)?
@@ -409,17 +396,19 @@ impl<'key, 'buf, A: Application, const F: usize, const N: usize> Peer<'key, 'buf
         &mut self,
         context: &mut TransportContext<'_, impl Entropy>,
     ) -> Result<Option<Delivery>, Error> {
-        if self.core.has_pending() || self.held.is_some() {
+        if self.core.has_pending() {
             return Ok(None);
         }
-        let core_limit = self.pending_input.len();
+        let Some(scratch) = self.input.scratch() else {
+            return Ok(None);
+        };
         self.link.deliver_reassembled(|frame| match frame {
-            Reassembled::Core(frame) if frame.len() > core_limit => Ok(Delivery::Dropped),
+            Reassembled::Core(frame) if frame.len() > scratch.len() => Ok(Delivery::Dropped),
             Reassembled::Core(frame) => consume(
                 &mut self.core,
                 &mut self.application,
                 &mut self.discovery,
-                frame,
+                OpenInput::Reassembled { frame, scratch },
                 context,
             ),
             Reassembled::Routed(frame) => Ok(self.application.routed(frame, context.sample)),
@@ -457,7 +446,7 @@ impl<A: Application, const F: usize, const N: usize> Transport for Peer<'_, '_, 
     fn receive(
         &mut self,
         peer: EddsaPublicKey,
-        message: &[u8],
+        message: &mut [u8],
         context: &mut TransportContext<'_, impl Entropy>,
     ) -> Result<Delivery, Error> {
         if peer != self.remote {
@@ -472,24 +461,23 @@ impl<A: Application, const F: usize, const N: usize> Transport for Peer<'_, '_, 
                     .drain_reassembled(context)?
                     .unwrap_or(Delivery::Consumed))
             }
-            Ok(Received::Payload { frame, delivery }) if frame.len() > self.pending_input.len() => {
-                self.link.release(delivery).map_err(|e| e.reason)?;
-                Ok(Delivery::Dropped)
-            }
-            Ok(Received::Payload { frame, delivery }) if self.core.has_pending() => {
-                self.pending_input[..frame.len()].copy_from_slice(frame);
-                self.held = Some(Pending {
-                    len: frame.len(),
-                    delivery,
-                });
-                Ok(Delivery::Consumed)
-            }
-            Ok(Received::Payload { frame, delivery }) => {
+            Ok(Received::Payload(delivery)) => {
+                if message.len() > self.input.capacity() {
+                    self.link.release(delivery).map_err(|e| e.reason)?;
+                    return Ok(Delivery::Dropped);
+                }
+                if self.core.has_pending() {
+                    if let Err(rejected) = self.input.retain(message, delivery) {
+                        self.link.release(rejected.value).map_err(|e| e.reason)?;
+                        return Err(rejected.reason);
+                    }
+                    return Ok(Delivery::Consumed);
+                }
                 let outcome = consume(
                     &mut self.core,
                     &mut self.application,
                     &mut self.discovery,
-                    frame,
+                    OpenInput::InPlace(message),
                     context,
                 );
                 self.link.release(delivery).map_err(|e| e.reason)?;
@@ -535,7 +523,10 @@ impl<A: Application, const F: usize, const N: usize> Transport for Peer<'_, '_, 
                 &mut self.control,
                 context.entropy,
                 || Ok(context.signed),
-                |bytes| admit.take().ok_or(Error::Conflict)?(Outgoing::Buffered(bytes)),
+                |bytes| {
+                    let frame = FrameParts::new(bytes, &[])?;
+                    admit.take().ok_or(Error::Conflict)?(Outgoing::Buffered(frame))
+                },
             )?
             .is_some()
             || self.phase != Phase::Validated
@@ -616,12 +607,13 @@ impl<A: Application, const F: usize, const N: usize> Transport for Peer<'_, '_, 
         if matches!(self.phase, Phase::WaitingForTcp | Phase::Closed) {
             return Ok(TransportDeadlines::default());
         }
-        let elapsed =
-            if !self.core.has_pending() && (self.held.is_some() || self.link.has_reassembled()) {
-                Some(MonoInstant(0))
-            } else {
-                self.link.next_deadline()?
-            };
+        let elapsed = if !self.core.has_pending()
+            && (!self.input.is_available() || self.link.has_reassembled())
+        {
+            Some(MonoInstant(0))
+        } else {
+            self.link.next_deadline()?
+        };
         let app = if self.established() && !self.core.has_pending() {
             self.application.outgoing_deadlines()
         } else {
@@ -676,20 +668,37 @@ impl<A: Application, const F: usize, const N: usize> Transport for Peer<'_, '_, 
     }
 }
 
+enum OpenInput<'view> {
+    InPlace(&'view mut [u8]),
+    Reassembled {
+        frame: &'view [u8],
+        scratch: &'view mut [u8],
+    },
+}
+
 fn consume<const F: usize>(
     core: &mut CorePeer<'_, '_, F>,
     application: &mut impl Application,
     discovery: &mut Discovery<'_>,
-    frame: &[u8],
+    input: OpenInput<'_>,
     context: &mut TransportContext<'_, impl Entropy>,
 ) -> Result<Delivery, Error> {
     let before = core.monitor();
     let sample = context.sample;
     let now = sample.absolute;
-    let event = core.receive(now.as_micros(), frame, context.entropy, |message| {
+    let deliver = |message: &[u8]| {
         discovery.receive(now, message, application);
         application.received_at(message, sample);
-    });
+    };
+    let event = match input {
+        OpenInput::InPlace(frame) => {
+            core.receive_in_place(now.as_micros(), frame, context.entropy, deliver)
+        }
+        OpenInput::Reassembled { frame, scratch } => {
+            // Reassembly keeps the exact ciphertext for duplicate fragment checks.
+            core.receive(now.as_micros(), frame, context.entropy, scratch, deliver)
+        }
+    };
     notify_core_transition(application, before, core.monitor());
     match event {
         Ok(_) => Ok(Delivery::Consumed),

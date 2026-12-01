@@ -4,9 +4,11 @@ This bridge connects the DV actor to the existing Engine/accepted-MQ Server. It 
 
 ## Public interface
 
-`Bridge::adopt_at(server, actor, limits, native_epoch)` takes the exact original Owner `Clock::native_bound(MonoInstant(0))`; it does not calibrate a fresh clock. `sync_neighbours` uses validated direct queue generations. `sync_paths` explicitly selects `SendPolicy::Bidirectional` and installs only the Actor's send-eligible route, fixed native lifetime and maximum plaintext. That policy accepts local-probe confirmation or a still-current, signed inverse route whose full reverse-link history and source watermark have actually passed the route layer. An inverse route remains `Freshness::Passive` with `rtt: None`; no local probe/measurement is manufactured. Receiving a private Granted by itself creates no return queue.
+`Bridge::adopt_at(server, actor, limits, native_epoch)` takes the exact original Owner `Clock::native_bound(MonoInstant(0))`; it does not calibrate a fresh clock. `sync_neighbours` registers validated Engine queue generations. Ingress and egress use the same queue index; egress also checks the exact Actor lease before the Engine revalidates the original queue. `sync_paths` explicitly selects `SendPolicy::Bidirectional` and installs only the Actor's send-eligible route, fixed native lifetime and maximum plaintext. That policy accepts local-probe confirmation or a still-current, signed inverse route whose full reverse-link history and source watermark have actually passed the route layer. An inverse route remains `Freshness::Passive` with `rtt: None`; no local probe/measurement is manufactured. Receiving a private Granted by itself creates no return queue.
 
-Inbound `receive_one` fairly handles complete native frames and Engine-reassembled outer DV bodies. The actor's explicit incoming disposition retains the same source, immutable body and first deadline on Deferred; Rejected/Expired consumes only that original input when physical FC disposal can proceed. A Source failure does not consume the frame as a remote protocol refusal. Every assembly is tagged with its first `Option<Source>`: None, old Source and replacement Source cannot combine. Reassembly completion carries the first expiry. Source retirement removes the exact old assemblies/held bodies before gate release. Only the actor's private `Granted` enters `deliver`, which reuses the original Flow/reliability/fragment/backchannel/CORE dispatcher. Completed plaintext held by CORE backpressure stays charged to its same Ingress and is not reprocessed as a fresh envelope.
+Inbound `receive_one` fairly handles complete native frames and Engine-reassembled outer DV bodies. The actor's explicit incoming disposition retains the same source, immutable body and first deadline on Deferred; Rejected/Expired consumes only that original input when physical FC disposal can proceed. A Source failure does not consume the frame as a remote protocol refusal. Every assembly is tagged with its first `Option<Source>`: None, old Source and replacement Source cannot combine. Reassembly completion carries the first expiry. Source retirement removes the exact old assemblies/held bodies before gate release.
+
+Only the actor's private `Granted` enters `deliver`. Engine admission can take the original backing for CORE. During backpressure a reliable message keeps its body in the actor and its dispatch state in the Engine, so retrying does not record the ACK again. A completed fragment assembly keeps its reassembled body in the Engine until it is admitted or the original ingress ends.
 
 That grant authorizes authenticated dispatch, not a return route. Incoming FLOW,
 ACK and signed1304 responses can precede a usable reverse path. A1304 still has
@@ -19,7 +21,7 @@ incoming packet's remaining deadline.
 
 Outbound CORE Jobs select an actually send-eligible virtual path through the existing `transmit_job`. The selected policy travels with the original path and immutable VirtualIntent into `SendOptions`; final Actor admission rechecks the same RouteId, target, first hop, policy and original proof generation rather than choosing a replacement route. The original Job, UUID/span, coverage, Flow budget, ACK and retry records remain the single owners. Bounded virtual staging supplies one original inner frame to Actor boxing. The production `transport-service-std::dv_transmit::Transmit` consumes the shared Scheduler's private persisted DV Stamp, then calls `send_virtual` with that exact budget and path. A true inner remote-ACK retry makes a fresh crypto attempt/nonce. WouldBlock/partial native IO retains the original already-sealed bytes. Control bypass comes only from the original Engine Job policy.
 
-`queue_output` stages a Actor output as a normal direct Engine Job. It may therefore use the existing large-packet fragments/reliable envelope and retransmission algorithm. The concrete synchronous observer in `poll_server`, `poll_tick` and `poll_retry` calls Actor `queued` only after actual1209 MQ admission, and `exposed` only after positive bytes. `settle_send` aggregates original1210 SEND_ACK outcomes over all original spans before Actor `written`; this is the communicator's report, not remote processing. Local written metadata can be taken while the original common Job still waits for its remote ACK. The Written-to-take gap accepts that same immutable common Job retry without consulting an already-finished Actor output. An MTU too small for the fragment header fails explicitly, without subtraction underflow.
+`queue_output` stages an Actor packet as a direct Engine job, moving its original allocation if the communicator prefix and retained capacity fit. Otherwise the job keeps a compact copy. Successful staging releases the Actor's packet storage; the job owns any fragmentation, reliability and retry. The observer calls `queued` only after actual SEND (1209) MQ admission and `exposed` only after a positive write. `settle_send` aggregates SEND_ACK (1210) over the original spans before reporting `written`. The job can still await a remote ACK after local completion.
 
 The synchronous native observer has one result handoff for normal IO, scheduled
 ticks and retained retries. It consumes the same original-parent retirement
@@ -61,12 +63,15 @@ On closure: `begin_close`, fairly enumerate Actor input/output states, settle/re
 
 All added pools are bounded by caller limits and existing Engine bytes. No new registry dependency is required. Existing ordinary Framed vectored IO is retained. The standard [TRANSPORT service](../transport-service-std/README.md) constructs this bridge and the DV actor in `dv_program`, drives them through `dv_driver` and supplies durable scheduler reservations through `dv_transmit`. The normal executable enters that composition through `foreground::service` and `session::run`. Existing live replay and persisted sender watermark scopes remain unchanged; no cross-restart exact-nonce disk protocol is added.
 
-`sync_paths` reports true only for path installation/withdrawal. The
-standard DV driver consumes that local progress even when the number of direct
-neighbours did not change; newly queued CORE notifications and control work
-therefore get another owner turn. Stable paths do not create a ready-spin. Discovery completes on the same actually usable `SendPath.life`, preserving its
-original Passive/Confirmed evidence and fixed native hard instead of requiring a
-closed local probe cycle that an acyclic A--B--C topology cannot supply.
+`sync_paths` uses one validated route observation. A completed reconciliation
+is reused until route metadata, first-hop availability or the source deadline
+changes. Route expiry invalidates the observation; a partial reconciliation
+always retries. The route index yields the preferred eligible path for each
+target in order. The bridge merges that stream with its published ledger, and
+the monitor uses the same ranking without a separate candidate buffer.
+The driver wakes after actual installation or withdrawal so queued CORE
+notifications and control work get another turn. Discovery uses the original
+fixed deadline and evidence in `SendPath.life`.
 
 The existing Engine `control_route_fits` and common `transmit_job` select these
 installed virtual paths for ordinary traffic and return FLOW. FLOW stays

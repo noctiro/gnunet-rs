@@ -1,7 +1,16 @@
 //! Incremental standard GNUnet frame stream; never a private length envelope.
+use core::{
+    num::NonZeroUsize,
+    task::{Poll, ready},
+};
 use gnunet_types::Error;
-use gnunet_wire::official::{Frame, MessageHeader};
+use gnunet_wire::official::{HEADER_LEN, MessageHeader};
 use zeroize::Zeroize;
+
+mod storage;
+pub use storage::Slot;
+use storage::Storage;
+
 /// Exact progress on the caller's original input suffix.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Progress {
@@ -10,130 +19,247 @@ pub struct Progress {
     /// One complete original frame is held until explicit release.
     pub ready: bool,
 }
-/// One bounded caller-buffer frame. It admits no following frame while held,
-/// letting actual communicator/QUIC flow control propagate downstream pressure.
+/// One bounded receive slot with a held frame and any bytes from the same read.
+/// A held frame blocks further reads until the consumer releases it.
 pub struct Decoder<'buf> {
-    buffer: &'buf mut [u8],
-    used: usize,
-    expected: Option<usize>,
+    storage: Storage<'buf>,
+    start: usize,
+    end: usize,
+    expected: Option<NonZeroUsize>,
     limit: usize,
 }
 impl<'buf> Decoder<'buf> {
     /// Buffer must hold a whole admitted frame. Failure changes no input.
     pub fn new(buffer: &'buf mut [u8], limit: usize) -> Result<Self, Error> {
-        Self::validate(buffer.len(), limit)?;
-        Ok(Self::validated(buffer, limit))
+        Self::new_in(&mut Some(Slot::borrowed(buffer)), limit)
     }
-    pub(crate) fn validate(bytes: usize, limit: usize) -> Result<(), Error> {
-        if !(4..=65535).contains(&limit) {
-            return Err(Error::InvalidInput);
-        }
-        if bytes < limit {
-            return Err(Error::Capacity);
-        }
-        Ok(())
-    }
-    pub(crate) fn validated(buffer: &'buf mut [u8], limit: usize) -> Self {
+    pub(crate) fn validated(slot: Slot<'buf>, limit: usize) -> Self {
         Self {
-            buffer,
-            used: 0,
+            storage: Storage::new(slot),
+            start: 0,
+            end: 0,
             expected: None,
             limit,
         }
     }
     /// Retain the caller's original loan on every admission failure. Validate
     /// before the last take; assembly after successful take cannot fail.
-    pub fn new_in(loan: &mut Option<&'buf mut [u8]>, limit: usize) -> Result<Self, Error> {
-        let bytes = loan.as_ref().ok_or(Error::InvalidInput)?.len();
-        Self::validate(bytes, limit)?;
+    pub fn new_in(loan: &mut Option<Slot<'buf>>, limit: usize) -> Result<Self, Error> {
+        loan.as_ref().ok_or(Error::InvalidInput)?.validate(limit)?;
         match loan.take() {
-            Some(buffer) => Ok(Self::validated(buffer, limit)),
+            Some(slot) => Ok(Self::validated(slot, limit)),
             None => Err(Error::InvalidInput),
         }
     }
     /// Consume at most the current frame; arbitrary transport segmentation and
     /// multiple frames per read are supported without dropping the suffix.
     pub fn push(&mut self, input: &[u8]) -> Result<Progress, Error> {
-        if self.ready() {
-            return Ok(Progress {
+        let mut ready = self.inspect()?;
+        let mut consumed = 0;
+        while consumed < input.len() && !ready {
+            let missing = self.expected.map_or(HEADER_LEN, NonZeroUsize::get) - self.buffered();
+            let window = self.writable();
+            let count = missing.min(input.len() - consumed).min(window.len());
+            window[..count].copy_from_slice(&input[consumed..consumed + count]);
+            self.end += count;
+            consumed += count;
+            ready = self.inspect()?;
+        }
+        Ok(Progress { consumed, ready })
+    }
+    // A native reader can write directly into the slab. Keep any read-ahead
+    // behind the frame and wait for its release before exposing the next one.
+    pub(crate) fn poll_read<E: From<Error>>(
+        &mut self,
+        read: impl FnOnce(&mut [u8]) -> Poll<Result<usize, E>>,
+    ) -> Poll<Result<Option<Progress>, E>> {
+        if self.inspect()? {
+            return Poll::Ready(Ok(Some(Progress {
                 consumed: 0,
                 ready: true,
-            });
+            })));
         }
-        let mut consumed = 0;
-        while consumed < input.len() && !self.ready() {
-            let target = self.expected.unwrap_or(4);
-            let count = (target - self.used).min(input.len() - consumed);
-            self.buffer[self.used..self.used + count]
-                .copy_from_slice(&input[consumed..consumed + count]);
-            self.used += count;
-            consumed += count;
-            if self.used == 4 && self.expected.is_none() {
-                let size = MessageHeader::decode(&self.buffer[..4])?.size();
-                if size > self.limit {
-                    return Err(Error::TooLarge);
-                }
-                self.expected = Some(size);
-            }
+        let window = self.writable();
+        let capacity = window.len();
+        let count = ready!(read(window))?;
+        if count > capacity {
+            return Poll::Ready(Err(Error::InvalidInput.into()));
         }
-        Ok(Progress {
-            consumed,
-            ready: self.ready(),
-        })
+        if count == 0 {
+            return Poll::Ready(Ok(None));
+        }
+        self.end += count;
+        Poll::Ready(Ok(Some(Progress {
+            consumed: count,
+            ready: self.inspect()?,
+        })))
+    }
+
+    fn inspect(&mut self) -> Result<bool, Error> {
+        let buffered = self.buffered();
+        if let Some(size) = self.expected {
+            return Ok(size.get() <= buffered);
+        }
+        if buffered < HEADER_LEN {
+            return Ok(false);
+        }
+        let size = MessageHeader::decode(&self.storage.bytes()[self.start..self.end])?.size();
+        let size = NonZeroUsize::new(size).ok_or(Error::InvalidInput)?;
+        if size.get() > self.limit {
+            return Err(Error::TooLarge);
+        }
+        #[cfg(feature = "alloc")]
+        self.storage.materialize(self.limit)?;
+        self.expected = Some(size);
+        Ok(size.get() <= buffered)
+    }
+
+    fn writable(&mut self) -> &mut [u8] {
+        // If even this frame cannot fit at its current offset, reclaim the
+        // released prefix before asking the provider for a short read.
+        let bytes = self.storage.bytes_mut();
+        let limit = self.limit.min(bytes.len());
+        if self.expected.map_or(HEADER_LEN, NonZeroUsize::get) > limit - self.start {
+            let buffered = self.end - self.start;
+            bytes.copy_within(self.start..self.end, 0);
+            bytes[self.start.max(buffered)..self.end].zeroize();
+            self.start = 0;
+            self.end = buffered;
+        }
+        &mut bytes[self.end..limit]
     }
     /// Exact original complete frame, not proof of peer authenticity.
     pub fn frame(&self) -> Result<&[u8], Error> {
-        if !self.ready() {
-            return Err(Error::NotReady);
-        }
-        let bytes = &self.buffer[..self.used];
-        Frame::decode(bytes)?;
-        Ok(bytes)
+        let end = self.frame_end().ok_or(Error::NotReady)?;
+        // The header was checked before setting the expected extent.
+        Ok(&self.storage.bytes()[self.start..end])
     }
     /// Actual consumer copied/admitted the original frame; release its bytes.
     /// Returned byte count is local reclamation, not a remote FC/ACK receipt.
     pub fn release(&mut self) -> Result<usize, Error> {
-        if !self.ready() {
-            return Err(Error::NotReady);
+        let end = self.frame_end().ok_or(Error::NotReady)?;
+        let released = end - self.start;
+        self.storage.bytes_mut()[self.start..end].zeroize();
+        self.expected = None;
+        self.start = end;
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
         }
-        let len = self.used;
-        self.clear();
-        Ok(len)
+        Ok(released)
     }
     /// Stream FIN is valid only at a complete frame boundary. A held full frame
-    /// can still be delivered after FIN; truncated bytes are never promoted.
+    /// can still be delivered after FIN. Drain any read-ahead before closing.
     pub fn finish(&self) -> Result<(), Error> {
-        if self.used != 0 && !self.ready() {
-            Err(Error::Truncated)
-        } else {
-            Ok(())
+        if self.buffered() == 0 {
+            return Ok(());
+        }
+        match self.frame_end() {
+            Some(end) if end == self.end => Ok(()),
+            Some(_) => Err(Error::NotReady),
+            None => Err(Error::Truncated),
         }
     }
-    /// Consume this local parser, wipe the entire original loan, and return it
-    /// for caller reuse. No stream/IO close or consumer completion is implied.
-    pub fn recycle(mut self) -> &'buf mut [u8] {
-        self.buffer.zeroize();
-        self.used = 0;
-        self.expected = None;
-        core::mem::take(&mut self.buffer)
+    /// Return the original slot. Wipe a borrowed slab or wipe and free a
+    /// deferred allocation. No stream close or consumer completion is implied.
+    pub fn recycle(self) -> Slot<'buf> {
+        self.storage.recycle()
     }
-    /// Exact local held bytes, including an incomplete header.
+    /// Bytes still owned by the parser, including any read-ahead.
     pub const fn buffered(&self) -> usize {
-        self.used
+        self.end - self.start
     }
     /// True only when all declared original bytes are present.
     pub fn ready(&self) -> bool {
-        self.expected == Some(self.used)
+        self.frame_end().is_some()
+    }
+
+    fn frame_end(&self) -> Option<usize> {
+        self.expected
+            .map(NonZeroUsize::get)
+            .filter(|&len| len <= self.buffered())
+            .map(|len| self.start + len)
     }
     /// Clock-free source retirement, with no invented consumer completion.
     pub fn clear(&mut self) {
-        self.buffer[..self.used].zeroize();
-        self.used = 0;
+        self.storage.bytes_mut()[self.start..self.end].zeroize();
+        self.start = 0;
+        self.end = 0;
         self.expected = None;
     }
 }
-impl Drop for Decoder<'_> {
-    fn drop(&mut self) {
-        self.buffer.zeroize()
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Check the receive boundary, allocation reuse and retirement"
+    )]
+    fn deferred_slot_allocates_at_the_first_valid_header() -> Result<(), Error> {
+        const LIMIT: usize = 12;
+        let mut loan = Some(Slot::lazy());
+        let mut decoder = Decoder::new_in(&mut loan, LIMIT)?;
+        assert!(loan.is_none());
+        assert_eq!(decoder.poll_read::<Error>(|_| Poll::Pending), Poll::Pending);
+        assert!(matches!(decoder.storage, Storage::Header(_)));
+        assert_eq!(decoder.push(&[0, 13, 0, 1]), Err(Error::TooLarge));
+        assert!(matches!(decoder.storage, Storage::Header(_)));
+        decoder.clear();
+
+        let mut input: &[u8] = &[0, 6, 0, 1, 42, 43, 0, 4, 0, 2];
+        let mut read = |window: &mut [u8]| {
+            let (bytes, rest) = input.split_at(input.len().min(window.len()).min(2));
+            window[..bytes.len()].copy_from_slice(bytes);
+            input = rest;
+            Poll::Ready(Ok::<_, Error>(bytes.len()))
+        };
+        assert_eq!(
+            decoder.poll_read(&mut read),
+            Poll::Ready(Ok(Some(Progress {
+                consumed: 2,
+                ready: false
+            })))
+        );
+        assert!(matches!(decoder.storage, Storage::Header(_)));
+        assert_eq!(
+            decoder.poll_read(&mut read),
+            Poll::Ready(Ok(Some(Progress {
+                consumed: 2,
+                ready: false
+            })))
+        );
+        assert!(matches!(decoder.storage, Storage::Owned(ref slab) if slab.len() == LIMIT));
+        let allocation = decoder.storage.bytes().as_ptr();
+        assert_eq!(
+            decoder.poll_read(read),
+            Poll::Ready(Ok(Some(Progress {
+                consumed: 2,
+                ready: true
+            })))
+        );
+        assert_eq!(decoder.frame()?, &[0, 6, 0, 1, 42, 43]);
+        assert_eq!(
+            decoder.poll_read::<Error>(|_| Poll::Ready(Err(Error::Conflict))),
+            Poll::Ready(Ok(Some(Progress {
+                consumed: 0,
+                ready: true
+            })))
+        );
+        assert_eq!(decoder.release()?, 6);
+        assert!(decoder.push(input)?.ready);
+        assert_eq!(decoder.frame()?, &[0, 4, 0, 2]);
+        assert_eq!(decoder.storage.bytes().as_ptr(), allocation);
+        assert_eq!(decoder.release()?, 4);
+        decoder.finish()?;
+
+        loan = Some(decoder.recycle());
+        assert!(matches!(
+            Decoder::new_in(&mut loan, LIMIT)?.storage,
+            Storage::Header(_)
+        ));
+        Ok(())
     }
 }

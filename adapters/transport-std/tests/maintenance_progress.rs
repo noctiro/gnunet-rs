@@ -487,7 +487,7 @@ async fn retiring_observer_yields_before_writing_an_already_admitted_parent() ->
     let a = native.server.dv_enqueue_output(
         &source,
         &queue,
-        &first,
+        first.as_slice().into(),
         true,
         Instant::now() + Duration::from_secs(2),
         TIMES,
@@ -499,7 +499,7 @@ async fn retiring_observer_yields_before_writing_an_already_admitted_parent() ->
     let b = native.server.dv_enqueue_output(
         &source,
         &queue,
-        &second,
+        second.as_slice().into(),
         true,
         Instant::now() + Duration::from_secs(2),
         TIMES,

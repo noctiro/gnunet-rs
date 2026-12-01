@@ -39,9 +39,14 @@ admitted effect, returning its owned original action plus original completion.
 `reject_effect(id, Error)` retires an unadmitted action as Unsent. Completion
 is Written, Unsent(Error), or Lost(Error); it is an IPC/transport fact, not a
 remote semantic ACK. Close must retire every admitted host action explicitly.
-`shutdown() -> Result<(),Error>` queues closes of ports/peers and retires clients without manufacturing
-success. `is_closed()` stops admission; `pending_effects()` includes admitted
-debts and `is_quiescent()` requires closed plus zero remaining effects. Old GroupId input is rejected, including old callbacks after recreate.
+`visit_retirements(&mut RetirementCursor, visit)` exposes newly published,
+outstanding group and peer closes before I/O. It leaves effect admission and
+completion unchanged. A failed visit leaves the cursor unchanged, so the host
+must allow repeated revocation of the same native owners.
+`shutdown() -> Result<(), Error>` queues group port closes and retires clients.
+`is_closed()` stops admission; `pending_effects()` includes admitted debts and
+`is_quiescent()` also requires those effects to retire. Old GroupId input is
+rejected, including old callbacks after subgroup recreation.
 
 `Action`: OpenPort{group,hash}, ClosePort{group,hash}, Connect{group,peer},
 ClosePeer{group,peer}, PeerSend{group,peer,message:PeerOutput},
@@ -72,7 +77,7 @@ no probability/independence proof). Count zero completes locally with no wire.
 ClosePort is an aggregate owner retirement: the host first physically retires all
 channels of that original GroupId, preserves their original effect outcomes,
 then closes that port and completes the original ClosePort effect. Known
-peers without an channel do not create per-peer shutdown effects. Limits
+peers without a channel do not create per-peer shutdown effects. Limits
 require effects >= groups; when admitted originals temporarily occupy these slots,
 stop new input, drain their terminals, and retry shutdown on Capacity.
 

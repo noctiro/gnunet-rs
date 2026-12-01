@@ -6,7 +6,10 @@ use crate::{
 };
 use alloc::{sync::Arc, vec::Vec};
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
-use gnunet_hello::{AbsoluteTime, HelloBuilder, Limits, SignatureProfile};
+use gnunet_hello::{
+    AbsoluteTime, BlockHeader, Limits, MESSAGE_FIXED_LEN, SIGNATURE_PURPOSE, SIGNED_PAYLOAD_LEN,
+    SignatureProfile, replace_message_signature,
+};
 use gnunet_types::Error;
 
 /// An original aggregate generation, distinct from another refresh of the same
@@ -43,11 +46,9 @@ enum Phase {
 /// keeps at most its configured count; preparing one never signs or writes.
 pub struct HelloCandidate {
     id: HelloOfferId,
-    region: [u8; 80],
+    region: [u8; SIGNED_PAYLOAD_LEN],
     expiry: AbsoluteTime,
-    uris: Vec<u8>,
-    message: Vec<u8>,
-    limits: Limits,
+    message: Option<Vec<u8>>,
     phase: Phase,
     live: bool,
 }
@@ -68,46 +69,36 @@ impl HelloCandidate {
                 .filter(|end| *end != u64::MAX)
                 .ok_or(Error::Overflow)?,
         );
-        let limits = Limits {
-            maximum_input_bytes: u16::MAX as usize,
+        let addresses = set.addresses(Limits {
+            maximum_input_bytes: usize::from(u16::MAX),
             maximum_address_bytes: bounds.address_bytes,
             maximum_addresses: maximum_records,
-        };
-        let mut uris = Vec::new();
-        uris.try_reserve_exact(bounds.address_bytes)
-            .map_err(|_| Error::Capacity)?;
-        uris.resize(bounds.address_bytes, 0);
-        let (region, used) = {
-            let mut builder = HelloBuilder::new(&mut uris, limits);
-            for uri in set.uris() {
-                builder.add_address(uri)?;
-            }
-            let placeholder = builder.with_signature(
-                authority.peer(),
-                EddsaSignature::from_bytes([0; 64]),
-                expiry,
-            );
-            (
-                placeholder.signed_payload(profile)?,
-                builder.address_bytes().len(),
-            )
-        };
-        uris.truncate(used);
-        let length = gnunet_hello::MESSAGE_FIXED_LEN
-            .checked_add(used)
+        })?;
+        let length = MESSAGE_FIXED_LEN
+            .checked_add(addresses.as_bytes().len())
             .ok_or(Error::Capacity)?;
         // Public PS record is HELLO bytes plus60+10+25, not PILS's72B prefix.
         let record_length = length.checked_add(95).ok_or(Error::Capacity)?;
-        if record_length > bounds.hello_record_bytes || record_length > u16::MAX as usize {
+        if record_length > bounds.hello_record_bytes || record_length > usize::from(u16::MAX) {
             return Err(Error::Capacity);
         }
-        let mut message = Vec::new();
-        if used != 0 {
-            message
+        let hello = addresses.with_header(BlockHeader {
+            peer: authority.peer(),
+            signature: EddsaSignature::from_bytes([0; 64]),
+            expiration: expiry,
+        });
+        let region = hello.signed_payload(profile)?;
+        let (message, phase) = if addresses.is_empty() {
+            (None, Phase::Verified)
+        } else {
+            let mut frame = Vec::new();
+            frame
                 .try_reserve_exact(length)
                 .map_err(|_| Error::Capacity)?;
-            message.resize(length, 0);
-        }
+            frame.resize(length, 0);
+            hello.encode_message(&mut frame)?;
+            (Some(frame), Phase::Offered)
+        };
         Ok(Self {
             id: HelloOfferId {
                 scope: Arc::new(()),
@@ -116,14 +107,8 @@ impl HelloCandidate {
             },
             region,
             expiry,
-            uris,
             message,
-            limits,
-            phase: if used == 0 {
-                Phase::Verified
-            } else {
-                Phase::Offered
-            },
+            phase,
             live: true,
         })
     }
@@ -131,12 +116,16 @@ impl HelloCandidate {
     pub fn id(&self) -> &HelloOfferId {
         &self.id
     }
+    /// Aggregate address revision captured by this original offer.
+    pub fn publication_id(&self) -> &PublicationId {
+        &self.id.set
+    }
     /// Whether this immutable candidate still describes the desired URI set.
     pub fn matches(&self, set: &Publication<'_>, authority: &Authority) -> bool {
         self.live && self.id.set == *set.id() && self.id.authority == *authority
     }
     /// Exact original 80-byte purpose-7 region shared by signing and verification.
-    pub fn signed_region(&self) -> &[u8; 80] {
+    pub fn signed_region(&self) -> &[u8; SIGNED_PAYLOAD_LEN] {
         &self.region
     }
     /// Expected original signer.
@@ -155,29 +144,6 @@ impl HelloCandidate {
     pub fn needs_signature(&self) -> bool {
         self.live && self.phase == Phase::Offered
     }
-    /// Rebuild the original immutable set in caller-owned common scratch. Failure
-    /// never consumes a signing offer or modifies its retained canonical bytes.
-    pub fn with_builder<T>(
-        &self,
-        scratch: &mut [u8],
-        f: impl FnOnce(&HelloBuilder<'_>) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        if !self.needs_signature() {
-            return Err(Error::Stale);
-        }
-        if scratch.len() < self.uris.len() {
-            return Err(Error::Capacity);
-        }
-        let mut builder = HelloBuilder::new(scratch, self.limits);
-        for uri in self
-            .uris
-            .split(|byte| *byte == 0)
-            .filter(|uri| !uri.is_empty())
-        {
-            builder.add_address(uri)?;
-        }
-        f(&builder)
-    }
     /// Note actual original native signing admission exactly once.
     pub fn signing_admitted(&mut self, id: &HelloOfferId) -> Result<(), Error> {
         if self.id != *id || !self.needs_signature() {
@@ -186,14 +152,12 @@ impl HelloCandidate {
         self.phase = Phase::Issued;
         Ok(())
     }
-    /// Attach the actual verified signature with the common HELLO encoder. An
-    /// insufficient scratch buffer leaves this original issued offer retryable.
+    /// Verify and attach the actual signature to the prepared frame in place.
     pub fn signed(
         &mut self,
         id: &HelloOfferId,
         peer: EddsaPublicKey,
         signature: EddsaSignature,
-        scratch: &mut [u8],
     ) -> Result<bool, Error> {
         if self.id != *id || self.phase != Phase::Issued {
             return Err(Error::Stale);
@@ -201,29 +165,19 @@ impl HelloCandidate {
         if peer != self.peer() {
             return Err(Error::Authentication);
         }
-        peer.verify(7, &self.region, &signature)?;
+        peer.verify(SIGNATURE_PURPOSE, &self.region, &signature)?;
         if !self.live {
             self.phase = Phase::Refused;
             return Ok(false);
         }
-        if scratch.len() < self.uris.len() {
-            return Err(Error::Capacity);
-        }
-        let mut builder = HelloBuilder::new(scratch, self.limits);
-        for uri in self.uris.split(|b| *b == 0).filter(|uri| !uri.is_empty()) {
-            builder.add_address(uri)?;
-        }
-        builder
-            .with_signature(peer, signature, self.expiry)
-            .encode_message(&mut self.message)?;
+        replace_message_signature(self.message.as_mut().ok_or(Error::Stale)?, signature)?;
         self.phase = Phase::Verified;
         Ok(true)
     }
     /// Verified ordinary binary HELLO value, or a managed withdrawal for an empty
     /// original set. None outside Verified; no store/ACK has happened here.
     pub fn projection(&self) -> Option<Option<&[u8]>> {
-        (self.live && self.phase == Phase::Verified)
-            .then(|| (!self.uris.is_empty()).then_some(self.message.as_slice()))
+        (self.live && self.phase == Phase::Verified).then_some(self.message.as_deref())
     }
     /// Original backend admission, independent of actual durable completion.
     pub fn commit_started(&mut self, id: &HelloOfferId) -> Result<(), Error> {
@@ -267,7 +221,7 @@ impl HelloCandidate {
     /// of communicator FOREVER hints. Empty managed withdrawal has no periodic
     /// record to renew. Writing/Unknown never authorize a replacement effect.
     pub fn refresh_deadline(&self) -> Option<u64> {
-        (self.live && self.phase == Phase::Committed && !self.uris.is_empty())
+        (self.live && self.phase == Phase::Committed && self.message.is_some())
             .then(|| self.expiry.as_micros() - HELLO_TTL + REFRESH_CAP)
     }
     /// Retire original intent, keeping any admitted sign/store outcome owned.

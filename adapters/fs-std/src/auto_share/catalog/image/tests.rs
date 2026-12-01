@@ -46,12 +46,16 @@ fn diagnostic(error: &Error) -> std::result::Result<&FenceError, &'static str> {
         .ok_or("missing original catalog fence diagnostic")
 }
 
+fn write_bytes(image: &mut Image, bytes: &[u8]) -> std::result::Result<(), Error> {
+    image.write(bytes.len(), |file| file.write_all(bytes))
+}
+
 #[test]
 fn changed_held_contents_report_metadata_without_claiming_name_replacement() -> Result {
     let scratch = Scratch::new()?;
     let directory = scratch.directory()?;
     let mut image = Image::new(directory.as_file())?;
-    image.write(b"original")?;
+    write_bytes(&mut image, b"original")?;
     let original = image.original.as_ref().ok_or("missing original image")?;
     let before = original.snapshot.initial();
     let mut writer = directory.open_file_for_update(OsStr::new(IMAGE))?;
@@ -90,11 +94,11 @@ fn published_and_reopened_catalogs_retain_only_read_leases() -> Result {
     let scratch = Scratch::new()?;
     let directory = scratch.directory()?;
     let mut image = Image::new(directory.as_file())?;
-    image.write(b"original")?;
+    write_bytes(&mut image, b"original")?;
     let original = image.original.as_ref().ok_or("missing original image")?;
     filesystem::validate_readonly(&original.file)?;
     assert!((&original.file).write(b"changed").is_err());
-    image.write(b"replacement")?;
+    write_bytes(&mut image, b"replacement")?;
     let replacement = image.original.as_ref().ok_or("missing replacement image")?;
     filesystem::validate_readonly(&replacement.file)?;
     assert!((&replacement.file).write(b"changed").is_err());
@@ -104,11 +108,42 @@ fn published_and_reopened_catalogs_retain_only_read_leases() -> Result {
     );
 
     let mut reopened = Image::new(directory.as_file())?;
-    assert_eq!(reopened.read()?.as_deref(), Some(b"replacement".as_slice()));
+    let loaded = reopened.read(|input, len| {
+        let mut bytes = vec![0; len];
+        input.read_exact(&mut bytes)?;
+        Ok(bytes)
+    })?;
+    assert_eq!(loaded.as_deref(), Some(b"replacement".as_slice()));
     let read = reopened.original.as_ref().ok_or("missing reopened image")?;
     filesystem::validate_readonly(&read.file)?;
     assert!((&read.file).write(b"changed").is_err());
     assert_eq!(fs::read(scratch.0.join(IMAGE))?, b"replacement");
+    Ok(())
+}
+
+#[test]
+fn provisional_decode_cannot_accept_a_growing_original() -> Result {
+    let scratch = Scratch::new()?;
+    let directory = scratch.directory()?;
+    let mut writer = Image::new(directory.as_file())?;
+    write_bytes(&mut writer, b"original")?;
+
+    let mut reopened = Image::new(directory.as_file())?;
+    let error = reopened
+        .read(|input, len| {
+            let mut first = [0];
+            input.read_exact(&mut first)?;
+            let writable = directory.open_file_for_update(OsStr::new(IMAGE))?;
+            writable.set_len(len as u64 + 1)?;
+            Ok(first)
+        })
+        .err()
+        .ok_or("growing original image was accepted")?;
+    assert!(matches!(
+        diagnostic(&error)?.cause,
+        FenceCause::Extent { read_bytes: 9, .. }
+    ));
+    assert!(reopened.original.is_none());
     Ok(())
 }
 
@@ -160,7 +195,7 @@ fn changed_private_file_policy_preserves_the_native_cause() -> Result {
     let scratch = Scratch::new()?;
     let directory = scratch.directory()?;
     let mut image = Image::new(directory.as_file())?;
-    image.write(b"original")?;
+    write_bytes(&mut image, b"original")?;
     let original = image.original.as_ref().ok_or("missing original image")?;
     original
         .file

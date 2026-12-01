@@ -19,7 +19,7 @@ impl Source {
         let mut receive = Vec::new();
         receive
             .try_reserve_exact(MESSAGE_BYTES)
-            .map_err(io::Error::other)?;
+            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
         receive.resize(MESSAGE_BYTES, 0);
         let socket =
             RegisteredIo::from_descriptor(Monitor::subscribe()?).map_err(|(_, error)| error)?;

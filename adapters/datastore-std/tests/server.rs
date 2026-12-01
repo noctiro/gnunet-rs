@@ -104,13 +104,13 @@ async fn server(store: Store) -> TestResult<Server> {
     )
     .await?)
 }
-fn client<'id, 'slots, 'buffers>(
+fn client<'id, 'slots>(
     instance: &'id mut pure::Instance,
-    slots: &'slots mut [pure::Slot<'buffers>],
+    slots: &'slots mut [pure::OwnedSlot],
     reservations: &'slots mut [pure::ReservationSlot],
     socket: &Path,
-) -> TestResult<Client<'id, 'slots, 'buffers>> {
-    let core = pure::Client::new(
+) -> TestResult<Client<'id, 'slots>> {
+    let core = pure::OwnedClient::new(
         instance,
         slots,
         reservations,
@@ -132,7 +132,7 @@ fn client<'id, 'slots, 'buffers>(
     )?)
 }
 async fn exchange<'id>(
-    client: &mut Client<'id, '_, '_>,
+    client: &mut Client<'id, '_>,
     server: &mut Server,
     listeners: &[Listener<'_>],
     request: Request<'_>,
@@ -240,8 +240,7 @@ fn actual_client_roundtrip_selection_and_worker_joined_restart() -> TestResult {
         let mut service = server(Store::open(directory.store(), StoreLimits::default())?).await?;
         let original_uid = {
             let mut instance = pure::Instance::new();
-            let mut frame = [0; 512];
-            let mut slots = [pure::Slot::new(&mut frame)];
+            let mut slots = [pure::OwnedSlot::new()];
             let mut reservations = [pure::ReservationSlot::default(); 1];
             let mut native = client(
                 &mut instance,
@@ -473,8 +472,7 @@ fn actual_client_roundtrip_selection_and_worker_joined_restart() -> TestResult {
         let listeners = bound.listeners();
         let mut service = server(Store::open(directory.store(), StoreLimits::default())?).await?;
         let mut instance = pure::Instance::new();
-        let mut frame = [0; 512];
-        let mut slots = [pure::Slot::new(&mut frame)];
+        let mut slots = [pure::OwnedSlot::new()];
         let mut reservations = [];
         let mut native = client(
             &mut instance,
@@ -553,6 +551,163 @@ async fn read_frame(socket: &mut gnunet_service_runtime::local::Stream) -> io::R
     socket.read_exact(&mut frame[4..]).await?;
     Ok(frame)
 }
+
+#[test]
+fn soft_shutdown_retires_idle_clients_and_drains_ready_output() -> TestResult {
+    use gnunet_service_runtime::local::Stream;
+
+    let directory = Directory::new()?;
+    let config = directory.config()?;
+    runtime()?.block_on(async {
+        let bound =
+            BoundListeners::bind_configured(&config, b"datastore", LocalListenerAccess::Owner)
+                .await?;
+        let listeners = bound.listeners();
+        let mut service = server(Store::open(directory.store(), StoreLimits::default())?).await?;
+        let mut idle = Stream::connect(directory.socket()).await?;
+        let input = frame(Request::Get {
+            key: None,
+            kind: 0,
+            next_uid: 0,
+            random: false,
+        })?;
+        let response = with_server(&mut service, &listeners, async {
+            idle.write_all(&input).await?;
+            read_frame(&mut idle).await
+        })
+        .await?;
+        assert!(matches!(Response::decode(&response)?, Response::End));
+
+        let mut active = Stream::connect(directory.socket()).await?;
+        active
+            .write_all(&frame(Request::Reserve {
+                amount: 7,
+                entries: 0,
+            })?)
+            .await?;
+        let deadline = Instant::now() + WAIT;
+        while service.report().replies < 2 {
+            let progress = service.drive(&listeners, Some(deadline), |_| {}).await;
+            assert!(matches!(progress, Progress::Activity | Progress::Accepted));
+        }
+        assert_eq!(service.report().written_bytes, response.len() as u64);
+        service.request_shutdown(ShutdownMode::Soft);
+        let response = with_server(&mut service, &listeners, read_frame(&mut active)).await?;
+        assert!(
+            matches!(Response::decode(&response)?, Response::Status(status) if status.code > 0)
+        );
+
+        let report = timeout(WAIT, service.shutdown(|_| {})).await?;
+        assert!(report.worker_quiesced);
+        assert!(report.failure.is_none());
+        assert_eq!(report.accepted, 2);
+        assert_eq!(report.closed, 2);
+        assert_eq!(timeout(WAIT, idle.read(&mut [0])).await??, 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn disconnected_client_settles_before_replacement_can_reserve() -> TestResult {
+    use gnunet_service_runtime::local::Stream;
+
+    async fn request(
+        server: &mut Server,
+        listeners: &[Listener<'_>],
+        socket: &mut Stream,
+        request: Request<'_>,
+    ) -> TestResult<i32> {
+        let input = frame(request)?;
+        let bytes = with_server(server, listeners, async {
+            socket.write_all(&input).await?;
+            read_frame(socket).await
+        })
+        .await?;
+        let Response::Status(status) = Response::decode(&bytes)? else {
+            return Err("expected a DATASTORE status".into());
+        };
+        Ok(status.code)
+    }
+
+    const QUOTA: u64 = 4096;
+    let directory = Directory::new()?;
+    let config = directory.config()?;
+    runtime()?.block_on(async {
+        let bound =
+            BoundListeners::bind_configured(&config, b"datastore", LocalListenerAccess::Owner)
+                .await?;
+        let listeners = bound.listeners();
+        let mut service = Server::new(
+            Store::open(directory.store(), StoreLimits::default())?,
+            Config {
+                quota_bytes: QUOTA,
+                ..Config::default()
+            },
+            ServerLimits {
+                clients: 1,
+                reservations: 2,
+                worker_queue: 1,
+                maintenance_interval: Duration::from_secs(3600),
+                ..ServerLimits::default()
+            },
+            ServiceOptions::default(),
+            UnixAccess {
+                match_uid: true,
+                match_gid: false,
+            },
+            Arc::new(SystemClock),
+        )
+        .await?;
+        let mut original = Stream::connect(directory.socket()).await?;
+        let reserve_half = Request::Reserve {
+            amount: QUOTA / 2,
+            entries: 0,
+        };
+        let old_rid =
+            u32::try_from(request(&mut service, &listeners, &mut original, reserve_half).await?)?;
+        assert_ne!(old_rid, 0);
+
+        original.write_all(&frame(reserve_half)?).await?;
+        let until = Instant::now() + WAIT;
+        while service.report().requests == 1 {
+            assert_eq!(
+                service.drive(&listeners, Some(until), |_| {}).await,
+                Progress::Activity
+            );
+        }
+        assert_eq!(service.report().replies, 1);
+        drop(original);
+
+        let mut replacement = Stream::connect(directory.socket()).await?;
+        assert_eq!(
+            request(
+                &mut service,
+                &listeners,
+                &mut replacement,
+                Request::Release {
+                    reservation: old_rid
+                },
+            )
+            .await?,
+            -1
+        );
+        let new_rid = request(
+            &mut service,
+            &listeners,
+            &mut replacement,
+            Request::Reserve {
+                amount: QUOTA,
+                entries: 0,
+            },
+        )
+        .await?;
+        assert!(u32::try_from(new_rid)? > old_rid);
+        assert_eq!(service.report().accepted, 2);
+        assert_eq!(service.report().closed, 1);
+        stopped(&mut service, false).await
+    })
+}
+
 #[test]
 fn same_mq_drop_has_no_ack_and_clears_only_at_actual_shutdown() -> TestResult {
     let directory = Directory::new()?;

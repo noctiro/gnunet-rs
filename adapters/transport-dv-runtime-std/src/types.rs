@@ -1,5 +1,6 @@
 //! Caller/native boundaries: tokens are local brands, never protocol fields.
 use crate::*;
+use gnunet_transport::{ClientId, dv_bridge::DirectQueue};
 /// Caller-owned allocation domain, reused for bounded metadata rows. Checked IDs
 /// never recycle; no global allocator ID or implicit process singleton exists.
 #[derive(Default)]
@@ -15,6 +16,12 @@ impl Instance {
         let n = self.next.get().checked_add(1).ok_or(Protocol::Overflow)?;
         self.next.set(n);
         Ok(n)
+    }
+    pub(crate) fn token(&self) -> Result<Token<'_>, Protocol> {
+        Ok(Token {
+            domain: self,
+            serial: self.next()?,
+        })
     }
 }
 /// Original actor/input or output identity. Never an on-wire request ID.
@@ -34,26 +41,27 @@ impl fmt::Debug for Token<'_> {
         f.debug_tuple("DvRuntimeToken").field(&self.serial).finish()
     }
 }
-/// Exact registered direct transport queue lease. It is not end-to-end DV peer
-/// authentication. Its original ClientId was minted by the real Engine. The
-/// caller port must call attach only for an actually eligible current queue and
-/// detach on its source/queue retirement, never on a raw peer string alone.
+/// Registered direct transport queue and its exact local Actor lease. Neither
+/// the queue nor the registration establishes end-to-end DV authentication.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Neighbour<'id> {
     pub(crate) token: Token<'id>,
-    pub(crate) client: gnunet_transport::ClientId,
-    pub(crate) peer: PeerId,
-    pub(crate) queue: u32,
+    pub(crate) direct: DirectQueue,
     pub(crate) reverse: bool,
 }
 impl Neighbour<'_> {
+    /// Original Engine-minted queue generation. Actual native admission must
+    /// still check the lease against the current Engine and time.
+    pub const fn direct_queue(&self) -> &DirectQueue {
+        &self.direct
+    }
     /// Original direct peer claimed by the actual eligible transport queue.
     pub const fn peer(&self) -> PeerId {
-        self.peer
+        self.direct.peer()
     }
     /// Actual Engine-minted local owner, not a raw client number.
-    pub fn client(&self) -> &gnunet_transport::ClientId {
-        &self.client
+    pub fn client(&self) -> &ClientId {
+        self.direct.owner()
     }
     /// Actual registered incoming-link reverse reachability fact, supplied by
     /// the native queue owner; this is not cryptographic peer authentication.
@@ -62,7 +70,7 @@ impl Neighbour<'_> {
     }
     /// Original local queue number; the private lease disambiguates reuse.
     pub const fn queue(&self) -> u32 {
-        self.queue
+        self.direct.queue()
     }
 }
 /// Original caller-operation limits captured BEFORE any earlier Engine/native
@@ -128,8 +136,10 @@ pub enum OutputPhase {
     Forward,
     /// Original purpose30 PILS certification/BOX sealing operation.
     Seal,
-    /// Immutable output awaiting or retaining native admission.
+    /// Immutable output ready for external staging.
     Ready,
+    /// The staged transport job owns the bytes, before or after native admission.
+    Staged,
     /// Original native output still requires a real physical outcome.
     AwaitPhysical,
     /// Original output already has its terminal local outcome.
@@ -223,7 +233,8 @@ pub struct Limits {
     pub outputs: usize,
     /// Actual eligible direct queue leases.
     pub neighbours: usize,
-    /// Shared retained input/output packet-buffer and pre-seal plaintext capacities.
+    /// Shared capacity for original receive frames, including those held by
+    /// authenticated receipts, and pending output allocations.
     pub bytes: usize,
     /// Largest complete official frame accepted/sent, <=65535.
     pub frame_bytes: usize,
@@ -272,12 +283,11 @@ impl Default for Limits {
         }
     }
 }
-/// Caller-fixed metadata and shared plaintext pool. Each whole output loan is
-/// moved into its actual authentication/commit/replay owner then erased and
-/// returned. The runtime stores no reference into its own Vec/metadata.
+/// Caller-owned metadata and bounded receive slots. Each successful BOX open
+/// retains its storage through authentication, durable admission and delivery.
 pub struct Storage<'slots, 'source, 'id, 'out> {
-    /// Empty route slots, independent of output/payload buffers.
-    pub routes: &'slots mut [dv::routes::RouteSlot],
+    /// Empty compact route directory, independent of output/payload buffers.
+    pub routes: &'slots mut dv::routes::CompactStorage,
     /// Empty original probe slots.
     pub probes: &'slots mut [dv::routes::ProbeSlot],
     /// Empty source watermark admission slots.
@@ -290,11 +300,8 @@ pub struct Storage<'slots, 'source, 'id, 'out> {
     pub replay_peers: &'slots mut [replay::PeerSlot<'id>],
     /// Original one-source exact nonce slots.
     pub replay_nonces: &'slots mut [replay::NonceSlot<'id>],
-    /// Shared nonempty caller output loans. Capacity is validated once; each
-    /// loan can serve differently sized live packets without per-peer padding.
-    pub plaintext: Vec<&'out mut [u8]>,
-    /// One shared temporary AEAD/signature work buffer, >=frame_bytes.
-    pub scratch: &'slots mut [u8],
+    /// Shared receive slots for original ingress frames or caller slices.
+    pub receive_buffers: ReceiveBuffers<'slots, 'out>,
 }
 /// Actual stage/cause, with no secret payload Debug/JSON exposure.
 #[derive(Debug)]

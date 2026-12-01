@@ -40,8 +40,9 @@ Original accepting GET/PUT predecessor identities are retained in supplied order
 for the RESULT622 payload as route metadata. The bounded fingerprint cache
 suppresses recent duplicate blocks within each original GET and evicts its oldest
 entry when full. Branches, live queries, payload bytes, compiler work, output
-frames and path counts have separate admission limits. Capacity errors admit no
-half result or branch. Existing queued results remain until written or aborted.
+frames and path counts have separate admission limits. Tables grow on
+admission. Capacity errors admit no half result or branch. Existing queued
+results remain until written or aborted.
 
 `next_work_with_sign(false)` never leases an additional signature while the real
 single-slot signer is occupied; original Retire work has priority over all other
@@ -52,18 +53,19 @@ PUT transfer/API completion is not a remote ACK, replication or durability claim
 admission, and the same GET can yield many replies. Invalid/expired replies do
 not silently terminate that persistent query.
 
-Physical IPC disconnect happens FIRST in the host, followed by Core.disconnect. This drops never-queued results, keeps Queued/Exposed output debt and creates
-original backend retirement work. A normal operation has one pre-reserved
-retirement credit. This credit remains held when a Stopping target completes
-but its already-issued/queued Retire is still unquiescent. New work cannot reuse
-that credit and deadlock cancellation. `retired` requires target operation
-quiescence; cancel-command admission or dropping a future is insufficient. `backend_failed` rejects Retire work; failures of an already-Stopping target do
-not close a healthy announcement merely because PILS rotated. Their actual
-terminal removes only that target, retaining the original Retire debt.
+The host physically closes IPC before calling `Core::disconnect`. This
+drops never-queued results, retains queued or exposed results, and marks
+issued backend tasks for cancellation. Each task owns its cancellation
+coordinate from admission, so disconnect needs no allocation. A task
+continues to occupy its slot if its own terminal arrives before
+`retired` reports quiescence. Cancel-command admission or dropping a future
+does not establish quiescence. A failing target already being canceled
+releases only its payload; its cancellation and client stay live.
 
 Results progress Ready -> queued -> exposed/whole-written. Only a physically disconnected original MQ can abort queued debt. `release`
-removes a closing client only when every backend and output debt is gone. `pending_jobs` is diagnostic metadata; `quiescent` requires all clients, backend
-rows and outputs actually cleared by these lifecycles. No API here turns local
+removes a closing client only when every backend and output debt is gone. `pending_jobs`
+counts outstanding tasks and cancellations; `quiescent` requires all clients,
+backend tasks and outputs cleared by these lifecycles. No API here turns local
 queue submission or a diagnostic counter into remote success.
 
 The core consumes `gnunet-regex::accept`. Both PUT types use replication 5 and

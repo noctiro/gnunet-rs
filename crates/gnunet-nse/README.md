@@ -7,13 +7,21 @@ array. The host provides verified PILS identity announcements, original CORE
 connections/subscribers, canonical logical times, optional jitter randomness,
 PILS signing, borrowed PoW scratch and durability/native completions.
 
-`owner::Service<P,S>` bounds peers and subscribers; history is the official64. Its exclusively borrowed non-ZST Instance brands every original effect. Immutable sign/transmit/notification snapshots prevent a late completion from
-using a later identity, history slot, peer, subscriber or native stream. Equal
+## Ownership and scheduling
+
+`owner::Service<P,S>` bounds peers and subscribers and retains the official
+64-slot history. Each peer token points to a slot and carries its original
+instance and generation. Ordered indexes select peer timers and ready outputs
+without scanning inactive slots. Equal deadlines keep the rotating peer order.
+
+Immutable signing, transmission and notification snapshots prevent a late
+completion from using a later identity, history slot, peer or subscriber. Equal
 cancellation retains an issued signing tombstone until its original callback
-terminates. Native hosts retain partial writes until completion or physical
-retirement; a completion is local submission/capacity, never remote delivery. Identity change has an explicit retirement barrier; its token is not a physical
-stream fence, backend quiescence proof or filesystem lock. The host must perform
-those actions before committing a new validated announcement.
+terminates. Native hosts retain partial writes through completion or physical
+retirement. Completion confirms a local write. Identity changes require hosts
+to retire old native resources before committing a new validated announcement.
+
+## Proof and estimates
 
 Crypto admission checks purpose14/60 and rawproof8+origin32 with exact salt16
 `gnunet-nse-proof` (no extra NUL). Default work15 performs Argon2id and
@@ -29,25 +37,28 @@ qualify local history only after its original typed write is acknowledged as
 durable. Until then the owner can still accept authenticated remote floods.
 The desktop host supplies the reference raw eight-byte proof-file format.
 
-An IPC writer can lease a notification for its own subscriber and acknowledge
-it after writing the complete frame. A repeated START requests a fresh
-snapshot for the same subscriber. Revisions coalesce behind an outstanding
-notification.
+An IPC writer can use `notification_for` to target one subscriber or
+`admit_notification` to choose the next ready subscriber in rotation. A refused
+admission leaves the subscriber ready to retry. The writer retains the original
+`NotificationId` until the complete frame is written. A repeated START requests
+a fresh snapshot for the same subscriber. A newer revision makes idle subscribers
+eligible without traversing the table and coalesces behind any outstanding write.
 
-Current/previous/next handling, carryover, equal cancellation, lower pushback,
-higher admission and ring wrap are semantic round transitions. Default delay
-policy follows the normal C preprocessing (no RNG). Optional bounded
-jitter is a distinct Rust scheduling policy, not a protocol negotiation. Source
-statements behind an inactive CPP guard are not runtime compatibility evidence. Ranking distinguishes an absent qualified candidate from a score of zero. An unsigned local scheduling placeholder cannot exclude an admitted remote claim
-until that exact local identity has its proof. This applies to current/previous
-selection and next-round carryover. Once work completes, the now-qualified local
-candidate competes with the current remote candidate; a better or equal remote
-candidate stays selected. Existing immutable signing/transmission leases keep
-their original bytes and epoch. Durable owners calculate estimates from
-qualified history. West weights are newest-first n+1..2, correction0.332747 and log2 peer floor;
-one sample has legal NaN deviation, zero samples have deviation0. Pure libm
-0.2.16/no-default handles standard floating functions. Checked linear statistics
-conversion refuses overflow rather than reproducing an undefined C cast.
+Current and previous rounds can accept a better flood; a next-round flood can
+be carried forward. An unsigned local placeholder cannot exclude an admitted
+remote claim until the local proof qualifies. Once it qualifies, a better or
+equal remote candidate stays selected. Issued leases keep their original frames.
+
+Durable owners derive the estimate from qualified history. West weights run
+from `n + 1` to `2`, newest first. The estimate subtracts `0.332747` from the
+weighted mean and is floored by the base-2 logarithm of the connected peer
+count, with a minimum of one peer for the floor. Deviation is NaN for one
+sample and zero for an empty history. The history owner updates the weighted
+summary and maximum hop count together, so timers and subscriber snapshots can
+reuse them. Default scheduling uses no randomness; `Config::randomize_delays`
+enables bounded jitter.
+
+## Host integration
 
 The separate `gnunet-nse-host` adapter supplies caller-driven native CORE/PILS
 composition, shared runtime subscriber sockets, original physical retirement,
@@ -56,41 +67,27 @@ capture, configured account switching before runtime setup and shared Unix
 credential admission. These native owners retain the pure engine's leases;
 they introduce no private NSE protocol or production C dependency.
 
-Acceptance remains scoped to each recorded run. Historical mixed C/Rust and
-multihop evidence is described in its frozen audit and is not regenerated by
-an admission change. Pure models, IPC snapshots, original-C expression oracles
-and public crypto vectors alone do not establish a complete mixed-service node.
-
-Every `now`, round and wire timestamp is official absolute UTC microseconds,
-not a process elapsed counter. A native host should share the existing runtime's
-absolute-UTC Clock/Deadline subscription and recheck the original target on
-early completion or rollback, as the native adapter does. CORE self-loopback
-contributes to the peer floor and SelfUpdate path; zero-peer models do not
-establish that integration.
+Every `now`, round and wire timestamp is in absolute UTC microseconds. The host
+uses the runtime clock and rechecks original deadlines on early completion or
+clock rollback. CORE self-loopback contributes to the peer floor and publishes
+the self-update when a local flood returns.
 
 ## NSE statistics observations
 
-`metrics::Metrics` lives once on the unique `owner::Service`, as ten ordinary
-u64 values and a permanent overflow/projection flag. The original marker-only
-Instance and branded peer/effect tokens gain no Cell, atomic or sharing change. Seven counters are cumulative across peer recycling and identity changes
-within that Service. The three gauges are the checked linear estimate from the
-existing summary, connected peers (including CORE self-loopback), and
-maximum admitted history hop count, reset/recomputed at the round boundary. A zero-history estimate uses the existing one-node floor. Projection overflow
-preserves the last representable value and latches a diagnostic; it does not cast
-an invalid float or affect signature/PoW/history authority.
+`metrics::Metrics` exposes seven cumulative counters and three gauges: the
+checked linear estimate, connected peers, and the maximum observed history hop
+count since the last round reset. Projection overflow preserves the last
+representable estimate and latches a diagnostic.
 
-recognized current-source floods count received; outside-round and lower
-pushback classification count their original causes. A peer alarm that
-cannot generate a flood records no-proof before lack-of-history as applicable. No event is invented merely to fill a C counter. Histogram-only `extra messages`
-and `cross messages` are excluded from the ordinary ten official names.
+Received floods, outside-round messages and lower-score pushbacks are recorded
+at classification. An alarm that cannot generate a flood records lack of proof
+before lack of history. Histogram-only `extra messages` and `cross messages`
+are excluded from the ten statistics names.
 
-A host calls `transmission_admitted` only after CORE send admission and
-retaining the original SendId/source. The original Pending Send has one admitted
-bit; duplicate/stale/unleased/foreign calls do not increment. Capacity refusal
-and a held request retry do not count. The transmitted counter and hop-zero
-started counter describe this local original submission attempt, not whole-write
-or remote receipt. Original `transmitted` completion still independently settles
-full local writes. The pinned C increments these counters in transmit_task
-before submitting PILS signing and sends in the later signature callback; the
-Rust admission boundary does not claim identical values for every intermediate
-C cancellation/signing failure or scheduling instant.
+`admit_transmission` counts a flood only after the host accepts it for CORE.
+Hosts that lease frames separately call `transmission_admitted` after retaining
+the original CORE send. An admitted flood increments the transmitted counter;
+hop zero also increments the started counter. Hosts settle the returned
+`TransmissionId` with `transmitted` after a full socket write or
+`transmission_abandoned` after a refusal or retirement. Neither settlement
+implies remote delivery.

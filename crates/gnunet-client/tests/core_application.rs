@@ -84,8 +84,8 @@ fn same_mq_disconnect_barrier_preserves_ordered_ready_generation_boundaries() ->
     );
     Ok(())
 }
-fn response<'a, 'frame>(
-    owner: &mut Client<'a>,
+fn response<'a, 'frame, const P: usize, const S: usize>(
+    owner: &mut CoreClient<'a, P, S>,
     epoch: ConnectionEpoch<'_>,
     value: Response<'_>,
     bytes: &'frame mut [u8],
@@ -93,8 +93,8 @@ fn response<'a, 'frame>(
     let n = value.encode(bytes, ORDER)?;
     owner.receive(epoch, &bytes[..n])
 }
-fn ready<'a>(
-    owner: &mut Client<'a>,
+fn ready<'a, const P: usize, const S: usize>(
+    owner: &mut CoreClient<'a, P, S>,
     bytes: &mut [u8],
 ) -> Result<(ConnectionEpoch<'a>, Peer<'a>), Error> {
     let (epoch, _) = owner.begin(bytes)?;
@@ -114,8 +114,8 @@ fn ready<'a>(
         _ => Err(Error::Malformed),
     }
 }
-fn connect<'a>(
-    owner: &mut Client<'a>,
+fn connect<'a, const P: usize, const S: usize>(
+    owner: &mut CoreClient<'a, P, S>,
     epoch: ConnectionEpoch<'_>,
     peer: PeerId,
     bytes: &mut [u8],
@@ -139,8 +139,8 @@ fn request_id(bytes: &[u8]) -> Result<u16, Error> {
         _ => Err(Error::Malformed),
     }
 }
-fn requested<'a>(
-    owner: &mut Client<'a>,
+fn requested<'a, const P: usize, const S: usize>(
+    owner: &mut CoreClient<'a, P, S>,
     peer: Peer<'a>,
     bytes: &mut [u8],
 ) -> Result<(SendOperation<'a, Vec<u8>>, u16), Error> {
@@ -391,8 +391,16 @@ fn safe_changing_asref_source_cannot_regenerate_an_admitted_partial_frame() -> R
         Err(Error::Capacity)
     ));
     assert_eq!(views.get(), 1);
+    assert_eq!(
+        owner.admit_payload(&op, |_, _| Err::<(), _>(Error::Capacity)),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        owner.payload_bytes_written(op.id(), 1),
+        Err(Error::NotReady)
+    );
     let prepared = owner.prepare_payload(&op, &mut out)?;
-    assert_eq!(views.get(), 2);
+    assert_eq!(views.get(), 3);
     assert_eq!(&prepared.bytes()[48..], &[0, 8, 0, 0, 0, 0, 0, 2]);
     select.set(false);
     assert!(matches!(
@@ -403,7 +411,7 @@ fn safe_changing_asref_source_cannot_regenerate_an_admitted_partial_frame() -> R
     assert_eq!(&prepared.bytes()[48..], &[0, 8, 0, 0, 0, 0, 0, 2]);
     owner.payload_bytes_written(prepared.send(), prepared.bytes().len() - 7)?;
     owner.finish(op).map_err(|rejected| rejected.reason)?;
-    assert_eq!(views.get(), 2);
+    assert_eq!(views.get(), 3);
     Ok(())
 }
 
@@ -498,7 +506,10 @@ fn peer_disconnect_and_service_loss_retire_only_original_work() -> Result<(), Er
     let (op_b, _) = requested(&mut owner, b, &mut out)?;
     assert_eq!(
         response(&mut owner, epoch, Response::Disconnected(A), &mut out)?,
-        Event::Disconnected(a)
+        Event::Disconnected {
+            peer: a,
+            terminal: Some(op_a.id()),
+        }
     );
     assert_eq!(
         owner
@@ -538,6 +549,94 @@ fn peer_disconnect_and_service_loss_retire_only_original_work() -> Result<(), Er
             ..
         }
     ));
+    Ok(())
+}
+
+#[test]
+fn one_send_slot_stays_with_the_original_operation_until_finished() -> Result<(), Error> {
+    let mut scope = Instance::new();
+    let mut owner = CoreClient::<1, 1>::new(&mut scope, ORDER, 0, &[0])?;
+    let mut out = [0; 128];
+    let (epoch, local) = ready(&mut owner, &mut out)?;
+    let (old, _) = requested(&mut owner, local, &mut out)?;
+    let old_send = old.id();
+    owner.connection_lost(epoch)?;
+    assert_eq!(owner.next_lost_peer(), Some(local));
+
+    let (new_epoch, _) = owner.begin(&mut out)?;
+    let Event::Ready {
+        local: new_local, ..
+    } = response(
+        &mut owner,
+        new_epoch,
+        Response::InitReply {
+            identity: LOCAL,
+            class: PeerClass::SERVER,
+        },
+        &mut out,
+    )?
+    else {
+        return Err(Error::Malformed);
+    };
+    assert!(!owner.request_available(new_local)?);
+    assert!(matches!(
+        owner.request_send(new_local, 0, 0, MESSAGE, &mut out),
+        Err(rejected) if rejected.reason == Error::Capacity && rejected.value == MESSAGE
+    ));
+
+    let completed = owner.finish(old).map_err(|rejected| rejected.reason)?;
+    assert_eq!(completed.outcome, SendOutcome::ConnectionLost);
+    assert_eq!(completed.source, MESSAGE);
+    assert!(matches!(
+        owner.request_send(new_local, 0, 0, [], &mut out),
+        Err(rejected) if rejected.reason == Error::InvalidInput
+    ));
+    assert!(owner.request_available(new_local)?);
+    let (cancelled, wire) = requested(&mut owner, new_local, &mut out)?;
+    assert_eq!(wire, 1);
+    let cancelled_send = cancelled.id();
+    owner
+        .cancel_unwritten(cancelled)
+        .map_err(|rejected| rejected.reason)?;
+
+    let (new, wire) = requested(&mut owner, new_local, &mut out)?;
+    assert_eq!(wire, 2);
+    assert_eq!(new.id().slot(), old_send.slot());
+    assert!(new.id().sequence() > cancelled_send.sequence());
+    assert_eq!(
+        response(
+            &mut owner,
+            new_epoch,
+            Response::SendReady {
+                peer: LOCAL,
+                request_id: wire,
+                size: 8,
+            },
+            &mut out
+        )?,
+        Event::SendReady {
+            send: new.id(),
+            capacity: 8
+        }
+    );
+    let prepared = owner.prepare_payload(&new, &mut out)?;
+    assert_eq!(owner.payload_bytes_written(old_send, 1), Err(Error::Stale));
+    assert_eq!(
+        owner.payload_bytes_written(cancelled_send, 1),
+        Err(Error::Stale)
+    );
+    assert_eq!(
+        owner.payload_bytes_written(prepared.send(), prepared.bytes().len())?,
+        Some(SendOutcome::Written)
+    );
+    assert_eq!(
+        owner
+            .finish(new)
+            .map_err(|rejected| rejected.reason)?
+            .source,
+        MESSAGE
+    );
+    assert!(owner.request_available(new_local)?);
     Ok(())
 }
 
@@ -829,14 +928,15 @@ fn unsettled_same_mq_peer_frontiers_are_bounded_and_not_evicted() -> Result<(), 
     let mut out = [0; 128];
     let (epoch, _) = ready(&mut owner, &mut out)?;
     let healthy = connect(&mut owner, epoch, B, &mut out)?;
-    for byte in [0x51, 0x52] {
-        let identity = PeerId([byte; 32]);
-        let peer = connect(&mut owner, epoch, identity, &mut out)?;
-        let (operation, _) = requested(&mut owner, peer, &mut out)?;
+    let mut retired = [(PeerId([0x05; 32]), 0), (PeerId([0x06; 32]), 0)];
+    for (identity, request_id) in &mut retired {
+        let peer = connect(&mut owner, epoch, *identity, &mut out)?;
+        let (operation, wire) = requested(&mut owner, peer, &mut out)?;
+        *request_id = wire;
         response(
             &mut owner,
             epoch,
-            Response::Disconnected(identity),
+            Response::Disconnected(*identity),
             &mut out,
         )?;
         assert_eq!(
@@ -856,6 +956,26 @@ fn unsettled_same_mq_peer_frontiers_are_bounded_and_not_evicted() -> Result<(), 
         assert_eq!(owner.peer(B), Some(healthy));
         assert_eq!(owner.peer(A), None);
     }
+    let (identity, request_id) = retired[0];
+    assert_eq!(
+        response(
+            &mut owner,
+            epoch,
+            Response::SendReady {
+                peer: identity,
+                request_id,
+                size: 8,
+            },
+            &mut out,
+        )?,
+        Event::IgnoredReady {
+            peer: identity,
+            request_id,
+        }
+    );
+    let replacement = connect(&mut owner, epoch, A, &mut out)?;
+    assert_eq!(owner.peer(A), Some(replacement));
+    assert_eq!(owner.peer(identity), None);
     // The occupied unresolved-ID slots do not prevent unrelated live-peer sends.
     let (operation, _) = requested(&mut owner, healthy, &mut out)?;
     owner.cancel_unwritten(operation).map_err(|r| r.reason)?;
@@ -879,6 +999,67 @@ fn unsettled_same_mq_peer_frontiers_are_bounded_and_not_evicted() -> Result<(), 
         response(&mut owner, next, new, &mut out)?,
         Event::Connected(_)
     ));
+    Ok(())
+}
+
+#[test]
+fn old_loss_notices_and_sends_do_not_shadow_the_same_identity_in_a_new_epoch() -> Result<(), Error>
+{
+    let mut scope = Instance::new();
+    let mut owner = CoreClient::<4, 2>::new(&mut scope, ORDER, 0, &[0])?;
+    let mut out = [0; 128];
+    let (first, old_local) = ready(&mut owner, &mut out)?;
+    let old_a = connect(&mut owner, first, A, &mut out)?;
+    let (old, _) = requested(&mut owner, old_a, &mut out)?;
+    owner.connection_lost(first)?;
+
+    let (second, _) = owner.begin(&mut out)?;
+    let Event::Ready {
+        local,
+        previous_identity: Some(LOCAL),
+    } = response(
+        &mut owner,
+        second,
+        Response::InitReply {
+            identity: LOCAL,
+            class: PeerClass::SERVER,
+        },
+        &mut out,
+    )?
+    else {
+        return Err(Error::Malformed);
+    };
+    assert_ne!(old_local, local);
+    let a = connect(&mut owner, second, A, &mut out)?;
+    let (new, wire) = requested(&mut owner, a, &mut out)?;
+    assert_eq!(owner.peer(A), Some(a));
+    assert_eq!(owner.request_available(old_a), Err(Error::Stale));
+    assert_eq!(owner.next_lost_peer(), Some(old_local));
+    assert_eq!(owner.next_lost_peer(), Some(old_a));
+    assert_eq!(owner.next_lost_peer(), None);
+    assert_eq!(
+        owner.finish(old).map_err(|r| r.reason)?.outcome,
+        SendOutcome::ConnectionLost
+    );
+    assert!(!owner.request_available(a)?);
+    assert_eq!(
+        response(
+            &mut owner,
+            second,
+            Response::SendReady {
+                peer: A,
+                request_id: wire,
+                size: 8,
+            },
+            &mut out,
+        )?,
+        Event::SendReady {
+            send: new.id(),
+            capacity: 8,
+        }
+    );
+    owner.cancel_unwritten(new).map_err(|r| r.reason)?;
+    assert!(owner.request_available(a)?);
     Ok(())
 }
 

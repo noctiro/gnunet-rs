@@ -2,6 +2,7 @@
 use crate::{
     PeerId,
     dv::{self, Learn, VerifiedLearn, routes},
+    time::DeadlineSweep,
 };
 use core::{cell::Cell, fmt, num::NonZeroU64, ptr, slice};
 use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy};
@@ -18,7 +19,7 @@ const MAX_FORWARDS: usize = 16;
 /// Identity domain shared by route and physical neighbour admissions.
 pub struct Instance {
     route_ids: routes::Instance,
-    next_neighbour: Cell<u64>,
+    next_neighbour: Cell<NonZeroU64>,
     next_forward: Cell<u64>,
 }
 
@@ -28,7 +29,7 @@ impl Instance {
     pub const fn new() -> Self {
         Self {
             route_ids: routes::Instance::new(),
-            next_neighbour: Cell::new(1),
+            next_neighbour: Cell::new(NonZeroU64::MIN),
             next_forward: Cell::new(1),
         }
     }
@@ -44,12 +45,15 @@ impl Default for Instance {
 #[derive(Clone, Copy)]
 pub struct NeighbourId<'id> {
     instance: &'id Instance,
-    serial: u64,
+    index: usize,
+    serial: NonZeroU64,
 }
 
 impl PartialEq for NeighbourId<'_> {
     fn eq(&self, other: &Self) -> bool {
-        ptr::eq(self.instance, other.instance) && self.serial == other.serial
+        self.index == other.index
+            && self.serial == other.serial
+            && ptr::eq(self.instance, other.instance)
     }
 }
 
@@ -66,7 +70,7 @@ impl fmt::Debug for NeighbourId<'_> {
 
 #[derive(Clone, Copy)]
 struct Neighbour {
-    serial: u64,
+    serial: NonZeroU64,
     peer: PeerId,
     until: MonoInstant,
     forwarding: Option<u64>,
@@ -106,7 +110,7 @@ pub struct InboundLearn<'id, 'wire> {
     until: MonoInstant,
     accepted: bool,
     returned: bool,
-    forwarded: [u64; MAX_FORWARDS],
+    forwarded: [Option<NonZeroU64>; MAX_FORWARDS],
 }
 
 /// One signed LEARN encoded into a mailbox for an exact physical egress.
@@ -163,6 +167,7 @@ pub struct Router<'id, 'slots> {
     probe: Option<Probe<'id>>,
     learn_lifetime: Duration,
     now: MonoInstant,
+    neighbour_expiry: DeadlineSweep,
 }
 
 impl<'id, 'slots> Router<'id, 'slots> {
@@ -198,6 +203,7 @@ impl<'id, 'slots> Router<'id, 'slots> {
             probe: None,
             learn_lifetime: limits.probe_lifetime,
             now: MonoInstant(0),
+            neighbour_expiry: DeadlineSweep::default(),
         })
     }
 
@@ -212,12 +218,18 @@ impl<'id, 'slots> Router<'id, 'slots> {
             return Err(Error::TimeUncertain);
         }
         self.now = now;
+        if !self.neighbour_expiry.start(now) {
+            return Ok(());
+        }
         for slot in &mut *self.neighbours {
-            if let Some(neighbour) = slot.0
-                && neighbour.until <= now
-            {
+            let Some(neighbour) = slot.0.as_ref() else {
+                continue;
+            };
+            if neighbour.until <= now {
                 self.routes.neighbour_lost(neighbour.peer);
                 slot.0 = None;
+            } else {
+                self.neighbour_expiry.include(neighbour.until);
             }
         }
         Ok(())
@@ -228,8 +240,9 @@ impl<'id, 'slots> Router<'id, 'slots> {
             return Err(Error::StaleGeneration);
         }
         self.neighbours
-            .iter()
-            .position(|slot| slot.0.is_some_and(|n| n.serial == id.serial))
+            .get(id.index)
+            .filter(|slot| slot.0.as_ref().is_some_and(|n| n.serial == id.serial))
+            .map(|_| id.index)
             .ok_or(Error::StaleGeneration)
     }
 
@@ -262,10 +275,11 @@ impl<'id, 'slots> Router<'id, 'slots> {
             return Err(Error::Conflict);
         }
         EddsaPublicKey::from_bytes(peer.0).validate_peer()?;
-        let slot = self
+        let (index, slot) = self
             .neighbours
             .iter_mut()
-            .find(|slot| slot.0.is_none())
+            .enumerate()
+            .find(|(_, slot)| slot.0.is_none())
             .ok_or(Error::Capacity)?;
         let serial = self.instance.next_neighbour.get();
         self.instance
@@ -277,8 +291,10 @@ impl<'id, 'slots> Router<'id, 'slots> {
             until,
             forwarding: None,
         });
+        self.neighbour_expiry.include(until);
         Ok(NeighbourId {
             instance: self.instance,
+            index,
             serial,
         })
     }
@@ -298,6 +314,7 @@ impl<'id, 'slots> Router<'id, 'slots> {
             .as_mut()
             .ok_or(Error::StaleGeneration)?
             .until = until;
+        self.neighbour_expiry.include(until);
         Ok(())
     }
 
@@ -439,7 +456,7 @@ impl<'id, 'slots> Router<'id, 'slots> {
             until,
             accepted: false,
             returned: false,
-            forwarded: [0; MAX_FORWARDS],
+            forwarded: [None; MAX_FORWARDS],
         })
     }
 
@@ -532,14 +549,14 @@ impl<'id, 'slots> Router<'id, 'slots> {
             }
             None
         } else {
-            if input.forwarded.contains(&next.serial) {
+            if input.forwarded.contains(&Some(next.serial)) {
                 return Err(Error::Conflict);
             }
             Some(
                 input
                     .forwarded
                     .iter_mut()
-                    .find(|serial| **serial == 0)
+                    .find(|serial| serial.is_none())
                     .ok_or(Error::Capacity)?,
             )
         };
@@ -557,7 +574,7 @@ impl<'id, 'slots> Router<'id, 'slots> {
             scratch,
         )?;
         if let Some(slot) = fork {
-            *slot = next.serial;
+            *slot = Some(next.serial);
         } else {
             input.returned = true;
         }
@@ -662,14 +679,14 @@ fn first_hop<'id>(
     neighbours: &[NeighbourSlot],
     peer: PeerId,
 ) -> Option<NeighbourId<'id>> {
-    neighbours
-        .iter()
-        .filter_map(|slot| slot.0)
-        .find(|n| n.peer == peer)
-        .map(|neighbour| NeighbourId {
+    neighbours.iter().enumerate().find_map(|(index, slot)| {
+        let neighbour = slot.0.as_ref().filter(|n| n.peer == peer)?;
+        Some(NeighbourId {
             instance,
+            index,
             serial: neighbour.serial,
         })
+    })
 }
 
 fn selected<'id, 'slots>(

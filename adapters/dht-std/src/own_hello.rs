@@ -1,38 +1,64 @@
 //! A local DHT HELLO assembled from actual public sources and signed by PILS.
 //! No address FEED/global PID derivation, private key or fabricated PILS update.
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
-use gnunet_hello::{BLOCK_HEADER_LEN, Hello, HelloBuilder, Limits, SignatureProfile};
-use gnunet_pils::client::Identity;
+use gnunet_hello::{
+    BLOCK_HEADER_LEN, BlockHeader, DhtPrefix, HelloBuilder, Limits, SIGNATURE_PURPOSE,
+    SIGNED_PAYLOAD_LEN, SignatureProfile,
+};
+use gnunet_pils::client::{Announcement as PilsAnnouncement, Identity};
 use gnunet_types::{AbsoluteTime, Error};
-use gnunet_wire::official::pils::PeerUpdate;
+use gnunet_wire::official::FrameParts;
 
+struct Inflight<'id> {
+    revision: u64,
+    snapshot: Snapshot<'id>,
+}
 struct Snapshot<'id> {
-    identity: Identity<'id>,
-    revision: u64,
-    expiration: AbsoluteTime,
-    addresses: Vec<u8>,
+    region: [u8; SIGNED_PAYLOAD_LEN],
+    block: Block<'id>,
 }
-struct Signed<'id> {
+struct Block<'id> {
     identity: Identity<'id>,
-    revision: u64,
-    expiration: AbsoluteTime,
-    block: Vec<u8>,
+    bytes: Vec<u8>,
+    prefix: DhtPrefix,
 }
-/// Borrowed caller scratch, not a second retained maximum-sized address buffer.
-pub(crate) struct SignRequest<'scratch, 'id> {
+enum Latest<'id> {
+    Prepared(Snapshot<'id>),
+    Published(Block<'id>),
+}
+impl<'id> Latest<'id> {
+    fn block(&self) -> &Block<'id> {
+        match self {
+            Self::Prepared(snapshot) => &snapshot.block,
+            Self::Published(block) => block,
+        }
+    }
+}
+/// Canonical addresses and verified metadata from one local HELLO observation.
+pub(crate) struct Announcement<'block> {
+    pub peer: EddsaPublicKey,
+    pub expiration: AbsoluteTime,
+    pub block: &'block [u8],
+    pub prefix: &'block DhtPrefix,
+}
+impl<'block> Announcement<'block> {
+    pub fn frame(&self) -> Result<FrameParts<'block>, Error> {
+        self.prefix.frame(self.block)
+    }
+}
+/// Exact purpose region of the original prepared address snapshot.
+pub(crate) struct SignRequest<'snapshot, 'id> {
     pub revision: u64,
     pub identity: Identity<'id>,
-    pub expiration: AbsoluteTime,
-    pub builder: HelloBuilder<'scratch>,
+    pub region: &'snapshot [u8; SIGNED_PAYLOAD_LEN],
 }
 pub(crate) struct OwnHello<'id> {
     limits: Limits,
     profile: SignatureProfile,
     maximum: usize,
     revision: u64,
-    desired: Option<Snapshot<'id>>,
-    inflight: Option<Snapshot<'id>>,
-    installed: Option<Signed<'id>>,
+    latest: Option<Latest<'id>>,
+    inflight: Option<Inflight<'id>>,
 }
 impl<'id> OwnHello<'id> {
     pub fn new(limits: Limits, profile: SignatureProfile, maximum: usize) -> Result<Self, Error> {
@@ -44,30 +70,28 @@ impl<'id> OwnHello<'id> {
             profile,
             maximum,
             revision: 0,
-            desired: None,
+            latest: None,
             inflight: None,
-            installed: None,
         })
     }
     fn retained(&self) -> Result<usize, Error> {
-        let mut bytes = core::mem::size_of::<Self>();
-        for snapshot in [&self.desired, &self.inflight].into_iter().flatten() {
-            bytes = bytes
-                .checked_add(snapshot.addresses.capacity())
-                .ok_or(Error::Overflow)?;
-        }
-        if let Some(signed) = &self.installed {
-            bytes = bytes
-                .checked_add(signed.block.capacity())
-                .ok_or(Error::Overflow)?;
-        }
-        Ok(bytes)
+        let latest = self
+            .latest
+            .as_ref()
+            .map_or(0, |state| state.block().bytes.capacity());
+        let inflight = self
+            .inflight
+            .as_ref()
+            .map_or(0, |attempt| attempt.snapshot.block.bytes.capacity());
+        core::mem::size_of::<Self>()
+            .checked_add(latest)
+            .and_then(|n| n.checked_add(inflight))
+            .ok_or(Error::Overflow)
     }
-    fn buffer(&self, n: usize, temporary: usize) -> Result<Vec<u8>, Error> {
+    fn buffer(&self, n: usize) -> Result<Vec<u8>, Error> {
         let remaining = self
             .maximum
             .checked_sub(self.retained()?)
-            .and_then(|v| v.checked_sub(temporary))
             .ok_or(Error::Capacity)?;
         if n > remaining {
             return Err(Error::Capacity);
@@ -80,65 +104,61 @@ impl<'id> OwnHello<'id> {
         bytes.resize(n, 0);
         Ok(bytes)
     }
-    fn same(&self, identity: Identity<'id>, expiration: AbsoluteTime, addresses: &[u8]) -> bool {
-        if let Some(snapshot) = self.desired.as_ref().or(self.inflight.as_ref()) {
-            return snapshot.identity == identity
-                && snapshot.expiration == expiration
-                && snapshot.addresses == addresses;
-        }
-        self.installed.as_ref().is_some_and(|signed| {
-            signed.revision == self.revision
-                && signed.identity == identity
-                && signed.expiration == expiration
-                && signed.block.get(BLOCK_HEADER_LEN..) == Some(addresses)
-        })
+    fn same(&self, identity: Identity<'id>, addresses: &[u8]) -> bool {
+        self.latest
+            .as_ref()
+            .map(Latest::block)
+            .or_else(|| {
+                self.inflight
+                    .as_ref()
+                    .filter(|attempt| attempt.revision == self.revision)
+                    .map(|attempt| &attempt.snapshot.block)
+            })
+            .is_some_and(|block| {
+                block.identity == identity && &block.bytes[BLOCK_HEADER_LEN..] == addresses
+            })
     }
-    /// `announcement` is the actual latest original PILS_PEER_ID frame. The
-    /// iterator contains the IP owner's current real local interface URLs.
-    /// Preserve the original HELLO expiration; an address refresh cannot renew it.
+    /// Combine the verified source HELLO with the IP owner's current interface URLs.
+    /// Preserve the original expiration; an address refresh cannot renew it.
     pub fn refresh<'address>(
         &mut self,
-        announcement: &[u8],
-        identity: Identity<'id>,
+        announcement: PilsAnnouncement<'_, 'id>,
         ip_urls: impl Iterator<Item = &'address [u8]> + Clone,
         now: AbsoluteTime,
     ) -> Result<bool, Error> {
-        let update = PeerUpdate::decode(announcement)?;
-        let original_bytes = update
-            .block
+        if announcement.signature_profile() != self.profile {
+            return Err(Error::Authentication);
+        }
+        let block = announcement.block();
+        let identity = *announcement.identity();
+        let original_bytes = block
             .len()
             .checked_sub(BLOCK_HEADER_LEN)
             .ok_or(Error::Truncated)?;
-        if update.block.len() > self.limits.maximum_input_bytes
+        if block.len() > self.limits.maximum_input_bytes
             || original_bytes > self.limits.maximum_address_bytes
         {
             return Err(Error::TooLarge);
         }
-        let mut scratch = self.buffer(original_bytes, 0)?;
-        let scratch_capacity = scratch.capacity();
-        let hello = Hello::parse_block(update.block, &mut scratch, self.limits)?;
-        hello.verify_at(self.profile, now)?;
-        if hello.peer() != identity.peer()
-            || hello.expiration() != identity.expiration()
-            || update.hash != identity.address_hash()
-        {
-            return Err(Error::StaleGeneration);
-        }
-        let capacity = ip_urls
-            .clone()
-            .try_fold(hello.address_bytes().len(), |n, url| {
-                n.checked_add(url.len())
-                    .and_then(|n| n.checked_add(1))
-                    .ok_or(Error::Overflow)
-            })?;
+        let capacity = ip_urls.clone().try_fold(original_bytes, |n, url| {
+            n.checked_add(url.len())
+                .and_then(|n| n.checked_add(1))
+                .ok_or(Error::Overflow)
+        })?;
         if capacity > self.limits.maximum_address_bytes {
             return Err(Error::TooLarge);
         }
-        let mut addresses = self.buffer(capacity, scratch_capacity)?;
-        let used = {
-            let mut builder = HelloBuilder::new(&mut addresses, self.limits);
-            for address in hello.addresses() {
-                builder.add_address(address.as_bytes())?;
+        // The signature fills the reserved header once this same block retires from SIGN.
+        let mut bytes = self.buffer(
+            BLOCK_HEADER_LEN
+                .checked_add(capacity)
+                .ok_or(Error::Overflow)?,
+        )?;
+        let (used, prefix, region) = {
+            let (mut builder, _) =
+                HelloBuilder::from_block(block, &mut bytes[BLOCK_HEADER_LEN..], self.limits)?;
+            if identity.expiration() < now {
+                return Err(Error::Timeout);
             }
             for address in ip_urls {
                 builder.add_address(address)?;
@@ -146,27 +166,29 @@ impl<'id> OwnHello<'id> {
             let unsigned = builder.with_signature(
                 identity.peer(),
                 EddsaSignature::from_bytes([0; 64]),
-                hello.expiration(),
+                identity.expiration(),
             );
-            if unsigned.block_len()? > self.limits.maximum_input_bytes {
+            let used = unsigned.block_len()?;
+            if used > self.limits.maximum_input_bytes {
                 return Err(Error::TooLarge);
             }
             unsigned.message_len()?;
-            unsigned.dht_message_len()?;
-            builder.address_bytes().len()
+            let prefix = unsigned.dht_prefix()?;
+            if self.same(identity, builder.address_bytes()) {
+                return Ok(false);
+            }
+            (used, prefix, unsigned.signed_payload(self.profile)?)
         };
-        addresses.truncate(used);
-        if self.same(identity, hello.expiration(), &addresses) {
-            return Ok(false);
-        }
-        let revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
-        self.desired = Some(Snapshot {
-            identity,
-            revision,
-            expiration: hello.expiration(),
-            addresses,
-        });
-        self.revision = revision;
+        bytes.truncate(used);
+        self.revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
+        self.latest = Some(Latest::Prepared(Snapshot {
+            block: Block {
+                identity,
+                bytes,
+                prefix,
+            },
+            region,
+        }));
         Ok(true)
     }
     /// A real local identity change withdraws the old announcement at once.
@@ -174,47 +196,40 @@ impl<'id> OwnHello<'id> {
     /// an address rescan or a failed replacement cannot resurrect that result.
     pub fn identity_changed(&mut self) -> Result<(), Error> {
         self.revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
-        self.desired = None;
-        self.installed = None;
+        self.latest = None;
         Ok(())
     }
     /// Only read the immutable prepared set; this does not admit a signature.
-    pub fn request<'scratch>(
-        &self,
-        scratch: &'scratch mut [u8],
-        now: AbsoluteTime,
-    ) -> Result<Option<SignRequest<'scratch, 'id>>, Error> {
+    pub fn request(&self, now: AbsoluteTime) -> Result<Option<SignRequest<'_, 'id>>, Error> {
         if self.inflight.is_some() {
             return Ok(None);
         }
-        let Some(snapshot) = &self.desired else {
+        let Some(Latest::Prepared(snapshot)) = &self.latest else {
             return Ok(None);
         };
-        if snapshot.expiration < now {
+        let identity = snapshot.block.identity;
+        if identity.expiration() < now {
             return Err(Error::Deadline);
         }
-        let mut builder = HelloBuilder::new(scratch, self.limits);
-        for address in snapshot
-            .addresses
-            .split(|b| *b == 0)
-            .filter(|a| !a.is_empty())
-        {
-            builder.add_address(address)?;
-        }
         Ok(Some(SignRequest {
-            revision: snapshot.revision,
-            identity: snapshot.identity,
-            expiration: snapshot.expiration,
-            builder,
+            revision: self.revision,
+            identity,
+            region: &snapshot.region,
         }))
     }
     /// Call after the same SignRequest was really admitted to the shared Signer.
     /// The exact original set remains owned until that original operation retires.
     pub fn started(&mut self, revision: u64) -> Result<(), Error> {
-        if self.inflight.is_some() || self.desired.as_ref().is_none_or(|s| s.revision != revision) {
+        if self.inflight.is_some() || self.revision != revision {
             return Err(Error::StaleGeneration);
         }
-        self.inflight = self.desired.take();
+        let Some(Latest::Prepared(snapshot)) = self
+            .latest
+            .take_if(|latest| matches!(latest, Latest::Prepared(_)))
+        else {
+            return Err(Error::StaleGeneration);
+        };
+        self.inflight = Some(Inflight { revision, snapshot });
         Ok(())
     }
     /// Only an actual matching Signature completion, after its copied frame is
@@ -227,43 +242,37 @@ impl<'id> OwnHello<'id> {
         signature: EddsaSignature,
         now: AbsoluteTime,
     ) -> Result<bool, Error> {
-        let snapshot = self.inflight.as_ref().ok_or(Error::StaleGeneration)?;
-        if snapshot.revision != revision || snapshot.identity != identity || identity.peer() != peer
+        let attempt = self.inflight.as_mut().ok_or(Error::StaleGeneration)?;
+        if attempt.revision != revision
+            || attempt.snapshot.block.identity != identity
+            || identity.peer() != peer
         {
             return Err(Error::StaleGeneration);
         }
-        if self.desired.is_some() || revision != self.revision {
+        if revision != self.revision {
             self.inflight = None;
             return Ok(false);
         }
-        let mut block = self.buffer(
-            BLOCK_HEADER_LEN
-                .checked_add(snapshot.addresses.len())
-                .ok_or(Error::Overflow)?,
-            0,
-        )?;
-        // Builder scratch is external to the retained final block, and its real
-        // capacity remains charged in this owner until verification/copy ends.
-        let mut scratch = self.buffer(snapshot.addresses.len(), block.capacity())?;
-        let mut builder = HelloBuilder::new(&mut scratch, self.limits);
-        for address in snapshot
-            .addresses
-            .split(|b| *b == 0)
-            .filter(|a| !a.is_empty())
-        {
-            builder.add_address(address)?;
+        peer.verify(SIGNATURE_PURPOSE, &attempt.snapshot.region, &signature)?;
+        let expiration = identity.expiration();
+        if expiration < now {
+            return Err(Error::Timeout);
         }
-        let hello = builder.with_signature(peer, signature, snapshot.expiration);
-        hello.verify_at(self.profile, now)?;
-        hello.encode_block(&mut block)?;
-        let signed = Signed {
-            identity,
-            revision,
-            expiration: snapshot.expiration,
-            block,
-        };
-        self.inflight = None;
-        self.installed = Some(signed);
+        BlockHeader {
+            peer,
+            signature,
+            expiration,
+        }
+        .encode(
+            attempt
+                .snapshot
+                .block
+                .bytes
+                .first_chunk_mut()
+                .ok_or(Error::StaleGeneration)?,
+        );
+        let attempt = self.inflight.take().ok_or(Error::StaleGeneration)?;
+        self.latest = Some(Latest::Published(attempt.snapshot.block));
         Ok(true)
     }
     /// Retire this exact original failed/cancelled SIGN; never manufacture a result.
@@ -278,24 +287,16 @@ impl<'id> OwnHello<'id> {
         self.inflight = None;
         Ok(())
     }
-    fn current(&self) -> Option<&Signed<'id>> {
-        self.installed.as_ref().filter(|s| {
-            s.revision == self.revision && self.desired.is_none() && self.inflight.is_none()
-        })
-    }
-    pub fn block(&self) -> Option<&[u8]> {
-        self.current().map(|s| s.block.as_slice())
-    }
-    pub fn message(&self) -> Result<Option<Vec<u8>>, Error> {
-        let Some(signed) = self.current() else {
-            return Ok(None);
+    pub fn announcement(&self) -> Option<Announcement<'_>> {
+        let Latest::Published(block) = self.latest.as_ref()? else {
+            return None;
         };
-        let mut scratch = self.buffer(signed.block.len().saturating_sub(BLOCK_HEADER_LEN), 0)?;
-        let scratch_capacity = scratch.capacity();
-        let hello = Hello::parse_block(&signed.block, &mut scratch, self.limits)?;
-        let mut message = self.buffer(hello.dht_message_len()?, scratch_capacity)?;
-        hello.encode_dht_message(&mut message)?;
-        Ok(Some(message))
+        Some(Announcement {
+            peer: block.identity.peer(),
+            expiration: block.identity.expiration(),
+            block: &block.bytes,
+            prefix: &block.prefix,
+        })
     }
 }
 
@@ -303,25 +304,30 @@ impl<'id> OwnHello<'id> {
 mod tests {
     use super::*;
     use gnunet_crypto::EddsaPrivateKey;
+    use gnunet_hello::Hello;
     use gnunet_pils::{
         Profile,
         client::{Client, Inbound, Instance},
     };
+    use gnunet_wire::official::pils::{PEER_UPDATE_PREFIX, PeerUpdate};
     fn check(value: bool) -> Result<(), Error> {
         if value { Ok(()) } else { Err(Error::Conflict) }
     }
     #[test]
     fn original_signed_set_cannot_authorize_later_ip_addresses_or_extend_expiration()
     -> Result<(), Error> {
-        // Actual pure PILS codec/identity verification and real EdDSA with a
-        // public fixture seed. The SIGN completion below is explicitly modeled;
-        // this case makes no native-service or C interoperability assertion.
+        for profile in [Profile::Reference029, Profile::ReferenceDeterministic] {
+            check_signing_snapshot(profile)?;
+        }
+        Ok(())
+    }
+
+    fn check_signing_snapshot(profile: Profile) -> Result<(), Error> {
         let limits = Limits {
             maximum_input_bytes: 1024,
             maximum_address_bytes: 512,
             maximum_addresses: 16,
         };
-        let profile = Profile::Reference029;
         let key = EddsaPrivateKey::from_seed([7; 32]);
         let expiration = AbsoluteTime::from_micros(100);
         let mut base_bytes = [0; 256];
@@ -334,45 +340,53 @@ mod tests {
             hash: base.address_hash(profile.hello()),
             block: &block,
         };
-        let mut announcement =
-            vec![0; gnunet_wire::official::pils::PEER_UPDATE_PREFIX + block.len()];
-        update.encode(&mut announcement)?;
+        let mut frame = vec![0; PEER_UPDATE_PREFIX + block.len()];
+        update.encode(&mut frame)?;
         let mut instance = Instance::new();
         let mut client = Client::<1, 256, 1024>::new(&mut instance, profile, limits)?;
         let epoch = client.begin_connection(AbsoluteTime::from_micros(1))?;
-        let mut observed = announcement.clone();
         let mut scratch = [0; 512];
         let Inbound::Identity { identity, .. } = client.receive(
             epoch,
-            &mut observed,
+            &mut frame,
             &mut scratch,
             AbsoluteTime::from_micros(1),
         )?
         else {
             return Err(Error::Conflict);
         };
-        let mut own = OwnHello::new(limits, profile.hello(), 4096)?;
+        let announcement = client.announcement().ok_or(Error::NotReady)?;
+        // There is room for only the final block during the first refresh.
+        let first_url = b"ip+udp://192.0.2.2:6666";
+        let first_budget = core::mem::size_of::<OwnHello<'_>>() + block.len() + first_url.len() + 1;
+        let mut own = OwnHello::new(limits, profile.hello(), first_budget)?;
+        check(
+            own.refresh(
+                announcement,
+                [first_url.as_slice()].into_iter(),
+                AbsoluteTime::from_micros(expiration.as_micros() + 1),
+            ) == Err(Error::Timeout)
+                && own.latest.is_none(),
+        )?;
         own.refresh(
-            &announcement,
-            identity,
-            [b"ip+udp://192.0.2.2:6666".as_slice()].into_iter(),
+            announcement,
+            [first_url.as_slice()].into_iter(),
             AbsoluteTime::from_micros(2),
         )?;
-        let (original_revision, signature) = {
+        let (original_revision, original_signature) = {
             let original = own
-                .request(&mut scratch, AbsoluteTime::from_micros(2))?
+                .request(AbsoluteTime::from_micros(2))?
                 .ok_or(Error::NotReady)?;
-            let signature = original
-                .builder
-                .sign(&key, original.expiration, profile.hello())?
-                .signature();
-            check(original.expiration == expiration && original.identity == identity)?;
-            (original.revision, signature)
+            check(original.identity == identity)?;
+            (
+                original.revision,
+                key.sign(SIGNATURE_PURPOSE, original.region)?,
+            )
         };
         own.started(original_revision)?;
+        own.maximum = 4096;
         own.refresh(
-            &announcement,
-            identity,
+            announcement,
             [b"ip+udp://192.0.2.3:6666".as_slice()].into_iter(),
             AbsoluteTime::from_micros(3),
         )?;
@@ -381,22 +395,53 @@ mod tests {
                 original_revision,
                 identity,
                 key.public_key(),
-                signature,
+                original_signature,
                 AbsoluteTime::from_micros(3),
-            )? && own.block().is_none(),
+            )? && own.announcement().is_none(),
         )?;
         let (revision, signature) = {
             let current = own
-                .request(&mut scratch, AbsoluteTime::from_micros(3))?
+                .request(AbsoluteTime::from_micros(3))?
                 .ok_or(Error::NotReady)?;
-            check(current.revision != original_revision && current.expiration == expiration)?;
-            let signature = current
-                .builder
-                .sign(&key, current.expiration, profile.hello())?
-                .signature();
-            (current.revision, signature)
+            check(current.revision != original_revision && current.identity == identity)?;
+            (
+                current.revision,
+                key.sign(SIGNATURE_PURPOSE, current.region)?,
+            )
         };
         own.started(revision)?;
+        let prepared = own
+            .inflight
+            .as_ref()
+            .ok_or(Error::NotReady)?
+            .snapshot
+            .block
+            .bytes
+            .as_ptr();
+        let retained = own.retained()?;
+        own.maximum = retained;
+        if profile == Profile::ReferenceDeterministic {
+            check(
+                own.complete(
+                    revision,
+                    identity,
+                    key.public_key(),
+                    original_signature,
+                    AbsoluteTime::from_micros(3),
+                ) == Err(Error::Authentication),
+            )?;
+            check(own.announcement().is_none())?;
+        }
+        check(
+            own.complete(
+                revision,
+                identity,
+                key.public_key(),
+                signature,
+                AbsoluteTime::from_micros(expiration.as_micros() + 1),
+            ) == Err(Error::Timeout),
+        )?;
+        check(own.announcement().is_none())?;
         check(own.complete(
             revision,
             identity,
@@ -404,8 +449,14 @@ mod tests {
             signature,
             AbsoluteTime::from_micros(3),
         )?)?;
-        let installed =
-            Hello::parse_block(own.block().ok_or(Error::NotReady)?, &mut scratch, limits)?;
+        check(own.retained()? == retained)?;
+        check(own.announcement().ok_or(Error::NotReady)?.block.as_ptr() == prepared)?;
+        own.maximum = 4096;
+        let installed = Hello::parse_block(
+            own.announcement().ok_or(Error::NotReady)?.block,
+            &mut scratch,
+            limits,
+        )?;
         installed.verify_at(profile.hello(), AbsoluteTime::from_micros(3))?;
         check(installed.expiration() == expiration && installed.address_count() == 2)?;
         check(
@@ -423,46 +474,50 @@ mod tests {
                 .addresses()
                 .any(|a| a.as_bytes() == b"ip+udp://192.0.2.2:6666"),
         )?;
-        let message = own.message()?.ok_or(Error::NotReady)?;
+        let published = own.announcement().ok_or(Error::NotReady)?;
+        let frame = published.frame()?;
+        let body = frame.slices()[1];
+        check(core::ptr::eq(
+            body,
+            &published.block[published.block.len() - body.len()..],
+        ))?;
+        let mut message = vec![0; frame.encoded_len()];
+        frame.encode(&mut message)?;
         let installed =
             Hello::parse_message(&message, Some(key.public_key()), &mut scratch, limits)?;
+        installed.verify_at(profile.hello(), AbsoluteTime::from_micros(3))?;
         check(installed.expiration() == expiration && installed.address_count() == 2)?;
         // An actual later address snapshot immediately makes the old signed
         // set unavailable, including after its replacement SIGN fails/retire.
         own.refresh(
-            &announcement,
-            identity,
+            announcement,
             [b"ip+udp://192.0.2.4:6666".as_slice()].into_iter(),
             AbsoluteTime::from_micros(4),
         )?;
-        check(own.block().is_none() && own.message()?.is_none())?;
+        check(own.announcement().is_none())?;
         let failed_revision = own
-            .request(&mut scratch, AbsoluteTime::from_micros(4))?
+            .request(AbsoluteTime::from_micros(4))?
             .ok_or(Error::NotReady)?
             .revision;
         own.started(failed_revision)?;
         own.abandon(failed_revision)?;
-        check(own.block().is_none() && own.message()?.is_none())?;
+        check(own.announcement().is_none())?;
         own.refresh(
-            &announcement,
-            identity,
+            announcement,
             [b"ip+udp://192.0.2.5:6666".as_slice()].into_iter(),
             AbsoluteTime::from_micros(5),
         )?;
         let (revision, signature) = {
             let request = own
-                .request(&mut scratch, AbsoluteTime::from_micros(5))?
+                .request(AbsoluteTime::from_micros(5))?
                 .ok_or(Error::NotReady)?;
             (
                 request.revision,
-                request
-                    .builder
-                    .sign(&key, request.expiration, profile.hello())?
-                    .signature(),
+                key.sign(SIGNATURE_PURPOSE, request.region)?,
             )
         };
         own.started(revision)?;
-        check(own.block().is_none() && own.message()?.is_none())?;
+        check(own.announcement().is_none())?;
         check(
             own.complete(
                 failed_revision,
@@ -472,7 +527,7 @@ mod tests {
                 AbsoluteTime::from_micros(5),
             ) == Err(Error::StaleGeneration),
         )?;
-        check(own.block().is_none() && own.message()?.is_none())?;
+        check(own.announcement().is_none())?;
         check(
             own.complete(
                 revision,
@@ -480,10 +535,13 @@ mod tests {
                 key.public_key(),
                 signature,
                 AbsoluteTime::from_micros(5),
-            )? && own.block().is_some(),
+            )? && own.announcement().is_some(),
         )?;
-        let installed =
-            Hello::parse_block(own.block().ok_or(Error::NotReady)?, &mut scratch, limits)?;
+        let installed = Hello::parse_block(
+            own.announcement().ok_or(Error::NotReady)?.block,
+            &mut scratch,
+            limits,
+        )?;
         check(
             installed.expiration() == expiration
                 && installed
@@ -493,23 +551,19 @@ mod tests {
         // A new actual PILS PID withdraws even an installed announcement
         // before new addresses are available, releasing its retained block.
         own.identity_changed()?;
-        check(own.block().is_none() && own.message()?.is_none() && own.installed.is_none())?;
+        check(own.announcement().is_none() && own.latest.is_none())?;
         own.refresh(
-            &announcement,
-            identity,
+            announcement,
             [b"ip+udp://192.0.2.6:6666".as_slice()].into_iter(),
             AbsoluteTime::from_micros(6),
         )?;
         let (retiring_revision, retiring_signature) = {
             let request = own
-                .request(&mut scratch, AbsoluteTime::from_micros(6))?
+                .request(AbsoluteTime::from_micros(6))?
                 .ok_or(Error::NotReady)?;
             (
                 request.revision,
-                request
-                    .builder
-                    .sign(&key, request.expiration, profile.hello())?
-                    .signature(),
+                key.sign(SIGNATURE_PURPOSE, request.region)?,
             )
         };
         own.started(retiring_revision)?;
@@ -522,7 +576,7 @@ mod tests {
             retiring_signature,
             AbsoluteTime::from_micros(7),
         )?)?;
-        check(own.inflight.is_none() && own.block().is_none() && own.message()?.is_none())?;
+        check(own.inflight.is_none() && own.announcement().is_none())?;
         Ok(())
     }
 }

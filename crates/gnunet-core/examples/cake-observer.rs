@@ -78,7 +78,9 @@ fn main() -> Result<(), Box<dyn StdError>> {
         }
         let now: u64 = fields.next().ok_or("missing time")?.parse()?;
         let result = match command {
-            "tick" => session.tick(now, &mut random, &mut output),
+            "tick" => session
+                .tick(now, &mut random, &mut output)
+                .map(|event| event.map_payload(|never| match never {})),
             "recv" => session.receive(
                 now,
                 &decode(fields.next().ok_or("missing frame")?)?,

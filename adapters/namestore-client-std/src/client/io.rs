@@ -1,13 +1,12 @@
 //! Actual original NAMESTORE source cursors and opaque checked responses.
 use super::{Client, Mode, Origin};
 use crate::{
-    ControlKind, Epoch, Error, Kind, LocalReason, LossCause, Outcome, Progress, Reply, SecretKey,
-    ipc,
+    ControlKind, Epoch, Error, Kind, LocalReason, LossCause, Progress, Reply, SecretKey, ipc,
 };
 use gnunet_client_host::channel::ConnectionStep;
 use gnunet_service_runtime::{
     clock::Deadline,
-    framing::{Class, OwnedFrame, ReadStep},
+    framing::{Class, ReadStep, ReceiveStorage},
 };
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::identity::SecretKeyView;
@@ -37,15 +36,14 @@ impl<'id> Client<'id> {
         }
         Ok(())
     }
-    fn reply(&self) -> Result<Reply, Error> {
-        let bytes = self
+    fn take_reply(&mut self) -> Result<Reply, Error> {
+        let frame = self
             .channel
-            .framing()
-            .and_then(|f| f.frame())
+            .framing_mut()
+            .ok_or(Fault::NotReady)?
+            .try_take_frame(self.limits.frame_bytes)?
             .ok_or(Fault::NotReady)?;
-        Ok(Reply {
-            frame: OwnedFrame::copy_from(bytes)?,
-        })
+        Ok(Reply { frame })
     }
     fn release(&mut self) -> Result<(), Fault> {
         self.channel
@@ -61,28 +59,21 @@ impl<'id> Client<'id> {
             .and_then(|f| f.frame())
             .ok_or(Fault::NotReady)?;
         let response = ipc::Response::decode(input)?;
-        let row = if self.mode == Mode::Monitor {
+        let slot = if self.mode == Mode::Monitor {
             let op = self.stream.as_ref().ok_or(Fault::Conflict)?.operation;
-            Some(self.index(op)?)
+            Some(self.operations.slot(op)?)
         } else {
             let rid = response.request_id().ok_or(Fault::Malformed)?;
-            self.slots.iter().position(|slot| {
-                slot.as_ref()
-                    .is_some_and(|s| s.rid == rid && s.outcome.is_none())
-            })
+            self.operations.for_rid(rid)
         };
-        let Some(row) = row else {
+        let Some(slot) = slot else {
             let request_id = response.request_id().ok_or(Fault::Malformed)?;
             self.release()?;
             return Ok(Progress::Ignored { epoch, request_id });
         };
-        let state = self.slots[row].as_ref().ok_or(Fault::StaleGeneration)?;
-        if !state.queued || !state.written || state.epoch != Some(epoch) || state.outcome.is_some()
-        {
-            return Err(Fault::Malformed.into());
-        }
+        let state = self.operations.reply_target(slot, epoch)?;
         let operation = state.operation;
-        let expected = state.zone.as_ref();
+        let expected = state.zone;
         if self.mode != Mode::General {
             match response {
                 ipc::Response::Records {
@@ -108,8 +99,7 @@ impl<'id> Client<'id> {
                     if stream.credit == 0 {
                         return Err(Fault::Malformed.into());
                     }
-                    let reply = self.reply()?;
-                    self.release()?;
+                    let reply = self.take_reply()?;
                     self.stream.as_mut().ok_or(Fault::Conflict)?.credit -= 1;
                     return Ok(Progress::Record {
                         epoch,
@@ -125,7 +115,7 @@ impl<'id> Client<'id> {
                     let stream = self.stream.as_mut().ok_or(Fault::Conflict)?;
                     stream.synced = true;
                     if stream.follow {
-                        self.slots[row].as_mut().ok_or(Fault::Conflict)?.deadline = None;
+                        self.operations.disarm_deadline(slot)?;
                     }
                     return Ok(Progress::Synchronized { epoch, operation });
                 }
@@ -187,13 +177,11 @@ impl<'id> Client<'id> {
                 _ => return Err(Fault::Malformed.into()),
             }
         }
-        let reply = self.reply()?;
-        self.release()?;
-        self.slots[row]
-            .as_mut()
-            .ok_or(Fault::StaleGeneration)?
-            .outcome = Some(Outcome::Reply(reply));
-        Ok(Progress::Completed(self.complete().ok_or(Fault::Conflict)?))
+        let reply = self.take_reply()?;
+        self.operations.reply(slot, reply)?;
+        Ok(Progress::Completed(
+            self.operations.complete().ok_or(Fault::Conflict)?,
+        ))
     }
     fn prepare(&mut self, epoch: Epoch<'id>) -> Result<Option<Progress<'id>>, Error> {
         if let Some(event) = self.prepare_control(epoch)? {
@@ -203,46 +191,21 @@ impl<'id> Client<'id> {
         if framed.queued_frames() != 0 {
             return Ok(None);
         }
-        let row = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(row, slot)| {
-                slot.as_ref()
-                    .filter(|s| !s.queued && s.reason.is_none() && s.outcome.is_none())
-                    .map(|s| (row, s.operation.serial))
-            })
-            .min_by_key(|(_, serial)| *serial)
-            .map(|(row, _)| row);
-        let Some(row) = row else {
+        let Some((slot, len)) = self.operations.pending_send() else {
             return Ok(None);
         };
-        let s = self.slots[row].as_mut().ok_or(Fault::StaleGeneration)?;
-        match framed.reserve(s.len, Class::Ordinary) {
+        match framed.reserve(len, Class::Ordinary) {
             Ok(()) => {}
             Err(Fault::WouldBlock) => return Ok(None),
             Err(error) => return Err(error.into()),
         }
-        let frame = s.source.take().ok_or(Fault::Conflict)?;
-        let origin = Origin::Request {
-            epoch,
-            operation: s.operation,
-            rid: s.rid,
-        };
-        if let Err(rejected) = framed.enqueue_owned(frame, origin, Class::Ordinary) {
-            s.source = Some(rejected.value.0);
-            return Err(rejected.reason.into());
-        }
-        s.queued = true;
-        s.epoch = Some(epoch);
+        let (operation, request_id) = self.operations.queue(slot, epoch, |frame, origin| {
+            framed.enqueue_owned(frame, origin, Class::Ordinary)
+        })?;
         Ok(Some(Progress::Queued {
             epoch,
-            operation: s.operation,
-            request_id: if s.kind == Kind::Monitor {
-                None
-            } else {
-                Some(s.rid)
-            },
+            operation,
+            request_id,
         }))
     }
     fn write(
@@ -270,39 +233,15 @@ impl<'id> Client<'id> {
                 if original != epoch {
                     return Poll::Ready(Err(Fault::StaleGeneration.into()));
                 }
-                let row = self.index(operation)?;
-                let s = self.slots[row].as_mut().ok_or(Fault::StaleGeneration)?;
-                if s.rid != rid
-                    || s.epoch != Some(epoch)
-                    || !s.queued
-                    || s.written
-                    || s.outcome.is_some()
-                {
-                    return Poll::Ready(Err(Fault::StaleGeneration.into()));
-                }
-                s.sent = s.sent.checked_add(p.bytes).ok_or(Fault::Overflow)?;
-                if s.sent > s.len {
-                    return Poll::Ready(Err(Fault::Conflict.into()));
-                }
-                if p.complete {
-                    if s.sent != s.len {
-                        return Poll::Ready(Err(Fault::Conflict.into()));
-                    }
-                    s.written = true;
-                    self.bytes = self.bytes.checked_sub(s.len).ok_or(Fault::Conflict)?;
-                    if let Some(reason) = s.reason {
-                        Self::local(s, reason);
-                    } else if matches!(s.kind, Kind::Iterator | Kind::Monitor) {
+                if let Some(written) = self.operations.write(operation, rid, epoch, p)? {
+                    self.bytes = self.bytes.checked_sub(written.len).ok_or(Fault::Conflict)?;
+                    if !written.retired && matches!(written.kind, Kind::Iterator | Kind::Monitor) {
                         self.stream.as_mut().ok_or(Fault::Conflict)?.credit = 1;
                     }
                     return Poll::Ready(Ok(Progress::Written {
                         epoch,
                         operation,
-                        request_id: if s.kind == Kind::Monitor {
-                            None
-                        } else {
-                            Some(rid)
-                        },
+                        request_id: written.request_id,
                     }));
                 }
             }
@@ -336,11 +275,7 @@ impl<'id> Client<'id> {
                             }
                         }
                         ControlKind::Stop => {
-                            let op = self.stream.as_ref().ok_or(Fault::Conflict)?.operation;
-                            let row = self.index(op)?;
-                            self.slots[row].as_mut().ok_or(Fault::Conflict)?.reason =
-                                Some(LocalReason::Cancelled);
-                            self.control_close = self.close();
+                            self.control_close = self.close_with(LocalReason::Cancelled);
                         }
                     }
                     return Poll::Ready(Ok(Progress::ControlWritten {
@@ -413,41 +348,34 @@ impl<'id> Client<'id> {
         {
             return Ok(Some(self.lost(LossCause::RetirementDeadline)));
         }
-        if self.slots.iter().flatten().any(|state| {
-            state.outcome.is_none() && state.retirement.is_some_and(|until| native >= until)
-        }) {
+        if self
+            .operations
+            .drain_deadline()
+            .is_some_and(|until| native >= until)
+        {
             return Ok(Some(self.lost(LossCause::RetirementDeadline)));
         }
-        for row in 0..self.slots.len() {
-            if self.slots[row].as_ref().is_some_and(|state| {
-                state.outcome.is_none()
-                    && state.reason.is_none()
-                    && state.deadline.is_some_and(|deadline| {
-                        now.is_some_and(|now| now >= deadline.expires) || native >= deadline.hard
-                    })
-            }) {
-                self.retire_request(row, LocalReason::Deadline)?;
-            }
+        while let Some(slot) = self.operations.expired(now, native) {
+            self.retire_request(slot, LocalReason::Deadline)?;
         }
         // A late first observation can create an already-expired capped drain.
         // Stop before any further syscall on this same poll, not one poll later.
-        let retirement_now = Instant::now();
-        if self.slots.iter().flatten().any(|state| {
-            state.outcome.is_none() && state.retirement.is_some_and(|end| retirement_now >= end)
-        }) {
+        if self
+            .operations
+            .drain_deadline()
+            .is_some_and(|end| Instant::now() >= end)
+        {
             return Ok(Some(self.lost(LossCause::RetirementDeadline)));
         }
-        Ok(self.complete().map(Progress::Completed))
+        Ok(self.operations.complete().map(Progress::Completed))
     }
     /// Earliest original logical deadline. Never renewed by observation waits,
     /// retries or cancellation; native-time bounds independently prevent drift.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
-        self.slots
-            .iter()
-            .flatten()
-            .filter(|state| state.outcome.is_none() && state.reason.is_none())
-            .filter_map(|state| state.deadline.map(|deadline| deadline.expires))
+        self.operations
+            .logical_deadline()
+            .into_iter()
             .chain(self.control.as_ref().map(|c| c.expires))
             .min()
     }
@@ -459,15 +387,10 @@ impl<'id> Client<'id> {
         until: Option<Instant>,
     ) -> Result<(), Fault> {
         let native = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|state| state.outcome.is_none())
-            .filter_map(|state| {
-                state
-                    .retirement
-                    .or_else(|| state.deadline.map(|deadline| deadline.hard))
-            })
+            .operations
+            .native_deadline()
+            .into_iter()
+            .chain(self.operations.drain_deadline())
             .chain(self.control.as_ref().map(|c| c.hard))
             .chain(self.input_hard)
             .chain(until)
@@ -571,7 +494,7 @@ impl<'id> Client<'id> {
                 cause: LossCause::Ports(cause.into()),
             });
         }
-        if let Some(done) = self.complete() {
+        if let Some(done) = self.operations.complete() {
             return Some(Progress::Completed(done));
         }
         if self.closed || self.blocked || self.paused {
@@ -641,14 +564,17 @@ impl<'id> Client<'id> {
             self.retry = false;
         }
         if self.channel.framing().is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, ReceiveStorage::TransferLarge)
+            {
                 Poll::Pending => self
                     .channel
                     .poll_wait(cx, until)
                     .map_ok(|()| Progress::WaitDeadline),
                 Poll::Ready(Err(error)) => Poll::Ready(Ok(self.port_loss(error))),
                 Poll::Ready(Ok(ConnectionStep::Attached)) => {
-                    let epoch = self.scope.epoch()?;
+                    let epoch = self.operations.scope().epoch()?;
                     self.epoch = Some(epoch);
                     Poll::Ready(Ok(Progress::Connected(epoch)))
                 }

@@ -39,12 +39,6 @@ fn aggregate(result: Result<(), Failure>, cleanup: Vec<Failure>) -> Result<(), F
         cleanup,
     }))
 }
-fn buffer(length: usize) -> Result<Vec<u8>, Failure> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length)?;
-    bytes.resize(length, 0);
-    Ok(bytes)
-}
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,

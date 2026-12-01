@@ -35,7 +35,7 @@ pub(crate) struct Request<'a> {
     #[cfg(unix)]
     pub listeners: Vec<BorrowedStream<'a>>,
     #[cfg(windows)]
-    pub listeners: Vec<gnunet_native::socket_activation::Source<'a>>,
+    pub listeners: Vec<crate::listeners::ManagedListener>,
     pub mode: ControlMode,
 }
 

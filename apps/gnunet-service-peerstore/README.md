@@ -13,9 +13,9 @@ Readiness acknowledgement has a fixed deadline and observes stop/logging failure
 
 ## Configuration
 
-`[peerstore]` listener/ACL/Unix-credential/USERNAME and USE_INCLUDED_HELLOS policy retain their original behavior. Included public HELLO files are bounded and parsed into the existing binary HELLO cache records, without inventing signature/address authentication. The original UID iterator, monitor credit, source loss, immutable send exposure, committed STORE_RESULT and WAL/worker implementations are unchanged.
+`[peerstore]` sets the listener, access lists, Unix credentials, `USERNAME` and `USE_INCLUDED_HELLOS`. Included HELLO files are bounded and imported as binary cache records. Consumers verify the signatures and addresses they use.
 
-`[peerstore-rust]` resource keys remain MAX_RECORDS, MAX_LIVE_BYTES, MAX_WAL_BYTES, CHECKPOINT_BYTES, MAX_CLIENTS, MAX_OPERATIONS, FILTER_BYTES, MAX_RECORD_BYTES, WORKER_QUEUE, IO_SLICE_BYTES, MAINTENANCE_INTERVAL, MAX_INCLUDED_HELLOS, HELLO_DIRECTORY and SHUTDOWN_GRACE. WORKER_QUEUE must be at least MAX_CLIENTS+1. MAX_RECORD_BYTES defaults to 65535 for unchanged C monitor producers with harmless trailing padding. These are bounded local storage/runtime policies, not a new wire protocol.
+`[peerstore-rust]` resource keys are `MAX_RECORDS`, `MAX_LIVE_BYTES`, `MAX_WAL_BYTES`, `CHECKPOINT_BYTES`, `MAX_CLIENTS`, `MAX_OPERATIONS`, `FILTER_BYTES`, `MAX_RECORD_BYTES`, `WORKER_QUEUE`, `IO_SLICE_BYTES`, `MAINTENANCE_INTERVAL`, `MAX_INCLUDED_HELLOS`, `HELLO_DIRECTORY` and `SHUTDOWN_GRACE`. `WORKER_QUEUE` must be at least `MAX_CLIENTS + 1`. `MAX_RECORD_BYTES` defaults to 65535, including padding from C monitor producers. Record and filter slots allocate payload memory on demand within these limits.
 
 ## Shutdown
 

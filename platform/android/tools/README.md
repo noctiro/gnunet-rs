@@ -1,10 +1,9 @@
 # Android SDK package builder
 
 `build-sdk.sh` builds the current Rust static library, JNI shared libraries and
-Kotlin API into one release AAR for `arm64-v8a`, `armeabi-v7a`, `x86_64` and
-`x86`. It stages the [Android project](../README.md) and common C header
-together under `target/android-sdk/`. The release variant also supplies a
-local Maven repository for application builds.
+Kotlin API into one release AAR. It stages the [Android project](../README.md)
+and common C header under `target/android-sdk/`. The release variant also
+supplies a local Maven repository for application builds.
 
 ## Requirements and invocation
 
@@ -35,7 +34,7 @@ produces the indexed assets consumed by the SDK's opt-in installer.
 
 ## Artifact checks
 
-The builder checks all four JNI ELF architectures, Kotlin classes, JNI
+The builder checks every declared JNI ELF architecture, Kotlin classes, JNI
 exports, static Rust ABI linkage and system-library dependencies. The 64-bit
 ELF load segments must support 16 KB pages. Packaged bootstrap assets must
 match the staged files byte for byte.
@@ -49,6 +48,19 @@ POM and Gradle runtime variant before producing these files.
   alongside `LICENSE` and `NOTICE.md`.
 - `gnunet-node-android.aar` contains the verified release variant.
 - `artifact.json` records the profile, Maven coordinate and SHA-256 of each artifact.
+
+Use `build-sdk.sh --verify-consumer` to build a standalone Java app against
+the verified ZIP. The app resolves the SDK only from the extracted Maven
+repository. The check confirms that the debug APK contains the Kotlin runtime
+and the JNI library for each ABI in the SDK profile.
+
+CI uses `--verify-consumer-runtime` to also install that app on a managed
+x86_64 Android API 30 emulator. Its test waits for the Rust node to bind TCP
+and UDP, requests a network rescan and shutdown, then starts another node in
+the same app state and checks that its peer identity is unchanged. This mode
+requires the SDK emulator and platform tools, hardware acceleration and the
+Android system image. Real-device qualification follows the
+[release criteria](../../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification).
 
 [Application integration](../README.md#add-the-sdk-to-an-app) ·
 [Android local Maven publishing](https://developer.android.com/build/publish-library/upload-library#local-repo)

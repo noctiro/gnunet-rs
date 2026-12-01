@@ -1,8 +1,7 @@
 //! One-time reply preparation and synchronous ownership transfer to the original MQ.
-use super::{Error, Reply};
-use gnunet_client::gns;
+use super::{Peer, Reply};
+use gnunet_client::gns::{self, WireId};
 use gnunet_gns::{Failure, QueryId, Record};
-use gnunet_service_runtime::framing::{Class, Framed, OwnedFrame};
 use gnunet_types::Error as Fault;
 
 pub(super) struct ReplyPlan {
@@ -30,16 +29,22 @@ impl<'query> CallState<'query> {
         }
     }
 
-    pub(super) fn try_queue<'peer>(
+    pub(super) fn try_queue(
         &mut self,
-        io: &mut Framed<Reply<'peer>>,
-        origin: Reply<'peer>,
-    ) -> Result<Option<Queued>, Error> {
+        peer: &mut Peer<'_>,
+        origin: Reply,
+    ) -> Result<Option<Queued>, Fault> {
         let Self::Ready(plan) = self else {
             return Ok(None);
         };
-        let Some(queued) = plan.try_queue(io, origin)? else {
+        if !peer.try_queue(origin, plan.encoded_len, |bytes| {
+            plan.encode(origin.wire, bytes)
+        })? {
             return Ok(None);
+        }
+        let queued = Queued {
+            records: plan.records.len(),
+            failure: plan.failure,
         };
         // No fallible work follows ownership transfer into the immutable FIFO.
         *self = Self::Queued;
@@ -76,34 +81,21 @@ impl ReplyPlan {
         }
     }
 
-    /// Backpressure leaves this original plan untouched and performs no allocation.
-    /// Encoding and queue transfer happen synchronously after physical preflight.
-    fn try_queue<'peer>(
-        &self,
-        io: &mut Framed<Reply<'peer>>,
-        origin: Reply<'peer>,
-    ) -> Result<Option<Queued>, Error> {
-        if !io.capacity(self.encoded_len, Class::Ordinary) {
-            return Ok(None);
+    fn encode(&self, wire: WireId, bytes: &mut [u8]) -> Result<usize, Fault> {
+        let count = u32::try_from(self.records.len()).map_err(|_| Fault::TooLarge)?;
+        let n = gns::encode_result_header(
+            wire,
+            count,
+            self.encoded_len - gns::RESULT_HEADER_LEN,
+            bytes,
+        )?;
+        let mut tail = &mut bytes[gns::RESULT_HEADER_LEN..n];
+        for record in &self.records {
+            let written = record.as_data().encode(tail)?;
+            tail = &mut tail[written..];
         }
-        io.reserve(self.encoded_len, Class::Ordinary)?;
-        let mut views = Vec::new();
-        views
-            .try_reserve_exact(self.records.len())
-            .map_err(Error::Allocation)?;
-        views.extend(self.records.iter().map(Record::as_data));
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(self.encoded_len)
-            .map_err(Error::Allocation)?;
-        bytes.resize(self.encoded_len, 0);
-        gns::encode_result(origin.wire, &views, &mut bytes)?;
-        io.enqueue_owned(OwnedFrame::new(bytes), origin, Class::Ordinary)
-            .map_err(|rejected| Error::Protocol(rejected.reason))?;
-        Ok(Some(Queued {
-            records: self.records.len(),
-            failure: self.failure,
-        }))
+        tail.fill(0);
+        Ok(n)
     }
 }
 

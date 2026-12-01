@@ -69,7 +69,7 @@ pub(super) fn visit<E>(
                         &mut |kind, bytes| emit(Field::Text(kind, bytes)),
                     );
                 }
-                Format::Pdf | Format::Id3 => continue,
+                Format::HeaderlessRaster(_) | Format::Pdf | Format::Id3 => continue,
                 Format::Jpeg2000(_)
                 | Format::JpegXl
                 | Format::CompressedBmff

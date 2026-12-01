@@ -1,20 +1,59 @@
 #!/usr/bin/env python3
-"""Evaluate frozen artifacts for one candidate STATISTICS WATCH initial-value case."""
+"""Evaluate frozen artifacts for the STATISTICS WATCH initial-value case."""
+
+from __future__ import annotations
 
 import argparse
 import configparser
+from dataclasses import dataclass
 import hashlib
 import json
 from pathlib import Path
 
 
-CASE = "statistics.watch-initial:case:1"
-PROFILE = "statistics-private-unix-watch-initial"
 ADAPTER = "statistics-watch-initial-linux"
-ROLES = ("rust-service-watch-initial", "c-watch-initial")
+BUILD_KIND = "statistics-watch-native-rust-build"
+BUILD_SCHEMA = 2
+GIT_TAG = "v0.29.1"
+GIT_BUILD = "unmodified-official-c-reference-build"
+PUBLISHED_BUILD = "unmodified-signed-gnu-c-reference-build"
 REVISION = "346358e26d4dcc2dc4f51bef5d52dca29c7d8165"
 SUBSYSTEM, COUNTER, VALUE = "rust-c-interop", "counter", 55
 TEXT_BOUND = 16 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class WatchProfile:
+    case: str
+    profile: str
+    direction: str
+    roles: tuple[str, str]
+    participants: tuple[str, str]
+    package: str
+    program: str
+    source: str
+    feature: str | None = None
+
+    @property
+    def rust_actor(self):
+        return self.participants[1] if self.direction == "Rust-to-C" else self.participants[0]
+
+    @property
+    def c_artifact(self):
+        return "service" if self.direction == "Rust-to-C" else "client"
+
+
+FORWARD = WatchProfile(
+    "statistics.watch-initial:case:1", "statistics-private-unix-watch-initial", "C-to-Rust",
+    ("rust-service-watch-initial", "c-watch-initial"), ("rust_service", "c_client"),
+    "gnunet-service-statistics", "gnunet-service-statistics", "src/main.rs",
+)
+REVERSE = WatchProfile(
+    "statistics.watch-initial:case:2", "statistics-private-unix-watch-initial-from-c", "Rust-to-C",
+    ("c-service-watch-initial", "rust-watch-initial"), ("c_service", "rust_statistics"),
+    "gnunet-cli", "gnunet-statistics", "src/bin/gnunet-statistics.rs", "statistics",
+)
+PROFILES = {profile.direction: profile for profile in (FORWARD, REVERSE)}
 
 
 def require(condition, message):
@@ -43,6 +82,14 @@ def bounded(path):
         data = stream.read(TEXT_BOUND + 1)
     require(len(data) <= TEXT_BOUND, "oversized evidence artifact")
     return data
+
+
+def compiler_host(data):
+    fields = dict(line.split(": ", 1) for line in data.decode("utf-8").splitlines() if ": " in line)
+    host = fields.get("host", "")
+    require("-linux-" in host and fields.get("release") and fields.get("commit-hash"),
+            "the Rust compiler must report an installed Linux host toolchain")
+    return host
 
 
 class Artifacts:
@@ -76,38 +123,123 @@ class Artifacts:
         return self.read(declared)
 
 
-def check_build(artifacts, receipt, run, participants):
+def build_input(build, original):
+    path = Path(original["path"])
+    require(path.is_absolute(), "build input needs its original path")
+    matches = [ref for ref in build["inputs"] if ref["sha256"] == original["sha256"]
+               and path.parts[-len(Path(ref["path"]).parts):] == Path(ref["path"]).parts]
+    require(len(matches) == 1, "recorded build input is absent or repeated in the evidence bundle")
+    return matches[0]
+
+
+def check_reference(artifacts, receipt, run, c):
+    upstream = run["upstream"]
+    require(c["status"] == "passed" and c["host"]["system"] == "Linux"
+            and c["source_unchanged"] is True and c["upstream"] == upstream
+            and c["kind"] == run["reference_build_kind"], "wrong reference C build")
+    if receipt["schema"] == 1:
+        require(c["kind"] == GIT_BUILD and "published_inputs" not in c
+                and upstream["revision"] == REVISION and upstream["tag"] == GIT_TAG
+                and upstream["tracked_sources_clean"] is True, "wrong pinned Git C build")
+        return GIT_TAG.removeprefix("v")
+
+    reference = receipt["published_reference"]
+    require(c["kind"] == PUBLISHED_BUILD and upstream == reference["source"]
+            and upstream["kind"] == "signed-gnu-release"
+            and c["published_verifier_sha256"] == receipt["implementation_inputs"].get("tools/reference/published_source.py"),
+            "wrong signed package C build")
+    version = upstream["version"]
+    publication = Path(c["build"]).parent
+    package = "gnunet-" + version
+    require(publication.is_absolute() and Path(c["source"]) == publication / "source" / package,
+            "C build did not use the staged package tree")
+    require(any(row["name"] == "meson-setup" and type(row["exit_code"]) is int and row["exit_code"] == 0
+                and row["argv"][1:4] == ["setup", c["build"], c["source"]] for row in c["commands"]),
+            "missing successful C configuration of the staged package tree")
+    files = reference["files"]
+    for name, filename in (("archive", package + ".tar.gz"), ("signature", package + ".tar.gz.sig"),
+                           ("signing_key", "release-key.asc"), ("verification", "signature.log")):
+        original, retained = c["published_inputs"][name], files[name]
+        path = Path(original["path"])
+        suffix = Path(retained["path"]).parts
+        require(path == publication / "publication" / filename and path.parts[-len(suffix):] == suffix
+                and original["sha256"] == retained["sha256"], "signed package input differs from the C build: " + name)
+    log = artifacts.read(files["verification"])
+    signatures = [line.split() for line in log.splitlines() if line.startswith(b"[GNUPG:] VALIDSIG ")]
+    require(len(signatures) == 1 and len(signatures[0]) == 12
+            and signatures[0][-1] == upstream["signer_fingerprint"].encode("ascii"),
+            "missing archive signature verification by the reviewed signer")
+    return version
+
+
+def check_build(artifacts, receipt, run, participants, profile):
     c = decode(artifacts.observed(run["retained_reference_receipt"]))
-    require(c["kind"] == "unmodified-official-c-reference-build" and c["status"] == "passed"
-            and c["host"]["system"] == "Linux" and c["source_unchanged"] is True
-            and c["upstream"] == run["upstream"] and c["upstream"]["revision"] == REVISION
-            and c["upstream"]["tracked_sources_clean"] is True,
-            "wrong reference C build")
-    require(c["artifacts"]["client"]["sha256"] == participants["c_client"]["sha256"]
-            and c["artifacts"]["client"]["path"] == participants["c_client"]["original"],
-            "official C watcher is absent from the reference build")
+    version = check_reference(artifacts, receipt, run, c)
+    c_actor = participants["c_" + profile.c_artifact]
+    c_binary = c["artifacts"][profile.c_artifact]
+    require(c_binary["sha256"] == c_actor["sha256"] and c_binary["path"] == c_actor["original"],
+            "official C actor is absent from the reference build")
+    c_target = {"client": "gnunet-statistics", "service": "gnunet-service-statistics"}[profile.c_artifact]
     require(any(row["name"] == "meson-build" and type(row["exit_code"]) is int and row["exit_code"] == 0
-                and "gnunet-statistics" in row["argv"] for row in c["commands"]),
+                and c_target in row["argv"] for row in c["commands"]),
             "missing successful official C build command")
-    require(c["generated_config"]["sha256"] in {row["sha256"] for row in receipt["build"]["inputs"]},
-            "compiled C configuration is absent from the receipt inputs")
+    generated = artifacts.read(build_input(receipt["build"], c["generated_config"]))
+    definitions = [line for line in generated.splitlines() if line.startswith(b"#define PACKAGE_VERSION ")]
+    require(definitions == [f'#define PACKAGE_VERSION "{version}"'.encode()],
+            "generated C configuration has the wrong reference version")
+    inputs = receipt["implementation_inputs"]
+    for key, path in (("builder_sha256", "tools/reference/build_reference.py"),
+                      ("reference_policy_sha256", "spec/gnunet/compatibility-policy.json")):
+        require(c[key] == inputs.get(path), "official C build did not bind its current builder and policy")
 
     build = receipt["build"]
+    rust = decode(artifacts.read(build["receipt"]))
+    rust_actor = participants[profile.rust_actor]
+    require(rust["kind"] == BUILD_KIND and type(rust["schema"]) is int and rust["schema"] == BUILD_SCHEMA
+            and type(rust["exit_code"]) is int and rust["exit_code"] == 0
+            and rust["host"] == c["host"] == build["toolchain"]["host"]
+            and rust["source_inputs"] == inputs and rust["argv"] == build["argv"]
+            and rust["binary"] == {"path": rust_actor["original"], "sha256": rust_actor["sha256"]},
+            "Rust build record does not match the reviewed inputs and actor")
+    lock = Path(rust["lockfile"]["path"])
+    require(lock.is_absolute() and lock.name == "Cargo.lock"
+            and rust["lockfile"]["sha256"] == inputs.get("Cargo.lock"),
+            "Rust build did not bind its workspace lockfile")
+    compiler = build_input(build, rust["compiler"])
+    require(compiler == build["toolchain"]["rustc"], "wrong recorded Rust compiler")
+    target_host = compiler_host(artifacts.read(compiler))
+
     argv = build["argv"]
-    require(argv and Path(argv[0]).name == "cargo" and "build" in argv
-            and "--locked" in argv and "gnunet-service-statistics" in argv,
+
+    def values(option):
+        return [value for flag, value in zip(argv, argv[1:]) if flag == option]
+
+    require(argv[:2] == ["cargo", "build"] and "--locked" in argv and "--offline" in argv
+            and values("--package") == [profile.package] and values("--bin") == [profile.program]
+            and values("--target") == [target_host]
+            and values("--features") == ([profile.feature] if profile.feature else [])
+            and ("--no-default-features" in argv) == (profile.feature is not None),
             "wrong Rust build command")
-    events = [decode(line) for line in artifacts.read(build["receipt"]).splitlines()]
+    events = [decode(line) for line in artifacts.read(build_input(build, rust["cargo_log"])).splitlines()]
     require(events and events[-1].get("reason") == "build-finished" and events[-1].get("success") is True,
             "missing Cargo build completion")
-    outputs = [event for event in events if event.get("reason") == "compiler-artifact"
-               and event.get("executable") == participants["rust_service"]["original"]]
-    require(len(outputs) == 1, "Rust service executable is absent or repeated in Cargo build output")
+    compiled = [event for event in events if event.get("reason") == "compiler-artifact"]
+    workspace = lock.parent
+    for event in compiled:
+        for name in (event["manifest_path"], event["target"]["src_path"]):
+            path = Path(name)
+            if path.is_relative_to(workspace):
+                require(path.relative_to(workspace).as_posix() in inputs,
+                        "Cargo compiled workspace inputs outside the reviewed profile")
+    outputs = [event for event in compiled if event.get("executable") == rust_actor["original"]]
+    require(len(outputs) == 1, "Rust actor executable is absent or repeated in Cargo build output")
     target = outputs[0]["target"]
+    package = workspace / "apps" / profile.package
     require(outputs[0]["fresh"] is False
-            and target["name"] == "gnunet-service-statistics" and target["kind"] == ["bin"]
-            and Path(target["src_path"]).parts[-4:] == ("apps", "gnunet-service-statistics", "src", "main.rs"),
-            "wrong Rust service build target")
+            and target["name"] == profile.program and target["kind"] == ["bin"]
+            and Path(target["src_path"]) == package / profile.source
+            and Path(outputs[0]["manifest_path"]) == package / "Cargo.toml",
+            "wrong Rust actor build target")
     return c
 
 
@@ -140,13 +272,19 @@ def check_actor(artifacts, row, process, participant):
 
 
 def verify(root, receipt):
+    profile = PROFILES.get(receipt["direction"])
+    require(profile is not None, "unknown WATCH direction")
     require((receipt["requirement"], receipt["profile"], receipt["direction"], receipt["adapter"])
-            == (CASE, PROFILE, "C-to-Rust", ADAPTER) and receipt["reference_revision"] == REVISION,
-            "wrong candidate case, topology, direction or reference")
+            == (profile.case, profile.profile, profile.direction, ADAPTER)
+            and ((receipt["schema"] == 1 and receipt.get("reference_revision") == REVISION)
+                 or (receipt["schema"] == 2 and "published_reference" in receipt)),
+            "wrong WATCH case, topology, direction or reference")
     artifacts = Artifacts(root, receipt)
     run = decode(artifacts.read(receipt["observation"]))
     require(run["kind"] == "official-c-statistics-daemon-ipc" and run["schema"] == 1
             and run["selected_profile"] == "watch-initial-only" and run["status"] == "passed"
+            and run["watch_direction"] == profile.direction
+            and run["full_c_statistics_daemon"] is (profile == REVERSE)
             and run["cleanup_errors"] == [] and run["owned_processes_reaped"] is True
             and run["owned_runtime_removed"] is True and run["diagnostics"]["commands"] == [],
             "wrong or unclean WATCH run")
@@ -161,8 +299,8 @@ def verify(root, receipt):
                 "configurations_unchanged", "participants_unchanged", "persistent_dumps_unchanged")),
             "WATCH runtime inputs changed")
     commands, processes, participants = run["commands"], receipt["processes"], run["participants"]
-    require([row["name"] for row in commands] == list(ROLES) and set(participants) == {"rust_service", "c_client"}
-            and len(processes) == 2 and {row["role"] for row in processes} == set(ROLES)
+    require(tuple(row["name"] for row in commands) == profile.roles and set(participants) == set(profile.participants)
+            and len(processes) == 2 and {row["role"] for row in processes} == set(profile.roles)
             and all(type(row["pid"]) is int and row["pid"] > 0 for row in commands)
             and commands[0]["pid"] != commands[1]["pid"], "wrong process set")
     by_role = {row["role"]: row for row in processes}
@@ -171,7 +309,7 @@ def verify(root, receipt):
             and coverage["matched_long_lived"] == [row["stdout"] for row in commands]
             and not any(coverage[key] for key in ("unobserved_one_shot", "excluded_diagnostic", "failures")),
             "incomplete live image coverage")
-    c_build = check_build(artifacts, receipt, run, participants)
+    c_build = check_build(artifacts, receipt, run, participants, profile)
 
     service, watcher = commands
     runtime = Path(run["owned_runtime"])
@@ -180,7 +318,7 @@ def verify(root, receipt):
     config_name = str(runtime / "watch.conf")
     common = ["-c", config_name, "-L", "ERROR"]
     require(service["argv"][1:] == common
-            and watcher["argv"][1:] == common + ["-q", "-w", "-s", SUBSYSTEM, "-n", COUNTER],
+            and watcher["argv"][1:] == common + ["-q", "-s", SUBSYSTEM, "-n", COUNTER, "-w"],
             "incorrect service or WATCH arguments")
     configuration = service["configuration"]
     require(configuration == watcher["configuration"] and run["configurations"] == {config_name: configuration},
@@ -199,16 +337,22 @@ def verify(root, receipt):
             + (2).to_bytes(4, "big") + VALUE.to_bytes(8, "big") + names),
             "invalid preloaded public SET fixture")
 
-    (service_out, _), _ = check_actor(artifacts, service, by_role[ROLES[0]], participants["rust_service"])
-    (watch_out, _), maps = check_actor(artifacts, watcher, by_role[ROLES[1]], participants["c_client"])
-    for library in ("libgnunetutil", "libgnunetstatistics"):
+    (service_out, _), service_maps = check_actor(artifacts, service, by_role[profile.roles[0]],
+                                                participants[profile.participants[0]])
+    (watch_out, _), watch_maps = check_actor(artifacts, watcher, by_role[profile.roles[1]],
+                                           participants[profile.participants[1]])
+    maps, libraries = ((watch_maps, ("libgnunetutil", "libgnunetstatistics")) if profile == FORWARD
+                       else (service_maps, ("libgnunetutil",)))
+    for library in libraries:
         official = {row["sha256"] for row in c_build["libraries"] if Path(row["path"]).name.startswith(library + ".")}
         require(any(Path(row["mapped_path"]).name.startswith(library + ".")
                     and row["artifact"]["sha256"] in official for row in maps[1:]),
-                "official C WATCH library not seen in the actor")
-    require(b"READY statistics persistence=official-set-snapshot" in service_out.splitlines()
-            and watch_out.splitlines() == [str(VALUE).encode()],
-            "expected one WATCH value from the starting Rust service")
+                "official C library not seen in the actor: " + library)
+    if profile == FORWARD:
+        require(b"READY statistics persistence=official-set-snapshot" in service_out.splitlines(),
+                "missing Rust service readiness record")
+    require(watch_out.splitlines() == [str(VALUE).encode()],
+            "expected one WATCH value from the selected service")
 
 
 def main():

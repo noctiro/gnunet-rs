@@ -2,6 +2,8 @@
 //! No disk/store/load/commit or restart protection is implied. Only authentic
 //! Opened constructors can supply the private AEAD/signature/header context.
 use super::*;
+#[cfg(feature = "alloc")]
+use gnunet_wire::official::FrameInput;
 
 pub mod durable;
 
@@ -438,15 +440,38 @@ impl<'source, 'id, 'out> Admitted<'source, 'id, 'out> {
     /// Borrow only while original task/source AND replay owner remain live.
     /// Outer owner additionally checks its actual immutable native hard bound.
     pub fn message(&self, now: u64) -> Result<&[u8], Error> {
+        self.check_replay()?;
+        self.opened.message(now)
+    }
+    fn check_replay(&self) -> Result<(), Error> {
         if self.opened.task.source.replay_claim.get() != LIVE {
             return Err(Error::Closed);
         }
-        self.opened.message(now)
+        Ok(())
     }
-    /// Consume live replay/authentication authority and return the complete
-    /// zeroized caller output loan. The replay nonce remains admitted; this is
-    /// neither a network FC acknowledgment nor a provider/Engine completion.
-    pub fn recycle(self) -> &'out mut [u8] {
+    /// Offer the original frame to synchronous admission. The recipient may
+    /// detach owned storage only on success. A borrowed output stays borrowed.
+    ///
+    /// # Errors
+    /// Refuses a stale source, task or buffer; detaching on refusal is a conflict.
+    #[cfg(feature = "alloc")]
+    pub fn try_deliver<T, E>(
+        &mut self,
+        now: u64,
+        deliver: impl FnOnce(FrameInput<'_>) -> Result<T, E>,
+    ) -> Result<Result<T, E>, Error> {
+        self.check_replay()?;
+        self.opened.task.check(now)?;
+        let output = &mut self.opened.output;
+        let result = deliver(output.input()?);
+        if result.is_err() && output.bytes().is_empty() {
+            return Err(Error::Conflict);
+        }
+        Ok(result)
+    }
+    /// Release the receipt's storage. Its nonce remains admitted to this
+    /// replay owner.
+    pub fn recycle(self) -> ReleasedBuffer<'out> {
         self.opened.recycle()
     }
 }

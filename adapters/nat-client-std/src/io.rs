@@ -3,7 +3,10 @@ use crate::*;
 use gnunet_client_host::channel::{Channel, ConnectionStep};
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
-    framing::{Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{
+        Accounting, Budget, Class, FrameStorage, Limits as FrameLimits, OwnedFrame, ReadStep,
+        ReceiveStorage, SharedFrame,
+    },
 };
 use gnunet_types::Error as Fault;
 use std::{
@@ -23,7 +26,7 @@ struct Origin<'id> {
 struct Pending<'id> {
     id: WriteId<'id>,
     command: Command,
-    source: Option<OwnedFrame>,
+    source: Option<FrameStorage>,
     total: usize,
     sent: usize,
     until: u64,
@@ -56,6 +59,11 @@ pub(crate) enum Step<'id> {
     WaitDeadline,
     Closed,
 }
+pub(crate) enum InitialFrame {
+    Register(OwnedFrame),
+    AutoQuery(OwnedFrame),
+}
+
 pub(crate) struct Io<'id> {
     pub session: Session<'id>,
     pub epoch: Option<Epoch<'id>>,
@@ -70,7 +78,7 @@ pub(crate) struct Io<'id> {
     input_until: Option<u64>,
     input_seen: bool,
     pub initial_written: bool,
-    initial_total: usize,
+    initial_frame: SharedFrame,
     initial_sent: usize,
     pending: VecDeque<Pending<'id>>,
     source_bytes: usize,
@@ -88,16 +96,19 @@ impl<'id> Io<'id> {
     pub fn new(
         instance: &'id Instance,
         source: EndpointSource,
-        first: OwnedFrame,
-        command: Command,
+        first: InitialFrame,
         deadlines: Deadlines,
         limits: Limits,
     ) -> Result<Self, Error> {
         // Native maximum for a long-lived observer starts before any source or
         // canonical sampling. Caller-derived absolute targets may span rollback.
         let started = Instant::now();
+        let (first, command) = match first {
+            InitialFrame::Register(frame) => (frame, Command::Register),
+            InitialFrame::AutoQuery(frame) => (frame, Command::AutoQuery),
+        };
         limits.validate()?;
-        if first.len() > limits.frame_bytes || first.len() > limits.source_bytes {
+        if first.len() > limits.initial_frame_limit() {
             return Err(Fault::Capacity.into());
         }
         let source = source.snapshot()?;
@@ -150,6 +161,7 @@ impl<'id> Io<'id> {
         let session = Session { brand, serial: 0 };
         let id = WriteId { brand, serial: 1 };
         let total = first.len();
+        let initial_frame = SharedFrame::try_new(first).map_err(|rejected| rejected.reason)?;
         let mut pending = VecDeque::new();
         pending
             .try_reserve_exact(limits.writes)
@@ -157,7 +169,7 @@ impl<'id> Io<'id> {
         pending.push_back(Pending {
             id,
             command,
-            source: Some(first),
+            source: Some(initial_frame.clone().into()),
             total,
             sent: 0,
             until: deadlines.send_until,
@@ -195,7 +207,7 @@ impl<'id> Io<'id> {
             input_until: None,
             input_seen: false,
             initial_written: false,
-            initial_total: total,
+            initial_frame,
             initial_sent: 0,
             pending,
             source_bytes: total,
@@ -210,17 +222,20 @@ impl<'id> Io<'id> {
             read_first: false,
         })
     }
+    pub fn initial_bytes(&self) -> &[u8] {
+        self.initial_frame.bytes()
+    }
+
     pub fn initial(&self) -> Submission {
+        let total = self.initial_frame.bytes().len();
         if self.initial_sent == 0 {
             Submission::Unsent
-        } else if self.initial_sent == self.initial_total {
-            Submission::Written {
-                bytes: self.initial_total,
-            }
+        } else if self.initial_sent == total {
+            Submission::Written { bytes: total }
         } else {
             Submission::Partial {
                 bytes: self.initial_sent,
-                total: self.initial_total,
+                total,
             }
         }
     }
@@ -245,7 +260,7 @@ impl<'id> Io<'id> {
                 submission: p.submission(),
             });
         }
-        self.source_bytes = 0;
+        self.source_bytes = self.initial_bytes().len();
         SourceEnd {
             session: self.session,
             epoch: self.epoch,
@@ -330,7 +345,7 @@ impl<'id> Io<'id> {
         self.pending.push_back(Pending {
             id,
             command,
-            source: Some(frame),
+            source: Some(frame.into()),
             total,
             sent: 0,
             until,
@@ -396,12 +411,13 @@ impl<'id> Io<'id> {
     pub fn frame(&self) -> Option<&[u8]> {
         self.channel.framing().and_then(|f| f.frame())
     }
-    pub fn copy_input(&mut self) -> Result<OwnedFrame, Fault> {
-        let frame = OwnedFrame::copy_from(self.frame().ok_or(Fault::NotReady)?)?;
-        self.channel
+    pub fn take_input(&mut self) -> Result<OwnedFrame, Fault> {
+        let frame = self
+            .channel
             .framing_mut()
             .ok_or(Fault::Stale)?
-            .release_frame();
+            .try_take_frame(self.limits.frame_bytes)?
+            .ok_or(Fault::NotReady)?;
         self.input_seen = true;
         Ok(frame)
     }
@@ -670,7 +686,10 @@ impl<'id> Io<'id> {
             }
         }
         if self.channel.framing().is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, ReceiveStorage::TransferLarge)
+            {
                 Poll::Pending => self
                     .channel
                     .poll_wait(cx, wait)
@@ -714,7 +733,7 @@ impl<'id> Io<'id> {
                     .channel
                     .framing_mut()
                     .ok_or(Fault::Stale)?
-                    .enqueue_owned(frame, Origin { epoch, write: p.id }, Class::Ordinary)
+                    .enqueue_frame(frame, Origin { epoch, write: p.id }, Class::Ordinary)
                 {
                     p.source = Some(rejected.value.0);
                     return Poll::Ready(Err(rejected.reason.into()));
@@ -746,9 +765,10 @@ impl<'id> Io<'id> {
                             return Poll::Ready(Err(Fault::Stale.into()));
                         }
                         let p = self.pending.pop_front().ok_or(Fault::Stale)?;
-                        self.source_bytes -= p.total;
                         if p.id.serial == 1 {
                             self.initial_written = true;
+                        } else {
+                            self.source_bytes -= p.total;
                         }
                         return Poll::Ready(Ok(Step::Written(p.id, epoch, p.command, p.total)));
                     }

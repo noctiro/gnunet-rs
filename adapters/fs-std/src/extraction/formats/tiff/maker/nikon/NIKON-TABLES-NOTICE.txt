@@ -1,0 +1,8 @@
+Nikon MakerNote decryption tables
+
+Raw Photo Parser (parse.c), revision 1.78
+Copyright 2004-2015 by Dave Coffin, dcoffin a cybercom o net
+
+It is free for all uses.
+
+Source: https://github.com/ncruces/dcraw/blob/8fe4d3825595816ea7d6880d9253f9edd143cacb/parse.c

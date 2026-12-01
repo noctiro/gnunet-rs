@@ -1,8 +1,8 @@
 # Protocol contracts
 
 This directory defines GNUnet compatibility requirements and acceptance data.
-The selected reference revision is recorded in
-[implementation status](../../IMPLEMENTATION_STATUS.md).
+The [compatibility policy](compatibility.md#reference-versions) defines the
+reference baseline.
 
 | Start here | Purpose |
 | --- | --- |
@@ -25,12 +25,7 @@ report format, separately from the current external-release schema.
 
 ## Checks
 
-```sh
-cargo xtask check-external-contracts
-cargo xtask check-conformance --strict
-```
-
-The first checks inventory integrity. The second requires complete external
-contracts and current-source qualification. Passing a build, component test or
-source-fingerprint check does not establish complete protocol semantics.
-See the [test guide](../../tests/README.md) for targeted and official-C jobs.
+Use `cargo xtask check-external-contracts` to check inventory integrity. The
+[strict release gate](external/RELEASE.md#checker-modes) requires complete
+external contracts and source-bound evidence. See the [test guide](../../tests/README.md)
+for targeted and official C jobs.

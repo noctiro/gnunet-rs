@@ -197,25 +197,18 @@ mod windows {
             .ok_or("missing imported listener")?;
         let accepted = poll_fn(|cx| listener.poll_canonical_connection(cx)).await?;
         let (mut stream, peer, _) = accepted.into_parts();
-        if role == "tcp-child" {
-            check(
-                matches!(peer, PeerAddress::Tcp(_)),
-                "managed TCP listener changed family",
-            )?;
-        } else {
-            check(
-                peer == PeerAddress::Unix,
-                "managed local listener changed family",
-            )?;
-            check(
-                group.allows(&stream)?,
-                "inherited listener lost its original group access",
-            )?;
-            check(
-                owner.allows(&stream)? == (role == "owner-child"),
-                "inherited listener changed its original owner access",
-            )?;
-        }
+        check(
+            peer == PeerAddress::Unix,
+            "managed local listener changed family",
+        )?;
+        check(
+            group.allows(&stream)?,
+            "inherited listener lost its original group access",
+        )?;
+        check(
+            owner.allows(&stream)? == (role == "owner-child"),
+            "inherited listener changed its original owner access",
+        )?;
         let mut payload = [0; 3];
         stream.read_exact(&mut payload).await?;
         check(payload == *b"ARM", "original queued payload changed")?;
@@ -252,7 +245,7 @@ mod windows {
             (b"PREFIX", image.as_ref()),
             (b"BINARY", b"gnunet-arm-native-child"),
             (b"RUN_PER_USER", b"YES"),
-            (b"IMMEDIATE_START", b"YES"),
+            (b"START_ON_DEMAND", b"YES"),
             (
                 b"PIPECONTROL",
                 match route {
@@ -275,7 +268,7 @@ mod windows {
         let role = match route {
             StopRoute::Pipe => "owner-child",
             StopRoute::Native => "group-child",
-            StopRoute::BeforeImport => "tcp-child",
+            StopRoute::BeforeImport => "gated-child",
         };
         values.push((ROLE.into(), OsString::from(role)));
         if matches!(route, StopRoute::BeforeImport) {
@@ -299,17 +292,13 @@ mod windows {
         let mut children = Children(ChildRegistry::new(1)?);
         let mut managed = ManagedListeners::new(2);
         let (address, access) = match route {
-            StopRoute::Pipe => (
+            StopRoute::Pipe | StopRoute::BeforeImport => (
                 Address::Unix(directory.0.join("ipc")),
                 LocalListenerAccess::Owner,
             ),
             StopRoute::Native => (
                 Address::Unix(directory.0.join("ipc")),
                 LocalListenerAccess::Group,
-            ),
-            StopRoute::BeforeImport => (
-                Address::Tcp((Ipv4Addr::LOCALHOST, 0).into()),
-                LocalListenerAccess::Owner,
             ),
         };
         let _bound = managed.bind_address(0, address, access).await?;
@@ -424,10 +413,13 @@ mod windows {
             }
         }
         if matches!(route, StopRoute::BeforeImport) {
-            let original = managed.id(0).ok_or("missing first managed lease")?;
+            let originals = [
+                managed.id(0).ok_or("missing local managed lease")?,
+                managed.id(1).ok_or("missing TCP managed lease")?,
+            ];
             let mut closed = false;
             for _ in 0..128 {
-                if managed.descriptor(original).is_none() {
+                if originals.iter().all(|id| managed.descriptor(*id).is_none()) {
                     closed = true;
                     break;
                 }
@@ -455,12 +447,16 @@ mod windows {
                 closed && state.counters().term_attempts == 0,
                 "managed sources were not retired before native stop",
             )?;
-            // A private publisher descriptor must still own the exact endpoint
-            // while the target is blocked before provider materialization.
-            let Address::Tcp(address) = address else {
-                return Err("before-import listener changed family".into());
+            // Both original endpoints must still serve the accept queues while
+            // the target is blocked before provider materialization.
+            let Address::Unix(path) = &address else {
+                return Err("missing protected local endpoint".into());
             };
-            let _retained_endpoint = tokio::net::TcpStream::connect(address).await?;
+            let Some(Address::Tcp(tcp)) = managed.address(1) else {
+                return Err("missing independent TCP endpoint".into());
+            };
+            let _retained_local = local::Stream::connect(path).await?;
+            let _retained_tcp = tokio::net::TcpStream::connect(*tcp).await?;
         }
         {
             let mut driver = Driver::new(
@@ -498,6 +494,13 @@ mod windows {
         check(
             children.0.pending_children() == 0 && children.0.take_reaped().is_none(),
             "original child or consuming receipt was abandoned",
+        )?;
+        let Address::Unix(path) = address else {
+            return Err("missing protected local endpoint".into());
+        };
+        check(
+            !path.try_exists()?,
+            "local endpoint outlived original listener retirement",
         )?;
         Ok(())
     }

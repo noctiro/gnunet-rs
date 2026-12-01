@@ -1,26 +1,24 @@
 //! Bounded authenticated receive windows and an explicit durable replay boundary.
 use crate::{
-    Identity, PeerId, handshake,
+    Identity, PeerId,
+    master::Master,
+    plaintext::Plaintext,
     wire::{Ack, Body, Control},
 };
 use alloc::{collections::VecDeque, vec::Vec};
+use core::ops::Range;
 use gnunet_session_crypto::{Prk, session};
 use gnunet_types::Error;
 use zeroize::Zeroizing;
 mod boxed;
-pub use boxed::PreparedBox;
+mod initial;
+mod keys;
+use keys::{KeyCache, Position, Slot};
+pub use {boxed::PreparedBox, initial::PreparedInitial};
 
-const INITIAL_KEYS: u32 = 128;
-const REFILL_KEYS: u32 = 64;
-const LOW_KEYS: usize = 96;
-const CACHE: usize = 161;
 // Ordinary UDP packets fit this independent finite wire extent. The configured
 // BOX rotation threshold is not a packet-size limit; jumbograms are unsupported.
 const MAX_PACKET_BYTES: usize = u16::MAX as usize;
-/// Maximum additional public KID selectors installed by one authenticated
-/// datagram: an initial master plus one leading ordinary rekey. A dispatcher
-/// may reserve this many index entries before the irreversible replay commit.
-pub const MAX_NEW_KEY_IDS: usize = 256;
 /// Native implementation must return success only after a durable strictly-newer
 /// timestamp commit in this exact local-identity/remote-peer namespace. It must
 /// preserve Storage/OutcomeUnknown/Replay errors and never claim a read/write is
@@ -46,24 +44,10 @@ impl Default for Policy {
         }
     }
 }
-#[derive(Clone, Copy)]
-struct Slot {
-    kid: [u8; 32],
-    sequence: u32,
-    used: bool,
-}
-impl Slot {
-    const EMPTY: Self = Self {
-        kid: [0; 32],
-        sequence: 0,
-        used: false,
-    };
-}
 struct Window {
-    master: Prk,
+    master: Master,
     cmac: [u8; 64],
-    allowed: u32,
-    keys: Vec<Slot>,
+    keys: KeyCache,
     bytes: u64,
 }
 struct RekeyPlan {
@@ -71,71 +55,106 @@ struct RekeyPlan {
     ack: Option<Ack>,
     protect: Option<usize>,
 }
-struct Refill {
-    slots: [Slot; 64],
-    count: usize,
-    allowed: u32,
-}
 impl Window {
     fn new(master: Prk, cmac: [u8; 64]) -> Result<Self, Error> {
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(CACHE).map_err(|_| Error::Capacity)?;
-        for sequence in 1..=INITIAL_KEYS {
-            keys.push(Slot {
-                kid: session::udp_key_id(&master, sequence)?,
-                sequence,
-                used: false,
-            });
-        }
+        let keys = KeyCache::new(&master)?;
         Ok(Self {
-            master,
+            master: Master::new(master)?,
             cmac,
-            allowed: INITIAL_KEYS,
             keys,
             bytes: 0,
         })
     }
-    fn plan_refill(&self, consume: usize) -> Result<Option<Refill>, Error> {
-        let remaining = self
-            .keys
-            .iter()
-            .filter(|s| !s.used)
-            .count()
-            .saturating_sub(consume);
-        if remaining >= LOW_KEYS || self.allowed == u32::MAX {
-            return Ok(None);
-        }
-        let count = (u32::MAX - self.allowed).min(REFILL_KEYS);
-        let allowed = self.allowed + count;
-        let mut slots = [Slot::EMPTY; 64];
-        for (index, sequence) in (self.allowed + 1..=allowed).enumerate() {
-            slots[index] = Slot {
-                kid: session::udp_key_id(&self.master, sequence)?,
-                sequence,
-                used: false,
-            };
-        }
-        Ok(Some(Refill {
-            slots,
-            count: count as usize,
-            allowed,
-        }))
-    }
-    fn refill(&mut self, plan: Refill) {
-        let minimum = plan.allowed.saturating_sub(160);
-        self.keys.retain(|s| s.sequence >= minimum);
-        self.keys.extend_from_slice(&plan.slots[..plan.count]);
-        self.allowed = plan.allowed;
+    fn consume(&mut self, slot: Position, bytes: u64) {
+        self.keys.consume(slot);
+        self.bytes = bytes;
     }
     fn ack(&self) -> Ack {
         Ack {
-            allowed: self.allowed,
+            allowed: self.keys.granted(),
             cmac: self.cmac,
         }
     }
 }
+/// Borrowed selector changes from a prepared receive. Each entry represents one
+/// cached key, including repeated IDs. Apply removals before additions and only
+/// after a successful commit. Consuming a key alone keeps its ID for replay lookup.
+#[derive(Clone, Copy)]
+pub struct SelectorChanges<'plan> {
+    removed: [&'plan [Slot]; 3],
+    added: [&'plan [Slot]; 2],
+}
+impl<'plan> SelectorChanges<'plan> {
+    /// Public selectors leaving the receive cache, including used keys.
+    pub fn removed(self) -> impl Iterator<Item = &'plan [u8; 32]> + Clone {
+        self.removed.into_iter().flatten().map(|slot| &slot.kid)
+    }
+
+    /// Public selectors entering the receive cache.
+    pub fn added(self) -> impl Iterator<Item = &'plan [u8; 32]> + Clone {
+        self.added.into_iter().flatten().map(|slot| &slot.kid)
+    }
+
+    /// Number of entries removed by this commit.
+    #[must_use]
+    pub fn removed_count(self) -> usize {
+        self.removed.into_iter().map(<[_]>::len).sum()
+    }
+
+    /// Number of entries added by this commit.
+    #[must_use]
+    pub fn added_count(self) -> usize {
+        self.added.into_iter().map(<[_]>::len).sum()
+    }
+}
+/// Sizes of the effects that a receive commit will publish. These dimensions
+/// let adapters reserve storage without borrowing uncommitted payload or ACKs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceiveLayout {
+    message_bytes: Option<usize>,
+    acknowledgements: usize,
+    incoming_ack: bool,
+}
+impl ReceiveLayout {
+    /// Exact size of the application message, excluding control and padding.
+    #[must_use]
+    pub const fn message_bytes(self) -> Option<usize> {
+        self.message_bytes
+    }
+    /// Number of outgoing ACKs, in the range zero through two.
+    #[must_use]
+    pub const fn acknowledgements(self) -> usize {
+        self.acknowledgements
+    }
+
+    /// Whether admission releases a peer-issued ACK for an outgoing master.
+    #[must_use]
+    pub const fn has_incoming_ack(self) -> bool {
+        self.incoming_ack
+    }
+}
+/// Committed receive effects besides the application bytes in the output buffer.
+#[derive(Debug)]
+pub struct ReceiveEffects {
+    /// Peer-issued ACK to apply to the original outgoing master, if present.
+    pub incoming_ack: Option<Ack>,
+    /// Locally generated grants for cached keys, in publication order.
+    pub acknowledgements: [Option<Ack>; 2],
+}
+
+impl ReceiveEffects {
+    fn layout(&self, payload: &Payload<'_>) -> ReceiveLayout {
+        ReceiveLayout {
+            message_bytes: payload.message.as_ref().map(Range::len),
+            acknowledgements: self.acknowledgements.iter().flatten().count(),
+            incoming_ack: self.incoming_ack.is_some(),
+        }
+    }
+}
+
 /// Authenticated application bytes, erased with all spare capacity on drop.
 /// Incoming/outgoing ACKs are distinct and never represent native1210 completion.
+#[derive(Debug)]
 pub struct Received {
     message: Option<Zeroizing<Vec<u8>>>,
     /// Optional peer-issued ACK to be applied to the original outgoing master.
@@ -145,21 +164,57 @@ pub struct Received {
     pub acknowledgements: [Option<Ack>; 2],
 }
 impl Received {
+    fn capture(
+        size: Option<usize>,
+        commit: impl FnOnce(&mut Vec<u8>) -> Result<ReceiveEffects, Error>,
+    ) -> Result<Self, Error> {
+        let mut message = Zeroizing::new(Vec::new());
+        if let Some(size) = size {
+            message
+                .try_reserve_exact(size)
+                .map_err(|_| Error::Capacity)?;
+        }
+        let effects = commit(&mut message)?;
+        Ok(Self {
+            message: size.map(|_| message),
+            incoming_ack: effects.incoming_ack,
+            acknowledgements: effects.acknowledgements,
+        })
+    }
     /// Exact first application message, excluding control headers and padding.
     #[must_use]
     pub fn message(&self) -> Option<&[u8]> {
         self.message.as_deref().map(Vec::as_slice)
     }
 }
-fn payload(body: &Body<'_>) -> Result<Option<Zeroizing<Vec<u8>>>, Error> {
-    let Some(message) = body.message else {
-        return Ok(None);
-    };
-    let mut b = Vec::new();
-    b.try_reserve_exact(message.len())
-        .map_err(|_| Error::Capacity)?;
-    b.extend_from_slice(message);
-    Ok(Some(Zeroizing::new(b)))
+struct Payload<'scratch> {
+    plaintext: Plaintext<'scratch>,
+    message: Option<Range<usize>>,
+}
+
+impl Payload<'_> {
+    fn message_range(body: &Body<'_>, plaintext_bytes: usize) -> Option<Range<usize>> {
+        // Body decoding places the whole message immediately before the padding.
+        let end = plaintext_bytes - body.padding.len();
+        body.message.map(|message| end - message.len()..end)
+    }
+
+    fn check_capacity(&self, spare: usize) -> Result<(), Error> {
+        if self
+            .message
+            .as_ref()
+            .is_some_and(|range| range.len() > spare)
+        {
+            return Err(Error::Capacity);
+        }
+        Ok(())
+    }
+
+    fn append_to(self, output: &mut Vec<u8>) {
+        if let Some(range) = self.message {
+            output.extend_from_slice(&self.plaintext.bytes()[range]);
+        }
+    }
 }
 /// Incoming secrets for one local namespace and authenticated remote peer.
 /// KID lookup is peer-bound but not tied to UDP source-address bytes, matching
@@ -172,22 +227,21 @@ pub struct Receiver {
     closed: bool,
 }
 impl Receiver {
-    /// Reserve the bounded master table. Key caches are allocated/precomputed
-    /// before their ACK or any durable replay commit is published.
+    /// Configure a bounded master table without allocating for unused masters.
+    /// Window storage and key caches are prepared before admitting each master.
     pub fn new(local: PeerId, peer: PeerId, policy: Policy) -> Result<Self, Error> {
         if policy.secrets < 2 || policy.maximum_secret_bytes == 0 {
             return Err(Error::InvalidInput);
         }
-        policy.secrets.checked_mul(CACHE).ok_or(Error::Capacity)?;
-        let mut windows = VecDeque::new();
-        windows
-            .try_reserve_exact(policy.secrets)
-            .map_err(|_| Error::Capacity)?;
+        policy
+            .secrets
+            .checked_mul(KeyCache::CAPACITY)
+            .ok_or(Error::Capacity)?;
         Ok(Self {
             local,
             peer,
             policy,
-            windows,
+            windows: VecDeque::new(),
             closed: false,
         })
     }
@@ -210,7 +264,7 @@ impl Receiver {
     pub fn available(&self) -> usize {
         self.windows
             .iter()
-            .map(|w| w.keys.iter().filter(|s| !s.used).count())
+            .map(|window| window.keys.available())
             .sum()
     }
     /// Borrow public on-wire KID selectors for a bounded dispatch index. Used
@@ -219,7 +273,7 @@ impl Receiver {
     pub fn key_ids(&self) -> impl Iterator<Item = &[u8; 32]> {
         self.windows
             .iter()
-            .flat_map(|window| window.keys.iter().map(|slot| &slot.kid))
+            .flat_map(|window| window.keys.records().iter().map(|slot| &slot.kid))
     }
     fn contains(&self, cmac: &[u8; 64]) -> Option<usize> {
         self.windows.iter().position(|w| &w.cmac == cmac)
@@ -262,18 +316,11 @@ impl Receiver {
         if adding > 2 || remove > 2 {
             return Err(Error::Capacity);
         }
+        let mut candidates = (0..self.windows.len()).filter(|index| Some(*index) != protect);
         let mut plan = [None; 2];
-        let mut at = 0;
-        for index in 0..self.windows.len() {
-            if Some(index) != protect && at < remove {
-                plan[at] = Some(index);
-                at += 1;
-            }
+        for victim in plan.iter_mut().rev().take(remove) {
+            *victim = Some(candidates.next().ok_or(Error::Capacity)?);
         }
-        if at != remove {
-            return Err(Error::Capacity);
-        }
-        plan.reverse();
         Ok(plan)
     }
     fn remove(&mut self, plan: [Option<usize>; 2]) {
@@ -281,88 +328,17 @@ impl Receiver {
             drop(self.windows.remove(index));
         }
     }
-    /// Authenticate a genuine KX, preflight every retained effect/key, then commit
-    /// durable replay exactly once before activation or application release.
-    /// Rejected storage/unknown outcomes publish no new ACK/payload/key window.
-    pub fn initial(
-        &mut self,
-        identity: &Identity,
-        packet: &[u8],
-        scratch: &mut [u8],
-        replay: &mut impl ReplayStore,
-    ) -> Result<Received, Error> {
-        self.check(identity)?;
-        if packet.len() > MAX_PACKET_BYTES {
-            return Err(Error::TooLarge);
-        }
-        let opened = handshake::open(identity, packet, scratch)?;
-        self.admit_initial(identity, opened, replay)
+    fn victim_keys(&self, plan: [Option<usize>; 2]) -> [&[Slot]; 2] {
+        plan.map(|index| index.map_or(&[][..], |index| self.windows[index].keys.records()))
     }
-    /// Consume one original fully authenticated initial packet after a bounded
-    /// multi-peer dispatcher selected this exact peer. Authentication/KEM is not
-    /// repeated, and no replay commit, ACK or application bytes were released by
-    /// the Opened guard itself. The guard's immutable transcript binding and
-    /// actual packet extent are checked before the one durable replay commit.
-    pub fn initial_opened(
-        &mut self,
-        identity: &Identity,
-        opened: handshake::Opened<'_>,
-        replay: &mut impl ReplayStore,
-    ) -> Result<Received, Error> {
-        self.check(identity)?;
-        if opened.packet_bytes() > MAX_PACKET_BYTES {
-            return Err(Error::TooLarge);
-        }
-        self.admit_initial(identity, opened, replay)
-    }
-    fn admit_initial(
-        &mut self,
-        identity: &Identity,
-        opened: handshake::Opened<'_>,
-        replay: &mut impl ReplayStore,
-    ) -> Result<Received, Error> {
-        if opened.receiver() != self.local || opened.sender() != self.peer {
-            return Err(Error::Authentication);
-        }
-        let cmac = *opened.cmac().ok_or(Error::Stale)?;
-        if self.contains(&cmac).is_some() {
-            return Err(Error::Replay);
-        }
-        let body = Body::decode(opened.body())?;
-        let message = payload(&body)?;
-        let incoming_ack = match body.control {
-            Some(Control::Ack(ack)) => Some(ack),
-            _ => None,
-        };
-        let RekeyPlan {
-            window: rekey,
-            ack: rekey_ack,
-            protect: rekey_protected,
-        } = self.rekey(identity, &body)?;
-        if rekey.as_ref().is_some_and(|r| r.cmac == cmac) {
-            return Err(Error::Replay);
-        }
-        let sender = opened.sender();
-        let monotonic = opened.monotonic();
-        let secret = opened.into_secret()?;
-        let window = Window::new(secret.into_master(), cmac)?;
-        let ack = window.ack();
-        let victims = self.victims(1 + usize::from(rekey.is_some()), rekey_protected)?;
-        replay.commit(self.local, sender, monotonic)?;
-        self.remove(victims);
-        self.windows.push_back(window);
-        if let Some(window) = rekey {
-            self.windows.push_back(window);
-        }
-        Ok(Received {
-            message,
-            incoming_ack,
-            acknowledgements: [Some(ack), rekey_ack],
-        })
+    fn reserve_windows(&mut self, added: usize, removed: usize) -> Result<(), Error> {
+        self.windows
+            .try_reserve_exact(added.saturating_sub(removed))
+            .map_err(|_| Error::Capacity)
     }
     /// Retire this namespace/peer generation and erase all masters immediately.
     pub fn close(&mut self) {
         self.closed = true;
-        self.windows.clear();
+        self.windows = VecDeque::new();
     }
 }

@@ -1,7 +1,7 @@
 //! Synchronous durable admission for one original DV destination.
 
 use super::{Denied, FRESH, LIVE, LOST, id, same};
-use crate::{Opened, Source, Token};
+use crate::{Opened, ReleasedBuffer, Source, Token};
 use gnunet_transport::PeerId;
 use gnunet_types::{Error, Rejected};
 
@@ -190,7 +190,7 @@ impl<'id, 'out> Granted<'_, 'id, 'out> {
 
     /// Consume the grant and erase the complete original caller buffer.
     #[must_use]
-    pub fn recycle(self) -> &'out mut [u8] {
+    pub fn recycle(self) -> ReleasedBuffer<'out> {
         self.opened.recycle()
     }
 }

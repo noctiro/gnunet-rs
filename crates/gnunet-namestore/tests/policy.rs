@@ -29,14 +29,7 @@ fn nfc_case_255_shadow_and_private_replacement_floor() -> Result<(), Error> {
         255,
     )?;
     assert_eq!(&text[..n], "É".as_bytes());
-    let n = normalize_label(
-        b"MiXeD",
-        &mut text,
-        &mut input,
-        &mut normalized,
-        &mut ordering,
-        255,
-    )?;
+    let n = normalize_label(b"MiXeD", &mut text, &mut [], &mut [], &mut [], 255)?;
     assert_eq!(&text[..n], b"MiXeD");
     let labels = [b'A'; 255];
     let n = normalize_label(

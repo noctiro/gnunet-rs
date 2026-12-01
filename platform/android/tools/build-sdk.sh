@@ -7,19 +7,28 @@ set -euo pipefail
 
 tools_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 profile="$tools_dir/sdk_profile.py"
+consumer_mode=
 case "${1:-}" in
     --sdk-packages)
         exec python3 -B "$profile" sdk-packages ;;
     --rust-targets)
         exec python3 -B "$profile" rust-targets ;;
+    --verify-consumer)
+        consumer_mode=build
+        shift ;;
+    --verify-consumer-runtime)
+        consumer_mode=runtime
+        shift ;;
     --help|-h)
-        printf '%s\n' 'Usage: bash platform/android/tools/build-sdk.sh' \
+        printf '%s\n' 'Usage: bash platform/android/tools/build-sdk.sh [--verify-consumer | --verify-consumer-runtime]' \
             'Requires Linux x86_64 or macOS, Python3.11+, JDK17, ANDROID_HOME and packages from --sdk-packages.' \
             'Install the targets from --rust-targets first. Downloads a verified Gradle distribution.' \
             'Publishes a flat AAR and a ZIP with its Maven dependency metadata.' \
+            '--verify-consumer also builds an app from the published Maven ZIP.' \
+            '--verify-consumer-runtime also runs it on a managed Android emulator.' \
             'GNUNET_ANDROID_OUTPUT selects output (default target/android-sdk).' \
             'GNUNET_BOOTSTRAP_HELLO_DIR optionally supplies local bootstrap HELLO files.' \
-            'GNUNET_ANDROID_BUILD_JOBS selects positive Cargo/Gradle concurrency (default1).'
+            'GNUNET_ANDROID_BUILD_JOBS selects positive Cargo/Gradle concurrency (default 1).'
         exit 0 ;;
 esac
 if [[ $# != 0 ]]; then printf 'Unexpected build-sdk argument\n' >&2; exit 2; fi
@@ -154,5 +163,10 @@ run_log aar "$gradle" --no-daemon --console plain --max-workers "$jobs" -p "$pro
     "-PgnunetNodeArchives=$archives" \
     "-PgnunetNodeVersion=$version"
 
-python3 -B "$tools_dir/verify_aar.py" "$project" "$bin/llvm-readelf" "$logs" "$output" "$version"
+publish=(python3 -B "$tools_dir/verify_aar.py" "$project" "$bin/llvm-readelf" "$logs" "$output" "$version")
+if [[ -n $consumer_mode ]]; then
+    publish+=("$work/consumer" "$gradle" "$sdk/build-tools/$build_tools/dexdump" "$jobs" "$consumer_mode")
+fi
+run_log package env ANDROID_HOME="$sdk" ANDROID_SDK_ROOT="$sdk" "${publish[@]}" </dev/null
+printf 'Android SDK artifacts: %s\n' "$output"
 printf 'Android SDK build logs: %s\n' "$logs"

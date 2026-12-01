@@ -1,4 +1,9 @@
-use super::{CacheReport, Error, Report, cache};
+//! Shared NAMECACHE operation admission, replies and retirement.
+
+use super::{
+    CacheReport, Error, Report, cache,
+    requests::{self, Deadline, Queue, Request, Requests},
+};
 use crate::{Bounds, Close, Shared, Value};
 use gnunet_types::Error as Fault;
 use std::{
@@ -6,197 +11,221 @@ use std::{
     rc::Rc,
     task::{Context, Poll, Waker},
 };
+use tokio::time::Instant;
 
 pub(super) type SharedCache<'id> = Rc<RefCell<State<'id>>>;
-#[derive(Clone, Copy)]
-pub(super) struct Token {
-    slot: usize,
-    serial: u64,
+pub(super) type Token<'id> = requests::Token<cache::Operation<'id>>;
+
+pub(super) enum Input<'a> {
+    Lookup(&'a [u8; cache::ipc::QUERY_LEN]),
+    Store(&'a cache::SignedFrame),
 }
+
+enum Outcome {
+    Lookup(Option<cache::OwnedSignedFrame>),
+    Stored(i32),
+    Local {
+        reason: cache::LocalReason,
+        submission: cache::Submission,
+    },
+    Malformed,
+}
+
+impl Outcome {
+    fn into_value(self, operation: cache::Operation<'_>) -> Result<Value, Error<'_>> {
+        match self {
+            Self::Lookup(block) => Ok(Value::Cache(block)),
+            Self::Stored(status) => Ok(Value::Stored(status)),
+            Self::Local { reason, submission } => Err(Error::CacheLocal {
+                operation,
+                reason,
+                submission,
+            }),
+            Self::Malformed => Err(Fault::Malformed.into()),
+        }
+    }
+}
+
+enum Phase {
+    Active(Instant),
+    Cancelling,
+    Settled(Option<Outcome>),
+}
+
 struct Row<'id> {
-    serial: u64,
-    bounds: Bounds,
     report: CacheReport<'id>,
-    value: Option<Result<Value, Error<'id>>>,
-    settled: bool,
-    closing: bool,
+    phase: Phase,
     wake: Option<Waker>,
     frame_bytes: usize,
 }
+
+impl<'id> Request for Row<'id> {
+    type Id = cache::Operation<'id>;
+
+    fn id(&self) -> Self::Id {
+        self.report.operation
+    }
+
+    fn serial(id: Self::Id) -> u64 {
+        id.diagnostic()
+    }
+
+    fn deadline(&self) -> Option<Deadline> {
+        match self.phase {
+            Phase::Active(at) => Some(Deadline {
+                queue: Queue::Active,
+                at,
+            }),
+            Phase::Cancelling | Phase::Settled(_) => None,
+        }
+    }
+}
+
+impl Row<'_> {
+    fn complete(&mut self, done: cache::Completion<'_>) {
+        let outcome = match done.outcome {
+            cache::Outcome::Lookup(block) if self.report.kind == cache::Kind::Lookup => {
+                self.report.lookup_reply = true;
+                Outcome::Lookup(block.map(cache::Block::into_signed))
+            }
+            cache::Outcome::Cache(status) if self.report.kind == cache::Kind::Cache => {
+                self.report.status = Some(status);
+                Outcome::Stored(status)
+            }
+            cache::Outcome::Local { reason, submission } => {
+                self.report.local = Some(reason);
+                self.report.submission = submission;
+                Outcome::Local { reason, submission }
+            }
+            _ => Outcome::Malformed,
+        };
+        self.phase = Phase::Settled(Some(outcome));
+        if let Some(wake) = self.wake.take() {
+            wake.wake();
+        }
+    }
+}
+
 pub(super) struct State<'id> {
-    pub(super) client: cache::Client<'id>,
-    rows: Vec<Option<Row<'id>>>,
-    serial: u64,
+    client: cache::Client<'id>,
+    rows: Requests<Row<'id>>,
     pending: Option<Error<'id>>,
     closed: bool,
     pub(super) close_report: Option<cache::Loss<'id>>,
 }
+
 impl<'id> State<'id> {
     pub(super) fn new(client: cache::Client<'id>, capacity: usize) -> Result<Self, Fault> {
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(capacity)
-            .map_err(|_| Fault::Capacity)?;
-        rows.resize_with(capacity, || None);
         Ok(Self {
             client,
-            rows,
-            serial: 0,
+            rows: Requests::new(capacity)?,
             pending: None,
             closed: false,
             close_report: None,
         })
     }
+
     pub(super) fn admit(
         &mut self,
-        key: Option<&[u8; 64]>,
-        block: Option<&[u8]>,
+        input: Input<'_>,
         bounds: Bounds,
-    ) -> Result<Token, Error<'id>> {
+    ) -> Result<Token<'id>, Error<'id>> {
         super::guard(bounds)?;
         if self.closed {
             return Err(Fault::Closed.into());
         }
-        let slot = self
-            .rows
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::WouldBlock)?;
-        let serial = self.serial.checked_add(1).ok_or(Fault::Overflow)?;
-        let (operation, kind, frame_bytes) = match (key, block) {
-            (Some(key), None) => {
-                super::guard(bounds)?;
-                (
-                    self.client.lookup(key, bounds.until().as_micros())?,
-                    cache::Kind::Lookup,
-                    72,
-                )
-            }
-            (None, Some(block)) => {
-                let bytes = cache::ipc::BLOCK_PREFIX
-                    .checked_add(block.len())
-                    .ok_or(Fault::Overflow)?;
-                super::guard(bounds)?;
-                (
-                    self.client.cache(block, bounds.until().as_micros())?,
-                    cache::Kind::Cache,
-                    bytes,
-                )
-            }
-            _ => return Err(Fault::InvalidInput.into()),
-        };
-        // query RID is genuine metadata from this same admitted operation.
-        // Failure still leaves its native owner here; never return an unowned
-        // constructor refusal after admitting the original row.
-        let request_id = match self.client.request_id(operation) {
-            Ok(rid) => rid,
-            Err(error) => {
-                if let Some(report) = self.client.close() {
-                    self.pending = Some(Error::CacheLoss {
-                        report,
-                        cause: cache::LossCause::Requested,
-                    });
+        self.rows.admit(|| {
+            let until = bounds.until().as_micros();
+            let (operation, kind, frame_bytes) = match input {
+                Input::Lookup(key) => {
+                    super::guard(bounds)?;
+                    (
+                        self.client.lookup(key, until)?,
+                        cache::Kind::Lookup,
+                        cache::ipc::QUERY_MESSAGE_LEN,
+                    )
                 }
-                self.closed = true;
-                return Err(error.into());
-            }
-        };
-        self.serial = serial;
-        self.rows[slot] = Some(Row {
-            serial,
-            bounds,
-            report: CacheReport {
-                operation,
-                request_id,
-                kind,
-                epoch: None,
-                submission: cache::Submission::Unsent,
-                status: None,
-                lookup_reply: false,
-                local: None,
-                cancellation: None,
-            },
-            value: None,
-            settled: false,
-            closing: false,
-            wake: None,
-            frame_bytes,
-        });
-        Ok(Token { slot, serial })
+                Input::Store(block) => {
+                    let bytes = cache::ipc::BLOCK_PREFIX
+                        .checked_add(block.bytes().len())
+                        .ok_or(Fault::Overflow)?;
+                    super::guard(bounds)?;
+                    (
+                        self.client.cache_signed(block, until)?,
+                        cache::Kind::Cache,
+                        bytes,
+                    )
+                }
+            };
+            // A metadata refusal after admission must retire the original owner.
+            let request_id = match self.client.request_id(operation) {
+                Ok(rid) => rid,
+                Err(error) => {
+                    if let Some(report) = self.client.close() {
+                        self.pending = Some(Error::CacheLoss {
+                            report,
+                            cause: cache::LossCause::Requested,
+                        });
+                    }
+                    self.closed = true;
+                    return Err(error.into());
+                }
+            };
+            Ok(Row {
+                report: CacheReport {
+                    operation,
+                    request_id,
+                    kind,
+                    epoch: None,
+                    submission: cache::Submission::Unsent,
+                    status: None,
+                    lookup_reply: false,
+                    local: None,
+                    cancellation: None,
+                },
+                phase: Phase::Active(bounds.hard()),
+                wake: None,
+                frame_bytes,
+            })
+        })
     }
-    fn row(&mut self, token: Token) -> Result<&mut Row<'id>, Fault> {
-        self.rows
-            .get_mut(token.slot)
-            .and_then(Option::as_mut)
-            .filter(|row| row.serial == token.serial)
-            .ok_or(Fault::Stale)
-    }
+
     fn observe(&mut self, progress: cache::Progress<'id>) -> Option<Error<'id>> {
         match progress {
             cache::Progress::Completed(done) => {
-                let Some(row) = self
-                    .rows
-                    .iter_mut()
-                    .flatten()
-                    .find(|row| row.report.operation == done.operation)
-                else {
+                let Some(token) = self.rows.find(done.operation) else {
                     return Some(Error::CacheOrphan(done));
                 };
-                row.report.epoch = done.epoch;
-                row.settled = true;
-                let value = match done.outcome {
-                    cache::Outcome::Lookup(block) if row.report.kind == cache::Kind::Lookup => {
-                        row.report.lookup_reply = true;
-                        Ok(Value::Cache(block.map(cache::Block::into_bytes)))
-                    }
-                    cache::Outcome::Cache(status) if row.report.kind == cache::Kind::Cache => {
-                        row.report.status = Some(status);
-                        Ok(Value::Stored(status))
-                    }
-                    cache::Outcome::Local { reason, submission } => {
-                        row.report.local = Some(reason);
-                        row.report.submission = submission;
-                        Err(Error::CacheLocal {
-                            operation: done.operation,
-                            reason,
-                            submission,
-                        })
-                    }
-                    _ => Err(Fault::Malformed.into()),
-                };
-                row.value = Some(value);
-                if let Some(wake) = row.wake.take() {
-                    wake.wake();
-                }
-                None
+                self.rows
+                    .change(token, |row| {
+                        row.report.epoch = done.epoch;
+                        row.complete(done);
+                    })
+                    .err()
+                    .map(Error::from)
             }
             cache::Progress::Queued {
                 operation, epoch, ..
             } => {
-                if let Some(row) = self
-                    .rows
-                    .iter_mut()
-                    .flatten()
-                    .find(|row| row.report.operation == operation)
-                {
-                    row.report.epoch = Some(epoch);
-                }
-                None
+                let token = self.rows.find(operation)?;
+                self.rows
+                    .change(token, |row| row.report.epoch = Some(epoch))
+                    .err()
+                    .map(Error::from)
             }
             cache::Progress::Written {
                 operation, epoch, ..
             } => {
-                if let Some(row) = self
-                    .rows
-                    .iter_mut()
-                    .flatten()
-                    .find(|row| row.report.operation == operation)
-                {
-                    row.report.epoch = Some(epoch);
-                    row.report.submission = cache::Submission::Written {
-                        bytes: row.frame_bytes,
-                    };
-                }
-                None
+                let token = self.rows.find(operation)?;
+                self.rows
+                    .change(token, |row| {
+                        row.report.epoch = Some(epoch);
+                        row.report.submission = cache::Submission::Written {
+                            bytes: row.frame_bytes,
+                        };
+                    })
+                    .err()
+                    .map(Error::from)
             }
             cache::Progress::Lost { report, cause } => Some(Error::CacheLoss { report, cause }),
             cache::Progress::ConnectRetry { error, .. } => Some(Error::Connect(error)),
@@ -208,28 +237,13 @@ impl<'id> State<'id> {
             _ => None,
         }
     }
+
     pub(super) fn native_guard(&mut self, cx: &mut Context<'_>) -> Option<Error<'id>> {
         if let Some(error) = self.pending.take() {
             return Some(error);
         }
-        let expired = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, row)| {
-                row.as_ref()
-                    .filter(|row| {
-                        !row.settled
-                            && !row.closing
-                            && tokio::time::Instant::now() >= row.bounds.hard()
-                    })
-                    .map(|row| Token {
-                        slot,
-                        serial: row.serial,
-                    })
-            })
-            .next();
-        if let Some(token) = expired
+        if let Some((at, token)) = self.rows.first(Queue::Active)
+            && at <= Instant::now()
             && let Some(error) = self.cancel(token)
         {
             return Some(error);
@@ -238,31 +252,20 @@ impl<'id> State<'id> {
             .poll_native_guard(cx)
             .and_then(|event| self.observe(event))
     }
+
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Shared<Error<'id>>> {
-        if let Some(error) = self.pending.take() {
-            return Poll::Ready(Shared::Failed(error));
-        }
         if let Some(error) = self.native_guard(cx) {
             return Poll::Ready(Shared::Failed(error));
         }
-        // Do not create an idle connection. A canceled partial frame still has
-        // a real native row, and continues under the client's own drain bound.
+        // The native owner also counts canceled requests still draining their suffixes.
+        if self.client.pending() == 0 {
+            return Poll::Pending;
+        }
         if self.closed {
-            if self.client.pending() != 0 {
-                cx.waker().wake_by_ref();
-            }
+            cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        if self.rows.iter().flatten().all(|row| row.settled) {
-            return Poll::Pending;
-        }
-        let hard = self
-            .rows
-            .iter()
-            .flatten()
-            .filter(|row| !row.settled && !row.closing)
-            .map(|row| row.bounds.hard())
-            .min();
+        let hard = self.rows.first(Queue::Active).map(|(at, _)| at);
         match self.client.poll(cx, hard) {
             Poll::Pending | Poll::Ready(Ok(cache::Progress::Closed)) => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Shared::Failed(error.into())),
@@ -276,44 +279,48 @@ impl<'id> State<'id> {
             }
         }
     }
+
     pub(super) fn value(
         &mut self,
-        token: Token,
+        token: Token<'id>,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Value, Error<'id>>> {
-        let row = match self.row(token) {
-            Ok(row) => row,
-            Err(error) => return Poll::Ready(Err(error.into())),
-        };
-        row.wake = Some(cx.waker().clone());
-        match row.value.take() {
-            Some(value) => Poll::Ready(value),
-            None => Poll::Pending,
+        match self.rows.change(token, |row| {
+            super::watch(&mut row.wake, cx);
+            match &mut row.phase {
+                Phase::Settled(value) => value
+                    .take()
+                    .map(|outcome| outcome.into_value(row.report.operation)),
+                _ => None,
+            }
+        }) {
+            Ok(Some(value)) => Poll::Ready(value),
+            Ok(None) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error.into())),
         }
     }
-    pub(super) fn cancel(&mut self, token: Token) -> Option<Error<'id>> {
-        let row = match self.row(token) {
-            Ok(row) => row,
-            Err(error) => return Some(error.into()),
-        };
-        if row.closing {
-            return None;
-        }
-        row.closing = true;
-        if row.settled {
-            return None;
-        }
-        let operation = row.report.operation;
-        match self.client.cancel(operation) {
-            Ok(cancellation) => {
-                if let Ok(row) = self.row(token) {
-                    row.report.cancellation = Some(cancellation);
-                }
+
+    pub(super) fn cancel(&mut self, token: Token<'id>) -> Option<Error<'id>> {
+        let operation = match self.rows.change(token, |row| {
+            if matches!(row.phase, Phase::Active(_)) {
+                row.phase = Phase::Cancelling;
+                Some(row.report.operation)
+            } else {
                 None
             }
+        }) {
+            Ok(Some(operation)) => operation,
+            Ok(None) => return None,
+            Err(error) => return Some(error.into()),
+        };
+        match self.client.cancel(operation) {
+            Ok(cancellation) => self
+                .rows
+                .change(token, |row| row.report.cancellation = Some(cancellation))
+                .err()
+                .map(Error::from),
             Err(error) => {
-                // Exact cancellation failed. Retire the real old MQ, preserving
-                // each other operation's original local completion; never replay.
+                // Retire the original MQ, preserving every operation's local completion.
                 match self.client.reconnect() {
                     Ok(event) => self.pending = self.observe(event),
                     Err(other) => self.pending = Some(other.into()),
@@ -322,36 +329,42 @@ impl<'id> State<'id> {
             }
         }
     }
+
     pub(super) fn retired(
         &mut self,
-        token: Token,
+        token: Token<'id>,
         cx: &mut Context<'_>,
     ) -> Poll<Close<Report<'id>, Error<'id>>> {
-        let row = match self.row(token) {
-            Ok(row) => row,
+        match self.rows.change(token, |row| {
+            super::watch(&mut row.wake, cx);
+            let Phase::Settled(value) = &mut row.phase else {
+                return None;
+            };
+            // Yield an unconsumed failure before releasing the original report.
+            Some(
+                value
+                    .take()
+                    .and_then(|outcome| outcome.into_value(row.report.operation).err()),
+            )
+        }) {
+            Ok(Some(Some(error))) => return Poll::Ready(Close::Failed(error)),
+            Ok(Some(None)) => {}
+            Ok(None) => return Poll::Pending,
             Err(error) => return Poll::Ready(Close::Failed(error.into())),
-        };
-        row.wake = Some(cx.waker().clone());
-        if !row.settled {
-            return Poll::Pending;
         }
-        // A result not consumed because of Stop/clock loss is still a fact.
-        // Keep an actual local error as its own event before releasing metadata.
-        if let Some(Err(error)) = row.value.take() {
-            return Poll::Ready(Close::Failed(error));
-        }
-        let row = self.rows[token.slot].take();
-        match row {
-            Some(row) => Poll::Ready(Close::Closed(Report::Cache(row.report))),
-            None => Poll::Ready(Close::Failed(Fault::Stale.into())),
+        match self.rows.remove(token) {
+            Ok(row) => Poll::Ready(Close::Closed(Report::Cache(row.report))),
+            Err(error) => Poll::Ready(Close::Failed(error.into())),
         }
     }
+
     pub(super) fn close(&mut self) {
         if !self.closed {
             self.close_report = self.client.close();
             self.closed = true;
         }
     }
+
     pub(super) fn recover(&mut self) -> Result<(), Error<'id>> {
         if self.closed {
             return Err(Fault::Closed.into());
@@ -359,9 +372,11 @@ impl<'id> State<'id> {
         self.client.recover_ports()?;
         Ok(())
     }
+
     pub(super) fn retained(&self) -> usize {
-        self.rows.iter().flatten().count()
+        self.rows.len()
     }
+
     pub(super) fn is_closed(&self) -> bool {
         self.closed && self.client.pending() == 0 && self.pending.is_none()
     }

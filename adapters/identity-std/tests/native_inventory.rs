@@ -1,9 +1,9 @@
 //! Private local IPC, original worker and restart with public structural fixtures.
 #![cfg(any(unix, windows))]
 #![forbid(unsafe_code)]
-use gnunet_identity::{Core, KeyType, SecretKeyView};
+use gnunet_identity::{KeyType, SecretKeyView};
 use gnunet_identity_host::{
-    backend,
+    backend, database,
     server::{Limits, Ports, Progress, Server},
     worker::Worker,
 };
@@ -27,6 +27,12 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use zeroize::Zeroizing;
+
+#[path = "native_inventory/reactor.rs"]
+mod reactor;
+#[path = "native_inventory/recovery.rs"]
+mod recovery;
+
 type Failure = Box<dyn Error>;
 struct Temporary(PathBuf);
 impl Temporary {
@@ -97,28 +103,25 @@ fn update(bytes: &[u8], name: Option<&[u8]>, mock: &[u8; 36]) -> Result<(), Fail
     }
     Ok(())
 }
-async fn actor(path: PathBuf) -> Result<(), Failure> {
+async fn actor(path: PathBuf, mock: &[u8; 36]) -> Result<(), Failure> {
     let mut stream = Stream::connect(path).await?;
     send(&mut stream, Request::Start).await?;
     assert!(matches!(
         Response::decode(&frame(&mut stream).await?)?,
         Response::EndOfList
     ));
-    // This is deliberately public structural test data, not a generated secret.
-    let mut mock = [0x42; 36];
-    mock[..4].copy_from_slice(&KeyType::Eddsa.value().to_be_bytes());
     send(
         &mut stream,
         Request::Create {
             name: b"alpha",
-            key: SecretKeyView::new(&mock)?,
+            key: SecretKeyView::new(mock)?,
         },
     )
     .await?;
     code(&frame(&mut stream).await?, 0)?;
-    update(&frame(&mut stream).await?, Some(b"alpha"), &mock)?;
+    update(&frame(&mut stream).await?, Some(b"alpha"), mock)?;
     send(&mut stream, Request::LookupSuffix { name: b"www.alpha" }).await?;
-    update(&frame(&mut stream).await?, Some(b"alpha"), &mock)?;
+    update(&frame(&mut stream).await?, Some(b"alpha"), mock)?;
     send(
         &mut stream,
         Request::Rename {
@@ -127,13 +130,23 @@ async fn actor(path: PathBuf) -> Result<(), Failure> {
         },
     )
     .await?;
-    update(&frame(&mut stream).await?, Some(b"beta"), &mock)?;
+    update(&frame(&mut stream).await?, Some(b"beta"), mock)?;
     code(&frame(&mut stream).await?, 0)?;
     send(&mut stream, Request::Lookup { name: b"alpha" }).await?;
     code(&frame(&mut stream).await?, 200)?;
     send(&mut stream, Request::Delete { name: b"beta" }).await?;
-    update(&frame(&mut stream).await?, None, &mock)?;
+    update(&frame(&mut stream).await?, None, mock)?;
     code(&frame(&mut stream).await?, 0)?;
+    send(
+        &mut stream,
+        Request::Create {
+            name: b"gamma",
+            key: SecretKeyView::new(mock)?,
+        },
+    )
+    .await?;
+    code(&frame(&mut stream).await?, 0)?;
+    update(&frame(&mut stream).await?, Some(b"gamma"), mock)?;
     Ok(())
 }
 #[test]
@@ -150,17 +163,15 @@ fn actual_original_mq_durable_mock_inventory_order() -> Result<(), Failure> {
             let path = temporary.0.join("ipc");
             let listener = listen(&path)?;
             let listeners = [Listener::Unix(&listener)];
-            let (mut store, loaded) = backend::Store::open(
-                backend::Namespace::Identity,
-                temporary.0.join("store"),
-                backend::Limits { body_bytes: 1024 },
-            )?;
+            let directory = temporary.0.join("store");
+            let storage = backend::Limits { body_bytes: 1024 };
             let pure = gnunet_identity::Limits {
                 egos: 4,
                 name_bytes: 64,
                 snapshot_bytes: 16384,
             };
-            let (core, generation) = Server::recover(&mut store, loaded, pure)?;
+            let (core, store) = database::recover(&directory, storage, pure)?.into_parts();
+            let generation = store.generation();
             assert_eq!(core.snapshot().egos().len(), 0);
             let mut worker = Worker::start(store)?;
             let mut server = Server::new(
@@ -183,7 +194,10 @@ fn actual_original_mq_durable_mock_inventory_order() -> Result<(), Failure> {
                     clock: Arc::new(SystemClock),
                 },
             )?;
-            let mut peer = std::pin::pin!(actor(path));
+            // Public fixture bytes for the structurally checked wire key.
+            let mut mock = [0x42; 36];
+            mock[..4].copy_from_slice(&KeyType::Eddsa.value().to_be_bytes());
+            let mut peer = std::pin::pin!(actor(path, &mock));
             let result = tokio::time::timeout(
                 Duration::from_secs(8),
                 poll_fn(|cx| {
@@ -205,15 +219,30 @@ fn actual_original_mq_durable_mock_inventory_order() -> Result<(), Failure> {
             // Cleanup always runs even if the actor times out or observes a failure.
             let stopped = server.shutdown(|_| {}).await;
             result??;
-            assert_eq!(stopped.report.committed, 3);
-            assert_eq!(stopped.report.written, 9);
-            assert_eq!(stopped.report.submitted, 3);
+            assert_eq!(stopped.report.committed, 4);
+            assert_eq!(stopped.report.written, 11);
+            assert_eq!(stopped.report.submitted, 4);
             assert!(stopped.failure.is_none());
             let joined = stopped.worker.ok_or("missing actual join")?;
-            assert_eq!(joined.generation, 4);
+            assert_eq!(joined.generation, 5);
             assert!(joined.failure.is_none());
-            // Core type referenced directly to keep this example's dependency clear.
-            let _empty = Core::new(pure, Vec::new())?;
+            drop(server);
+
+            let (recovered, store) = database::recover(&directory, storage, pure)?.into_parts();
+            assert_eq!(store.generation(), joined.generation);
+            let snapshot = recovered.snapshot();
+            assert_eq!(snapshot.egos().len(), 1);
+            assert_eq!(snapshot.egos()[0].name(), b"gamma");
+            assert_eq!(snapshot.egos()[0].key().expose_serialized(), &mock);
+            drop(store);
+
+            // Verify the exact original business layout independently of the decoder.
+            let (_, loaded) =
+                backend::Store::open(backend::Namespace::Identity, &directory, storage)?;
+            let body = loaded.into_body();
+            let (prefix, key) = body.split_at(b"GIDCORE1\0\0\0\x01\0\x05gamma".len());
+            assert_eq!(prefix, b"GIDCORE1\0\0\0\x01\0\x05gamma");
+            assert_eq!(key, &mock);
             Ok(())
         })
 }

@@ -32,6 +32,12 @@ retain their original paths. Directory, native and backend failures propagate.
 
 `http::Server::new(&Context,&Policy,Limits,ServiceOptions,UnixAccess)` owns a finite accepted-connection pool. Caller supplies shared listeners and drives Resolver separately. `admit`, `poll`/`drive`, `request_shutdown`, `close_all` are callable. Each connection retains one original HTTP RX/TX cursor and one request future; canceled drive observations preserve it. One connection serves one response with Connection:close. Total logical/native request deadlines are fixed at acceptance, before body/native work. A finite send target is fixed before first output write and capped by the original total bound. Native hard alarms are polled before canonical-clock waits, so revision races cannot prevent expiry. Explicit clock failure independently drops every host job before returning. Owner close/cancel requires no clock sample. Drop-based socket close has no independent close(2) errno receipt and is not a remote rollback acknowledgement.
 
+Connection rows allocate on admission and progress on their own I/O and timer
+wakes. Receive storage grows up to the wire limit. Replacing it erases the old
+allocation, and request framing releases the encoded input and path scratch
+before awaiting a handler. Framing resumes at the last incomplete header or
+chunk boundary. The complete request is validated before dispatch.
+
 Basic authorization and CORS are explicit caller policy, checked before any backend admission.
 
 `http::Policy { authorization, cors }` takes an immutable `http::Cors::new(allowed_csv, echo_webext, credentials, allowed_headers)` policy. CORS configuration is bounded to4096 bytes and64 trimmed comma-separated origins; Credentialed wildcards are refused. Empty or invalid entries and invalid response-header values are also rejected. Full origin tuples match exactly (case-insensitive scheme/host, effective port), including bracketed IPv6 and explicitly allowed null; no prefix or suffix matching occurs. The explicit extension option permits valid moz-extension/chrome-extension origins. Duplicate/malformed request Origin is refused before backend work. Dynamic origin selection emits Vary: Origin even when no rule matches. The CORS owner keeps one bounded configuration byte arena plus origin ranges; request handling allocates only the one selected response origin.
@@ -80,9 +86,26 @@ The default `canonical` consume profile accepts the BE32 success word `1`. For t
 
 ### OIDC durable ownership
 
-The OIDC namespace uses the shared qualified snapshot backend/one disk worker with private permissions, exclusive lock, nofollow/link/ownership checks, atomic replace+file/parent sync receipts and independent known/unknown publication errors. An existing marked root with a missing canonical image fails closed; only the backend's actual `created_directory()` fact and generation0 permit first key generation. Authorize and token exchange stage one finite immutable snapshot; only its original worker completion changes canonical issued state and permits a successful HTTP response. Foreground polls this owner independently of dropped request futures and drains/joins after HTTP shutdown. Incomplete/uncertain persistence latches issuance rather than replaying it.
+The OIDC namespace uses the [qualified snapshot store](../snapshot-std/README.md)
+and one disk worker. Only a newly created directory can initialize a signer;
+an existing marked directory must have a canonical image.
+Authorization and token exchange freeze the selected grants and accesses
+before admission. The worker streams those shared immutable records and
+verifies exact readback. Its original commit receipt is required to change
+issued state or return a successful response. A dropped request can prevent
+admission; once admitted, the foreground observes the result independently of
+the request. It drains and joins the worker on shutdown. An uncertain write
+disables further issuance until recovery.
 
-Private RSTOID02 snapshots retain opaque signer material, exact configured signer/issuer/login/client-secret domain, original expiry/wall expiry, bounded Issued grants and accesses with one-use exchanges. The RECLAIM source-status profile, login sessions, Reserved rows, native/HTTP scopes and callbacks are never serialized. Older private RSTOID01 images are refused, without compatibility migration. Recovery reconstructs a finite hard bound from remaining original source and wall targets, rejects observed time rollback, and never resets TTL. Actual userinfo still consumes the original RECLAIM ticket; persisted access/code data is not a fabricated RECLAIM result. Fresh authorization can reissue an identical deterministic bearer in its existing bounded slot.
+Private RSTOID02 snapshots retain the signer material, configured issuer,
+login URI and client secret, and issued codes and access tokens with their
+original logical and wall expiries. Login sessions, reservations, request
+scopes, callbacks and the RECLAIM status profile are outside this format.
+Recovery reads payloads directly into their zeroizing buffers. It imports the
+signer and makes live records available only after store verification, rejects
+clock rollback, and derives hard deadlines from the remaining time. UserInfo
+still consumes the original RECLAIM ticket. Fresh authorization can reissue an
+identical deterministic bearer in its existing slot.
 
 ### Original NAMESTORE path subject
 

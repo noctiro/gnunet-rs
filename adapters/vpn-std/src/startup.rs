@@ -27,7 +27,7 @@ use tokio::time::{Instant, timeout_at};
 mod configuration;
 pub use configuration::ServiceSettings;
 mod pools;
-pub use pools::{Pools, Slots};
+pub use pools::Pools;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -397,8 +397,7 @@ async fn drive_embedded(
     >,
 ) -> Result<coordinator::Report, Error> {
     let mut pools = settings.allocate().map_err(Error::with)?;
-    let mut slots = pools.slots().map_err(Error::with)?;
-    let (storage, channels) = slots.split();
+    let (storage, channels) = pools.split().map_err(Error::with)?;
     let mut instance = core::Instance::new();
     let engine = core::Engine::new(&mut instance, storage, settings.core).map_err(Error::with)?;
     let server = server::Server::new(

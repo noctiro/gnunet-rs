@@ -1,5 +1,9 @@
+use gnunet_resources::PackedSlot;
 use gnunet_types::Error;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    num::NonZeroU64,
+    sync::atomic::{AtomicU64, Ordering},
+};
 /// Stable caller-owned allocation domain, reusable by bounded dynamic clients.
 /// Checked unique IDs are private Rust metadata and never enter official wire.
 #[derive(Debug, Default)]
@@ -14,17 +18,18 @@ impl Instance {
             next: AtomicU64::new(0),
         }
     }
-    fn allocate(&self) -> Result<u64, Error> {
-        self.next
+    fn allocate(&self) -> Result<NonZeroU64, Error> {
+        let previous = self
+            .next
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map(|old| old + 1)
-            .map_err(|_| Error::Overflow)
+            .map_err(|_| Error::Overflow)?;
+        NonZeroU64::new(previous + 1).ok_or(Error::Overflow)
     }
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Scope<'id> {
-    pub domain: &'id Instance,
-    pub owner: u64,
+    domain: &'id Instance,
+    owner: NonZeroU64,
 }
 impl<'id> Scope<'id> {
     pub fn new(domain: &'id Instance) -> Result<Self, Error> {
@@ -39,10 +44,11 @@ impl<'id> Scope<'id> {
             serial: self.domain.allocate()?,
         })
     }
-    pub fn operation(self) -> Result<Operation<'id>, Error> {
+    pub fn operation(self, slot: PackedSlot) -> Result<Operation<'id>, Error> {
         Ok(Operation {
             scope: self,
             serial: self.domain.allocate()?,
+            slot,
         })
     }
     pub fn control(self) -> Result<Control<'id>, Error> {
@@ -56,16 +62,18 @@ impl<'id> Scope<'id> {
     }
 }
 macro_rules! token {
-    ($name:ident,$doc:literal) => {
+    ($name:ident, $doc:literal $(, $field:ident: $ty:ty)*) => {
         #[doc=$doc]
         #[derive(Clone, Copy)]
         pub struct $name<'id> {
             pub(crate) scope: Scope<'id>,
-            pub(crate) serial: u64,
+            pub(crate) serial: NonZeroU64,
+            $(pub(crate) $field: $ty,)*
         }
         impl PartialEq for $name<'_> {
             fn eq(&self, other: &Self) -> bool {
                 self.scope.same(other.scope) && self.serial == other.serial
+                    $(&& self.$field == other.$field)*
             }
         }
         impl Eq for $name<'_> {}
@@ -80,13 +88,13 @@ macro_rules! token {
             /// Original diagnostic allocation, not a wire RID or authority constructor.
             #[must_use]
             pub const fn diagnostic(self) -> u64 {
-                self.serial
+                self.serial.get()
             }
         }
     };
 }
 token!(Epoch, "Original actually attached physical NAMESTORE MQ.");
-token!(Operation, "Original bounded NAMESTORE operation.");
+token!(Operation, "Original bounded NAMESTORE operation.", slot: PackedSlot);
 
 token!(
     Control,

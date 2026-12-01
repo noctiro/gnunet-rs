@@ -24,6 +24,250 @@ fn unsigned<'a>(builder: &'a HelloBuilder<'_>, expiry: u64) -> Hello<'a> {
     )
 }
 
+#[cfg(feature = "alloc")]
+#[test]
+fn split_dht_frames_borrow_the_canonical_block_and_match_c_fixtures() -> Result<(), Error> {
+    use gnunet_hello::{BLOCK_HEADER_LEN, DhtPrefix};
+    use std::borrow::Cow;
+
+    for (block, wire) in [
+        (BLOCK, include_bytes!("fixtures/normal.dht").as_slice()),
+        (
+            include_bytes!("fixtures/bound.block").as_slice(),
+            include_bytes!("fixtures/bound.dht").as_slice(),
+        ),
+    ] {
+        let (prefix, canonical) = DhtPrefix::from_block(block, LIMITS)?;
+        assert!(matches!(canonical, Cow::Borrowed(input) if core::ptr::eq(input, block)));
+        let [head, body] = prefix.frame(&canonical)?.slices();
+        assert_eq!(head, &wire[..head.len()]);
+        assert_eq!(body, &wire[head.len()..]);
+        assert!(core::ptr::eq(body, &block[block.len() - body.len()..]));
+
+        let mut reordered = block[..BLOCK_HEADER_LEN].to_vec();
+        for address in block[BLOCK_HEADER_LEN..]
+            .split_inclusive(|byte| *byte == 0)
+            .rev()
+        {
+            reordered.extend_from_slice(address);
+        }
+        let (prefix, normalized) = DhtPrefix::from_block(&reordered, LIMITS)?;
+        assert!(matches!(&normalized, Cow::Owned(bytes) if bytes == block));
+        let mut output = vec![0; wire.len()];
+        prefix.frame(&normalized)?.encode(&mut output)?;
+        assert_eq!(output, wire);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn binary_workspace_borrows_canonical_c_frames_and_normalizes_reordered_addresses()
+-> Result<(), Error> {
+    use gnunet_hello::{
+        BLOCK_HEADER_LEN, DHT_MESSAGE_FIXED_LEN, MESSAGE_FIXED_LEN, Workspace, WorkspaceError,
+        canonical_block,
+    };
+    use std::borrow::Cow;
+
+    let block = include_bytes!("fixtures/bound.block");
+    let frame = include_bytes!("fixtures/bound.message");
+    let dht = include_bytes!("fixtures/bound.dht");
+    let profile = SignatureProfile::DeterministicPidDerivation;
+    let mut workspace = Workspace::default();
+    assert!(matches!(
+        canonical_block(block, LIMITS)?,
+        Cow::Borrowed(original) if core::ptr::eq(original, block.as_slice())
+    ));
+    let canonical = workspace.parse_block(block, LIMITS)?;
+    assert_eq!(
+        canonical.address_bytes().as_ptr(),
+        block[BLOCK_HEADER_LEN..].as_ptr()
+    );
+    let peer = canonical.peer();
+    let coverage = canonical.verify_signature(profile)?;
+    let canonical = workspace.parse_message(frame, None, LIMITS)?;
+    assert_eq!(
+        canonical.address_bytes().as_ptr(),
+        frame[MESSAGE_FIXED_LEN..].as_ptr()
+    );
+    assert_eq!(canonical.verify_signature(profile)?, coverage);
+    let canonical = workspace.parse_message(dht, Some(peer), LIMITS)?;
+    let addresses = &dht[DHT_MESSAGE_FIXED_LEN..];
+    assert_eq!(canonical.address_bytes().as_ptr(), addresses.as_ptr());
+    assert_eq!(canonical.verify_signature(profile)?, coverage);
+
+    let mut reordered = block[..BLOCK_HEADER_LEN].to_vec();
+    for address in addresses.split_inclusive(|byte| *byte == 0).rev() {
+        reordered.extend_from_slice(address);
+    }
+    assert!(matches!(
+        canonical_block(&reordered, LIMITS)?,
+        Cow::Owned(bytes) if bytes == block
+    ));
+    let parsed = workspace.parse_block(&reordered, LIMITS)?;
+    assert_eq!(parsed.address_bytes(), addresses);
+    assert_ne!(
+        parsed.address_bytes().as_ptr(),
+        reordered[BLOCK_HEADER_LEN..].as_ptr()
+    );
+    assert_eq!(parsed.verify_signature(profile)?, coverage);
+
+    for input in [block.as_slice(), reordered.as_slice()] {
+        let mut bytes = [0; 256];
+        let (mut builder, header) = HelloBuilder::from_block(input, &mut bytes, LIMITS)?;
+        let loaded = builder.with_header(header);
+        assert_eq!(loaded.address_bytes(), addresses);
+        assert_eq!(loaded.verify_signature(profile)?, coverage);
+        let count = loaded.address_count();
+        assert_eq!(builder.add_address(b"a://new")?, AddAddress::Added);
+        assert_eq!(builder.address_count(), count + 1);
+        assert_eq!(
+            builder.with_header(header).verify_signature(profile),
+            Err(Error::Authentication)
+        );
+    }
+
+    let end = addresses
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or(Error::Truncated)?;
+    reordered.extend_from_slice(&addresses[..=end]);
+    assert_eq!(
+        workspace.parse_block(&reordered, LIMITS),
+        Err(WorkspaceError::Input(Error::Malformed))
+    );
+    assert_eq!(canonical_block(&reordered, LIMITS), Err(Error::Malformed));
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn fixed_and_growable_url_scratch_preserve_c_bytes_and_limits() -> Result<(), Error> {
+    use gnunet_hello::{BLOCK_HEADER_LEN, Scratch, Workspace};
+
+    let mut bytes = [0; 128];
+    let mut workspace = Workspace::default();
+    for (url, block, profile) in [
+        (URL, BLOCK, SignatureProfile::Gnunet029),
+        (
+            include_bytes!("fixtures/bound.url").as_slice(),
+            include_bytes!("fixtures/bound.block").as_slice(),
+            SignatureProfile::DeterministicPidDerivation,
+        ),
+    ] {
+        let addresses = &block[BLOCK_HEADER_LEN..];
+        let limits = Limits {
+            maximum_input_bytes: url.len(),
+            maximum_address_bytes: addresses.len(),
+            maximum_addresses: 3,
+        };
+        let mut fixed = Scratch::Fixed(&mut bytes[..addresses.len()]);
+        let mut growable = Scratch::Growable(&mut workspace);
+        let expected = fixed.parse_url(url, limits)?;
+        let actual = growable.parse_url(url, limits)?;
+        assert_eq!(actual, expected);
+        assert_eq!(actual.address_bytes(), addresses);
+        actual.verify_at(profile, AbsoluteTime::UNIX_EPOCH)?;
+
+        let tight = Limits {
+            maximum_address_bytes: addresses.len() - 1,
+            ..limits
+        };
+        assert_eq!(fixed.parse_url(url, tight), Err(Error::Capacity));
+        assert_eq!(growable.parse_url(url, tight), Err(Error::Capacity));
+    }
+
+    let bare = URL.split(|b| *b == b'?').next().ok_or(Error::Malformed)?;
+    let expected = b"z://Z\0a://first\0";
+    for query in [b"?a=first&z=Z".as_slice(), b"?a=first%00suffix&z=Z"] {
+        let mut url = bare.to_vec();
+        url.extend_from_slice(query);
+        let limits = Limits {
+            maximum_input_bytes: url.len(),
+            maximum_address_bytes: expected.len(),
+            maximum_addresses: 2,
+        };
+        let mut fixed = Scratch::Fixed(&mut bytes[..expected.len()]);
+        // Use a cold workspace to exercise query expansion rather than reuse
+        // storage from the larger fixture.
+        let mut workspace = Workspace::default();
+        let mut growable = Scratch::Growable(&mut workspace);
+        let hello = growable.parse_url(&url, limits)?;
+        assert_eq!(hello, fixed.parse_url(&url, limits)?);
+        assert_eq!(hello.address_bytes(), expected);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn mixed_address_batches_sort_by_decoded_uri_bytes_and_reject_invalid_sets() -> Result<(), Error> {
+    use gnunet_hello::{BLOCK_HEADER_LEN, Workspace, WorkspaceError, canonical_block};
+
+    let mut block = BLOCK[..BLOCK_HEADER_LEN].to_vec();
+    block.extend_from_slice(
+        b"x://a\0X://body\0x3://body\0xZ://\xff\0x+://due\0tcp:///six\0x://aa\0x://z\0x-://last\0x://%\0x://A\0",
+    );
+    let bare = URL
+        .split(|byte| *byte == b'?')
+        .next()
+        .ok_or(Error::Malformed)?;
+    let mut url = bare.to_vec();
+    url.extend_from_slice(
+        b"?x=a&X=body&x3=body&xZ=%FF&x+=due&tcp=%2Fsix&x=aa&x=%7A%00discard&x-=last&x=%25&x=A",
+    );
+    let expected =
+        b"xZ://\xff\0x://z\0x://aa\0x://a\0x://A\0x://%\0x3://body\0x-://last\0x+://due\0tcp:///six\0X://body\0";
+    let limits = Limits {
+        maximum_addresses: 11,
+        maximum_address_bytes: expected.len(),
+        ..LIMITS
+    };
+    let mut work = Workspace::default();
+    let mut fixed = [0; 128];
+    let binary = work.parse_block(&block, limits)?;
+    assert_eq!(binary.address_bytes(), expected);
+    assert_eq!(binary, Hello::parse_block(&block, &mut fixed, limits)?);
+    assert_eq!(
+        &canonical_block(&block, limits)?[BLOCK_HEADER_LEN..],
+        expected
+    );
+    let decoded = work.parse_url(&url, limits)?;
+    assert_eq!(decoded.address_bytes(), expected);
+    assert_eq!(decoded, Hello::parse_url(&url, &mut fixed, limits)?);
+
+    let tight = Limits {
+        maximum_addresses: 10,
+        ..limits
+    };
+    assert_eq!(
+        work.parse_block(&block, tight),
+        Err(WorkspaceError::Input(Error::Capacity))
+    );
+    assert_eq!(
+        work.parse_url(&url, tight),
+        Err(WorkspaceError::Input(Error::Capacity))
+    );
+    block.pop();
+    assert_eq!(
+        work.parse_block(&block, LIMITS),
+        Err(WorkspaceError::Input(Error::Truncated))
+    );
+    url.extend_from_slice(b"&x=%41");
+    assert_eq!(
+        work.parse_url(&url, LIMITS),
+        Err(WorkspaceError::Input(Error::Malformed))
+    );
+    url.truncate(bare.len());
+    url.extend_from_slice(b"?x=ok%00invalid%");
+    assert_eq!(
+        work.parse_url(&url, LIMITS),
+        Err(WorkspaceError::Input(Error::Malformed))
+    );
+    Ok(())
+}
+
 #[test]
 fn builder_set_order_removal_subset_and_failed_add_are_transactional() -> Result<(), Error> {
     let limits = Limits {
@@ -52,6 +296,16 @@ fn builder_set_order_removal_subset_and_failed_add_are_transactional() -> Result
     }
     assert!(builder.is_subset_of(&other));
     assert!(!other.is_subset_of(&builder));
+    let mut refused = [0xa5; 16];
+    let tight = Limits {
+        maximum_addresses: 1,
+        ..LIMITS
+    };
+    assert!(matches!(
+        unsigned(&builder, 5).to_builder(&mut refused, tight),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(refused, [0xa5; 16]);
     let mut copy_bytes = [0; 128];
     let copy = unsigned(&builder, 5).to_builder(&mut copy_bytes, LIMITS)?;
     assert_eq!(copy.address_bytes(), builder.address_bytes());

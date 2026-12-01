@@ -81,22 +81,51 @@ impl<'id> SignerTable<'id> {
         Ok(added)
     }
 
-    /// Restore an already bounded archive prefix into a new table.
-    pub fn restore(&mut self, peers: &[Peer], budget: usize) -> Result<usize, Error> {
+    /// Restore an already bounded archive prefix into a staged table.
+    pub fn restore(
+        &mut self,
+        count: usize,
+        budget: usize,
+        mut read: impl FnMut() -> Result<Peer, Error>,
+    ) -> Result<usize, Error> {
         if !self.peers().is_empty() {
             return Err(Fault::Conflict.into());
         }
-        if peers.windows(2).any(|p| p[0] >= p[1]) {
-            return Err(Fault::Malformed.into());
-        }
-        let added = self.reserve(peers.len(), budget)?;
-        match &mut self.0 {
-            #[cfg(feature = "alloc")]
-            Storage::Heap(stored) => stored.extend_from_slice(peers),
-            Storage::Fixed { cells, len } => {
-                cells[..peers.len()].copy_from_slice(peers);
-                *len = peers.len();
+        let added = self.reserve(count, budget)?;
+        let restored = (|| {
+            let mut previous = None;
+            for _ in 0..count {
+                let peer = read()?;
+                if previous.is_some_and(|previous| previous >= peer) {
+                    return Err(Fault::Malformed.into());
+                }
+                match &mut self.0 {
+                    #[cfg(feature = "alloc")]
+                    Storage::Heap(stored) => stored.push(peer),
+                    Storage::Fixed { cells, len } => {
+                        cells[*len] = peer;
+                        *len += 1;
+                    }
+                }
+                previous = Some(peer);
             }
+            Ok(())
+        })();
+        if let Err(error) = restored {
+            match &mut self.0 {
+                #[cfg(feature = "alloc")]
+                Storage::Heap(stored) => {
+                    stored.zeroize();
+                    if added != 0 {
+                        *stored = Vec::new();
+                    }
+                }
+                Storage::Fixed { cells, len } => {
+                    cells[..*len].iter_mut().zeroize();
+                    *len = 0;
+                }
+            }
+            return Err(error);
         }
         Ok(added)
     }
@@ -165,11 +194,15 @@ mod tests {
         let mut cells = [[7; 32]; 2];
         let mut table = SignerTable::fixed(&mut cells, 2)?;
         assert_eq!(table.bytes()?, SignerTable::required_bytes(2)?);
+        let mut invalid = [[4; 32], [3; 32]].into_iter();
         assert_eq!(
-            table.restore(&[[4; 32], [3; 32]], 0),
+            table.restore(2, 0, || invalid
+                .next()
+                .ok_or_else(|| Fault::Truncated.into())),
             Err(Fault::Malformed.into())
         );
-        assert_eq!(table.restore(&[[4; 32]], 0)?, 0);
+        assert!(table.peers().is_empty());
+        assert_eq!(table.restore(1, 0, || Ok([4; 32]))?, 0);
         assert_eq!(table.remember([3; 32], 2, 0)?, 0);
         assert_eq!(table.remember([3; 32], 2, 0)?, 0);
         assert_eq!(table.remember([5; 32], 2, 0), Err(Fault::Capacity.into()));

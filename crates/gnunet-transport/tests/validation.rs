@@ -3,9 +3,11 @@
     clippy::panic_in_result_fn,
     reason = "Assertions verify independent protocol and owner boundaries"
 )]
+use gnunet_client::transport::Response;
 use gnunet_crypto::{EddsaPrivateKey, Entropy};
 use gnunet_transport::{
     Engine, Limits, Output, PeerId, Signer,
+    application::Preference,
     p2p::{Challenge, Flow, Validation},
 };
 use gnunet_types::Error;
@@ -51,6 +53,17 @@ fn only_fresh_signed_challenge_connects_and_original_credit_lease_survives_contr
     let mut engine = Engine::new(local.identity(), Limits::default())?;
     let comm = engine.accept()?;
     let core = engine.accept()?;
+    let app = engine.accept()?;
+    let mut preference = [0; 44];
+    Preference {
+        peer,
+        priority: 0,
+        bandwidth: 0,
+    }
+    .encode(false, &mut preference)?;
+    engine.receive(&app, &preference, 100, &mut local, &mut random)?;
+    let discovery = engine.discovery(100)?.ok_or(Error::NotFound)?;
+    engine.discovery_complete(&discovery, 100, 37, false)?;
     let mut register = frame(1211, 16);
     register[4..8].copy_from_slice(&1u32.to_be_bytes());
     register[12..].copy_from_slice(b"tcp\0");
@@ -205,6 +218,11 @@ fn only_fresh_signed_challenge_connects_and_original_credit_lease_survives_contr
     sent[4..8].copy_from_slice(&u32::MAX.to_be_bytes());
     engine.receive(&comm, &sent, 108, &mut local, &mut random)?;
     assert_eq!(engine.snapshot().connected, 0);
+    // Both reachability transitions happened without polling discovery. The
+    // final direct path loss still makes a fresh scan due before the old retry.
+    let restarted = engine.discovery(108)?.ok_or(Error::NotFound)?;
+    assert_eq!(restarted.peer(), peer);
+    assert_eq!(restarted.cursor(), 0);
     let mut disconnected = 0;
     while let Some(output) = engine.output() {
         if let Output::Frame { client, bytes } = output
@@ -357,15 +375,20 @@ fn aggregate_credit_fans_out_below_zero_and_late_lost_link_delta_is_harmless() -
         if let Output::Frame { client, bytes } = output {
             assert_ne!(&bytes[2..4], &1203u16.to_be_bytes());
             if bytes[2..4] == 365u16.to_be_bytes() {
-                fanout.push(client);
+                fanout.push((client, bytes));
             }
         }
     }
-    assert_eq!(fanout, cores);
+    assert_eq!(fanout.len(), cores.len());
+    for ((client, bytes), core) in fanout.iter().zip(&cores) {
+        assert_eq!(client, core);
+        assert!(std::ptr::eq(bytes.bytes(), fanout[0].1.bytes()));
+    }
+    drop(fanout);
     // Initial global4 - fanout5 = -1 is legal; zero/negative waits for a grant.
     engine.receive(
         &comm,
-        &incoming(peer, &[0, 4, 0, 64], 82),
+        &incoming(peer, &[0, 4, 0, 65], 82),
         103,
         &mut local,
         &mut random,
@@ -377,20 +400,36 @@ fn aggregate_credit_fans_out_below_zero_and_late_lost_link_delta_is_harmless() -
     assert!(engine.output().is_none());
     engine.receive(&cores[1], &grant, 105, &mut local, &mut random)?;
     let mut callback = Vec::new();
-    let mut second = 0;
+    let mut second = Vec::new();
     while let Some(output) = engine.output() {
-        if let Output::Frame { bytes, .. } = output {
+        if let Output::Frame { client, bytes } = output {
             if bytes[2..4] == 1203u16.to_be_bytes() {
                 callback.push(bytes[8..16].to_vec());
             }
             if bytes[2..4] == 365u16.to_be_bytes() {
-                second += 1;
+                if second.is_empty() {
+                    assert_eq!(client, cores[0]);
+                    // A later recipient still has this frame in the engine queue.
+                    engine.close(&cores[2])?;
+                }
+                second.push((client, bytes));
             }
         }
     }
     assert_eq!(callback, vec![80u64.to_ne_bytes().to_vec()]);
-    assert_eq!(second, 5);
-    for core in &cores[2..] {
+    assert_eq!(second.len(), 4);
+    for ((client, bytes), index) in second.iter().zip([0, 1, 3, 4]) {
+        assert_eq!(*client, cores[index]);
+        assert!(std::ptr::eq(bytes.bytes(), second[0].1.bytes()));
+        assert_eq!(
+            Response::decode(bytes)?,
+            Response::Received {
+                peer,
+                message: &[0, 4, 0, 65],
+            }
+        );
+    }
+    for core in &cores[3..] {
         engine.close(core)?;
     }
     let mut released = Vec::new();

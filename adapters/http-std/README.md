@@ -47,6 +47,9 @@ roots while retaining hostname and validity checks.
 
 Bounds include URI8192, SOAP body1MiB, response16MiB, native64MiB per direction, bounded headers/parser buffers, frames, probes and redirects; profiles can be smaller. URI/body/action retained buffers are zeroizing/redacted. The mature libraries may retain transient parsed URL/header/TLS buffers; their complete wiping is not claimed. `bounded_io` exposes exact byte/expiry guards for an existing accepted-server owner without manufacturing HTTP or business receipts.
 
+Response body storage grows from decoded bytes within the configured body cap.
+Growth temporarily owns both allocations and wipes the old buffer before releasing it.
+
 Native proxy/TLS, cancellation and mixed-service qualification are tracked in
 [implementation status](../../IMPLEMENTATION_STATUS.md).
 

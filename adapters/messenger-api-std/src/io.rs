@@ -173,17 +173,6 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         if let Event::OperationChanged(operation, phase) = event {
             self.observe_frontier(operation, phase);
         }
-        // Admission initially records Ready, before Core classifies ciphertext
-        // as AwaitingEpoch. Arm crypto from the actual transition, not an early
-        // notification-time scan that can miss every later steady-state send.
-        if matches!(
-            event,
-            Event::MessageChanged(_, _, domain::MessagePhase::AwaitingEpoch)
-                | Event::KeyChanged(..)
-                | Event::EpochChanged(..)
-        ) {
-            self.reset_decryption();
-        }
         if let Event::OperationChanged(operation, phase) = event
             && matches!(
                 phase,

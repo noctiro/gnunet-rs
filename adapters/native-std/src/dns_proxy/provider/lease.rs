@@ -37,6 +37,32 @@ impl Counter {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .accepting = false;
     }
+    fn reserve(self: &Arc<Self>) -> io::Result<ProviderLease> {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !state.accepting {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "DNS provider session is stopping",
+                ));
+            }
+            if state.live >= state.limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "DNS provider resource bound reached",
+                ));
+            }
+            state.live += 1;
+        }
+        Ok(ProviderLease {
+            record: Arc::new(Record {
+                counter: Arc::clone(self),
+            }),
+        })
+    }
     pub(super) fn poll_drained(&self, cx: &mut Context<'_>) -> Poll<()> {
         let candidate = cx.waker().clone();
         let (ready, previous) = {
@@ -70,32 +96,8 @@ impl Session {
     /// Cloning the returned keeper retains that same group for callback loans.
     /// # Errors
     /// Refuses stopping sessions and exhausted native resource capacity.
-    pub fn lease(&self) -> io::Result<ProviderLease> {
-        {
-            let mut state = self
-                .counter
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !state.accepting {
-                return Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "DNS provider session is stopping",
-                ));
-            }
-            if state.live >= state.limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "DNS provider resource bound reached",
-                ));
-            }
-            state.live += 1;
-        }
-        Ok(ProviderLease {
-            record: Arc::new(Record {
-                counter: Arc::clone(&self.counter),
-            }),
-        })
+    pub(in crate::dns_proxy) fn lease(&self) -> io::Result<ProviderLease> {
+        self.counter.reserve()
     }
 }
 impl fmt::Debug for Session {
@@ -107,8 +109,14 @@ impl fmt::Debug for Session {
 /// Keeper for one original native resource, shared only with its callback guards.
 /// Its last clone releases the original session's retirement debt.
 #[derive(Clone)]
-pub struct ProviderLease {
+pub(in crate::dns_proxy) struct ProviderLease {
     record: Arc<Record>,
+}
+impl ProviderLease {
+    /// Reserve a separate resource in the session that owns this keeper.
+    pub(in crate::dns_proxy) fn reserve_child(&self) -> io::Result<Self> {
+        self.record.counter.reserve()
+    }
 }
 impl fmt::Debug for ProviderLease {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -144,7 +152,7 @@ impl Drop for Record {
 #[cfg(test)]
 mod tests {
     use super::{Counter, Session};
-    use crate::dns_proxy::{callback::Callback, lifetime};
+    use crate::dns_proxy::{Connection, callback::Callback, lifetime};
     use std::{
         sync::{
             Arc,
@@ -223,6 +231,51 @@ mod tests {
         assert!(session.counter.poll_drained(&mut cx).is_pending());
         drop(callback);
         assert!(session.counter.poll_drained(&mut cx).is_ready());
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert native connection admission and retirement on the original provider budget"
+    )]
+    fn connections_reserve_separate_groups_in_the_original_session() -> std::io::Result<()> {
+        use std::{io::ErrorKind, net::Ipv4Addr};
+
+        let original = Session {
+            counter: Counter::new(2),
+        };
+        let other = Session {
+            counter: Counter::new(1),
+        };
+        original.counter.open();
+        other.counter.open();
+        let flow = original.lease()?;
+        let child = flow.reserve_child()?;
+        let callback = child.clone();
+        drop(child);
+
+        let peer = (Ipv4Addr::LOCALHOST, 53).into();
+        assert!(matches!(
+            Connection::udp_in_provider(peer, &original),
+            Err(error) if error.kind() == ErrorKind::WouldBlock
+        ));
+        drop(other.lease()?);
+        original.counter.close();
+        assert!(matches!(
+            flow.reserve_child(),
+            Err(error) if error.kind() == ErrorKind::BrokenPipe
+        ));
+        assert!(matches!(
+            Connection::udp_in_provider(peer, &original),
+            Err(error) if error.kind() == ErrorKind::BrokenPipe
+        ));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        drop(flow);
+        assert!(original.counter.poll_drained(&mut cx).is_pending());
+        drop(callback);
+        assert!(original.counter.poll_drained(&mut cx).is_ready());
         Ok(())
     }
 }

@@ -1,11 +1,40 @@
-# Caller-driven official SETI client
+# Native SETI client
 
-`Client::new_set(instance, source, limits, create_until)` owns one set MQ. Drive it until the CREATE `Written` observation; then `add`, `evaluate` and `accept` queue original commands. ADD and CREATE have no service ACK. Only an RESULT carries FAILURE/DONE or an element. Result frames and `current_size` remain unchanged, not a claim that this adapter computed or verified the intersection.
+`gnunet-seti-client-host` drives the official local IPC for set intersection.
+The caller supplies the endpoint and clock, polls the client and owns the
+returned results.
 
-`Client::new_listener` owns a separate finite listener intent. Each `Incoming` binds original source allocation, epoch and one non-Clone suggestion. Accept may use a different set MQ and canonical clock; the suggestion lifetime is checked in its original listener clock domain. Source loss before full ACCEPT writing cancels that original attempt. Dropping/expiring a suggestion causes REJECT on the next listener drive. Original context storage is shared through the private input lease, and metadata/payload admission is bounded. Caller-retained received objects remain caller-owned memory.
+## Set and listener
 
-Cancellation removes only wholly unwritten originals. Partial suffix and CANCEL drain on the same MQ with a hard bound no later than original expiry+grace. The resulting `CancelSubmitted` is local writing, not a remote ACK or DONE. Actual source loss closes first, settles original operations as Unsent/Unknown and never reconstructs a set or replays ADD/EVALUATE/ACCEPT. Listener-only explicit `reconnect_listener` restores the original finite listen intent with a new epoch; old inputs stay invalid even if the raw incoming id repeats.
+`Client::new_set(instance, source, limits, create_until)` owns one set MQ. Drive
+it until CREATE is `Written`, then use `add`, `evaluate` or `accept`. ADD and
+CREATE have no service acknowledgement. Only a RESULT carries FAILURE, DONE or
+an element. Returned results preserve the service's frames and `current_size`.
 
-`Limits.result_layout` explicitly selects Packed20 or Aligned24 (native default). The pinned C RESULT u64 lacks packing. `Limits.element_type_order` separately selects correct network order (Rust-provider default) or the known native C producer's omitted htons. Raw bytes and raw decoded fields are always available; neither profile is inferred from message contents. A local unchanged-C-header sizeof/offsetof probe confirms Aligned24 on the current host, not full C-service interoperability.
+`Client::new_listener` owns a separate finite listener intent. Each `Incoming`
+belongs to its original listener epoch. A different set MQ may accept it, but
+its lifetime is measured in the listener's clock domain. If the listener is lost
+before ACCEPT is fully written, the set cancels that attempt. Dropping or
+expiring a suggestion causes REJECT when the listener is driven.
 
-Native polling is isolated in client/io.rs over the common CLIENT/channel/framing/clock ports. There are no algorithms, service/CADET host, implicit Resolver, hidden thread, disk worker or FFI dependencies. Pending input expiry retires its alarm target before polling the next one; retained full RX cannot starve queued REJECT/CANCEL writes. Source-clock failures return their error after closing the affected set owner; the original listener remains independently caller-driven for rejection/cleanup.
+## Cancellation and source loss
+
+Cancellation removes only wholly unwritten frames. Partial frames and CANCEL
+drain on the same MQ by the original expiry plus the configured grace.
+`CancelSubmitted` records a local write. Source or clock failure closes the
+affected MQ before making the original operations' `Unsent` or `Unknown` ends
+available. Sets cannot reconnect or replay. `reconnect_listener` may restore a
+still-live listen intent on a new epoch; earlier suggestions remain invalid.
+
+## Result format and bounds
+
+`Limits::result_layout` selects `Packed20` or `Aligned24` (the default is native).
+`Limits::element_type_order` selects network order or the native C producer's
+element type order. The adapter preserves the raw bytes and uses the configured
+format to decode them.
+
+Operation and suggestion storage grows within the configured limits. The client
+reserves space for each operation's local end before queuing its request. Large
+suggestions and results keep their receive allocation. Pending suggestions are
+charged by retained capacity; a suggestion that does not fit stays on the
+listener while queued REJECT or CANCEL writes can drain.

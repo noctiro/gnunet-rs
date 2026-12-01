@@ -1,53 +1,29 @@
 //! Bounded cache using caller metadata and variable-byte objects. The Resolver
 //! wraps fallible cache operations in typed transaction scratch. Direct component
 //! mutation can be dirty on error; standalone callers must stage it themselves.
+mod index;
+mod lookup;
+mod packet;
+mod record;
+mod table;
+
 use crate::{
     files::HostsFile,
-    pool::{BlobId, BytePool},
-    storage::{Limits, TextScratch},
+    pool::{BlobId, BytePool, ReservedBlob},
+    storage::{BoundedStorage, Limits},
 };
-use gnunet_dns::{AbsoluteTime, Idna, RData, Record};
+use gnunet_dns::{Idna, Packet, Type};
 use gnunet_types::Error;
-/// Exact source bucket threshold (temporary1025th bucket remains allowed).
+use index::Dynamic;
+pub use index::{BucketSlot, RecordSlot};
+pub(crate) use lookup::ReadyLookup;
+pub(crate) use packet::PacketLookup;
+use record::CacheRecord;
+pub use record::{HostSlot, RecordMeta, RecordView};
+
+/// Source bucket threshold. Insertion can temporarily add a 1025th bucket.
 pub const MAX_CACHE: usize = 1024;
-/// Small record metadata for caller Vec/static-slice initialization. Payload
-/// ownership is library-controlled through the private span fields.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RecordMeta {
-    pub(crate) owner: BlobId,
-    pub(crate) kind: u16,
-    pub(crate) class: u16,
-    pub(crate) expires: u64,
-    pub(crate) data: BlobId,
-    pub(crate) target: Option<BlobId>,
-}
-impl RecordMeta {
-    /// Borrow this original record from its pool, without retaining a reference
-    /// beyond the callback or fabricating a normalized payload.
-    pub fn view<'p>(self, pool: &'p BytePool<'_>) -> Result<RecordView<'p>, Error> {
-        Ok(RecordView {
-            owner: pool.get(self.owner)?,
-            kind: self.kind,
-            class: self.class,
-            expiration: self.expires,
-            data: pool.get(self.data)?,
-            target: self.target.map(|id| pool.get(id)).transpose()?,
-        })
-    }
-}
-/// Small dynamic bucket metadata; construct vacant slots with Option::None.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BucketMeta {
-    pub(crate) key: BlobId,
-    pub(crate) lru: u64,
-}
-/// Small cached-record list metadata, without an inline RDATA/name array.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RecordEntry {
-    pub(crate) record: RecordMeta,
-    pub(crate) bucket: usize,
-    pub(crate) order: u64,
-}
+
 /// Borrowed lookup name from a request or a retained stored CNAME/lookup lease.
 #[derive(Clone, Copy)]
 pub enum NameRef<'a> {
@@ -56,6 +32,37 @@ pub enum NameRef<'a> {
     /// Original retained pool span.
     Stored(BlobId),
 }
+
+impl<'a> NameRef<'a> {
+    fn bytes<'p>(self, pool: &'p BytePool<'_>) -> Result<&'p [u8], Error>
+    where
+        'a: 'p,
+    {
+        match self {
+            Self::External(bytes) => Ok(c_string(bytes)),
+            Self::Stored(id) => pool.get(id),
+        }
+    }
+}
+
+fn c_string(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len())]
+}
+
+fn bounded_text(bytes: &[u8], limits: Limits) -> Result<&[u8], Error> {
+    let bytes = c_string(bytes);
+    if bytes.len() > limits.max_name_bytes {
+        return Err(Error::Capacity);
+    }
+    Ok(bytes)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PacketAdmission {
+    Stub,
+    Native,
+}
+
 /// Lookup result. Follow transfers one retained target lease to its caller.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Hit {
@@ -66,48 +73,45 @@ pub enum Hit {
     /// Owned original native target lease, before owner-name filtering.
     Follow(BlobId),
 }
-/// Borrowed record view valid only until the next mutable operation.
-#[derive(Clone, Copy, Debug)]
-pub struct RecordView<'a> {
-    /// Original native owner name.
-    pub owner: &'a [u8],
-    /// Lossless type number.
-    pub kind: u16,
-    /// Original class, never rewritten to IN.
-    pub class: u16,
-    /// Exact absolute UTC expiration.
-    pub expiration: u64,
-    /// Raw/complete uncompressed RDATA encoding.
-    pub data: &'a [u8],
-    /// Native hostname target when represented by this DNS type.
-    pub target: Option<&'a [u8]>,
-}
 /// Caller-owned logical cache buffers, independently allocated from payload bytes.
 pub struct CacheBuffers<'a> {
-    /// Independent hosts aliases, newest at index0.
-    pub hosts: &'a mut [Option<RecordMeta>],
+    /// Independent hosts aliases.
+    pub hosts: BoundedStorage<'a, HostSlot>,
     /// Dynamic queried-name buckets.
-    pub buckets: &'a mut [Option<BucketMeta>],
+    pub buckets: BoundedStorage<'a, BucketSlot>,
     /// Shared dynamic record metadata.
-    pub records: &'a mut [Option<RecordEntry>],
+    pub records: BoundedStorage<'a, RecordSlot>,
 }
+
+impl<'a> CacheBuffers<'a> {
+    /// Borrow fixed cache metadata without an allocator.
+    pub fn fixed(
+        hosts: &'a mut [HostSlot],
+        buckets: &'a mut [BucketSlot],
+        records: &'a mut [RecordSlot],
+    ) -> Self {
+        Self {
+            hosts: hosts.into(),
+            buckets: buckets.into(),
+            records: records.into(),
+        }
+    }
+}
+
 /// Borrowed pure cache, including its one logical variable-byte pool.
 pub struct Cache<'a> {
     pub(crate) pool: BytePool<'a>,
-    hosts: &'a mut [Option<RecordMeta>],
-    buckets: &'a mut [Option<BucketMeta>],
-    records: &'a mut [Option<RecordEntry>],
-    order: u64,
+    hosts: BoundedStorage<'a, HostSlot>,
+    host_count: usize,
+    dynamic: Dynamic<'a>,
     limits: Limits,
 }
 impl PartialEq for Cache<'_> {
     fn eq(&self, o: &Self) -> bool {
-        self.pool == o.pool
-            && self.hosts == o.hosts
-            && self.buckets == o.buckets
-            && self.records == o.records
-            && self.order == o.order
-            && self.limits == o.limits
+        self.same_geometry(o)
+            && self.pool == o.pool
+            && self.hosts.as_slice()[..self.host_count] == o.hosts.as_slice()[..o.host_count]
+            && self.dynamic == o.dynamic
     }
 }
 impl Eq for Cache<'_> {}
@@ -120,22 +124,18 @@ impl<'a> Cache<'a> {
         limits: Limits,
     ) -> Result<Self, Error> {
         let limits = limits.validate()?;
-        buffers.hosts.fill(None);
-        buffers.buckets.fill(None);
-        buffers.records.fill(None);
+        buffers.hosts.validate_capacity()?;
         Ok(Self {
             pool,
             hosts: buffers.hosts,
-            buckets: buffers.buckets,
-            records: buffers.records,
-            order: 0,
+            host_count: 0,
+            dynamic: Dynamic::new(buffers.buckets, buffers.records)?,
             limits,
         })
     }
     pub(crate) fn same_geometry(&self, o: &Self) -> bool {
-        self.hosts.len() == o.hosts.len()
-            && self.buckets.len() == o.buckets.len()
-            && self.records.len() == o.records.len()
+        self.hosts.capacity() == o.hosts.capacity()
+            && self.dynamic.same_geometry(&o.dynamic)
             && self.pool.same_geometry(&o.pool)
             && self.limits == o.limits
     }
@@ -144,31 +144,36 @@ impl<'a> Cache<'a> {
             return Err(Error::Capacity);
         }
         self.pool.copy_from(&o.pool)?;
-        self.hosts.copy_from_slice(o.hosts);
-        self.buckets.copy_from_slice(o.buckets);
-        self.records.copy_from_slice(o.records);
-        self.order = o.order;
+        self.hosts.prepare(o.host_count, HostSlot::EMPTY)?;
+        self.hosts.as_mut_slice()[..o.host_count]
+            .copy_from_slice(&o.hosts.as_slice()[..o.host_count]);
+        self.host_count = o.host_count;
+        self.dynamic.copy_from(&o.dynamic)?;
         Ok(())
     }
 
     pub(crate) fn reset_epoch(&mut self, epoch: u64) {
         self.pool.reset_epoch(epoch);
-        self.hosts.fill(None);
-        self.buckets.fill(None);
-        self.records.fill(None);
-        self.order = 0;
+        self.host_count = 0;
+        self.dynamic.reset();
+    }
+
+    pub(crate) fn discard_until_reset(&mut self) {
+        self.host_count = 0;
+        self.dynamic.reset();
+        self.pool.discard_until_reset();
     }
     /// Number of dynamic queried-name buckets.
     pub fn bucket_count(&self) -> usize {
-        self.buckets.iter().flatten().count()
+        self.dynamic.bucket_count()
     }
     /// Number of retained dynamic records, including unsupported/duplicate data.
     pub fn record_count(&self) -> usize {
-        self.records.iter().flatten().count()
+        self.dynamic.record_count()
     }
     /// Independent native hosts alias count.
     pub fn host_count(&self) -> usize {
-        self.hosts.iter().flatten().count()
+        self.host_count
     }
     /// Actual variable payload bytes, counted once despite multiple retained pins.
     pub fn live_bytes(&self) -> usize {
@@ -183,39 +188,15 @@ impl<'a> Cache<'a> {
         self.pool.slot_capacity()
     }
     pub(crate) fn name<'n>(&'n self, n: NameRef<'n>) -> Result<&'n [u8], Error> {
-        match n {
-            NameRef::External(b) => Ok(&b[..b.iter().position(|b| *b == 0).unwrap_or(b.len())]),
-            NameRef::Stored(id) => self.pool.get(id),
-        }
+        n.bytes(&self.pool)
     }
     pub(crate) fn text(&mut self, bytes: &[u8]) -> Result<BlobId, Error> {
-        let b = &bytes[..bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len())];
-        if b.len() > self.limits.max_name_bytes {
-            return Err(Error::Capacity);
-        }
-        self.pool.copy(b)
+        Ok(self.reserve_text(bytes)?.publish())
     }
-    pub(crate) fn release_record(&mut self, r: RecordMeta) -> Result<(), Error> {
-        self.pool.release(r.owner)?;
-        self.pool.release(r.data)?;
-        if let Some(id) = r.target {
-            self.pool.release(id)?;
-        }
-        Ok(())
+    pub(crate) fn reserve_text(&mut self, bytes: &[u8]) -> Result<ReservedBlob<'_>, Error> {
+        self.pool.reserve_copy(bounded_text(bytes, self.limits)?)
     }
-    fn next_order(&mut self) -> Result<u64, Error> {
-        let n = self
-            .order
-            .checked_add(1)
-            .filter(|n| *n != u64::MAX)
-            .ok_or(Error::Overflow)?;
-        self.order = n;
-        Ok(n)
-    }
-    /// Copy a native/raw record without reserving maximum width per metadata slot.
-    /// Caller uses this only within staging when fallible multi-object allocation
-    /// is part of a larger atomic operation.
-    pub fn raw_record(
+    fn raw_record(
         &mut self,
         owner: &[u8],
         kind: u16,
@@ -223,14 +204,18 @@ impl<'a> Cache<'a> {
         expires: u64,
         bytes: &[u8],
         target: Option<&[u8]>,
-    ) -> Result<RecordMeta, Error> {
+    ) -> Result<CacheRecord, Error> {
         if bytes.len() > self.limits.max_record_bytes {
             return Err(Error::Capacity);
         }
-        let owner = self.text(owner)?;
-        let data = self.pool.copy(bytes)?;
-        let target = target.map(|s| self.text(s)).transpose()?;
-        Ok(RecordMeta {
+        let mut append = self.pool.append();
+        let owner = append.copy(bounded_text(owner, self.limits)?)?;
+        let data = append.copy(bytes)?;
+        let target = target
+            .map(|name| append.copy(bounded_text(name, self.limits)?))
+            .transpose()?;
+        append.publish(None)?;
+        Ok(CacheRecord {
             owner,
             kind,
             class,
@@ -239,156 +224,65 @@ impl<'a> Cache<'a> {
             target,
         })
     }
-    pub(crate) fn project(
-        &mut self,
-        record: Record<'_>,
-        idna: &impl Idna,
-        text: &mut TextScratch<'_>,
-    ) -> Result<RecordMeta, Error> {
-        let n = record
-            .name
-            .write_native_text(idna, text.work, text.native)?;
-        let owner = self.text(&text.native[..n])?;
-        let len = record.data.encoded_len()?;
-        if len > self.limits.max_record_bytes {
-            return Err(Error::Capacity);
-        }
-        let data = self.pool.allocate(len)?;
-        record.data.encode(self.pool.unique_mut(data)?)?;
-        let target = if let RData::Hostname(name) = record.data {
-            let n = name.write_native_text(idna, text.work, text.native)?;
-            Some(self.text(&text.native[..n])?)
-        } else {
-            None
-        };
-        Ok(RecordMeta {
-            owner,
-            kind: record.kind.0,
-            class: record.class,
-            expires: record.expiration.as_micros(),
-            data,
-            target,
-        })
-    }
     /// Borrow an original record payload; it cannot outlive mutable pool access.
     pub fn view(&self, r: RecordMeta) -> Result<RecordView<'_>, Error> {
-        Ok(RecordView {
-            owner: self.pool.get(r.owner)?,
-            kind: r.kind,
-            class: r.class,
-            expiration: r.expires,
-            data: self.pool.get(r.data)?,
-            target: r.target.map(|id| self.pool.get(id)).transpose()?,
-        })
-    }
-    pub(crate) fn add_host(&mut self, r: RecordMeta) -> Result<(), Error> {
-        if self.hosts.is_empty() || self.hosts.last().is_some_and(Option::is_some) {
-            return Err(Error::Capacity);
-        }
-        for i in (1..self.hosts.len()).rev() {
-            self.hosts[i] = self.hosts[i - 1];
-        }
-        self.hosts[0] = Some(r);
-        Ok(())
+        r.view(&self.pool)
     }
     /// Source-exact hosts parsing into forever IN raw A/AAAA entries.
     pub fn load_hosts(&mut self, bytes: &[u8]) -> Result<(), Error> {
         for h in HostsFile::new(bytes) {
+            self.hosts.prepare(self.host_count + 1, HostSlot::EMPTY)?;
             let (kind, bytes, len) = match h.address {
                 core::net::IpAddr::V4(ip) => {
                     let mut b = [0; 16];
                     b[..4].copy_from_slice(&ip.octets());
-                    (1, b, 4)
+                    (Type::A.0, b, 4)
                 }
-                core::net::IpAddr::V6(ip) => (28, ip.octets(), 16),
+                core::net::IpAddr::V6(ip) => (Type::AAAA.0, ip.octets(), 16),
             };
             let r = self.raw_record(h.alias, kind, 1, u64::MAX, &bytes[..len], None)?;
-            self.add_host(r)?;
+            self.hosts.as_mut_slice()[self.host_count] = HostSlot(Some(r));
+            self.host_count += 1;
         }
         Ok(())
     }
-    fn remove_bucket(&mut self, i: usize) -> Result<(), Error> {
-        if let Some(bucket) = self.buckets[i].take() {
-            self.pool.release(bucket.key)?;
-        }
-        for index in 0..self.records.len() {
-            if self.records[index].is_some_and(|r| r.bucket == i) {
-                let r = self.records[index].take().ok_or(Error::Malformed)?;
-                self.release_record(r.record)?;
-            }
-        }
-        Ok(())
-    }
-    /// Source pre-packet eviction is strictly >1024, not >= and not record count.
+
+    /// Evict old dynamic buckets until the source's pre-packet limit is met.
     pub fn begin_batch(&mut self) -> Result<(), Error> {
-        while self.bucket_count() > MAX_CACHE {
-            let tail = self
-                .buckets
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| b.map(|b| (b.lru, i)))
-                .min();
-            let Some((_, i)) = tail else { break };
-            self.remove_bucket(i)?;
-        }
-        Ok(())
+        self.dynamic.begin_batch(&mut self.pool)
     }
 
-    /// Make actual bounded metadata room for a native DNS batch, keeping
-    /// records of the current query name across its A and AAAA phases.
-    pub(crate) fn begin_native_batch(&mut self, key: BlobId, incoming: usize) -> Result<(), Error> {
-        if incoming > self.records.len() {
-            return Err(Error::Capacity);
+    pub(crate) fn insert_packet(
+        &mut self,
+        key: BlobId,
+        packet: Packet<'_, '_>,
+        admission: PacketAdmission,
+        idna: &impl Idna,
+        work: &mut [u8],
+    ) -> Result<(), Error> {
+        let count = packet.answers.len() + packet.authority.len() + packet.additional.len();
+        if count == 0 {
+            return Ok(());
         }
-        let current = self.find_bucket(key)?;
-        while self.records.iter().filter(|entry| entry.is_none()).count() < incoming
-            || (current.is_none() && self.buckets.iter().all(Option::is_some))
-        {
-            let (_, tail) = self
-                .buckets
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| Some(*index) != current)
-                .filter_map(|(index, bucket)| bucket.map(|b| (b.lru, index)))
-                .min()
-                .ok_or(Error::Capacity)?;
-            self.remove_bucket(tail)?;
-        }
-        Ok(())
-    }
-
-    fn find_bucket(&self, key: BlobId) -> Result<Option<usize>, Error> {
-        let name = self.pool.get(key)?;
-        for (index, bucket) in self.buckets.iter().enumerate() {
-            if let Some(bucket) = bucket
-                && self.pool.get(bucket.key)?.eq_ignore_ascii_case(name)
-            {
-                return Ok(Some(index));
+        let key = self.pool.scope().key(key)?;
+        let mut batch = match admission {
+            PacketAdmission::Stub => {
+                self.begin_batch()?;
+                self.dynamic.batch(&self.pool, key)?
             }
-        }
-        Ok(None)
-    }
-
-    pub(crate) fn insert(&mut self, key: BlobId, record: RecordMeta) -> Result<(), Error> {
-        let r = self
-            .records
+            PacketAdmission::Native => self.dynamic.prepare_native(&mut self.pool, key, count)?,
+        };
+        for &record in packet
+            .answers
             .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
-        let existing = self.find_bucket(key)?;
-        let i = existing
-            .or_else(|| self.buckets.iter().position(Option::is_none))
-            .ok_or(Error::Capacity)?;
-        let order = self.next_order()?;
-        if existing.is_none() {
-            self.pool.retain(key)?;
-            self.buckets[i] = Some(BucketMeta { key, lru: order });
+            .chain(packet.authority)
+            .chain(packet.additional)
+        {
+            let mut storage = self.pool.append();
+            let record = packet::project(&mut storage, self.limits, record, idna, work)?;
+            storage.publish(None)?;
+            self.dynamic.prepend(&mut self.pool, &mut batch, record)?;
         }
-        self.records[r] = Some(RecordEntry {
-            record,
-            bucket: i,
-            order,
-        });
         Ok(())
     }
     /// Test/embedding native-record insertion. The service result path projects
@@ -407,103 +301,11 @@ impl<'a> Cache<'a> {
         bytes: &[u8],
         target: Option<&[u8]>,
     ) -> Result<(), Error> {
-        let key = self.text(key)?;
+        let key = self.pool.copy_key(bounded_text(key, self.limits)?)?;
         let r = self.raw_record(owner, kind, class, expires, bytes, target)?;
-        self.insert(key, r)?;
-        self.pool.release(key)
-    }
-    fn matches(&self, r: RecordMeta, name: NameRef<'_>, desired: u16) -> Result<bool, Error> {
-        Ok(self.pool.get(r.owner)? == self.name(name)?
-            && match r.kind {
-                1 | 28 => desired == r.kind || desired == 255,
-                5 | 12 => desired == r.kind,
-                _ => false,
-            })
-    }
-    fn follow(&mut self, r: RecordMeta) -> Result<Hit, Error> {
-        let target = r.target.ok_or(Error::Malformed)?;
-        self.pool.retain(target)?;
-        Ok(Hit::Follow(target))
-    }
-    /// Search the source hosts/bucket/record order. Callback receives small
-    /// metadata and mutable pool, so it can retain an output pin before later
-    /// cache expiry/LRU release. Follow also transfers one explicit target pin.
-    pub fn lookup(
-        &mut self,
-        name: NameRef<'_>,
-        desired: u16,
-        now: AbsoluteTime,
-        mut emit: impl FnMut(RecordMeta, &mut BytePool<'_>) -> Result<(), Error>,
-    ) -> Result<Hit, Error> {
-        for h in self.hosts.iter().flatten().copied() {
-            if self.pool.get(h.owner)? == self.name(name)? {
-                if h.kind == 5 && desired != 5 {
-                    return self.follow(h);
-                }
-                if self.matches(h, name, desired)? {
-                    emit(h, &mut self.pool)?;
-                    return Ok(Hit::Rows);
-                }
-                return Ok(Hit::Miss);
-            }
-        }
-        let mut previous = u64::MAX;
-        let mut chosen = None;
-        loop {
-            let next = self
-                .buckets
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| b.filter(|b| b.lru < previous).map(|b| (b.lru, i)))
-                .max();
-            let Some((order, i)) = next else { break };
-            previous = order;
-            for r in 0..self.records.len() {
-                if self.records[r]
-                    .is_some_and(|r| r.bucket == i && now.as_micros() > r.record.expires)
-                {
-                    let entry = self.records[r].take().ok_or(Error::Malformed)?;
-                    self.release_record(entry.record)?;
-                }
-            }
-            if !self.records.iter().flatten().any(|r| r.bucket == i) {
-                self.remove_bucket(i)?;
-                continue;
-            }
-            if let Some(bucket) = self.buckets[i]
-                && self.pool.get(bucket.key)? == self.name(name)?
-            {
-                chosen = Some(i);
-                break;
-            }
-        }
-        let Some(i) = chosen else {
-            return Ok(Hit::Miss);
-        };
-        let lru = self.next_order()?;
-        self.buckets[i].as_mut().ok_or(Error::Malformed)?.lru = lru;
-        let mut found = false;
-        let mut previous = u64::MAX;
-        loop {
-            let next = self
-                .records
-                .iter()
-                .flatten()
-                .filter(|r| r.bucket == i && r.order < previous)
-                .max_by_key(|r| r.order)
-                .copied();
-            let Some(entry) = next else { break };
-            previous = entry.order;
-            let r = entry.record;
-            if r.kind == 5 && desired != 5 && !found {
-                return self.follow(r);
-            }
-            if self.matches(r, name, desired)? {
-                emit(r, &mut self.pool)?;
-                found = true;
-            }
-        }
-        Ok(if found { Hit::Rows } else { Hit::Miss })
+        let mut batch = self.dynamic.batch(&self.pool, key)?;
+        self.dynamic.prepend(&mut self.pool, &mut batch, r)?;
+        self.pool.release_key(key)
     }
     /// Borrow the retained target returned by Hit::Follow.
     pub fn follow_text(&self, id: BlobId) -> Result<&[u8], Error> {
@@ -516,20 +318,19 @@ impl<'a> Cache<'a> {
     }
     /// Reclaim owned cache pins only; separately queued outputs retain theirs.
     pub fn clear(&mut self) -> Result<(), Error> {
-        for i in 0..self.hosts.len() {
-            if let Some(r) = self.hosts[i].take() {
-                self.release_record(r)?;
-            }
+        while self.host_count != 0 {
+            self.host_count -= 1;
+            let r = self.hosts.as_mut_slice()[self.host_count]
+                .0
+                .take()
+                .ok_or(Error::Malformed)?;
+            r.release(&mut self.pool)?;
         }
         self.clear_dynamic()
     }
     /// Reclaim the current network's cache pins, retaining machine hosts and
     /// any results independently pinned by an admitted output.
     pub fn clear_dynamic(&mut self) -> Result<(), Error> {
-        for i in 0..self.buckets.len() {
-            self.remove_bucket(i)?;
-        }
-        self.order = 0;
-        Ok(())
+        self.dynamic.clear(&mut self.pool)
     }
 }

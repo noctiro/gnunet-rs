@@ -1,12 +1,19 @@
 use crate::protocol::{names_len, raw_uid};
 use crate::storage::{Growth, Names, Table};
+mod notifications;
+mod rows;
+mod slots;
 #[cfg(feature = "alloc")]
 mod snapshot;
-use crate::{Notification, Reply, Request, SET_PERSISTENT, SET_RELATIVE, Selector, Set, Statistic};
+mod watches;
+use crate::{Reply, Request, SET_PERSISTENT, SET_RELATIVE, Selector, Set, Statistic};
 use gnunet_types::{Error, GenerationalId};
 use gnunet_wire::official::{MessageHeader, message_type};
+use notifications::{Notifications, Queue, Queued};
+use slots::{MAX_SLOTS, Slot, Slots};
 #[cfg(feature = "alloc")]
 pub use snapshot::{PersistentSnapshot, SnapshotId};
+use watches::{MetricWatches, Watch};
 
 /// A local service connection, protected against slot reuse after disconnection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +32,8 @@ struct Client {
     retired: bool,
     generation: u32,
     next_wid: u64,
+    watches: Option<Slot<Watch>>,
+    events: Queue,
     #[cfg(feature = "alloc")]
     next_snapshot: u64,
     #[cfg(feature = "alloc")]
@@ -37,6 +46,8 @@ impl Client {
         retired: false,
         generation: 0,
         next_wid: 0,
+        watches: None,
+        events: Queue::EMPTY,
         #[cfg(feature = "alloc")]
         next_snapshot: 0,
         #[cfg(feature = "alloc")]
@@ -54,7 +65,7 @@ struct Row<const N: usize> {
     value: u64,
     persistent: bool,
     set: bool,
-    watch_head: Option<usize>,
+    watches: MetricWatches,
 }
 
 impl<const N: usize> Row<N> {
@@ -76,7 +87,7 @@ impl<const N: usize> Row<N> {
             value: 0,
             persistent: false,
             set: false,
-            watch_head: None,
+            watches: MetricWatches::EMPTY,
         })
     }
     fn selector(&self) -> Selector<'_> {
@@ -95,14 +106,6 @@ impl<const N: usize> Row<N> {
     const fn order(&self) -> (u64, u64) {
         (self.subsystem_order, self.row_order)
     }
-}
-
-#[derive(Clone, Copy)]
-struct Watch {
-    client: ClientId,
-    wid: u32,
-    last_value: Option<u64>,
-    next: Option<usize>,
 }
 
 /// Result of a committed official SET, including the C service's overflow warning.
@@ -139,9 +142,9 @@ pub struct ResourceLimits {
     pub max_name_bytes: usize,
     /// Maximum connection slots, including permanently retired generations.
     pub max_clients: usize,
-    /// Maximum simultaneous subscriptions.
+    /// Maximum simultaneous subscriptions, up to `i32::MAX`.
     pub max_watches: usize,
-    /// Maximum queued, unmerged WATCH_VALUE effects.
+    /// Maximum queued, unmerged WATCH_VALUE effects, up to `i32::MAX`.
     pub max_events: usize,
     /// Maximum actually retained accounted bytes, including host-reported buffers.
     pub max_retained_bytes: usize,
@@ -159,9 +162,9 @@ pub type AllocatedStatistics = Statistics<0, 0, 0, 0, 0>;
 /// client disconnection and their immutable names are never silently evicted.
 ///
 /// Admission reserves all names, metadata and affected notification capacity
-/// before committing arithmetic, persistence, UID/WID/order or WATCH last values.
-/// Allocated name lookup uses a sorted row-index vector without another name copy;
-/// existing updates use binary search, while new names may shift bounded indices.
+/// before committing arithmetic, persistence, UID/WID/order or WATCH effects.
+/// Allocated profiles use a sorted index of stable row IDs for SET, WATCH and
+/// snapshots narrowed by subsystem, without another copy of the names.
 /// The small fixed profile keeps its bounded linear lookup and borrowed iterator.
 /// The normal allocated host captures/sorts GET metadata once, rather than using
 /// the borrowed fixed iterator's repeated full-table scans for a large listing.
@@ -178,8 +181,8 @@ pub struct Statistics<
 > {
     rows: Table<Option<Row<NAME_BYTES>>, ROWS>,
     clients: Table<Client, CLIENTS>,
-    watches: Table<Option<Watch>, WATCHES>,
-    events: Table<Option<Notification>, EVENTS>,
+    watches: Slots<Watch, WATCHES>,
+    events: Notifications<EVENTS>,
     limits: ResourceLimits,
     allocated: bool,
     names_retained: usize,
@@ -187,22 +190,18 @@ pub struct Statistics<
     #[cfg(feature = "alloc")]
     persistent_retained: core::cell::Cell<usize>,
     external_retained: usize,
-    name_index: Table<usize, 0>,
-    event_len: usize,
-    event_head: usize,
+    name_index: Table<u32, 0>,
     row_count: usize,
     client_count: usize,
-    watch_count: usize,
-    next_uid: u64,
     order: u64,
 }
 
 struct Admission<const R: usize, const N: usize, const C: usize, const W: usize, const E: usize> {
     rows: Growth<Option<Row<N>>>,
-    name_index: Growth<usize>,
+    name_index: Growth<u32>,
     clients: Growth<Client>,
-    watches: Growth<Option<Watch>>,
-    events: Growth<Option<Notification>>,
+    watches: Growth<Watch>,
+    events: Growth<Queued>,
     needed: [usize; 4],
     names: usize,
 }
@@ -215,14 +214,14 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         Self {
             rows: Table::fixed([const { None }; R]),
             clients: Table::fixed([const { Client::EMPTY }; C]),
-            watches: Table::fixed([None; W]),
-            events: Table::fixed([None; E]),
+            watches: Slots::new(),
+            events: Notifications::new(),
             limits: ResourceLimits {
                 max_rows: R,
                 max_name_bytes: N,
                 max_clients: C,
-                max_watches: W,
-                max_events: E,
+                max_watches: if W < MAX_SLOTS { W } else { MAX_SLOTS },
+                max_events: if E < MAX_SLOTS { E } else { MAX_SLOTS },
                 max_retained_bytes: usize::MAX,
             },
             allocated: false,
@@ -232,12 +231,8 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             persistent_retained: core::cell::Cell::new(0),
             external_retained: 0,
             name_index: Table::fixed([]),
-            event_len: 0,
-            event_head: 0,
             row_count: 0,
             client_count: 0,
-            watch_count: 0,
-            next_uid: 0,
             order: 0,
         }
     }
@@ -260,7 +255,7 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             self.name_index.retained_bytes()?,
             self.clients.retained_bytes()?,
             self.watches.retained_bytes()?,
-            self.events.retained_bytes()?,
+            self.events.slots.retained_bytes()?,
             self.names_retained,
             self.snapshots_retained,
             self.persistent_view_bytes(),
@@ -329,13 +324,14 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             .prepare(needed[2], self.limits.max_watches, geometric)?;
         let events = self
             .events
+            .slots
             .prepare(needed[3], self.limits.max_events, geometric)?;
         let extra = [
             rows.extra_bytes(self.rows.capacity())?,
             name_index.extra_bytes(self.name_index.capacity())?,
             clients.extra_bytes(self.clients.capacity())?,
-            watches.extra_bytes(self.watches.capacity())?,
-            events.extra_bytes(self.events.capacity())?,
+            self.watches.extra_bytes(&watches)?,
+            self.events.slots.extra_bytes(&events)?,
             names,
         ]
         .into_iter()
@@ -367,16 +363,8 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         );
         self.clients
             .commit(plan.clients, plan.needed[1], || Client::EMPTY);
-        self.watches.commit(plan.watches, plan.needed[2], || None);
-        let slots = plan
-            .events
-            .capacity_after(self.events.capacity())
-            .min(self.limits.max_events);
-        if slots != self.events.len() && self.event_head != 0 {
-            self.events.rotate_left(self.event_head);
-            self.event_head = 0;
-        }
-        self.events.commit(plan.events, slots, || None);
+        self.watches.commit(plan.watches, plan.needed[2]);
+        self.events.slots.commit(plan.events, plan.needed[3]);
         self.names_retained += plan.names;
     }
     /// Admit a local connection. The first watch on this connection has WID zero.
@@ -394,8 +382,8 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             [
                 self.rows.len(),
                 needed,
-                self.watches.len(),
-                self.events.len(),
+                self.watches.needed(0)?,
+                self.events.slots.needed(0)?,
             ],
             0,
         )?;
@@ -419,49 +407,6 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         }
     }
 
-    fn find_row(&self, selector: Selector<'_>) -> Option<usize> {
-        if self.allocated {
-            let target = (selector.subsystem, selector.name);
-            return self
-                .name_index
-                .binary_search_by(|&index| {
-                    self.rows[index]
-                        .as_ref()
-                        .map(|r| {
-                            let s = r.selector();
-                            (s.subsystem, s.name)
-                        })
-                        .cmp(&Some(target))
-                })
-                .ok()
-                .map(|index| self.name_index[index]);
-        }
-        self.rows
-            .iter()
-            .position(|row| row.as_ref().is_some_and(|row| row.selector() == selector))
-    }
-    fn install_row(&mut self, index: usize, row: Row<N>) {
-        if self.allocated {
-            let names = row.selector();
-            let target = (names.subsystem, names.name);
-            let count = self.row_count;
-            let at = self.name_index[..count].partition_point(|&i| {
-                self.rows[i]
-                    .as_ref()
-                    .map(|r| {
-                        let s = r.selector();
-                        (s.subsystem, s.name)
-                    })
-                    .is_some_and(|s| s < target)
-            });
-            self.name_index.copy_within(at..count, at + 1);
-            self.name_index[at] = index;
-        }
-        self.rows[index] = Some(row);
-        self.next_uid += 1;
-        self.row_count += 1;
-    }
-
     fn check_row_names(&self, selector: Selector<'_>) -> Result<(), Error> {
         let storage = selector
             .subsystem
@@ -482,36 +427,6 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
 
     fn next_order(&self) -> Result<u64, Error> {
         self.order.checked_add(1).ok_or(Error::Overflow)
-    }
-
-    fn prepare_new_row(
-        &self,
-        selector: Selector<'_>,
-        order: u64,
-    ) -> Result<(usize, Row<N>), Error> {
-        let index = self
-            .rows
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(self.rows.len());
-        if index >= self.limits.max_rows {
-            return Err(Error::Capacity);
-        }
-        // VALUE reserves the high UID bit for persistence. Refuse ambiguous UIDs.
-        if self.next_uid >= u64::from(crate::PERSIST_BIT) {
-            return Err(Error::Overflow);
-        }
-        let uid = u32::try_from(self.next_uid).map_err(|_| Error::Overflow)?;
-        let subsystem_order = self
-            .rows
-            .iter()
-            .flatten()
-            .find(|row| row.selector().subsystem == selector.subsystem)
-            .map_or(order, |row| row.subsystem_order);
-        Ok((
-            index,
-            Row::new(selector, order, subsystem_order, uid, self.allocated)?,
-        ))
     }
 
     /// Apply a SET from a live connection, atomically admitting required effects.
@@ -539,24 +454,22 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
     fn set_inner(&mut self, request: Set<'_>) -> Result<SetOutcome, Error> {
         self.check_row_names(request.selector)?;
         let order = self.next_order()?;
-        let existing = self.find_row(request.selector);
-        let (index, new) = match existing {
-            Some(index) => (index, None),
-            None => {
-                let (index, row) = self.prepare_new_row(request.selector, order)?;
-                (index, Some(row))
+        let (index, new) = match self.find_row(request.selector) {
+            Ok(index) => (index, None),
+            Err(vacant) => {
+                let row = self.prepare_new_row(request.selector, order, vacant)?;
+                (row.index(), Some(row))
             }
         };
+        let existing = new.is_none();
         let row = match &new {
-            Some(row) => row,
+            Some(row) => &row.row,
             None => self.rows[index].as_ref().ok_or(Error::NotFound)?,
         };
         let relative = request.flags & SET_RELATIVE != 0;
         let delta = request.value as i64;
-        let positive_overflow = existing.is_some()
-            && relative
-            && delta > 0
-            && row.value.checked_add(request.value).is_none();
+        let positive_overflow =
+            existing && relative && delta > 0 && row.value.checked_add(request.value).is_none();
         let value = if !relative {
             request.value
         } else if delta < 0 {
@@ -564,42 +477,31 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         } else {
             row.value.wrapping_add(request.value)
         };
-        let changed = if !relative {
-            row.value != value
-        } else if delta < 0 && row.value < delta.unsigned_abs() {
-            row.value != 0
-        } else {
-            delta != 0
-        };
-        let notify = existing.is_some() && (changed || !row.set);
-        let head = row.watch_head;
+        let first = row.watches.first;
         let uid = row.uid;
-        let notifications = if notify {
-            self.notification_count(head, value)
+        // Each change admits one complete batch. For an unset row, none of
+        // its watchers have received a value, even when the first SET is zero.
+        let notifications = if existing && (row.value != value || !row.set) {
+            row.watches.len()
         } else {
             0
         };
-        self.check_event_capacity(notifications)?;
-        let names = new.as_ref().map_or(0, |row| row.names.retained_bytes());
+        let names = new.as_ref().map_or(0, |row| row.row.names.retained_bytes());
         let needed = [
             self.rows
                 .len()
                 .max(index.checked_add(1).ok_or(Error::Overflow)?),
             self.clients.len(),
-            self.watches.len(),
-            self.events.len().max(
-                self.event_len
-                    .checked_add(notifications)
-                    .ok_or(Error::Overflow)?,
-            ),
+            self.watches.needed(0)?,
+            self.events.slots.needed(notifications)?,
         ];
         let plan = self.reserve(needed, names)?;
         // No allocation, arithmetic admission or protocol fallibility after this point.
         self.commit_reservation(plan);
         if let Some(row) = new {
-            self.install_row(index, row);
+            self.install_row(row);
         }
-        let is_set = existing.is_some() || !relative || delta > 0;
+        let is_set = existing || !relative || delta > 0;
         let persistent = request.flags & SET_PERSISTENT != 0;
         if let Some(row) = self.rows[index].as_mut() {
             row.value = value;
@@ -608,8 +510,8 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             row.row_order = order;
         }
         self.order = order;
-        if notify {
-            self.notify(head, value, persistent);
+        if notifications != 0 {
+            self.notify_watches(first, value, persistent);
         }
         Ok(SetOutcome {
             uid,
@@ -619,125 +521,6 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             notifications,
             positive_overflow,
         })
-    }
-
-    fn notification_count(&self, mut head: Option<usize>, value: u64) -> usize {
-        let mut count = 0;
-        while let Some(index) = head {
-            let Some(watch) = self.watches[index] else {
-                break;
-            };
-            count += usize::from(watch.last_value != Some(value));
-            head = watch.next;
-        }
-        count
-    }
-
-    fn check_event_capacity(&self, count: usize) -> Result<(), Error> {
-        if count > self.limits.max_events.saturating_sub(self.event_len) {
-            Err(Error::Capacity)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn notify(&mut self, mut head: Option<usize>, value: u64, persistent: bool) {
-        while let Some(index) = head {
-            let Some(mut watch) = self.watches[index] else {
-                break;
-            };
-            if watch.last_value != Some(value) {
-                let tail = (self.event_head + self.event_len) % self.events.len();
-                self.events[tail] = Some(Notification {
-                    client: watch.client,
-                    wid: watch.wid,
-                    value,
-                    persistent,
-                });
-                self.event_len += 1;
-                watch.last_value = Some(value);
-                self.watches[index] = Some(watch);
-            }
-            head = watch.next;
-        }
-    }
-
-    /// Subscribe to an exact subsystem/name, creating an unset row if needed.
-    ///
-    /// A nonzero current value produces an initial notification. A zero value
-    /// does not, even if previously SET. A watch-created row's first SET (including
-    /// zero) notifies; later equal values are suppressed independently per watch.
-    /// New subscriptions are notified before older subscriptions, as upstream.
-    pub fn watch(&mut self, client: ClientId, selector: Selector<'_>) -> Result<u32, Error> {
-        let client_index = self.client_index(client)?;
-        self.check_row_names(selector)?;
-        let slot = self
-            .watches
-            .iter()
-            .position(Option::is_none)
-            .unwrap_or(self.watches.len());
-        if slot >= self.limits.max_watches {
-            return Err(Error::Capacity);
-        }
-        let wid =
-            u32::try_from(self.clients[client_index].next_wid).map_err(|_| Error::Overflow)?;
-        let existing = self.find_row(selector);
-        let (index, new) = match existing {
-            Some(index) => (index, None),
-            None => {
-                let (i, row) = self.prepare_new_row(selector, self.next_order()?)?;
-                (i, Some(row))
-            }
-        };
-        let row = match &new {
-            Some(row) => row,
-            None => self.rows[index].as_ref().ok_or(Error::NotFound)?,
-        };
-        let value = row.value;
-        let persistent = row.persistent;
-        let head = row.watch_head;
-        let notifications = if value != 0 {
-            1 + self.notification_count(head, value)
-        } else {
-            0
-        };
-        self.check_event_capacity(notifications)?;
-        let names = new.as_ref().map_or(0, |row| row.names.retained_bytes());
-        let needed = [
-            self.rows
-                .len()
-                .max(index.checked_add(1).ok_or(Error::Overflow)?),
-            self.clients.len(),
-            self.watches
-                .len()
-                .max(slot.checked_add(1).ok_or(Error::Overflow)?),
-            self.events.len().max(
-                self.event_len
-                    .checked_add(notifications)
-                    .ok_or(Error::Overflow)?,
-            ),
-        ];
-        let plan = self.reserve(needed, names)?;
-        self.commit_reservation(plan);
-        if let Some(row) = new {
-            self.order = row.row_order;
-            self.install_row(index, row);
-        }
-        self.watches[slot] = Some(Watch {
-            client,
-            wid,
-            last_value: None,
-            next: head,
-        });
-        if let Some(row) = self.rows[index].as_mut() {
-            row.watch_head = Some(slot);
-        }
-        self.clients[client_index].next_wid += 1;
-        self.watch_count += 1;
-        if value != 0 {
-            self.notify(Some(slot), value, persistent);
-        }
-        Ok(wid)
     }
 
     /// Enumerate matching rows in official subsystem/row list order, then END.
@@ -760,74 +543,15 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         })
     }
 
-    /// Oldest unconsumed effect. Encode/send successfully before consuming it.
-    #[must_use]
-    pub fn notification(&self) -> Option<&Notification> {
-        if self.event_len == 0 {
-            return None;
-        }
-        self.events.get(self.event_head).and_then(Option::as_ref)
-    }
-
-    /// Consume exactly the oldest effect after host queue admission, in O(1).
-    /// This is not a physical-write or service/durable acknowledgement.
-    pub fn consume_notification(&mut self) -> Option<Notification> {
-        if self.event_len == 0 {
-            return None;
-        }
-        let value = self.events[self.event_head].take();
-        self.event_len -= 1;
-        self.event_head = if self.event_len == 0 {
-            0
-        } else {
-            (self.event_head + 1) % self.events.len()
-        };
-        value
-    }
-
-    /// Release precisely this connection's watches and queued notifications.
+    /// Release the connection in time proportional to its own watches and pending effects.
     ///
     /// Stored values remain global, including rows first created by this client.
     /// The slot generation changes before reuse; stale handles cannot release a
     /// replacement connection's resources.
     pub fn disconnect(&mut self, client: ClientId) -> Result<(), Error> {
         let client_index = self.client_index(client)?;
-        for row in self.rows.iter_mut().flatten() {
-            let mut current = row.watch_head;
-            let mut previous: Option<usize> = None;
-            while let Some(index) = current {
-                let Some(watch) = self.watches[index] else {
-                    break;
-                };
-                if watch.client == client {
-                    if let Some(previous) = previous {
-                        if let Some(prior) = self.watches[previous].as_mut() {
-                            prior.next = watch.next;
-                        }
-                    } else {
-                        row.watch_head = watch.next;
-                    }
-                    self.watches[index] = None;
-                    self.watch_count -= 1;
-                } else {
-                    previous = Some(index);
-                }
-                current = watch.next;
-            }
-        }
-        if self.event_head != 0 {
-            self.events.rotate_left(self.event_head);
-            self.event_head = 0;
-        }
-        let mut kept = 0;
-        for index in 0..self.event_len {
-            if self.events[index].is_some_and(|event| event.client != client) {
-                self.events[kept] = self.events[index];
-                kept += 1;
-            }
-        }
-        self.events[kept..self.event_len].fill(None);
-        self.event_len = kept;
+        self.events.clear(&mut self.clients[client_index].events);
+        self.drop_watches(client_index);
         let entry = &mut self.clients[client_index];
         #[cfg(feature = "alloc")]
         if let Some(snapshot) = entry.snapshot.take() {
@@ -907,12 +631,12 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
     /// Number of subscriptions owned by live connections.
     #[must_use]
     pub const fn watch_count(&self) -> usize {
-        self.watch_count
+        self.watches.len()
     }
     /// Number of queued, unconsumed WATCH_VALUE effects.
     #[must_use]
     pub const fn notification_count_queued(&self) -> usize {
-        self.event_len
+        self.events.slots.len()
     }
 }
 
@@ -925,7 +649,9 @@ impl AllocatedStatistics {
             || limits.max_clients == 0
             || limits.max_clients > u32::MAX as usize
             || limits.max_watches == 0
+            || limits.max_watches > MAX_SLOTS
             || limits.max_events == 0
+            || limits.max_events > MAX_SLOTS
         {
             return Err(Error::InvalidInput);
         }
@@ -933,8 +659,8 @@ impl AllocatedStatistics {
         state.rows = Table::allocated();
         state.name_index = Table::allocated();
         state.clients = Table::allocated();
-        state.watches = Table::allocated();
-        state.events = Table::allocated();
+        state.watches = Slots::allocated();
+        state.events = Notifications::allocated();
         state.limits = limits;
         state.allocated = true;
         if state.retained_bytes()? > limits.max_retained_bytes {

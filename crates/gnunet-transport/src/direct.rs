@@ -13,9 +13,9 @@ use crate::{
     p2p::{self, Challenge, Fragment, Validation},
 };
 use core::num::{NonZeroU16, NonZeroU64};
-use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy};
+use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy, fingerprint::View};
 use gnunet_types::{Error, MonoInstant, Rejected, RelativeTime};
-use gnunet_wire::official::{Frame, MessageType, message_type as mt};
+use gnunet_wire::official::{Frame, FrameParts, MessageType, message_type as mt};
 
 pub use crate::direct_flow::{Delivery, Scope};
 pub use crate::direct_validation::Status;
@@ -45,27 +45,15 @@ pub struct Limits {
     pub offered_validity: RelativeTime,
 }
 
-/// Exclusive fragment storage supplied for the lifetime of one carrier.
-pub struct FragmentBuffers<'a, const N: usize = DEFAULT_REASSEMBLIES> {
-    /// Independent originals. At least one lane must fit `Limits::max_payload`.
-    pub receive: [FragmentLane<'a>; N],
-    /// One encoded outbound fragment, bounded by the selected BOX limit.
-    pub transmit: &'a mut [u8],
-}
-
 /// The outcome of one original authenticated TCP BOX input.
 #[derive(Debug)]
 #[must_use]
 pub enum Received<'wire, 'scope> {
     /// The link consumed this official control.
     Control,
-    /// A CORE frame and the exclusive receipt for its original byte charge.
-    Payload {
-        /// The original plaintext frame borrowed from the carrier input.
-        frame: &'wire [u8],
-        /// Return this after the original consumer releases the frame.
-        delivery: Delivery<'scope>,
-    },
+    /// The complete input is a CORE frame. Return this receipt after the
+    /// original consumer releases the input's byte charge.
+    Payload(Delivery<'scope>),
     /// A DV frame attributed to this authenticated and validated carrier.
     Routed {
         /// The original structurally valid DV envelope.
@@ -128,6 +116,11 @@ pub enum Reassembled<'a> {
     Routed(RoutingFrame<'a>),
 }
 
+enum OutboundKind {
+    Core,
+    Routing,
+}
+
 /// Direct address validation, FLOW and original control output for one carrier.
 pub struct Link<'scope, const N: usize = DEFAULT_REASSEMBLIES> {
     validation: DirectValidation,
@@ -135,7 +128,6 @@ pub struct Link<'scope, const N: usize = DEFAULT_REASSEMBLIES> {
     response: Option<Validation>,
     reassembly: Reassembly<'scope, N>,
     fragments: Sender,
-    fragment_output: &'scope mut [u8],
     limits: Limits,
 }
 
@@ -143,6 +135,7 @@ impl<'scope, const N: usize> Link<'scope, N> {
     /// Bind the original reliable carrier and the identities it authenticated.
     ///
     /// The caller owns the exclusive carrier scope for this link's lifetime.
+    /// At least one reassembly lane must fit [`Limits::max_payload`].
     ///
     /// # Errors
     /// Rejects invalid capacity, timeout, identity or zero offered validity.
@@ -151,7 +144,7 @@ impl<'scope, const N: usize> Link<'scope, N> {
         local: EddsaPublicKey,
         remote: EddsaPublicKey,
         limits: Limits,
-        buffers: FragmentBuffers<'scope, N>,
+        reassembly: [FragmentLane<'scope>; N],
     ) -> Result<Self, Error> {
         if limits.offered_validity == RelativeTime::ZERO
             || limits.max_box > limits.max_payload
@@ -161,20 +154,15 @@ impl<'scope, const N: usize> Link<'scope, N> {
             return Err(Error::InvalidInput);
         }
         let size = usize::from(limits.max_payload.get());
-        let output = buffers
-            .transmit
-            .get_mut(..usize::from(limits.max_box.get()))
-            .ok_or(Error::Capacity)?;
         Ok(Self {
             validation: DirectValidation::new(local, remote, limits.response_timeout)?,
             flow: DirectFlow::new(scope, limits.max_payload)?,
             response: None,
-            reassembly: Reassembly::new(size, buffers.receive)?,
+            reassembly: Reassembly::new(size, reassembly)?,
             fragments: Sender::new(
                 limits.max_box,
                 RelativeTime::from_micros(REASSEMBLY_LIFETIME.0),
             )?,
-            fragment_output: output,
             limits,
         })
     }
@@ -244,10 +232,7 @@ impl<'scope, const N: usize> Link<'scope, N> {
                 if self.reassembly.frame().is_some() {
                     return Err(Error::WouldBlock);
                 }
-                return Ok(Received::Payload {
-                    frame: input,
-                    delivery: self.flow.admit_inbound(input)?,
-                });
+                return Ok(Received::Payload(self.flow.admit_inbound(input)?));
             }
             mt::TRANSPORT_DV_LEARN | mt::TRANSPORT_DV_BOX => {
                 if status == Status::Unvalidated {
@@ -363,72 +348,78 @@ impl<'scope, const N: usize> Link<'scope, N> {
 
     /// Submit one complete CORE frame or its next original fragment.
     ///
-    /// The caller retains its frame across a known refusal. The admission
-    /// callback must report an error only for a BOX that was not admitted.
+    /// Keep the same immutable frame owner across attempts. The admission
+    /// callback borrows the encoded parts and must report an error only for a
+    /// BOX that was not admitted.
     ///
     /// # Errors
-    /// Refuses unvalidated links, malformed or unsupported frames, and
-    /// insufficient current grant or carrier capacity.
+    /// Refuses unvalidated links, malformed or unsupported frames, a different
+    /// original during active fragmentation, and insufficient grant or capacity.
     pub fn send_payload<T>(
         &mut self,
         now: MonoInstant,
-        input: &[u8],
+        input: &mut View<'_>,
         entropy: &mut impl Entropy,
-        admit: impl FnOnce(&[u8]) -> Result<T, Error>,
+        admit: impl FnOnce(FrameParts<'_>) -> Result<T, Error>,
     ) -> Result<SendProgress<T>, Error> {
-        self.require_validated(now)?;
-        if !core_frame(Frame::decode(input)?.header().message_type()) {
-            return Err(Error::Unsupported);
-        }
-        self.send_frame(now, input, true, entropy, |bytes, _span| admit(bytes))
+        self.send_frame(now, input, OutboundKind::Core, entropy, |bytes, _span| {
+            admit(bytes)
+        })
     }
 
     /// Submit official DV control or forwarding data on this validated link.
     /// Control traffic bypasses FLOW. Data BOXes use the current grant.
-    /// The admission callback sees whether this BOX completes its original.
+    /// The callback borrows the encoded parts and sees whether this BOX
+    /// completes its original. Keep the same immutable frame owner across
+    /// attempts, as with [`Self::send_payload`].
     ///
     /// # Errors
-    /// Refuses an unvalidated link, oversized frame or unavailable admission.
+    /// Refuses an unvalidated link, malformed or oversized DV frame, a different
+    /// original during active fragmentation, or unavailable admission.
     pub fn send_routing<T>(
         &mut self,
         now: MonoInstant,
-        frame: RoutingFrame<'_>,
+        input: &mut View<'_>,
         entropy: &mut impl Entropy,
-        admit: impl FnOnce(&[u8], SendSpan) -> Result<T, Error>,
+        admit: impl FnOnce(FrameParts<'_>, SendSpan) -> Result<T, Error>,
     ) -> Result<SendProgress<T>, Error> {
-        self.require_validated(now)?;
-        self.send_frame(now, frame.bytes(), frame.uses_flow()?, entropy, admit)
+        self.send_frame(now, input, OutboundKind::Routing, entropy, admit)
     }
 
     fn send_frame<T>(
         &mut self,
         now: MonoInstant,
-        input: &[u8],
-        uses_flow: bool,
+        original: &mut View<'_>,
+        purpose: OutboundKind,
         entropy: &mut impl Entropy,
-        admit: impl FnOnce(&[u8], SendSpan) -> Result<T, Error>,
+        admit: impl FnOnce(FrameParts<'_>, SendSpan) -> Result<T, Error>,
     ) -> Result<SendProgress<T>, Error> {
-        if input.len() > usize::from(self.limits.max_payload.get()) {
+        self.require_validated(now)?;
+        let bytes = original.bytes();
+        let frame = FrameParts::new(bytes, &[])?;
+        let kind = frame.header().message_type();
+        let uses_flow = match purpose {
+            OutboundKind::Core if core_frame(kind) => true,
+            OutboundKind::Core => return Err(Error::Unsupported),
+            OutboundKind::Routing => RoutingFrame::decode_kind(kind, bytes)?.uses_flow()?,
+        };
+        if frame.encoded_len() > usize::from(self.limits.max_payload.get()) {
             return Err(Error::TooLarge);
         }
-        if !self.fragments.is_active() && input.len() <= usize::from(self.limits.max_box.get()) {
-            let admit = |bytes: &[u8]| admit(bytes, SendSpan::Final);
-            return if uses_flow {
-                self.flow.send_classified(input, admit)
+        let submit = |frame: FrameParts<'_>, span| {
+            let send = || admit(frame, span);
+            if uses_flow {
+                self.flow.send_classified(frame.encoded_len(), send)
             } else {
-                admit(input)
+                send()
             }
-            .map(SendProgress::Complete);
+        };
+        if !self.fragments.is_active()
+            && frame.encoded_len() <= usize::from(self.limits.max_box.get())
+        {
+            return submit(frame, SendSpan::Final).map(SendProgress::Complete);
         }
-        self.fragments
-            .send(now, input, self.fragment_output, entropy, |frame, span| {
-                let admit = |bytes: &[u8]| admit(bytes, span);
-                if uses_flow {
-                    self.flow.send_fragment(frame, admit)
-                } else {
-                    admit(frame)
-                }
-            })
+        self.fragments.send(now, original, entropy, submit)
     }
 
     /// Return the original byte charge after the consumer releases its frame.
@@ -605,27 +596,21 @@ mod tests {
             response_timeout: RelativeTime::from_micros(5_000_000),
             offered_validity: RelativeTime::from_micros(30_000_000),
         };
-        let (mut left_body, mut left_map, mut left_box) = ([0; 1200], [0; 150], [0; 128]);
-        let (mut right_body, mut right_map, mut right_box) = ([0; 1200], [0; 150], [0; 128]);
+        let (mut left_body, mut left_map) = ([0; 1200], [0; 150]);
+        let (mut right_body, mut right_map) = ([0; 1200], [0; 150]);
         let mut sender = Link::<1>::new(
             &mut left_scope,
             left.public_key(),
             right.public_key(),
             limits,
-            FragmentBuffers {
-                receive: [FragmentLane::new(&mut left_body, &mut left_map)?],
-                transmit: &mut left_box,
-            },
+            [FragmentLane::new(&mut left_body, &mut left_map)?],
         )?;
         let mut peer = Link::<1>::new(
             &mut right_scope,
             right.public_key(),
             left.public_key(),
             limits,
-            FragmentBuffers {
-                receive: [FragmentLane::new(&mut right_body, &mut right_map)?],
-                transmit: &mut right_box,
-            },
+            [FragmentLane::new(&mut right_body, &mut right_map)?],
         )?;
         let now = MonoInstant(1);
         let mut scratch = [0; MAX_CONTROL_SIZE];
@@ -694,12 +679,9 @@ mod tests {
         {
             return Err(Error::InvalidInput);
         }
-        let Received::Payload { frame, delivery } = sender.receive(now, &cake_frame, &left)? else {
+        let Received::Payload(delivery) = sender.receive(now, &cake_frame, &left)? else {
             return Err(Error::InvalidInput);
         };
-        if !core::ptr::eq(frame, &cake_frame[..]) {
-            return Err(Error::InvalidInput);
-        }
         sender
             .release(delivery)
             .map_err(|rejected| rejected.reason)?;
@@ -729,8 +711,11 @@ mod tests {
             .ok_or(Error::NotReady)?;
 
         let credit = sender.outbound_credit(now)?;
-        let routed = RoutingFrame::decode(&learn)?;
-        let mut submit = |message: &[u8], span| {
+        let mut routed = gnunet_crypto::fingerprint::Original::new(&learn);
+        let mut wire = [0; 128];
+        let mut submit = |frame: FrameParts<'_>, span| {
+            let length = frame.encode(&mut wire)?;
+            let message = &wire[..length];
             let fragment = Fragment::decode(message)?;
             let expected = if usize::from(fragment.offset) + fragment.body.len()
                 == usize::from(fragment.total)
@@ -746,10 +731,10 @@ mod tests {
             Ok(())
         };
         if !matches!(
-            sender.send_routing(now, routed, &mut entropy, &mut submit)?,
+            sender.send_routing(now, &mut routed.view(), &mut entropy, &mut submit)?,
             SendProgress::Partial(())
         ) || !matches!(
-            sender.send_routing(now, routed, &mut entropy, submit)?,
+            sender.send_routing(now, &mut routed.view(), &mut entropy, submit)?,
             SendProgress::Complete(())
         ) || sender.outbound_credit(now)? != credit
         {

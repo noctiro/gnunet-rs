@@ -1,13 +1,14 @@
 //! Bounded ordinary DNS packets and GNS observations for the DNS2GNS gateway.
 //!
-//! No network, allocation service, crypto, implicit IDNA backend or worker is
-//! created here. A VPN plan is not an allocation; only an actual caller-supplied
-//! mapping callback may replace it with an address. DNS AD follows the public
-//! proxy convention, not an independent authentication receipt from this codec.
-use gnunet_dns::{self as dns, AbsoluteTime, Arena, Header, Name, Packet, RData, Record};
+//! The caller supplies the IDNA backend and addresses for VPN plans. DNS AD
+//! follows the public proxy convention.
+use gnunet_dns::{
+    self as dns, AbsoluteTime, Arena, Header, Name, Packet, PacketScratch, RData, Record,
+};
 use gnunet_gnsrecord::{RecordData, RecordSet, RecordType};
 use gnunet_types::Error as Fault;
 use std::{
+    borrow::Cow,
     fmt,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -23,7 +24,7 @@ pub struct Limits {
     /// Aggregate serialized GNS record bytes, including record headers and
     /// opaque values but excluding padding. This is not a DNS-name limit.
     pub maximum_gns_bytes: usize,
-    /// Temporary parser arena maximum; actual allocation follows bytes/counts.
+    /// Maximum decoded field bytes, including borrowed data and expanded names.
     pub maximum_arena_bytes: usize,
     /// Original parser byte/pointer work budget per complete parse.
     pub maximum_work: usize,
@@ -40,14 +41,14 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    fn validate(self) -> Result<(), Failure> {
+    pub(crate) fn validate(self) -> Result<(), Fault> {
         if !(dns::HEADER_LEN..=65507).contains(&self.maximum_packet_bytes)
             || self.maximum_records > u16::MAX as usize
             || self.maximum_gns_bytes > u16::MAX as usize
-            || self.maximum_arena_bytes == 0
+            || !(1..=isize::MAX as usize).contains(&self.maximum_arena_bytes)
             || self.maximum_work == 0
         {
-            return Err(Failure::Protocol(Fault::InvalidInput));
+            return Err(Fault::InvalidInput);
         }
         Ok(())
     }
@@ -110,12 +111,39 @@ impl std::error::Error for Failure {
     }
 }
 
+enum QuestionWire {
+    Input { end: usize },
+    Expanded(Vec<u8>),
+}
+
+impl QuestionWire {
+    fn from_name(raw: &[u8], name: Name<'_>) -> Result<Self, Failure> {
+        let wire = name.wire();
+        let end = dns::HEADER_LEN + wire.len();
+        if raw
+            .get(dns::HEADER_LEN..end)
+            .is_some_and(|original| std::ptr::eq(original, wire))
+        {
+            Ok(Self::Input { end })
+        } else {
+            Ok(Self::Expanded(copy(wire)?))
+        }
+    }
+
+    fn bytes<'a>(&'a self, raw: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Input { end } => &raw[dns::HEADER_LEN..*end],
+            Self::Expanded(wire) => wire,
+        }
+    }
+}
+
 /// One original fully parsed ordinary query, retaining its exact forwarding bytes.
 pub struct Query {
     domain: Arc<()>,
     raw: Vec<u8>,
     header: Header,
-    name_wire: Vec<u8>,
+    name_wire: QuestionWire,
     name: Vec<u8>,
     kind: dns::Type,
     class: u16,
@@ -131,18 +159,35 @@ impl fmt::Debug for Query {
     }
 }
 impl Query {
-    /// Parse all counted input before admission. QD is checked before indexing;
-    /// QR must be0 and AN/NS empty. Additional records, original opcode/class
-    /// and raw trailing bytes are retained. Root is represented by `.` for the
-    /// nonempty ordinary with-TLD name interface.
+    /// Parse a request with one question and no answer or authority records.
+    /// Retain the original datagram, including additional records and trailing
+    /// bytes. The root name is represented as `.` for GNS routing.
     pub fn parse(
         raw: &[u8],
         now: AbsoluteTime,
         limits: Limits,
         idna: &impl dns::Idna,
     ) -> Result<Self, Failure> {
+        Self::parse_bytes(Cow::Borrowed(raw), now, limits, idna)
+    }
+
+    pub(crate) fn parse_owned(
+        raw: Vec<u8>,
+        now: AbsoluteTime,
+        limits: Limits,
+        idna: &impl dns::Idna,
+    ) -> Result<Self, Failure> {
+        Self::parse_bytes(Cow::Owned(raw), now, limits, idna)
+    }
+
+    fn parse_bytes(
+        raw: Cow<'_, [u8]>,
+        now: AbsoluteTime,
+        limits: Limits,
+        idna: &impl dns::Idna,
+    ) -> Result<Self, Failure> {
         limits.validate()?;
-        let header = Header::decode(raw)?;
+        let header = Header::decode(&raw)?;
         if header.counts.queries != 1
             || header.flags.query_or_response()
             || header.counts.answers != 0
@@ -150,31 +195,28 @@ impl Query {
         {
             return Err(Failure::Header);
         }
-        let (name_wire, name, kind, class) = with_packet(raw, now, limits, |packet| {
+        let (name_wire, name, kind, class) = with_packet(&raw, now, limits, |packet| {
             let question = packet.queries.first().ok_or(Failure::Question)?;
-            let wire = copy(question.name.wire())?;
+            let wire = QuestionWire::from_name(&raw, question.name)?;
             let name = if question.name.wire() == [0] {
                 copy(b".")?
             } else {
-                // UTF-8 may expand each original octet by at most four bytes.
-                // This storage is based on this actual name, not a packet cap.
-                let extent = wire.len().checked_mul(4).ok_or(Fault::Overflow)?;
-                let mut work = filled(extent)?;
-                let mut text = filled(extent)?;
-                let n = question
-                    .name
-                    .write_native_text(idna, &mut work, &mut text)?;
-                text.truncate(n);
+                let extent = question.name.native_text_bound();
+                let mut work = [0; dns::MAX_NATIVE_NAME_BYTES];
+                let text = question.name.native_text_in(idna, &mut work[..extent])?;
                 if text.is_empty() || text.contains(&0) {
                     return Err(Failure::Question);
                 }
-                text
+                copy(text)?
             };
             Ok((wire, name, question.kind, question.class))
         })?;
         Ok(Self {
             domain: Arc::new(()),
-            raw: copy(raw)?,
+            raw: match raw {
+                Cow::Borrowed(raw) => copy(raw)?,
+                Cow::Owned(raw) => raw,
+            },
             header,
             name_wire,
             name,
@@ -583,10 +625,13 @@ pub fn validate_upstream(
     let mut storage = [0; dns::MAX_WIRE_NAME_LENGTH];
     let mut arena = Arena::new(&mut storage);
     let mut reader = dns::Reader::at(raw, dns::HEADER_LEN, raw.len(), limits.dns())?;
-    let question = reader.query(&mut arena)?;
+    let question = reader.query_borrowed(&mut arena)?;
     if question.kind != query.kind
         || question.class != query.class
-        || !question.name.wire().eq_ignore_ascii_case(&query.name_wire)
+        || !question
+            .name
+            .wire()
+            .eq_ignore_ascii_case(query.name_wire.bytes(query.raw()))
     {
         return Err(Failure::Question);
     }
@@ -627,50 +672,82 @@ fn with_packet<T>(
     limits: Limits,
     use_packet: impl FnOnce(Packet<'_, '_>) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
-    let header = Header::decode(raw)?;
-    if raw.len() > limits.maximum_packet_bytes || header.counts.queries != 1 {
+    if raw.len() > limits.maximum_packet_bytes {
         return Err(Failure::Header);
     }
-    let count = usize::from(header.counts.answers)
-        .checked_add(header.counts.authority.into())
-        .and_then(|n| n.checked_add(header.counts.additional.into()))
-        .ok_or(Fault::Overflow)?;
-    if count > limits.maximum_records {
-        return Err(Fault::Capacity.into());
+    PacketScratch::new(limits.dns(), limits.maximum_arena_bytes)?
+        .with_packet(raw, now, use_packet)?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Checks the forwarded bytes after matching the expanded question"
+    )]
+    fn compressed_query_matches_the_original_upstream_question() -> Result<(), Failure> {
+        // The question points forward to its uncompressed name in the tail.
+        const RAW: &[u8] = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\xc0\x12\0\x01\0\x01\x01x\0";
+        const REPLY: &[u8] = b"\x56\x78\x81\x80\0\x01\0\0\0\0\0\0\x01X\0\0\x01\0\x01";
+        let now = AbsoluteTime::UNIX_EPOCH;
+        let limits = Limits::default();
+        let mut workspace = gnunet_idna::Workspace::new();
+        let idna = gnunet_idna::Backend::new(
+            &mut workspace,
+            gnunet_idna::Limits::GNUNET,
+            gnunet_idna::NativeProfile::Unicode15_1,
+        );
+        let query = Query::parse(RAW, now, limits, &idna)?;
+        let endpoint = SocketAddr::from(([127, 0, 0, 1], 53));
+        let reply =
+            validate_upstream(&query, REPLY, endpoint, endpoint, [0x56, 0x78], now, limits)?;
+        assert_eq!(query.raw(), RAW);
+        assert_eq!(&reply[..2], &RAW[..2]);
+        assert_eq!(&reply[2..], &REPLY[2..]);
+        Ok(())
     }
-    let minimum = count
-        .checked_mul(11)
-        .and_then(|n| n.checked_add(dns::HEADER_LEN + 5))
-        .ok_or(Fault::Overflow)?;
-    if minimum > raw.len() {
-        return Err(Fault::Truncated.into());
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Checks acceptance and refusal at the exact expanded packet size"
+    )]
+    fn parses_query_at_exact_arena_limit() -> Result<(), Failure> {
+        const RAW: &[u8] = &[
+            0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, // Header.
+            1, b'x', 0, 0, 1, 0, 1, // A question.
+            0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 0,    // Empty OPT.
+            0x5a, // Trailing byte.
+        ];
+        let now = AbsoluteTime::UNIX_EPOCH;
+        let limits = Limits {
+            maximum_arena_bytes: 5, // Question, OPT owner and trailing byte.
+            ..Limits::default()
+        };
+        let mut workspace = gnunet_idna::Workspace::new();
+        let idna = gnunet_idna::Backend::new(
+            &mut workspace,
+            gnunet_idna::Limits::GNUNET,
+            gnunet_idna::NativeProfile::Unicode15_1,
+        );
+        let query = Query::parse_owned(RAW.to_vec(), now, limits, &idna)?;
+        assert_eq!(query.raw(), RAW);
+        assert_eq!(query.name(), b"x");
+        assert!(matches!(
+            Query::parse(
+                RAW,
+                now,
+                Limits {
+                    maximum_arena_bytes: 4,
+                    ..limits
+                },
+                &idna,
+            ),
+            Err(Failure::Protocol(Fault::Capacity))
+        ));
+        Ok(())
     }
-    // At most three expanded names (owner+SOA targets) per actual record.
-    // All raw data/trailing bytes combined fit the original input extent.
-    let names = count
-        .checked_mul(3)
-        .and_then(|n| n.checked_add(1))
-        .and_then(|n| n.checked_mul(dns::MAX_WIRE_NAME_LENGTH))
-        .ok_or(Fault::Overflow)?;
-    let extent = raw.len().checked_add(names).ok_or(Fault::Overflow)?;
-    if extent > limits.maximum_arena_bytes {
-        return Err(Fault::Capacity.into());
-    }
-    let mut storage = filled(extent)?;
-    let mut arena = Arena::new(&mut storage);
-    let mut questions = [dns::Query::EMPTY];
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(count)
-        .map_err(|_| Fault::Capacity)?;
-    records.resize(count, Record::EMPTY);
-    let packet = Packet::parse(
-        raw,
-        now,
-        &mut arena,
-        &mut questions,
-        &mut records,
-        limits.dns(),
-    )?;
-    use_packet(packet)
 }

@@ -1,7 +1,6 @@
 //! Windows ARM policy: native image selection and original-handle supervision.
 use super::*;
 use gnunet_native::process::{Console, LaunchLimits, Stdio};
-use gnunet_native::socket_activation::OwnedSource;
 use gnunet_service_runtime::process::RegistryError;
 use gnunet_service_startup::{ParentRole, launch};
 use std::sync::Arc;
@@ -73,23 +72,17 @@ pub(crate) fn spawn(
             error: Some(io::ErrorKind::InvalidInput.into()),
         });
     };
-    // Publish from private source descriptors. Managed-listener retirement can
-    // close its own originals before the receiving child confirms import.
-    let mut sources = Vec::new();
-    sources
-        .try_reserve_exact(request.listeners.len())
-        .map_err(|_| LaunchError::Capacity)?;
-    for original in &request.listeners {
-        match original.try_clone_to_owned() {
-            Ok(source) => sources.push(source),
-            Err(error) => return Ok(SpawnResult::Refused { error: Some(error) }),
-        }
-    }
     let mut published = Vec::new();
     published
-        .try_reserve_exact(sources.len())
+        .try_reserve_exact(request.listeners.len())
         .map_err(|_| LaunchError::Capacity)?;
-    published.extend(sources.iter().map(OwnedSource::as_source));
+    // Pre-listen protection identifies this exact socket and bound path.
+    published.extend(
+        request
+            .listeners
+            .iter()
+            .map(|listener| listener.launch_source()),
+    );
     // Reserve retained control backing before admitting the native process.
     let control_backing = control::Prepared::new();
     let launched = if let Some(profile) = request.profile {
@@ -152,7 +145,7 @@ pub(crate) fn spawn(
     Ok(SpawnResult::Admitted(Spawned {
         child,
         diagnostic,
-        control: control_backing.finish(initial, request.mode, sources),
+        control: control_backing.finish(initial, request.mode, request.listeners),
     }))
 }
 pub(crate) fn prepare(_children: &mut ChildRegistry) -> Result<(), LaunchError> {

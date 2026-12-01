@@ -4,7 +4,7 @@
     reason = "Exact operation and resource invariants are asserted while setup failures propagate."
 )]
 use gnunet_crypto::{EddsaPrivateKey, Entropy};
-use gnunet_hello::SignatureProfile;
+use gnunet_hello::{SIGNATURE_PURPOSE, SignatureCoverage, SignatureProfile};
 use gnunet_transport::own_hello::HelloCandidate;
 use gnunet_transport::{
     ClientId, Engine, Limits, PeerId, Signer,
@@ -325,7 +325,7 @@ fn certificate_refuses_an_unrepresentable_public_frame_before_signing() -> Resul
 }
 
 #[test]
-fn aggregate_uses_original_set_common_encoder_and_actual_metadata_coverage() -> Result<(), Error> {
+fn aggregate_signs_the_exact_projected_frame_in_both_profiles() -> Result<(), Error> {
     let (mut engine, client) = setup(120_000_000)?;
     let feed = engine
         .address_publication()?
@@ -339,61 +339,56 @@ fn aggregate_uses_original_set_common_encoder_and_actual_metadata_coverage() -> 
     let key = EddsaPrivateKey::from_seed([17; 32]);
     let authority = Authority::from_verified_peer(key.public_key());
     let bounds = own::PublicationBounds::checked(8, 4096, 65535, 65535)?;
-    let mut candidate = HelloCandidate::prepare(
-        engine.address_snapshot()?,
-        authority.clone(),
-        10,
-        bounds,
-        8,
-        SignatureProfile::Gnunet029,
-    )?;
-    let id = candidate.id().clone();
-    let mut scratch = [0; 4096];
-    let signature = candidate.with_builder(&mut scratch, |builder| {
-        Ok(builder
-            .sign(
-                &key,
-                candidate.expiry(),
-                gnunet_hello::SignatureProfile::Gnunet029,
-            )?
-            .signature())
-    })?;
-    candidate.signing_admitted(&id)?;
-    assert_eq!(
-        candidate.signed(&id, key.public_key(), signature, &mut []),
-        Err(Error::Capacity)
-    );
-    assert!(candidate.signed(&id, key.public_key(), signature, &mut scratch)?);
-    let bytes = candidate.projection().flatten().ok_or(Error::NotReady)?;
-    let mut parse_storage = [0; 4096];
-    let hello = gnunet_hello::Hello::parse_message(
-        bytes,
-        None,
-        &mut parse_storage,
-        gnunet_hello::Limits {
-            maximum_input_bytes: 65535,
-            maximum_address_bytes: 4096,
-            maximum_addresses: 64,
-        },
-    )?;
-    assert_eq!(
-        hello
-            .verify_at(
-                gnunet_hello::SignatureProfile::Gnunet029,
-                gnunet_hello::AbsoluteTime::from_micros(10)
-            )?
-            .coverage(),
-        gnunet_hello::SignatureCoverage::MetadataOnly
-    );
-    assert_eq!(
-        gnunet_hello::message_expiration(bytes)?.as_micros(),
-        10 + own::HELLO_TTL
-    );
-    assert!(candidate.matches(&engine.address_snapshot()?, &authority));
+    let limits = gnunet_hello::Limits {
+        maximum_input_bytes: 65535,
+        maximum_address_bytes: 4096,
+        maximum_addresses: 8,
+    };
+    for (profile, coverage) in [
+        (SignatureProfile::Gnunet029, SignatureCoverage::MetadataOnly),
+        (
+            SignatureProfile::DeterministicPidDerivation,
+            SignatureCoverage::MetadataAndAddresses,
+        ),
+    ] {
+        let mut candidate = HelloCandidate::prepare(
+            engine.address_snapshot()?,
+            authority.clone(),
+            10,
+            bounds,
+            8,
+            profile,
+        )?;
+        let id = candidate.id().clone();
+        let signature = key.sign(SIGNATURE_PURPOSE, candidate.signed_region())?;
+        candidate.signing_admitted(&id)?;
+        let bad_signature = EddsaPrivateKey::from_seed([18; 32])
+            .sign(SIGNATURE_PURPOSE, candidate.signed_region())?;
+        assert_eq!(
+            candidate.signed(&id, key.public_key(), bad_signature),
+            Err(Error::Authentication)
+        );
+        assert!(candidate.projection().is_none());
+        assert!(candidate.signed(&id, key.public_key(), signature)?);
+        let bytes = candidate.projection().flatten().ok_or(Error::NotReady)?;
+
+        let mut scratch = [0; 64];
+        let mut builder = gnunet_hello::HelloBuilder::new(&mut scratch, limits);
+        builder.add_address(b"tcp://127.0.0.1:2086")?;
+        let original = builder.with_signature(key.public_key(), signature, candidate.expiry());
+        let mut expected = [0; 256];
+        let len = original.encode_message(&mut expected)?;
+        assert_eq!(bytes, &expected[..len]);
+        assert_eq!(original.verify_signature(profile)?, coverage);
+        assert_eq!(
+            gnunet_hello::message_expiration(bytes)?.as_micros(),
+            10 + own::HELLO_TTL
+        );
+        assert!(candidate.matches(&engine.address_snapshot()?, &authority));
+        candidate.retire();
+        assert!(candidate.projection().is_none());
+    }
     engine.close(&client)?;
-    assert!(!candidate.matches(&engine.address_snapshot()?, &authority));
-    candidate.retire();
-    assert!(candidate.projection().is_none());
     Ok(())
 }
 
@@ -482,9 +477,9 @@ fn aggregate_refresh_is_finite_only_after_known_commit_and_forever_hint_cannot_d
     )?;
     let id = candidate.id().clone();
     assert_eq!(candidate.refresh_deadline(), None);
-    let signature = key.sign(7, candidate.signed_region())?;
+    let signature = key.sign(SIGNATURE_PURPOSE, candidate.signed_region())?;
     candidate.signing_admitted(&id)?;
-    candidate.signed(&id, key.public_key(), signature, &mut [0; 4096])?;
+    candidate.signed(&id, key.public_key(), signature)?;
     candidate.commit_started(&id)?;
     assert_eq!(candidate.refresh_deadline(), None);
     candidate.commit_finished(&id, CommitOutcome::Unknown(Error::Storage))?;

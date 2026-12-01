@@ -1,14 +1,24 @@
 use crate::{Arena, Error, Limits, MAX_LABEL_LENGTH, MAX_NAME_LENGTH, MAX_WIRE_NAME_LENGTH};
+
+/// Sufficient bytes to decode any wire name with a conforming IDNA backend.
+pub const MAX_NATIVE_NAME_BYTES: usize = native_text_bound(MAX_WIRE_NAME_LENGTH);
+
+const fn native_text_bound(wire_len: usize) -> usize {
+    // Wire names have one extra initial label length byte and one root octet.
+    // Allow a four-byte UTF-8 scalar per remaining byte and a trailing dot.
+    wire_len.saturating_sub(2) * 4 + 1
+}
+
 /// Complete explicit backend; no partial backend is silently selected. Native
 /// libidn2 parity needs validity/context/Bidi/version handling, not only Punycode.
-/// Implementations may change their scratch output on error and return actual
-/// byte length; the library stages separately before committing final output.
-/// Explicit complete native IDNA backend contract; no default backend is supplied.
+/// Implementations may change their scratch output on error. Success returns the
+/// number of bytes written, excluding any terminator.
 pub trait Idna {
-    /// Convert the complete native UTF8 input to ASCII for the selected full profile.
+    /// Convert the complete UTF-8 domain into ASCII within the DNS name width.
     fn to_ascii(&self, input: &[u8], output: &mut [u8]) -> Result<usize, Error>;
-    /// Convert one native wire label; Malformed/InvalidInput permit raw fallback.
-    /// Capacity/Unavailable and other capability/resource failures must propagate.
+    /// Convert one wire label to UTF-8, with at most one scalar per input byte.
+    /// Malformed/InvalidInput permit raw fallback. Resource and capability
+    /// failures propagate.
     fn to_unicode_label(&self, label: &[u8], output: &mut [u8]) -> Result<usize, Error>;
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,6 +40,16 @@ impl<'a> Name<'a> {
         native_trailing_dot: false,
         compressed_text_max_len: None,
     };
+
+    // The packet reader has already checked every label and the root octet.
+    pub(crate) const fn from_checked_wire(wire: &'a [u8]) -> Self {
+        Self {
+            wire,
+            native_trailing_dot: false,
+            compressed_text_max_len: None,
+        }
+    }
+
     /// Validate one complete uncompressed DNS wire name without transforming labels.
     pub fn from_wire(wire: &'a [u8]) -> Result<Self, Error> {
         if wire.len() > MAX_WIRE_NAME_LENGTH {
@@ -50,14 +70,7 @@ impl<'a> Name<'a> {
             pos += 1;
             if length == 0 {
                 let (name, trailing) = wire.split_at(pos);
-                return Ok((
-                    Self {
-                        wire: name,
-                        native_trailing_dot: false,
-                        compressed_text_max_len: None,
-                    },
-                    trailing,
-                ));
+                return Ok((Self::from_checked_wire(name), trailing));
             }
             if length > MAX_LABEL_LENGTH {
                 return Err(Error::Malformed);
@@ -87,6 +100,11 @@ impl<'a> Name<'a> {
     /// Encoded uncompressed name byte length.
     pub const fn wire_len(self) -> usize {
         self.wire.len()
+    }
+    /// Sufficient workspace for this name's native text, including its root dot.
+    #[must_use]
+    pub const fn native_text_bound(self) -> usize {
+        native_text_bound(self.wire.len())
     }
     /// Preflight and encode the complete value; errors preserve the complete output slice.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
@@ -179,15 +197,19 @@ impl<'a> Name<'a> {
         }
         Self::from_dotted_impl(ascii, arena, true)
     }
-    /// Native per-label Unicode with raw C-string fallback. The separate work
-    /// slice may change on failure; output is committed only on complete success.
-    /// Stage native Unicode/raw-fallback text in work storage before atomically committing output.
-    pub fn write_native_text(
+    /// Decode a native name into scratch and borrow the exact result.
+    ///
+    /// Malformed labels fall back to raw C-string bytes. Compression provenance
+    /// still governs the trailing dot and native text bound.
+    ///
+    /// # Errors
+    /// Propagates conversion, compression and capacity failures. Scratch may
+    /// change on error.
+    pub fn native_text_in<'work>(
         self,
         idna: &impl Idna,
-        work: &mut [u8],
-        output: &mut [u8],
-    ) -> Result<usize, Error> {
+        work: &'work mut [u8],
+    ) -> Result<&'work [u8], Error> {
         let mut pos = 0;
         for (index, label) in self.labels().enumerate() {
             if index > 0 {
@@ -223,11 +245,24 @@ impl<'a> Name<'a> {
         {
             return Err(Error::Malformed);
         }
-        if output.len() < pos {
-            return Err(Error::Capacity);
-        }
-        output[..pos].copy_from_slice(&work[..pos]);
-        Ok(pos)
+        Ok(&work[..pos])
+    }
+    /// Decode native text and commit it to an independent output on success.
+    ///
+    /// # Errors
+    /// Conversion or capacity failure leaves output unchanged.
+    pub fn write_native_text(
+        self,
+        idna: &impl Idna,
+        work: &mut [u8],
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        let text = self.native_text_in(idna, work)?;
+        output
+            .get_mut(..text.len())
+            .ok_or(Error::Capacity)?
+            .copy_from_slice(text);
+        Ok(text.len())
     }
     /// Atomically join original label octets with dots without IDNA conversion.
     pub fn write_dotted(self, output: &mut [u8]) -> Result<usize, Error> {

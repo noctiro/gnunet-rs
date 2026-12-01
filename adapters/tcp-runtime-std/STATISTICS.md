@@ -19,12 +19,12 @@ canonical close transition, and before each Resolver/event wait. Snapshot refres
 submits no IO or success fact and cannot extend an admitted mutation's deadline. No source is recreated after Unknown, no relative delta is replayed, and logger
 failure aborts the original publisher before another IO class.
 
-Snapshots come from the Pool after construction, each selected poll
-(including error/terminal polls), and immediately before consuming its real
-quiescence proof. They are retained outside the Pool scope. A forced abort retains
-the last still-owned inventory, not an invented zero after Drop. Normal
-retirement reads the empty live inventory and accumulated retired counters. The replay-recovery Manager/Pool consumer retains original Session counters exactly
-once at retirement, using the common plain-u64 Metrics API.
+The Pool updates its aggregate when a session changes, so reading a snapshot
+does not scan the session table. Queue withdrawal lowers the active count;
+lifetime counters and overflow survive session retirement and service handoff.
+The runtime retains snapshots after construction, selected polls (including
+errors), and before consuming the Pool's quiescence proof. A forced abort
+reports the last observed snapshot.
 
 ## Shutdown
 

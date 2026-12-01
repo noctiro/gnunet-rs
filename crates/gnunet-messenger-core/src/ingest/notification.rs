@@ -210,7 +210,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     && row.frontier_reset
                     && matches!(purpose, NativePurpose::Open | NativePurpose::Enter)
                 {
-                    row.queues.frontier.clear();
+                    row.history.clear_frontier();
                     row.frontier_base = Some(*r.previous);
                     row.frontier_control_hash = None;
                     row.frontier_reset = false;

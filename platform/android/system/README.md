@@ -20,10 +20,11 @@ PRODUCT_PACKAGES += gnunet-node
 ```
 
 The module installs `/vendor/bin/gnunet-node` and
-`/vendor/etc/init/gnunet-node.rc`. The shipped profile dials outbound TCP.
-It requests no ambient capabilities. The board can supply explicit
-configuration, numeric DNS upstreams or a data directory of trusted bootstrap
-HELLOs using the foreground node's documented options.
+`/vendor/etc/init/gnunet-node.rc`. The shipped profile dials outbound TCP
+and explicitly disables upstream DNS. It requests no ambient capabilities.
+To configure DNS, replace `--no-dns` with one or more
+`--dns-server ADDRESS:PORT` options. The board can also supply a configuration
+file or a data directory of trusted bootstrap HELLOs.
 [Soong prebuilt binaries](https://android.googlesource.com/platform/build/soong/%2B/master/cc/prebuilt.go)
 
 ## Service identity and policy

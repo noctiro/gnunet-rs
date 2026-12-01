@@ -1,8 +1,8 @@
 # Official SETI intersection core
 
 This crate implements the active GNUnet v0.29.1 SETI collection and operation
-owner, including alternating Bloom reconciliation. It is `no_std` and uses
-caller-provided storage. The [host adapter](../../adapters/seti-std/README.md)
+owner, including alternating Bloom reconciliation. It is `no_std`, with
+optional `alloc` support for on-demand payloads. The [host adapter](../../adapters/seti-std/README.md)
 connects this owner to native IPC and authenticated CADET channels.
 
 The pinned source is commit `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`, specifically
@@ -11,12 +11,29 @@ The pinned source is commit `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`, specific
 
 ## Resources and ownership
 
-`Service::new` borrows an explicit stable `Instance`, fixed client/set/listener
-rows, shared `ElementSlot` payload slabs, and fixed `OperationSlot` storage. The caller chooses variable slab sizes. Each operation uses three bitmaps of
-`ceil(element_slots/8)` bytes, one reusable Bloom buffer, and context storage. It references original shared element bodies rather than cloning a maximum
-payload for every operation. Removed/released elements are reclaimed only when
-all original snapshot references retire. Adds and local removes after an
-operation starts do not change that snapshot.
+`Service::new` borrows a stable `Instance` and fixed metadata tables. Element
+admission uses the smallest vacant slot that fits, breaking ties by original
+slot order. A fixed index looks up elements by set and full digest. Each set
+indexes its live rows in slot order so iteration, snapshot creation and release
+visit only its own members. An inactive element retained by a snapshot can
+rejoin its original set without copying.
+Each operation tracks its snapshot, remaining candidates, and unreported results
+in one packed buffer. It uses a contiguous bitmap or stores only populated
+groups, whichever takes fewer bytes. A cursor identifies the first unreported
+result in element slot order. In removal mode, a Bloom reduction can make an
+earlier result eligible while an already prepared frame retains its bytes and
+effect. `OperationSlot::new` borrows fixed membership, Bloom, and context
+buffers; `OperationSlot::membership_bytes` gives the worst case for the element
+table.
+
+With `alloc`, `ElementSlot::with_limit` allocates on admission and
+`OperationSlot::with_limits` allocates membership for the selected representation.
+Incoming Bloom filters grow within the declared length and the slot limit.
+Reduction releases an incoming filter, and the final fragment write releases an
+outgoing filter. The request or suggestion write releases its context. Failure
+or cancellation releases filter and context storage while already prepared
+frames retain their original bytes and completion effects. A removed element
+is reclaimed only after its last snapshot retires.
 
 All local capabilities carry the original instance, row and checked never-reused
 allocation id. A new announcement of the same logical listener has a different
@@ -32,24 +49,27 @@ unknown ACCEPT produces the FAILURE result on its original set MQ.
 
 ## Native interfaces
 
-1. Call `attach()` only after an local MQ is accepted. Decode official
+1. Call `attach()` only after a local MQ is accepted. Decode official
    requests and pass them to `dispatch()`. LISTEN returns a logical listener;
    announce `listener_app()` on the CADET port and call `bind_listener()`
    for that original binding. Unbind/close the old port separately.
 2. EVALUATE returns an immutable snapshot operation in `Opening`. Open its
-   `operation_app()` on `operation_info().peer`. Only a end-to-end CADET
+   `operation_app()` on `operation_info().peer`. Only an end-to-end CADET
    source for that expected peer may call `bind_peer()`. Inbound channels must
    use `incoming()` with their original live `Port` and authenticated
    endpoint. Raw channel integers, plaintext app ids and peer-claimed metadata
    grant no endpoint authority. These are explicit trusted ports, like entropy;
    the pure owner does not claim to authenticate an arbitrary caller's bytes.
-3. Call `progress_next(entropy)` to build at most one bounded Bloom filter. `prepare_peer()` and `prepare_client()` encode into a caller-owned final
-   output buffer before accepting one original immutable effect. Retain those
+3. Call `progress_next(entropy)` to build at most one bounded Bloom filter.
+   `next_peer_output_len()` and `next_client_output_len()` give the required
+   output length without committing an effect. Reserve queue space and final
+   storage before calling `prepare_peer()` or `prepare_client()`. Retain those
    exact bytes through native completion/stop. `can_queue()` precedes actual
    native admission; `queued()` records admission, `exposed()` only an actual
    positive write, and `written()` only complete original writing. A native
    in-process CADET writer can settle all three when it takes the complete frame
-   into its own storage. Protocol and result cursors advance on `written()`.
+   into its own storage. `written()` commits protocol send progress and marks
+   the original result as delivered to the local transport.
 4. An original never-admitted output can use `reject_prepared()`. A port
    completion proving zero exposure can use `unsent()` even after queue
    admission. It advances no protocol/result cursor. Exposed outputs cannot use
@@ -78,8 +98,8 @@ and operations have independent bounded state. Output capacity refusal leaves
 protocol/result cursors unchanged. Permanent element/context/filter policy
 limits are explicit errors, not unbounded queues or fake successful results. The adapter must close/reject a source if its ordered input cannot be admitted
 under policy; it must not stall a shared runtime indefinitely waiting for an
-unavailable larger slab. One BF construction scans bounded slots; callers can
-schedule it independently of socket polling for their chosen CPU budget.
+unavailable larger slab. One BF construction visits the active snapshot rows;
+callers can schedule it independently of socket polling for their CPU budget.
 
 ## Wire and compatibility details
 
@@ -112,8 +132,3 @@ schedule it independently of socket polling for their chosen CPU budget.
   and immutable snapshots; it does not reproduce C memory/undefined behavior.
   Native adapters must report transport rejection when a C peer itself
   rejects an empty-set edge case, rather than fabricating interoperability.
-
-Two focused models are supplied for central execution: two-core official
-reconciliation with full/delta results, snapshot mutation and empty sets; and
-original prepared/queued/partial-loss ownership, source/port generations, Bloom
-fragment-header rejection, initial expiry and unknown ACCEPT failure.

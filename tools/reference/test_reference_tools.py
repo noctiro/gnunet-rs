@@ -2,23 +2,97 @@
 """Isolated harness-boundary tests; not reference daemon interoperability."""
 import contextlib
 import copy
+from dataclasses import replace
 import io
 import json
 import os
 from pathlib import Path
 import signal
 import sys
+import tarfile
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import bootstrap_dependencies
+from build_reference import GIT_BUILD, PUBLISHED_BUILD, recorded_source_state
+import published_source
+from reference_policy import published_target
 from statistics_daemons import Harness, artifact, read_dump
 
 
 def frame(value=7, flags=2, names=b"s\0n\0"):
     return (16 + len(names)).to_bytes(2, "big") + b"\0\xa8" + flags.to_bytes(4, "big") + value.to_bytes(8, "big") + names
+
+
+class PublishedSourceBoundaries(unittest.TestCase):
+    @unittest.skipUnless(hasattr(tarfile, "data_filter"), "safe tar extraction is unavailable")
+    def test_source_identity_binds_archive_signature_and_complete_extraction(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            release = published_target()
+            archive = root / (release.directory + ".tar.gz")
+            signature = root / (archive.name + ".sig")
+            key = root / "release-key.asc"
+            signature.write_bytes(b"signature fixture")
+            key.write_bytes(b"public key fixture")
+            with tarfile.open(archive, "w:gz") as tar:
+                for directory in (release.directory, release.directory + "/.config"):
+                    node = tarfile.TarInfo(directory)
+                    node.type = tarfile.DIRTYPE
+                    tar.addfile(node)
+                data = b"official bytes"
+                node = tarfile.TarInfo(release.directory + "/meson.options")
+                node.mode, node.size = 0o755, len(data)
+                tar.addfile(node, io.BytesIO(data))
+                node = tarfile.TarInfo(release.directory + "/.config/options")
+                node.type, node.linkname = tarfile.SYMTYPE, "../meson.options"
+                tar.addfile(node)
+            release = replace(release, archive_sha256=published_source.file_hash(archive),
+                              signature_sha256=published_source.file_hash(signature))
+            output = root / "build"
+            output.mkdir()
+
+            def signature_fixture(_release, _archive, _signature, _key, log):
+                log.write_bytes(b"signature status fixture")
+
+            with patch.object(published_source, "published_target", return_value=release), \
+                    patch.object(published_source, "verify_signature", side_effect=signature_fixture):
+                source, inputs = published_source.stage(root, output)
+                receipt = {"kind": PUBLISHED_BUILD, "source": str(source), "published_inputs": inputs}
+                state = recorded_source_state(receipt)
+                self.assertEqual(state["archive_sha256"], release.archive_sha256)
+                self.assertNotIn("revision", state)
+                with self.assertRaisesRegex(ValueError, "unknown official C build source"):
+                    recorded_source_state(dict(receipt, kind=GIT_BUILD))
+                changed = source / ".git"
+                changed.mkdir()
+                with self.assertRaisesRegex(ValueError, "extracted release tree differs"):
+                    recorded_source_state(receipt)
+                changed.rmdir()
+                (source / "meson.options").chmod(0o644)
+                with self.assertRaisesRegex(ValueError, "extracted release tree differs"):
+                    recorded_source_state(receipt)
+                (source / "meson.options").chmod(0o755)
+                self.assertEqual(recorded_source_state(receipt), state)
+                Path(inputs["archive"]["path"]).write_bytes(b"replacement")
+                with self.assertRaisesRegex(ValueError, "published release input changed: archive"):
+                    recorded_source_state(receipt)
+                inputs["archive"] = published_source.file_ref(Path(inputs["archive"]["path"]))
+                with self.assertRaisesRegex(ValueError, "does not match policy: archive"):
+                    recorded_source_state(receipt)
+
+    def test_verifier_rejects_an_unrelated_signing_key(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            unexpected = b"F" * 40
+            status = b"[GNUPG:] VALIDSIG " + unexpected + b" 2026-08-20 1787226216 0 4 0 1 10 00 " + unexpected
+            result = SimpleNamespace(returncode=0, stdout=status, stderr=b"")
+            with patch.object(published_source.subprocess, "run", side_effect=[None, result]):
+                with self.assertRaisesRegex(ValueError, "policy's signing key"):
+                    published_source.verify_signature(published_target(), root / "archive", root / "signature",
+                                                      root / "key", root / "signature.log")
 
 
 class HarnessBoundaries(unittest.TestCase):

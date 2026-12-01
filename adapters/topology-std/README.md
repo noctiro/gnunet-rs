@@ -8,7 +8,14 @@
 
 Existing native CORE, PILS and PEERSTORE clients are reused. The small private TRANSPORT owner reuses the existing official `application::Preference` encoder for exact44-byte1300/1301 frames over shared CLIENT/Framed. It retains immutable cancellation/new-suggestion frames and the original pure effect until both whole writes complete. No ACK exists. Partial failure/close reports original byte exposure and source epoch; original hints disappear only after the original MQ physically closes. Fresh policy can create a new effect on an actually new source. No private service-info field is added to CORE INIT; pinned CORE's prefix is8 bytes plus BE16 message types. Gossip subscribes to full type16 HELLO_URI and uses best-effort priority1.
 
-The PILS observation supplies own identity and its exact coverage. Identity change fences the old CORE source before using new local identity; mismatched CORE/PILS identities do not retag old peer connections. CORE initialized self notifications are excluded from remote rows. Incoming complete HELLOs are verified with the shared HELLO code and kept under a bounded FIFO with original ingress epoch/sender and original deadline. Capacity drops are explicit and produce no invented remote/store acknowledgement. No expired HELLO is advertised.
+PILS supplies the local identity and its signature coverage. An identity change
+retires the old CORE source; mismatched identities cannot retag peer connections.
+CORE self notifications do not occupy remote rows. The PEERSTORE queue keeps
+each verified HELLO in its original CORE allocation, with its ingress epoch,
+sender and deadline. The deadline is capped by the authenticated expiration and
+rechecked before starting the scan. Capacity refusal does not imply a remote
+acknowledgement or store result. Once the PEERSTORE client owns the serialized
+STORE request, the add job retains its receipt and releases the original frame.
 
 PEERSTORE monitoring uses a dedicated MQ, exact subsystem `peerstore` and key `peerstore-peer-hello-uri`, initial iteration and credit/SYNC. Cache removal removes local HELLO bytes. Every retained HELLO is signature checked, with metadata-only address limitations preserved. Monitor source loss clears current synchronization; a fresh original monitor epoch must reach SYNC. It does not assert uninterrupted notification continuity.
 
@@ -18,6 +25,11 @@ Incoming gossip invokes the public hello_add algorithm through the general nativ
 
 All native sources have explicit periodic finite rotation and the daemon intent has one original finite lifetime (defaults: sources1h, daemon365days). Reconnection creates fresh physical epochs and explicit fresh monitor synchronization/current-policy intents; it never renews an old mutation deadline. Native guards and timers run before coherent clock waits, including revision races. Clock failure closes every original source before returning. Core cancellation and PEERSTORE drain guards are independent of clock progress. Native error/capacity causes remain typed. Temporary retained-record allocation failures back off to the runtime's finite tick rather than spinning on Capacity/WouldBlock.
 
-Default bounds:63 known remote rows,1MiB cached raw HELLO bytes,64000-byte HELLO frames,256 addresses,8 pending incoming HELLOs, one hello_add scan/STORE, one TRANSPORT control change, at most63 CORE sends, fixed finite parser scratch and suppression matrix. Shared CLIENT queues and source byte accounting have separate finite budgets. Reaching a configured peer/byte capacity is an explicit resource boundary, not an excuse to overwrite original live debt. The runtime does no hashing for cache deduplication, no probabilistic Bloom lookup, no on-disk state, no address authentication, and no network-delivery inference.
+Defaults are 63 peer rows, 1 MiB of cached HELLOs, 64,000 bytes per HELLO,
+256 addresses, eight pending HELLOs, one PEERSTORE add operation, one TRANSPORT
+control change and 63 CORE sends. Peer, send and input queues grow on admission.
+Ingress, add scans and monitor verification share one bounded parser workspace.
+See the [policy engine](../../crates/gnunet-topology/README.md) for suppression
+storage. CLIENT queues and source bytes have separate budgets.
 
 Native ticks rearm after expiry even when every MQ is idle, so delayed monitor startup and source guards continue to run. Nested clock, protocol, connection and I/O errors remain available through `Error::source`. The [daemon](../../apps/gnunet-daemon-topology/) composes the shared STATISTICS producer and selected diagnostics around this runtime. See [open work](../../IMPLEMENTATION_STATUS.md) for remaining qualification.

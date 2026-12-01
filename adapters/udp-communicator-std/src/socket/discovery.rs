@@ -29,12 +29,12 @@ impl DatagramSocket {
         if self.profile != Profile::Ipv6 || index == 0 {
             return Err(Error::InvalidInput.into());
         }
-        let socket = self.socket.as_deref().ok_or(Error::Closed)?;
+        let socket = self.socket.as_ref().ok_or(Error::Closed)?.io.as_ref();
         SockRef::from(socket).join_multicast_v6(group, index)?;
         Ok(())
     }
     pub(crate) fn leave_discovery(&self, group: &Ipv6Addr, index: u32) -> Result<(), SocketError> {
-        let socket = self.socket.as_deref().ok_or(Error::Closed)?;
+        let socket = self.socket.as_ref().ok_or(Error::Closed)?.io.as_ref();
         SockRef::from(socket).leave_multicast_v6(group, index)?;
         Ok(())
     }
@@ -58,7 +58,7 @@ impl DatagramSocket {
         }
         let index = NonZeroU32::new(index).ok_or(Error::InvalidInput)?;
         let source = DatagramSource::new(source, index)?;
-        let socket = self.socket.as_deref().ok_or(Error::Closed)?;
+        let socket = self.socket.as_ref().ok_or(Error::Closed)?.io.as_ref();
         if self.profile == Profile::Ipv4 {
             SockRef::from(socket).set_broadcast(true)?;
         }
@@ -92,7 +92,7 @@ impl DatagramSocket {
         if Instant::now() >= pending.hard || pending.timer.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(Error::Deadline.into()));
         }
-        let socket = self.socket.as_deref().ok_or(Error::Closed)?;
+        let socket = self.socket.as_ref().ok_or(Error::Closed)?.io.as_ref();
         match socket.poll_send_ready(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(result) => result?,

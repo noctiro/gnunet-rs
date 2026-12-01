@@ -1,6 +1,6 @@
 //! Test-only bounded memory history for existing socket/session component models.
 //! This is not durable storage, cannot construct real Floor/ReplayPermit, and is
-//! never exported or selected by the normal product. No new test is added here.
+//! never exported or selected by the normal product.
 use gnunet_crypto::{EddsaPublicKey, Entropy};
 use gnunet_service_runtime::connection::Connection;
 use gnunet_tcp_communicator_core::session::{ReplayKind, Session, Time};
@@ -19,6 +19,8 @@ pub struct MemoryHistory {
     prepared: Vec<ReplayTask>,
     admitted: Vec<ReplayTask>,
     retired: Vec<ReplayTask>,
+    blocked_until: Option<[u32; 2]>,
+    observed_retirement_pressure: bool,
     failed: bool,
 }
 impl MemoryHistory {
@@ -43,8 +45,19 @@ impl MemoryHistory {
             prepared,
             admitted,
             retired,
+            blocked_until: None,
+            observed_retirement_pressure: false,
             failed: false,
         })
+    }
+
+    pub fn block_retirement_until(&mut self, blocked: u32, releasing: u32) {
+        self.blocked_until = Some([blocked, releasing]);
+        self.observed_retirement_pressure = false;
+    }
+
+    pub fn observed_retirement_pressure(&self) -> bool {
+        self.observed_retirement_pressure
     }
 }
 impl ReplayHistory for MemoryHistory {
@@ -106,6 +119,13 @@ impl ReplayHistory for MemoryHistory {
         if self.retired.contains(task) {
             return Ok(());
         }
+        if self
+            .blocked_until
+            .is_some_and(|[blocked, _]| blocked == task.scan())
+        {
+            self.observed_retirement_pressure = true;
+            return Err(Error::WouldBlock);
+        }
         if self.retired.len() == MAXIMUM {
             return Err(Error::WouldBlock);
         }
@@ -116,6 +136,12 @@ impl ReplayHistory for MemoryHistory {
             self.admitted.swap_remove(i);
         }
         self.retired.push(task.clone());
+        if self
+            .blocked_until
+            .is_some_and(|[_, releasing]| releasing == task.scan())
+        {
+            self.blocked_until = None;
+        }
         Ok(())
     }
     fn poll_history(&mut self, _cx: &mut Context<'_>) -> Poll<Result<HistoryProgress, Error>> {
@@ -183,6 +209,9 @@ impl<'a> Communicator<'a> {
             inner: host::Communicator::new(services, capacity, manager)?,
             history,
         })
+    }
+    pub fn into_inner(self) -> host::Communicator<'a> {
+        self.inner
     }
     pub async fn step(
         &mut self,

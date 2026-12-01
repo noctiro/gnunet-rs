@@ -16,6 +16,7 @@ gnunet-config.workspace = true
 gnunet-gns-client-host.workspace = true
 gnunet-native.workspace = true
 gnunet-rest.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-types.workspace = true
 gnunet-json.workspace = true
 gnunet-wire.workspace = true

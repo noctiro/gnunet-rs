@@ -1,13 +1,21 @@
+mod callbacks;
+
 use crate::{EndpointSource, Error, ipc};
+use callbacks::{Callbacks, Key, MAX_REQUESTS, ReplyRefusal};
 use gnunet_client_host::channel::{Channel, ConnectionStep};
 use gnunet_service_runtime::{
     clock::RuntimeClock,
-    framing::{Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{
+        Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveLayout,
+        ReceiveStorage,
+    },
 };
-use gnunet_types::Error as Fault;
+use gnunet_types::{Error as Fault, Rejected};
+use gnunet_wire::official::message_type::DNS_CLIENT_REQUEST;
 use std::{
     future::{Future, poll_fn},
     io,
+    num::NonZeroU64,
     pin::Pin,
     sync::{
         Arc,
@@ -17,6 +25,12 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+
+const CALLBACK_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
+    message_type: DNS_CLIENT_REQUEST,
+    headroom: 0,
+}]);
+
 /// Caller-owned identity domain. No socket, task or global counter is created.
 #[derive(Default)]
 pub struct Instance {
@@ -35,7 +49,7 @@ impl Instance {
 pub struct Epoch<'a> {
     owner: &'a Instance,
     allocation: u64,
-    serial: u64,
+    serial: NonZeroU64,
 }
 impl PartialEq for Epoch<'_> {
     fn eq(&self, o: &Self) -> bool {
@@ -57,12 +71,20 @@ impl std::fmt::Debug for Epoch<'_> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request<'a> {
     epoch: Epoch<'a>,
-    serial: u64,
+    key: Key,
 }
 impl<'a> Request<'a> {
     /// Original physical source.
     pub const fn epoch(self) -> Epoch<'a> {
         self.epoch
+    }
+
+    /// Index for caller-owned callback state, never reused by the issuing client.
+    ///
+    /// Compare the full request to establish identity across clients.
+    #[must_use]
+    pub const fn sequence(self) -> NonZeroU64 {
+        self.key.serial
     }
 }
 /// Explicit finite resource and lifetime limits.
@@ -96,22 +118,10 @@ impl Default for Limits {
         }
     }
 }
-struct Row<'a> {
-    token: Request<'a>,
-    id: [u8; 8],
-    until: u64,
-    hard: Instant,
-    drain: Option<Instant>,
-    reply: Option<OwnedFrame>,
-    queued: bool,
-    sent: usize,
-    total: usize,
-    charge: usize,
-}
 #[derive(Clone, Copy)]
 struct Tag<'a> {
     epoch: Epoch<'a>,
-    request: Option<Request<'a>>,
+    request: Option<Key>,
 }
 /// Owned original intercepted request. Dropping it does not forward or answer.
 pub struct Notification<'a> {
@@ -214,14 +224,12 @@ pub struct Client<'a> {
     clock: Arc<dyn RuntimeClock>,
     flags: u32,
     limits: Limits,
-    reply_limit: ipc::ReplyLimit,
-    rows: Vec<Row<'a>>,
+    callbacks: Callbacks,
     epoch: Option<Epoch<'a>>,
     init: bool,
     init_hard: Option<Instant>,
     input_hard: Option<Instant>,
     alarm: Option<Pin<Box<Sleep>>>,
-    bytes: usize,
     closed: bool,
     read_first: bool,
     needs_reconnect: bool,
@@ -235,6 +243,14 @@ fn micros(d: Duration) -> Result<u64, Fault> {
     }
     Ok(n)
 }
+fn next_serial(last: &mut u64) -> Result<NonZeroU64, Fault> {
+    let serial = last
+        .checked_add(1)
+        .and_then(NonZeroU64::new)
+        .ok_or(Fault::Overflow)?;
+    *last = serial.get();
+    Ok(serial)
+}
 impl<'a> Client<'a> {
     /// Reserve finite metadata and shared clock subscription; no native IO.
     pub fn new(
@@ -246,7 +262,7 @@ impl<'a> Client<'a> {
         if flags == 0
             || flags & !15 != 0
             || limits.requests == 0
-            || limits.requests > 65536
+            || limits.requests > MAX_REQUESTS
             || limits.frame_bytes > usize::from(u16::MAX)
             || limits.io_slice_bytes == 0
         {
@@ -282,9 +298,6 @@ impl<'a> Client<'a> {
                 io_slice_bytes: limits.io_slice_bytes,
             },
         )?;
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(limits.requests)
-            .map_err(|_| Fault::Capacity)?;
         Ok(Self {
             owner,
             allocation,
@@ -293,14 +306,12 @@ impl<'a> Client<'a> {
             clock,
             flags,
             limits,
-            reply_limit,
-            rows,
+            callbacks: Callbacks::new(limits, flags, reply_limit),
             epoch: None,
             init: false,
             init_hard: None,
             input_hard: None,
             alarm: None,
-            bytes: 0,
             closed: false,
             read_first: false,
             needs_reconnect: false,
@@ -318,28 +329,13 @@ impl<'a> Client<'a> {
     /// Payload capacity of a single answer on this configured connection.
     #[must_use]
     pub const fn reply_limit(&self) -> ipc::ReplyLimit {
-        self.reply_limit
-    }
-    fn serial(&mut self) -> Result<u64, Fault> {
-        self.next = self.next.checked_add(1).ok_or(Fault::Overflow)?;
-        Ok(self.next)
-    }
-    fn index(&self, token: Request<'a>) -> Result<usize, Fault> {
-        if self.epoch != Some(token.epoch) {
-            return Err(Fault::Stale);
-        }
-        self.rows
-            .iter()
-            .position(|r| r.token == token)
-            .ok_or(Fault::Stale)
+        self.callbacks.reply_limit()
     }
     fn lost(&mut self, cause: Cause) -> Progress<'a> {
         self.channel.detach();
         self.needs_reconnect = true;
         let epoch = self.epoch.take();
-        let requests = self.rows.len();
-        self.rows.clear();
-        self.bytes = 0;
+        let requests = self.callbacks.clear();
         self.init = false;
         self.init_hard = None;
         self.input_hard = None;
@@ -390,68 +386,27 @@ impl<'a> Client<'a> {
     fn now(&self) -> Result<u64, Fault> {
         Ok(self.clock.sample()?.now.as_micros())
     }
-    fn set_reply(&mut self, i: usize, decision: ipc::Decision<'_>) -> Result<(), Error> {
-        if self.rows[i].reply.is_some() || self.rows[i].queued {
-            return Err(Fault::Replay.into());
-        }
-        if let ipc::Decision::Answer(dns) = decision {
-            if self.flags & (ipc::PRE_RESOLUTION | ipc::POST_RESOLUTION) == 0 {
-                return Err(Fault::PermissionDenied.into());
-            }
-            if dns.len() > self.reply_limit.answer_bytes() {
-                return Err(Fault::TooLarge.into());
-            }
-        }
-        let req = ipc::Request::Reply {
-            id: self.rows[i].id,
-            decision,
-        };
-        let n = req.encoded_len()?;
-        if self
-            .bytes
-            .checked_add(n)
-            .is_none_or(|v| v > self.limits.source_bytes)
-        {
-            return Err(Fault::Capacity.into());
-        }
-        let mut v = Vec::new();
-        v.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
-        let charge = v.capacity();
-        let retained = self.bytes.checked_add(charge).ok_or(Fault::Overflow)?;
-        if retained > self.limits.source_bytes {
-            return Err(Fault::Capacity.into());
-        }
-        v.resize(n, 0);
-        req.encode(&mut v)?;
-        self.rows[i].reply = Some(OwnedFrame::new(v));
-        self.rows[i].total = n;
-        self.rows[i].charge = charge;
-        self.bytes = retained;
-        Ok(())
-    }
     /// Resolve only this original callback. Canonical/native expiry is checked
     /// before admission; response queueing or whole-write asserts no IP delivery.
     pub fn reply(&mut self, token: Request<'a>, decision: ipc::Decision<'_>) -> Result<(), Error> {
-        let i = self.index(token)?;
-        if self.rows[i].drain.is_some() || Instant::now() >= self.rows[i].hard {
-            return Err(Fault::Deadline.into());
+        if self.epoch != Some(token.epoch) {
+            return Err(Fault::Stale.into());
         }
-        let now = match self.now() {
-            Ok(n) => n,
-            Err(e) => {
-                self.pending_loss = Some(self.lost(Cause::Clock(e)));
-                return Err(e.into());
+        match self.callbacks.reply(token.key, decision, || {
+            Ok(self.clock.sample()?.now.as_micros())
+        }) {
+            Ok(()) => Ok(()),
+            Err(ReplyRefusal::Protocol(error)) => Err(error.into()),
+            Err(ReplyRefusal::Clock(error)) => {
+                self.pending_loss = Some(self.lost(Cause::Clock(error)));
+                Err(error.into())
             }
-        };
-        if now >= self.rows[i].until || Instant::now() >= self.rows[i].hard {
-            return Err(Fault::Deadline.into());
         }
-        self.set_reply(i, decision)
     }
     fn native_due(&self) -> Option<Instant> {
-        self.rows
-            .iter()
-            .map(|r| r.drain.unwrap_or(r.hard))
+        self.callbacks
+            .next_native()
+            .into_iter()
             .chain(self.init_hard)
             .chain(self.input_hard)
             .min()
@@ -467,7 +422,9 @@ impl<'a> Client<'a> {
         let alarm = self
             .alarm
             .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
-        alarm.as_mut().reset(at);
+        if alarm.deadline() != at {
+            alarm.as_mut().reset(at);
+        }
         alarm.as_mut().poll(cx).is_ready()
     }
     /// Check and arm original native deadlines without sampling the canonical
@@ -485,51 +442,25 @@ impl<'a> Client<'a> {
         }
     }
     fn expire(&mut self, now: u64) -> Result<Option<Request<'a>>, Error> {
-        let native_now = Instant::now();
-        let mut drop_ready = None;
-        // Quarantine every obsolete frame before letting unrelated output
-        // drain. A full reply budget must never leave a later stale answer
-        // eligible for its first native write.
-        for (i, row) in self.rows.iter_mut().enumerate() {
-            if row.until <= now && row.drain.is_none() {
-                if row.queued {
-                    let token = row.token;
-                    let removed = self
-                        .channel
-                        .framing_mut()
-                        .ok_or(Fault::NotReady)?
-                        .remove_unwritten(|tag, _| tag.request == Some(token), |_, _| {});
-                    if removed == 0 {
-                        return Err(Fault::Deadline.into());
-                    }
-                    row.queued = false;
-                }
-                self.bytes = self.bytes.checked_sub(row.charge).ok_or(Fault::Conflict)?;
-                row.reply = None;
-                row.total = 0;
-                row.charge = 0;
-                row.sent = 0;
-                row.drain = Some(
-                    native_now
-                        .checked_add(self.limits.drain_grace)
-                        .ok_or(Fault::Overflow)?
-                        .min(row.hard),
+        let Some(key) = self.callbacks.expire(now, self.limits.drain_grace, |key| {
+            let removed = self
+                .channel
+                .framing_mut()
+                .ok_or(Fault::NotReady)?
+                .remove_unwritten(
+                    |tag, _| Some(tag.epoch) == self.epoch && tag.request == Some(key),
+                    |_, _| {},
                 );
+            if removed == 0 {
+                return Err(Fault::Deadline);
             }
-            if row.drain.is_some() && !row.queued && row.reply.is_none() && drop_ready.is_none() {
-                drop_ready = Some(i);
-            }
-        }
-        let Some(i) = drop_ready else {
+            Ok(())
+        })?
+        else {
             return Ok(None);
         };
-        match self.set_reply(i, ipc::Decision::Drop) {
-            Ok(()) => Ok(Some(self.rows[i].token)),
-            // Preserve the original drain bound and allow existing writes to
-            // release their capacity. A later turn mints no new deadline.
-            Err(Error::Protocol(Fault::Capacity)) => Ok(None),
-            Err(error) => Err(error),
-        }
+        let epoch = self.epoch.ok_or(Fault::NotReady)?;
+        Ok(Some(Request { epoch, key }))
     }
     fn prepare(&mut self) -> Result<(), Error> {
         let epoch = self.epoch.ok_or(Fault::NotReady)?;
@@ -558,25 +489,21 @@ impl<'a> Client<'a> {
         if self.init_hard.is_some() {
             return Ok(());
         }
-        if let Some(r) = self
-            .rows
-            .iter_mut()
-            .find(|r| r.reply.is_some() && !r.queued)
-        {
-            let bytes = r.reply.take().ok_or(Fault::Conflict)?;
-            if let Err(e) = framed.enqueue_owned(
-                bytes,
-                Tag {
-                    epoch,
-                    request: Some(r.token),
-                },
-                Class::Ordinary,
-            ) {
-                r.reply = Some(e.value.0);
-                return Err(e.reason.into());
-            }
-            r.queued = true;
-        }
+        self.callbacks.queue_reply(|key, frame| {
+            framed
+                .enqueue_owned(
+                    frame,
+                    Tag {
+                        epoch,
+                        request: Some(key),
+                    },
+                    Class::Ordinary,
+                )
+                .map_err(|error| Rejected {
+                    value: error.value.0,
+                    reason: error.reason,
+                })
+        })?;
         Ok(())
     }
     fn write(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress<'a>, Error>> {
@@ -594,19 +521,10 @@ impl<'a> Client<'a> {
         if p.origin.epoch != epoch {
             return Poll::Ready(Err(Fault::Stale.into()));
         }
-        if let Some(token) = p.origin.request {
-            let i = self.index(token)?;
-            self.rows[i].sent = self.rows[i]
-                .sent
-                .checked_add(p.bytes)
-                .ok_or(Fault::Overflow)?;
+        if let Some(key) = p.origin.request {
+            self.callbacks.written(key, p.bytes, p.complete)?;
             if p.complete {
-                let r = self.rows.remove(i);
-                if r.sent != r.total {
-                    return Poll::Ready(Err(Fault::Conflict.into()));
-                }
-                self.bytes = self.bytes.checked_sub(r.charge).ok_or(Fault::Conflict)?;
-                return Poll::Ready(Ok(Progress::Written(token)));
+                return Poll::Ready(Ok(Progress::Written(Request { epoch, key })));
             }
         } else if p.complete {
             self.init_hard = None;
@@ -629,54 +547,36 @@ impl<'a> Client<'a> {
             .framing()
             .and_then(|f| f.frame())
             .ok_or(Fault::NotReady)?;
-        let decoded = ipc::Response::decode(input)?;
-        let id = decoded.id;
-        if self.rows.iter().any(|r| r.id == id) {
-            return Err(Fault::Replay.into());
-        }
-        if self.rows.len() >= self.limits.requests {
-            return Err(Fault::Capacity.into());
-        }
-        let frame = OwnedFrame::copy_from(input)?;
-        let now = self.now()?;
+        let id = ipc::Response::decode(input)?.id;
+        let wire_len = input.len();
+        let admission = self.callbacks.reserve(id)?;
+        let now = self.clock.sample()?.now.as_micros();
         let until = now
             .checked_add(micros(self.limits.request_timeout)?)
             .filter(|n| *n != u64::MAX)
+            .and_then(NonZeroU64::new)
             .ok_or(Fault::Overflow)?;
         let hard = Instant::now()
             .checked_add(self.limits.request_timeout)
             .ok_or(Fault::Overflow)?;
-        let token = Request {
-            epoch,
-            serial: self.serial()?,
-        };
-        self.rows.push(Row {
-            token,
-            id,
-            until,
-            hard,
-            drain: None,
-            reply: None,
-            queued: false,
-            sent: 0,
-            total: 0,
-            charge: 0,
-        });
-        self.channel
+        let frame = self
+            .channel
             .framing_mut()
             .ok_or(Fault::NotReady)?
-            .release_frame();
+            .try_take_frame(wire_len)?
+            .ok_or(Fault::NotReady)?;
+        let key = admission.insert(next_serial(&mut self.next)?, until, hard);
         self.input_hard = None;
         Ok(Progress::Request(Notification {
-            request: token,
+            request: Request { epoch, key },
             id,
             frame,
-            until,
+            until: until.get(),
             hard,
         }))
     }
     fn read(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress<'a>, Error>> {
-        if self.rows.len() >= self.limits.requests {
+        if self.callbacks.is_full() {
             return Poll::Pending;
         }
         let epoch = self.epoch.ok_or(Fault::NotReady)?;
@@ -769,7 +669,10 @@ impl<'a> Client<'a> {
                 .map(|r| r.map(|()| Progress::Wait));
         }
         if self.epoch.is_none() {
-            match self.channel.poll_connect(cx) {
+            match self
+                .channel
+                .poll_connect_with_receive_storage(cx, CALLBACK_STORAGE)
+            {
                 Poll::Pending => {
                     return self
                         .channel
@@ -781,7 +684,7 @@ impl<'a> Client<'a> {
                     let epoch = Epoch {
                         owner: self.owner,
                         allocation: self.allocation,
-                        serial: self.serial()?,
+                        serial: next_serial(&mut self.next)?,
                     };
                     self.epoch = Some(epoch);
                     self.init_hard = Some(

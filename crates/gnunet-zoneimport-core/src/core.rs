@@ -4,9 +4,12 @@ use crate::{
     Metrics, MonoInstant, Mutation, NameFailures, NameId, Outcome, Policy, ReadEnd, ReadFailure,
     Retirement, State, Times, Wakeup, ZoneId, conversion::Summary,
 };
-use alloc::{collections::BTreeMap, string::String, sync::Arc, vec::Vec};
+use alloc::{borrow::Cow, collections::BTreeMap, string::String, sync::Arc, vec::Vec};
 use gnunet_gnsrecord::{RecordData, RecordFlags, ZoneKey};
 use gnunet_wire::official::AbsoluteTime;
+
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy)]
 enum ZonePhase {
@@ -39,6 +42,10 @@ struct Zone {
     stored: bool,
     // Only a real terminal CREATE/parent-STORE rejection, never local cancel.
     service_rejected: bool,
+}
+enum ZoneOrigin {
+    Inventory(ZoneKey),
+    Child { parent: usize },
 }
 #[derive(Clone, Copy)]
 enum When {
@@ -162,20 +169,12 @@ pub struct Core {
     metrics: Metrics,
 }
 impl Core {
-    /// Reserve small initial name/zone pools and the fixed bounded job pool.
-    /// Name/zone rows grow fallibly within their configured hard limits.
+    /// Reserve the fixed job pool. Name and zone storage grows on admission
+    /// within the configured limits.
     /// No source, key, query or worker is created.
     pub fn new(limits: Limits, policy: Policy) -> Result<Self, Error> {
         limits.validate()?;
         policy.validate()?;
-        let mut names = Vec::new();
-        names
-            .try_reserve_exact(limits.names.min(1024))
-            .map_err(|_| Error::Capacity)?;
-        let mut zones = Vec::new();
-        zones
-            .try_reserve_exact(limits.zones.min(64))
-            .map_err(|_| Error::Capacity)?;
         let mut jobs = Vec::new();
         jobs.try_reserve_exact(limits.jobs)
             .map_err(|_| Error::Capacity)?;
@@ -184,8 +183,8 @@ impl Core {
             brand: Arc::new(Brand),
             limits,
             policy,
-            names,
-            zones,
+            names: Vec::new(),
+            zones: Vec::new(),
             names_by_name: BTreeMap::new(),
             zones_by_name: BTreeMap::new(),
             jobs,
@@ -267,18 +266,14 @@ impl Core {
         self.last = Some(now);
         Ok(())
     }
-    fn copy_name(&self, value: &str) -> Result<Arc<str>, Error> {
+    fn retain_name(&self, value: &str) -> Result<Arc<str>, Error> {
         let end = self.bytes.checked_add(value.len()).ok_or(Error::Overflow)?;
         if end > self.limits.name_bytes {
             return Err(Error::Capacity);
         }
-        let mut copy = String::new();
-        copy.try_reserve_exact(value.len())
-            .map_err(|_| Error::Capacity)?;
-        copy.push_str(value);
         // Arc and BTreeMap use alloc's global OOM boundary. All recoverable
         // quota/reservation failures precede row/index/byte-count commits.
-        Ok(Arc::from(copy))
+        Ok(Arc::from(value))
     }
     fn reserve_row<T>(rows: &mut Vec<T>, limit: usize) -> Result<(), Error> {
         if rows.len() >= limit {
@@ -291,7 +286,7 @@ impl Core {
         }
         Ok(())
     }
-    fn canonical(input: &str) -> Result<String, Error> {
+    fn canonical(input: &str) -> Result<Cow<'_, str>, Error> {
         let input = input.strip_suffix('.').unwrap_or(input);
         if input.is_empty()
             || input.len() > 253
@@ -305,6 +300,9 @@ impl Core {
         {
             return Err(Error::InvalidInput);
         }
+        if !input.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return Ok(Cow::Borrowed(input));
+        }
         let mut value = String::new();
         value
             .try_reserve_exact(input.len())
@@ -312,32 +310,23 @@ impl Core {
         for c in input.bytes() {
             value.push(char::from(c.to_ascii_lowercase()));
         }
-        Ok(value)
+        Ok(Cow::Owned(value))
     }
-    /// Record an actual initial EGO inventory item. Duplicate conflicting keys fail.
-    /// The host retains the corresponding original secret-key ownership separately.
-    pub fn seed_zone(&mut self, name: &str, key: ZoneKey) -> Result<ZoneId, Error> {
-        if self.inventory || self.stopping {
-            return Err(Error::Closed);
-        }
-        let name = Self::canonical(name)?;
-        if let Some(index) = self.zones_by_name.get(name.as_str()).copied() {
-            return if self.zones[index].key == Some(key) {
-                Ok(self.zone_id(index))
-            } else {
-                Err(Error::Conflict)
-            };
-        }
+    fn insert_zone(&mut self, name: &str, origin: ZoneOrigin) -> Result<usize, Error> {
         Self::reserve_row(&mut self.zones, self.limits.zones)?;
-        let name = self.copy_name(&name)?;
+        let name = self.retain_name(name)?;
         let index = self.zones.len();
+        let (parent, key, phase) = match origin {
+            ZoneOrigin::Inventory(key) => (None, Some(key), ZonePhase::Ready),
+            ZoneOrigin::Child { parent } => (Some(parent), None, ZonePhase::Create),
+        };
         let _previous = self.zones_by_name.insert(name.clone(), index);
         self.bytes += name.len();
         self.zones.push(Zone {
             name,
-            parent: None,
-            key: Some(key),
-            phase: ZonePhase::Ready,
+            parent,
+            key,
+            phase,
             cache: Cache::Unused,
             used: false,
             anchor: false,
@@ -347,6 +336,23 @@ impl Core {
             service_rejected: false,
         });
         self.metrics.zones = self.zones.len() as u64;
+        Ok(index)
+    }
+    /// Record an actual initial EGO inventory item. Duplicate conflicting keys fail.
+    /// The host retains the corresponding original secret-key ownership separately.
+    pub fn seed_zone(&mut self, name: &str, key: ZoneKey) -> Result<ZoneId, Error> {
+        if self.inventory || self.stopping {
+            return Err(Error::Closed);
+        }
+        let name = Self::canonical(name)?;
+        if let Some(index) = self.zones_by_name.get(name.as_ref()).copied() {
+            return if self.zones[index].key == Some(key) {
+                Ok(self.zone_id(index))
+            } else {
+                Err(Error::Conflict)
+            };
+        }
+        let index = self.insert_zone(&name, ZoneOrigin::Inventory(key))?;
         Ok(self.zone_id(index))
     }
     /// Only the actual initial inventory END permits this transition.
@@ -367,11 +373,11 @@ impl Core {
         }
         let name = Self::canonical(name)?;
         let split = name.find('.').ok_or(Error::InvalidInput)?;
-        if let Some(index) = self.names_by_name.get(name.as_str()).copied() {
+        if let Some(index) = self.names_by_name.get(name.as_ref()).copied() {
             return Ok(self.name_id(index));
         }
         Self::reserve_row(&mut self.names, self.limits.names)?;
-        let name = self.copy_name(&name)?;
+        let name = self.retain_name(&name)?;
         let index = self.names.len();
         let _previous = self.names_by_name.insert(name.clone(), index);
         self.bytes += name.len();
@@ -389,65 +395,48 @@ impl Core {
         Ok(self.name_id(index))
     }
     fn ensure_zone(&mut self, name: &str) -> Result<Option<usize>, Error> {
-        let mut suffixes = Vec::new();
-        suffixes
-            .try_reserve_exact(128)
-            .map_err(|_| Error::Capacity)?;
         let mut tail = name;
-        loop {
-            suffixes.push(tail);
-            let Some(at) = tail.find('.') else {
-                break;
+        let mut parent = loop {
+            if let Some(&index) = self.zones_by_name.get(tail)
+                && self.zones[index].key.is_some()
+            {
+                break index;
+            }
+            let Some((_, suffix)) = tail.split_once('.') else {
+                return Ok(None);
             };
-            tail = &tail[at + 1..];
-        }
-        let Some((anchor_at, mut parent)) = suffixes.iter().enumerate().find_map(|(at, suffix)| {
-            self.zones_by_name
-                .get(*suffix)
-                .copied()
-                .filter(|index| self.zones[*index].key.is_some())
-                .map(|index| (at, index))
-        }) else {
-            return Ok(None);
+            tail = suffix;
         };
         self.zones[parent].anchor = true;
-        for suffix in suffixes[..anchor_at].iter().rev() {
-            if let Some(index) = self.zones_by_name.get(*suffix).copied() {
-                if self.zones[index].parent.is_none() {
-                    self.zones[index].parent = Some(parent);
-                    self.zones[index].anchor = false;
-                    self.zones[index].phase = if self.zones[index].key.is_some() {
+        let prefix = &name[..name.len() - tail.len()];
+        let Some(labels) = prefix.strip_suffix('.') else {
+            return Ok(Some(parent));
+        };
+        // Walk from the anchor back toward the full name. Each child needs its
+        // immediate parent first; all slices borrow the same canonical name.
+        let children = labels
+            .rmatch_indices('.')
+            .map(|(dot, _)| &name[dot + 1..])
+            .chain(::core::iter::once(name));
+        for child in children {
+            if let Some(&index) = self.zones_by_name.get(child) {
+                let zone = &mut self.zones[index];
+                if zone.parent.is_none() {
+                    zone.parent = Some(parent);
+                    zone.anchor = false;
+                    zone.phase = if zone.key.is_some() {
                         ZonePhase::Check
                     } else {
                         ZonePhase::Create
                     };
-                } else if self.zones[index].parent != Some(parent) {
+                } else if zone.parent != Some(parent) {
                     return Err(Error::Conflict);
                 }
                 parent = index;
             } else {
-                Self::reserve_row(&mut self.zones, self.limits.zones)?;
-                let name = self.copy_name(suffix)?;
-                let index = self.zones.len();
-                let _previous = self.zones_by_name.insert(name.clone(), index);
-                self.bytes += name.len();
-                self.zones.push(Zone {
-                    name,
-                    parent: Some(parent),
-                    key: None,
-                    phase: ZonePhase::Create,
-                    cache: Cache::Unused,
-                    used: false,
-                    anchor: false,
-                    created: false,
-                    observed: false,
-                    stored: false,
-                    service_rejected: false,
-                });
-                parent = index;
+                parent = self.insert_zone(child, ZoneOrigin::Child { parent })?;
             }
         }
-        self.metrics.zones = self.zones.len() as u64;
         Ok(Some(parent))
     }
     /// Seal actual stdin EOF after initial inventory. An unanchored missing suffix

@@ -44,12 +44,12 @@ pub(super) fn target(
     }
     Ok(AbsoluteTime::from_micros(end))
 }
-pub(super) fn datastore_client<'id, 'slots, 'buffers>(
+pub(super) fn datastore_client<'id, 'slots>(
     identity: &'id mut Instance,
-    slots: &'slots mut [Slot<'buffers>],
+    slots: &'slots mut [Slot],
     reservations: &'slots mut [ReservationSlot],
     source: EndpointSource,
-) -> Result<Client<'id, 'slots, 'buffers>, gnunet::datastore_host::Error> {
+) -> Result<Client<'id, 'slots>, gnunet::datastore_host::Error> {
     let core = ProtocolClient::new(
         identity,
         slots,

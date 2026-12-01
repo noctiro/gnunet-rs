@@ -3,8 +3,8 @@
     reason = "Fallible index tests assert actual durable state, checked ciphertext and cancellation boundaries"
 )]
 use super::*;
-use content::TAG_BYTES;
 use gnunet_crypto::hash512;
+use gnunet_fs::content::{self, BLOCK_BYTES, TAG_BYTES};
 #[cfg(unix)]
 use std::fs::File;
 #[cfg(unix)]
@@ -112,6 +112,21 @@ fn actual_validation_duplicate_path_sorted_list_cancel_and_durable_unindex() -> 
     fs::write(&empty, [])?;
     let empty_id = hash512(&[]);
     assert!(index.register(empty_id, &empty, 0, 0)?.added);
+    let mut empty_output = [0xa7; TAG_BYTES + 1];
+    let mut empty_wire = [0; TAG_BYTES];
+    let query = content::encode_data(&[], &mut empty_wire)?.key().query;
+    for offset in [0, 1] {
+        let record = OnDemand {
+            file_id: empty_id,
+            offset,
+        }
+        .encode();
+        assert_eq!(
+            index.resolve(&query, &record, &mut empty_output)?.bytes(),
+            empty_wire
+        );
+        assert_eq!(empty_output[TAG_BYTES], 0xa7);
+    }
     let expected = {
         let mut ids = [file_id, empty_id];
         ids.sort_unstable();
@@ -141,6 +156,36 @@ fn actual_validation_duplicate_path_sorted_list_cancel_and_durable_unindex() -> 
 }
 
 #[test]
+fn recovery_rejects_a_same_length_corrupt_registration() -> TestResult {
+    let directory = Directory::new()?;
+    let path = directory.0.join("source");
+    let body = b"original contents";
+    fs::write(&path, body)?;
+    let database = directory.database();
+    let mut index = Index::open(&database, Limits::default())?;
+    index.register(hash512(body), &path, 0, 0)?;
+    index.checkpoint()?;
+    drop(index);
+
+    let value = fs::read_dir(database.join("values"))?
+        .next()
+        .ok_or("registration value missing")??
+        .path();
+    let mut bytes = fs::read(&value)?;
+    *bytes.last_mut().ok_or("registration value empty")? ^= 1;
+    fs::write(value, bytes)?;
+
+    assert!(matches!(
+        Index::open(database, Limits::default()),
+        Err(Error::Storage(backend::Error {
+            cause: backend::Cause::Protocol(ProtocolError::Authentication),
+            ..
+        }))
+    ));
+    Ok(())
+}
+
+#[test]
 fn type6_resolves_real_partial_tail_and_refuses_modified_or_unindexed_sources() -> TestResult {
     let directory = Directory::new()?;
     let path = directory.0.join("source");
@@ -164,10 +209,15 @@ fn type6_resolves_real_partial_tail_and_refuses_modified_or_unindexed_sources() 
         OnDemand::decode(&record.encode()[..71]),
         Err(Error::MalformedRecord)
     ));
-    let mut output = vec![0; BLOCK_BYTES + TAG_BYTES];
+    let mut output = vec![0xa7; length + 3];
     let resolved = index.resolve(&query, &record.encode(), &mut output)?;
     assert_eq!(resolved.bytes(), &expected[..length]);
     assert_eq!(resolved.source(), record);
+    assert_eq!(
+        index.resolve_owned(&query, &record.encode())?,
+        &expected[..length]
+    );
+    assert_eq!(&output[length..], &[0xa7; 3]);
     let mut tiny = [0x5a; 1];
     assert!(matches!(
         index.resolve(&query, &record.encode(), &mut tiny),
@@ -182,6 +232,7 @@ fn type6_resolves_real_partial_tail_and_refuses_modified_or_unindexed_sources() 
     assert!(matches!(error, Error::BlockMismatch));
     assert!(error.remove_on_demand_record());
     assert!(output[..length].iter().all(|byte| *byte == 0));
+    assert_eq!(&output[length..], &[0xa7; 3]);
     assert!(index.remove(&file_id)?);
     let error = index
         .resolve(&query, &record.encode(), &mut output)
@@ -189,5 +240,30 @@ fn type6_resolves_real_partial_tail_and_refuses_modified_or_unindexed_sources() 
         .ok_or("unindexed source was accepted")?;
     assert!(matches!(error, Error::NotIndexed));
     assert!(!error.remove_on_demand_record());
+    Ok(())
+}
+
+#[test]
+fn truncating_an_open_source_erases_partial_plaintext() -> TestResult {
+    let directory = Directory::new()?;
+    let path = directory.0.join("source");
+    let body = [0x5a; 32];
+    fs::write(&path, body)?;
+    let block = source::Block::open(
+        &path,
+        OnDemand {
+            file_id: hash512(&body),
+            offset: 0,
+        },
+        BLOCK_BYTES as u64,
+    )?;
+    fs::OpenOptions::new().write(true).open(&path)?.set_len(3)?;
+    let mut output = [0xa7; 32 + TAG_BYTES + 1];
+    assert!(matches!(
+        block.write(&[0; 64], &mut output),
+        Err(Error::SourceChanged)
+    ));
+    assert_eq!(output[..32 + TAG_BYTES], [0; 32 + TAG_BYTES]);
+    assert_eq!(output[32 + TAG_BYTES], 0xa7);
     Ok(())
 }

@@ -105,6 +105,37 @@
       ],
       "type": "object"
     },
+    "publishedReference": {
+      "additionalProperties": false,
+      "properties": {
+        "files": {
+          "additionalProperties": false,
+          "properties": {
+            "archive": {"$ref": "#/$defs/reference"},
+            "signature": {"$ref": "#/$defs/reference"},
+            "signing_key": {"$ref": "#/$defs/reference"},
+            "verification": {"$ref": "#/$defs/reference"}
+          },
+          "required": ["archive", "signature", "signing_key", "verification"],
+          "type": "object"
+        },
+        "source": {
+          "additionalProperties": false,
+          "properties": {
+            "archive_sha256": {"$ref": "#/$defs/digest"},
+            "kind": {"const": "signed-gnu-release"},
+            "signature_sha256": {"$ref": "#/$defs/digest"},
+            "signer_fingerprint": {"type": "string", "pattern": "^[0-9A-F]{40}$"},
+            "source_tree_sha256": {"$ref": "#/$defs/digest"},
+            "version": {"type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"}
+          },
+          "required": ["archive_sha256", "kind", "signature_sha256", "signer_fingerprint", "source_tree_sha256", "version"],
+          "type": "object"
+        }
+      },
+      "required": ["files", "source"],
+      "type": "object"
+    },
     "receipt": {
       "additionalProperties": false,
       "properties": {
@@ -157,6 +188,9 @@
           "minLength": 1,
           "type": "string"
         },
+        "published_reference": {
+          "$ref": "#/$defs/publishedReference"
+        },
         "reference_inputs": {
           "minProperties": 1,
           "type": "object"
@@ -175,9 +209,21 @@
           "$ref": "#/$defs/reference"
         },
         "schema": {
-          "const": 1
+          "enum": [1, 2]
         }
       },
+      "oneOf": [
+        {
+          "properties": {"schema": {"const": 1}},
+          "required": ["reference_revision", "reference_inputs"],
+          "not": {"required": ["published_reference"]}
+        },
+        {
+          "properties": {"schema": {"const": 2}},
+          "required": ["published_reference"],
+          "not": {"anyOf": [{"required": ["reference_revision"]}, {"required": ["reference_inputs"]}]}
+        }
+      ],
       "required": [
         "schema",
         "kind",
@@ -187,8 +233,6 @@
         "adapter",
         "result",
         "implementation_inputs",
-        "reference_revision",
-        "reference_inputs",
         "build",
         "processes",
         "artifacts",

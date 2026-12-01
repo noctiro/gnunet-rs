@@ -1,7 +1,8 @@
 //! Index exact retained frame bytes while writing their owning checkpoint.
 
 use super::{
-    ArchiveSink, Core, Error, Fault, Hash, Mode, Node, RetainedFrame, Selection, SliceSink,
+    ArchiveSink, CheckpointSink, Core, Error, Fault, Hash, Mode, Node, ResidentOriginal,
+    RetainedFrame, Selection, SliceSink,
 };
 use gnunet_crypto::hash256;
 
@@ -160,7 +161,7 @@ impl<const ROOMS: usize> Core<'_, ROOMS> {
         let mut entries = originals.cells[..originals.count].iter();
         let mut released = 0usize;
         for (at, room) in self.rooms.iter() {
-            for (_, node) in room.nodes.iter() {
+            for (_, node) in room.history.iter() {
                 if selection.is_some_and(|selection| selection.contains(at, &node.hash)) {
                     continue;
                 }
@@ -193,7 +194,7 @@ impl<const ROOMS: usize> Core<'_, ROOMS> {
 
         let mut entries = originals.cells[..originals.count].iter();
         for (at, room) in self.rooms.iter_mut() {
-            for (_, node) in room.nodes.iter_mut() {
+            for (_, node) in room.history.iter_mut() {
                 if selection.is_some_and(|selection| selection.contains(at, &node.hash)) {
                     continue;
                 }
@@ -260,10 +261,15 @@ impl<R: FnMut(ArchiveOriginalRange, &mut [u8]) -> Result<(), Error>> ArchiveSink
         self.output.append(value)
     }
 
-    fn original(&mut self, room: &Hash, hash: &Hash, value: &[u8]) -> Result<(), Error> {
+    fn original(
+        &mut self,
+        room: &Hash,
+        hash: &Hash,
+        value: ResidentOriginal<'_>,
+    ) -> Result<(), Error> {
         let offset = self.output.position();
-        self.output.append(value)?;
-        self.originals.insert(*room, *hash, offset, value)
+        self.output.append(value.bytes)?;
+        self.originals.insert(*room, *hash, offset, value.bytes)
     }
 
     fn archived_original(
@@ -280,5 +286,17 @@ impl<R: FnMut(ArchiveOriginalRange, &mut [u8]) -> Result<(), Error>> ArchiveSink
         })?;
         range.offset = offset;
         self.originals.insert_range(*room, *hash, range)
+    }
+}
+
+impl<R: FnMut(ArchiveOriginalRange, &mut [u8]) -> Result<(), Error>> CheckpointSink
+    for IndexedSink<'_, '_, '_, R>
+{
+    fn position(&self) -> usize {
+        self.output.position()
+    }
+
+    fn fill_count(&mut self, at: usize, count: u64) -> Result<(), Error> {
+        self.output.fill_count(at, count)
     }
 }

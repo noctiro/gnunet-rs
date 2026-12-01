@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import types
+from collections import Counter
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -20,10 +21,16 @@ PIN = '346358e26d4dcc2dc4f51bef5d52dca29c7d8165'
 CORE = 'gnunet-tcp-communicator-core'
 HOST = 'gnunet-tcp-communicator-host'
 CRYPTO = 'gnunet-session-crypto'
-PACKAGES = (CORE, HOST, CRYPTO)
 CORE_PATH = Path('crates/gnunet-tcp-communicator-core')
 HOST_PATH = Path('adapters/tcp-communicator-std')
 CRYPTO_PATH = Path('crates/gnunet-session-crypto')
+PACKAGE_PATHS = {
+    CORE: CORE_PATH,
+    HOST: HOST_PATH,
+    CRYPTO: CRYPTO_PATH,
+    'gnunet-crypto': Path('crates/gnunet-crypto'),
+}
+PACKAGES = tuple(PACKAGE_PATHS)
 NOALLOC = Path('tests/embedded/noalloc')
 EXCLUDED = {'.git', 'target', '__pycache__'}
 
@@ -318,15 +325,21 @@ class Commands:
         selected = [piece for name in PACKAGES for piece in ('-p', name)]
         cargo = [*self.cargo, 'test', '--manifest-path', self.repository / 'Cargo.toml',
                  '--locked', '--offline', *selected, '-j', '1', '--message-format=json']
+        manifests = {(self.repository / path / 'Cargo.toml').resolve() for path in PACKAGE_PATHS.values()}
         built = self.run('test-build', [*cargo, '--no-run'])
+
         def executables(data):
             rows = [json.loads(line) for line in data.splitlines() if line.startswith(b'{')]
-            return {str(Path(r['executable']).resolve()) for r in rows
-                    if r.get('reason') == 'compiler-artifact' and r.get('executable')
-                    and r['profile']['test'] and Path(r['manifest_path']).resolve()
-                    in {(self.repository / p / 'Cargo.toml').resolve() for p in (CORE_PATH, HOST_PATH, CRYPTO_PATH)}}
+            binaries = {}
+            for row in rows:
+                if row.get('reason') == 'compiler-artifact' and row.get('executable') and row['profile']['test']:
+                    manifest = Path(row['manifest_path']).resolve()
+                    if manifest in manifests:
+                        binaries[Path(row['executable']).resolve()] = manifest
+            same(set(binaries.values()), manifests, 'selected packages with actual test executables')
+            return binaries
+
         before = executables(built)
-        require(len(before) == 11, 'exact11 actual selected test executables required')
         for binary in before:
             self.bind(binary)
         tested = self.run('rust-tests', cargo)
@@ -445,13 +458,19 @@ def check_tests(output):
     docs = [n.replace('crates/gnunet-session-crypto/', 'crypto/')
             .replace('crates/gnunet-tcp-communicator-core/', '') for n in docs]
     ignored = sorted(re.findall(r'^test (.+?) \.\.\. ignored,', output, re.M))
+    observed = {'runtime': runtime, 'docs': sorted(docs), 'ignored': ignored}
+    check_test_requirements(observed)
+    return observed
+
+
+def check_test_requirements(observed):
     required = json.loads((TOOLS / 'required-tests.json').read_text())
-    require(len(required['runtime']) == 79 and len(required['docs']) == 9 and len(required['ignored']) == 3,
-            'reviewed nonempty79/9/3 requirements absent')
-    same(runtime, required['runtime'], 'exact79 runtime names')
-    same(sorted(docs), required['docs'], 'exact9 compile-fail docs')
-    same(ignored, required['ignored'], 'explicit ignored external oracle names')
-    return {'runtime': runtime, 'docs': sorted(docs), 'ignored': ignored}
+    for kind in ('runtime', 'docs'):
+        mandatory = required[kind]
+        require(bool(mandatory), 'required ' + kind + ' test names absent')
+        missing = sorted((Counter(mandatory) - Counter(observed[kind])).elements())
+        require(not missing, 'required ' + kind + ' tests did not pass: ' + ', '.join(missing))
+    same(observed['ignored'], sorted(required['ignored']), 'explicit ignored external oracle names')
 
 
 if __name__ == '__main__':

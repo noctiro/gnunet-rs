@@ -1,12 +1,17 @@
 //! Active GNUnet v0.29.1 NAMESTORE local IPC. Private zone fields and possibly
 //! private record values are borrowed sensitive material, never diagnostic IDs.
 //! The pinned TX_CONTROL structs have no active message assignment/handler.
+mod store;
+
 use super::{
-    AbsoluteTime, Frame, MessageHeader, MessageType, identity::SecretKeyView, message_type as mt,
+    AbsoluteTime, Frame, MessageHeader, MessageType,
+    identity::{KEY_LEN, SecretKeyView},
+    message_type as mt,
 };
 use core::fmt;
 use gnunet_gnsrecord::{RecordSet, ZoneKey};
 use gnunet_types::Error;
+pub use store::StoreEncoding;
 /// Generic request header: GNUnet header and opaque BE32 request ID.
 pub const HEADER: usize = 8;
 /// Store fixed prefix.
@@ -170,13 +175,14 @@ impl StoreSet<'_> {
         if out.len() < n {
             return Err(Error::Capacity);
         }
-        p16(out, 0, self.label.encoded_len() as u16);
-        p16(out, 2, self.records.bytes.len() as u16);
-        p16(out, 4, self.records.count());
-        p16(out, 6, self.reserved);
-        let end = SET_PREFIX + self.label.encoded_len();
-        self.label.put(&mut out[SET_PREFIX..end]);
-        out[end..n].copy_from_slice(self.records.bytes);
+        let records = store::set_fields(
+            &mut out[..n],
+            self.label,
+            self.records.bytes.len() as u16,
+            self.records.count(),
+            self.reserved,
+        );
+        records.copy_from_slice(self.records.bytes);
         Ok(n)
     }
 }
@@ -287,11 +293,16 @@ pub fn encode_sets(sets: &[StoreSet<'_>], out: &mut [u8]) -> Result<usize, Error
     if out.len() < n {
         return Err(Error::Capacity);
     }
+    write_sets(sets, &mut out[..n])?;
+    Ok(n)
+}
+
+fn write_sets(sets: &[StoreSet<'_>], out: &mut [u8]) -> Result<(), Error> {
     let mut at = 0;
     for s in sets {
         at += s.encode(&mut out[at..])?;
     }
-    Ok(n)
+    Ok(())
 }
 fn b16(b: &[u8], a: usize) -> u16 {
     u16::from_be_bytes([b[a], b[a + 1]])
@@ -610,7 +621,7 @@ impl<'a> Request<'a> {
             Self::Store { sets, .. } => (
                 mt::NAMESTORE_RECORD_STORE,
                 STORE_PREFIX,
-                36,
+                KEY_LEN,
                 sets.bytes.len(),
                 0,
             ),
@@ -687,12 +698,8 @@ impl<'a> Request<'a> {
                 sets,
                 ..
             } => {
-                p16(out, 8, reserved);
-                p16(out, 10, single_tx);
-                p16(out, 12, sets.count);
-                p16(out, 14, 36);
-                out[16..52].copy_from_slice(zone.expose_serialized());
-                out[52..n].copy_from_slice(sets.bytes);
+                let body = store::fields(&mut out[..n], zone, single_tx, reserved, sets.count);
+                body.copy_from_slice(sets.bytes);
             }
             Self::Lookup {
                 zone,

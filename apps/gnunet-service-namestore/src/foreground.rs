@@ -380,7 +380,7 @@ pub(super) async fn run(
     )?;
     let mut resolver = Resolver::new(original_resolver, cleanup.clone());
     // Main already finished every original listener under the target identity.
-    let database = settings.database.open()?.recover()?;
+    let database = settings.database.recover()?;
     let recovered = database.recovered_temporaries();
     let (core, store) = database.into_parts();
     let generation = store.generation();

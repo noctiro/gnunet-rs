@@ -4,20 +4,21 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
-};
-use zeroize::Zeroizing;
+use tokio::{io::AsyncWrite, net::TcpStream};
+use zeroize::{Zeroize, Zeroizing};
 
 /// A qualified original connected socket or native provider connection.
 /// Socket construction does not establish provider recursion exclusion.
 pub struct TcpUpstream(Backend);
 enum Backend {
-    Socket(Option<TcpStream>),
+    Socket(Option<Socket>),
     Native(Box<Native>),
+}
+struct Socket {
+    stream: TcpStream,
+    read_buffer: Option<Zeroizing<Vec<u8>>>,
 }
 struct Native {
     connection: Connection,
@@ -62,7 +63,10 @@ impl From<ReadEnd> for ReadState {
 impl TcpUpstream {
     /// Adopt a connected socket qualified by the caller for this deployment.
     pub fn socket(stream: TcpStream) -> Self {
-        Self(Backend::Socket(Some(stream)))
+        Self(Backend::Socket(Some(Socket {
+            stream,
+            read_buffer: Some(Zeroizing::default()),
+        })))
     }
     /// Adopt the original Network.framework TCP connection for provider traffic.
     pub fn native(connection: Connection) -> Self {
@@ -77,9 +81,9 @@ impl TcpUpstream {
     /// An explicitly supplied socket instead needs a numeric endpoint match.
     pub(super) fn matches_flow(&self, flow: &TcpFlow) -> io::Result<bool> {
         match &self.0 {
-            Backend::Socket(Some(stream)) => Ok(super::same_endpoint(
+            Backend::Socket(Some(socket)) => Ok(super::same_endpoint(
                 flow.remote_addr()?,
-                stream.peer_addr()?,
+                socket.stream.peer_addr()?,
             )),
             Backend::Socket(None) => Err(closed()),
             Backend::Native(native) => Ok(native.connection.matches_tcp_flow(flow)),
@@ -90,7 +94,7 @@ impl TcpUpstream {
     /// A supplied socket's original native peer lookup can fail.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         match &self.0 {
-            Backend::Socket(Some(stream)) => stream.peer_addr(),
+            Backend::Socket(Some(socket)) => socket.stream.peer_addr(),
             Backend::Socket(None) => Err(closed()),
             Backend::Native(native) => {
                 if !native.connection.is_tcp() {
@@ -149,71 +153,108 @@ impl std::fmt::Debug for TcpUpstream {
     }
 }
 impl TcpUpstream {
-    pub(super) fn poll_read(
+    /// Lend one bounded chunk for synchronous consumption. An empty slice marks EOF.
+    pub(super) fn poll_chunk<T>(
         &mut self,
         cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+        maximum: usize,
+        consume: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> Poll<io::Result<T>> {
+        if maximum == 0 {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
         match &mut self.0 {
-            Backend::Socket(Some(stream)) => Pin::new(stream).poll_read(cx, buffer),
+            Backend::Socket(Some(socket)) => socket.poll_chunk(cx, maximum, consume),
             Backend::Socket(None) => Poll::Ready(Err(closed())),
-            Backend::Native(native) => native.poll_read(cx, buffer),
+            Backend::Native(native) => native.poll_chunk(cx, maximum, consume),
         }
     }
-}
-impl TcpUpstream {
     pub(super) fn poll_write(
         &mut self,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
         match &mut self.0 {
-            Backend::Socket(Some(stream)) => Pin::new(stream).poll_write(cx, bytes),
+            Backend::Socket(Some(socket)) => Pin::new(&mut socket.stream).poll_write(cx, bytes),
             Backend::Socket(None) => Poll::Ready(Err(closed())),
             Backend::Native(native) => native.poll_write(cx, bytes),
         }
     }
     pub(super) fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &mut self.0 {
-            Backend::Socket(Some(stream)) => Pin::new(stream).poll_shutdown(cx),
+            Backend::Socket(Some(socket)) => Pin::new(&mut socket.stream).poll_shutdown(cx),
             Backend::Socket(None) => Poll::Ready(Err(closed())),
             Backend::Native(native) => native.poll_shutdown(cx),
         }
     }
 }
-impl Native {
-    fn poll_read(
+impl Socket {
+    fn poll_chunk<T>(
         &mut self,
         cx: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buffer.remaining() == 0 {
-            return Poll::Ready(Ok(()));
+        maximum: usize,
+        consume: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> Poll<io::Result<T>> {
+        let Some(buffer) = &mut self.read_buffer else {
+            return Poll::Ready(consume(&[]));
+        };
+        loop {
+            ready!(self.stream.poll_read_ready(cx))?;
+            if buffer.len() < maximum {
+                let additional = maximum - buffer.len();
+                buffer
+                    .try_reserve_exact(additional)
+                    .map_err(|_| io::ErrorKind::OutOfMemory)?;
+                if buffer.capacity() > maximum {
+                    return Poll::Ready(Err(io::Error::other(
+                        "TCP socket read buffer exceeds configured bound",
+                    )));
+                }
+                buffer.resize(maximum, 0);
+            }
+            match self.stream.try_read(&mut buffer[..maximum]) {
+                Ok(0) => {
+                    self.read_buffer = None;
+                    return Poll::Ready(consume(&[]));
+                }
+                Ok(count) => {
+                    let bytes = &mut buffer[..count];
+                    let result = consume(bytes);
+                    bytes.zeroize();
+                    return Poll::Ready(result);
+                }
+                // try_read clears stale readiness; re-register for the next read.
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) => return Poll::Ready(Err(error)),
+            }
         }
+    }
+}
+impl Native {
+    fn poll_chunk<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        maximum: usize,
+        consume: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> Poll<io::Result<T>> {
         if self.closing {
             return Poll::Ready(Err(closed()));
         }
         if matches!(self.read, ReadState::Idle) {
-            match self.connection.poll_ready(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(result) => result?,
-            }
+            ready!(self.connection.poll_ready(cx))?;
             self.connection
-                .begin_receive(buffer.remaining().min(MAX_DATAGRAM_BYTES))?;
+                .begin_receive(maximum.min(MAX_DATAGRAM_BYTES))?;
             self.read = ReadState::Pending;
         }
         if matches!(self.read, ReadState::Pending) {
             // A final data prefix may arrive with an error after the connection
             // has left Ready. Only new reads depend on current readiness.
-            let result = match self.connection.poll_receive(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Some(result)) => result,
-                Poll::Ready(None) => Err(missing_completion()),
-            };
+            let result = ready!(self.connection.poll_receive(cx))
+                .unwrap_or_else(|| Err(missing_completion()));
             self.read = match result {
                 Ok(received) => {
                     let (bytes, eof, error) = received.into_parts();
-                    ReadState::received(bytes, eof, error)
+                    ReadState::received(Zeroizing::new(bytes), eof, error)
                 }
                 Err(error) => ReadState::Failed(Some(error)),
             };
@@ -223,7 +264,7 @@ impl Native {
                 return Poll::Pending;
             }
         }
-        self.read.deliver(buffer)
+        self.read.deliver(maximum, consume)
     }
     fn poll_write(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
         if self.closing {
@@ -288,7 +329,7 @@ impl Native {
     }
 }
 impl ReadState {
-    fn received(bytes: Vec<u8>, eof: bool, error: Option<io::Error>) -> Self {
+    fn received(bytes: Zeroizing<Vec<u8>>, eof: bool, error: Option<io::Error>) -> Self {
         let after = match error {
             Some(error) => ReadEnd::Error(error),
             None if eof => ReadEnd::Eof,
@@ -298,25 +339,29 @@ impl ReadState {
             after.into()
         } else {
             Self::Buffered(Received {
-                bytes: Zeroizing::new(bytes),
+                bytes,
                 read: 0,
                 after,
             })
         }
     }
-    fn deliver(&mut self, buffer: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn deliver<T>(
+        &mut self,
+        maximum: usize,
+        consume: impl FnOnce(&[u8]) -> io::Result<T>,
+    ) -> Poll<io::Result<T>> {
         match self {
             Self::Buffered(chunk) => {
                 let remaining = &chunk.bytes[chunk.read..];
-                let count = buffer.remaining().min(remaining.len());
-                buffer.put_slice(&remaining[..count]);
+                let count = maximum.min(remaining.len());
+                let result = consume(&remaining[..count]);
                 chunk.read += count;
                 if chunk.read == chunk.bytes.len() {
                     *self = std::mem::replace(&mut chunk.after, ReadEnd::More).into();
                 }
-                Poll::Ready(Ok(()))
+                Poll::Ready(result)
             }
-            Self::End => Poll::Ready(Ok(())),
+            Self::End => Poll::Ready(consume(&[])),
             Self::Failed(error) => Poll::Ready(Err(error.take().unwrap_or_else(closed))),
             Self::Idle | Self::Pending => Poll::Pending,
         }
@@ -340,21 +385,23 @@ mod tests {
 
     #[test]
     fn a_failed_receive_delivers_its_retained_prefix_before_the_error() -> io::Result<()> {
-        let mut read = ReadState::received(
-            b"abc".to_vec(),
-            true,
-            Some(io::ErrorKind::ConnectionReset.into()),
-        );
-        let mut bytes = [0; 2];
-        for expected in [b"ab".as_slice(), b"c".as_slice()] {
-            let mut buffer = ReadBuf::new(&mut bytes);
-            match read.deliver(&mut buffer) {
-                Poll::Ready(Ok(())) if buffer.filled() == expected => {}
-                _ => return Err(io::Error::other("received prefix was lost or reordered")),
+        let bytes = Zeroizing::new(b"abc".to_vec());
+        let original = bytes.as_ptr();
+        let mut read =
+            ReadState::received(bytes, true, Some(io::ErrorKind::ConnectionReset.into()));
+        for (offset, expected) in [(0, b"ab".as_slice()), (2, b"c".as_slice())] {
+            match read.deliver(2, |chunk| {
+                Ok(chunk == expected && chunk.as_ptr() == original.wrapping_add(offset))
+            }) {
+                Poll::Ready(Ok(true)) => {}
+                _ => {
+                    return Err(io::Error::other(
+                        "received prefix was copied, lost or reordered",
+                    ));
+                }
             }
         }
-        let mut buffer = ReadBuf::new(&mut bytes);
-        match read.deliver(&mut buffer) {
+        match read.deliver(2, |_| Ok(())) {
             Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset => Ok(()),
             _ => Err(io::Error::other("the terminal receive error was lost")),
         }

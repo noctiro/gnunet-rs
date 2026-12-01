@@ -9,9 +9,10 @@
 use gnunet_cadet::{
     connection::{
         self, Authentication, Book, FrameSlot, Neighbor, NeighborSlot, OriginSlot, RouteSlot,
+        RouteStorage,
     },
     tunnel::{
-        self, SkippedSlot, Storage, context,
+        self, SkippedChainSlot, SkippedSlot, Storage, context,
         controller::{Controller, Stores},
         identity_dh::{self as pure, Port as DhPort},
     },
@@ -126,31 +127,25 @@ impl Entropy for Draw {
     }
 }
 struct Crypto {
-    a: [SkippedSlot; 2],
-    b: [SkippedSlot; 2],
-    c: [SkippedSlot; 2],
-    d: [SkippedSlot; 2],
+    first_messages: [SkippedSlot; 2],
+    first_chains: [SkippedChainSlot; 2],
+    second_messages: [SkippedSlot; 2],
+    second_chains: [SkippedChainSlot; 2],
 }
 impl Crypto {
     fn new() -> Self {
         Self {
-            a: [const { SkippedSlot::new() }; 2],
-            b: [const { SkippedSlot::new() }; 2],
-            c: [const { SkippedSlot::new() }; 2],
-            d: [const { SkippedSlot::new() }; 2],
+            first_messages: [const { SkippedSlot::new() }; 2],
+            first_chains: [const { SkippedChainSlot::new() }; 2],
+            second_messages: [const { SkippedSlot::new() }; 2],
+            second_chains: [const { SkippedChainSlot::new() }; 2],
         }
     }
-    fn stores(&mut self) -> Stores<'_> {
-        Stores {
-            first: Storage {
-                skipped: &mut self.a,
-                staging: &mut self.b,
-            },
-            second: Storage {
-                skipped: &mut self.c,
-                staging: &mut self.d,
-            },
-        }
+    fn stores(&mut self) -> Result<Stores<'_>, Error> {
+        Ok(Stores {
+            first: Storage::borrowed(&mut self.first_messages, &mut self.first_chains)?,
+            second: Storage::borrowed(&mut self.second_messages, &mut self.second_chains)?,
+        })
     }
 }
 fn setup<'book>(
@@ -309,6 +304,9 @@ fn one_actual_source_serves_two_contexts_reuses_high_water_and_stops_without_rep
         let mut bi1 = connection::Instance::new();
         let mut ns1 = [NeighborSlot::new(); 2];
         let mut rs1 = [RouteSlot::<4>::new(); 2];
+        let mut rs1_cid_order = [0; 2];
+        let mut rs1_endpoint_order = [0; 2];
+        let mut rs1_route_work = [Default::default(); 2];
         let mut os1 = [OriginSlot::new(); 1];
         let mut buf1 = [[0; 512]; 2];
         let mut fs1 = buf1.each_mut().map(|b| FrameSlot::new(b));
@@ -316,7 +314,12 @@ fn one_actual_source_serves_two_contexts_reuses_high_water_and_stops_without_rep
             &mut bi1,
             local,
             &mut ns1,
-            &mut rs1,
+            RouteStorage::new(
+                &mut rs1,
+                &mut rs1_cid_order,
+                &mut rs1_endpoint_order,
+                &mut rs1_route_work,
+            )?,
             &mut os1,
             &mut fs1,
             now,
@@ -325,6 +328,9 @@ fn one_actual_source_serves_two_contexts_reuses_high_water_and_stops_without_rep
         let mut bi2 = connection::Instance::new();
         let mut ns2 = [NeighborSlot::new(); 2];
         let mut rs2 = [RouteSlot::<4>::new(); 2];
+        let mut rs2_cid_order = [0; 2];
+        let mut rs2_endpoint_order = [0; 2];
+        let mut rs2_route_work = [Default::default(); 2];
         let mut os2 = [OriginSlot::new(); 1];
         let mut buf2 = [[0; 512]; 2];
         let mut fs2 = buf2.each_mut().map(|b| FrameSlot::new(b));
@@ -332,7 +338,12 @@ fn one_actual_source_serves_two_contexts_reuses_high_water_and_stops_without_rep
             &mut bi2,
             local,
             &mut ns2,
-            &mut rs2,
+            RouteStorage::new(
+                &mut rs2,
+                &mut rs2_cid_order,
+                &mut rs2_endpoint_order,
+                &mut rs2_route_work,
+            )?,
             &mut os2,
             &mut fs2,
             now,
@@ -346,7 +357,7 @@ fn one_actual_source_serves_two_contexts_reuses_high_water_and_stops_without_rep
             context1,
             port.source(),
             book1.reset_authority(),
-            slots1.stores(),
+            slots1.stores()?,
             tunnel::controller::Limits::default(),
             now,
         )?;
@@ -354,7 +365,7 @@ fn one_actual_source_serves_two_contexts_reuses_high_water_and_stops_without_rep
             context2,
             port.source(),
             book2.reset_authority(),
-            slots2.stores(),
+            slots2.stores()?,
             tunnel::controller::Limits::default(),
             now,
         )?;
@@ -529,6 +540,9 @@ fn cancel_partial_original_drains_same_mq_and_late_result_cannot_complete_next_r
         let mut bi = connection::Instance::new();
         let mut ns = [NeighborSlot::new(); 2];
         let mut rs = [RouteSlot::<4>::new(); 2];
+        let mut rs_cid_order = [0; 2];
+        let mut rs_endpoint_order = [0; 2];
+        let mut rs_route_work = [Default::default(); 2];
         let mut os = [OriginSlot::new(); 1];
         let mut buf = [[0; 512]; 2];
         let mut fs = buf.each_mut().map(|b| FrameSlot::new(b));
@@ -536,7 +550,12 @@ fn cancel_partial_original_drains_same_mq_and_late_result_cannot_complete_next_r
             &mut bi,
             local,
             &mut ns,
-            &mut rs,
+            RouteStorage::new(
+                &mut rs,
+                &mut rs_cid_order,
+                &mut rs_endpoint_order,
+                &mut rs_route_work,
+            )?,
             &mut os,
             &mut fs,
             now,
@@ -548,7 +567,7 @@ fn cancel_partial_original_drains_same_mq_and_late_result_cannot_complete_next_r
             context,
             port.source(),
             book.reset_authority(),
-            slots.stores(),
+            slots.stores()?,
             tunnel::controller::Limits::default(),
             now,
         )?;
@@ -703,6 +722,9 @@ fn closed_unsubmitted_context_cannot_reissue_and_one_slot_serves_new_peers_on_on
             let mut bi = connection::Instance::new();
             let mut ns = [NeighborSlot::new(); 2];
             let mut rs = [RouteSlot::<4>::new(); 2];
+            let mut rs_cid_order = [0; 2];
+            let mut rs_endpoint_order = [0; 2];
+            let mut rs_route_work = [Default::default(); 2];
             let mut os = [OriginSlot::new(); 1];
             let mut buf = [[0; 512]; 2];
             let mut fs = buf.each_mut().map(|b| FrameSlot::new(b));
@@ -710,7 +732,12 @@ fn closed_unsubmitted_context_cannot_reissue_and_one_slot_serves_new_peers_on_on
                 &mut bi,
                 local,
                 &mut ns,
-                &mut rs,
+                RouteStorage::new(
+                    &mut rs,
+                    &mut rs_cid_order,
+                    &mut rs_endpoint_order,
+                    &mut rs_route_work,
+                )?,
                 &mut os,
                 &mut fs,
                 now,
@@ -721,7 +748,7 @@ fn closed_unsubmitted_context_cannot_reissue_and_one_slot_serves_new_peers_on_on
                 context,
                 source,
                 book.reset_authority(),
-                slots.stores(),
+                slots.stores()?,
                 tunnel::controller::Limits::default(),
                 now,
             )?;

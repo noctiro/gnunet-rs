@@ -10,7 +10,9 @@ For an init-managed native node in a vendor image, see the
 ## Android library build
 
 Use the [AAR build script](tools/README.md) to build the Rust archive, JNI
-library and Kotlin API for the ABIs in the [SDK profile](sdk-profile.properties).
+library and Kotlin API for the ABIs in the [SDK profile](sdk-profile.properties):
+`arm64-v8a`, `armeabi-v7a` and `x86_64`. The 32-bit `x86` ABI is tracked as an
+[open dependency gap](../../IMPLEMENTATION_STATUS.md#known-limits).
 
 ```sh
 bash platform/android/tools/build-sdk.sh --rust-targets

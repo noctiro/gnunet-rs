@@ -6,7 +6,7 @@ use crate::{
 };
 use gnunet_client_host::EndpointSource;
 use gnunet_dht_client_host::{self as dht, Action, Cancel, Event, GetId, Progress};
-use gnunet_hello::{AbsoluteTime, Hello, SignatureProfile};
+use gnunet_hello::{AbsoluteTime, SignatureProfile, Workspace};
 use gnunet_types::{Error as Fault, MonoInstant};
 use std::{
     error::Error,
@@ -148,7 +148,7 @@ pub(super) struct Driver<'dht, 'node, 'app> {
     local: [u8; 32],
     policy: Policy,
     jobs: Vec<Job<'dht, 'node, 'app>>,
-    scratch: Vec<u8>,
+    hello: Workspace,
     timer: Option<(Instant, Pin<Box<Sleep>>)>,
     report: Report<'dht>,
 }
@@ -178,16 +178,13 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
         let client = dht::Client::new(instance, source, limits)?;
         let mut jobs = Vec::new();
         jobs.try_reserve_exact(maximum)?;
-        let mut scratch = Vec::new();
-        scratch.try_reserve_exact(65535)?;
-        scratch.resize(65535, 0);
         Ok(Self {
             client,
             timebase,
             local,
             policy,
             jobs,
-            scratch,
+            hello: Workspace::default(),
             timer: None,
             report: Report::default(),
         })
@@ -449,7 +446,7 @@ impl<'dht, 'node, 'app> Driver<'dht, 'node, 'app> {
                             sample.absolute.as_micros(),
                             self.policy.path_peers,
                             self.policy.signature_profile,
-                            &mut self.scratch,
+                            &mut self.hello,
                         ) {
                             Ok(path) => {
                                 self.jobs[index].paths.insert(
@@ -549,14 +546,13 @@ fn validate(
     now: u64,
     maximum: usize,
     signature_profile: SignatureProfile,
-    scratch: &mut [u8],
+    workspace: &mut Workspace,
 ) -> std::result::Result<Candidate, Fault> {
     if result.options & RECORD_ROUTE == 0 || result.expiration.as_micros() < now {
         return Err(Fault::Stale);
     }
-    let hello = Hello::parse_block(
+    let hello = workspace.parse_block(
         result.payload,
-        scratch,
         gnunet_hello::Limits {
             maximum_input_bytes: 65535,
             maximum_address_bytes: 65535,

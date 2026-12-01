@@ -10,6 +10,7 @@ workspace = true
 
 [features]
 default = []
+alloc = []
 dnssec-crypto = [
     "dep:crypto-bigint",
     "dep:ed448-goldilocks",

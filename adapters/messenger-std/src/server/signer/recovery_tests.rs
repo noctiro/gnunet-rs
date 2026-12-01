@@ -1,6 +1,6 @@
 //! Real private PILS sockets with pending and already verified original SIGNs.
 use super::profile_tests::NoEntropy;
-use super::rotation_tests::{apply_next_identity, write_frame, written_request};
+use super::rotation_tests::{apply_next_identity, fill_core_events, write_frame, written_request};
 use super::*;
 use gnunet_pils::{Action, HelloLimits, MasterKey, Profile, Service};
 use gnunet_service_runtime::local::{Listener, Stream};
@@ -96,13 +96,7 @@ pub(super) async fn recover_source<'c, 'slots, 'p>(
     let draft_binding = server.signs[draft].as_ref().ok_or(Fault::Stale)?.binding;
     // Fill the real Core event queue without altering or replacing its owner.
     // The taken draft must survive repeated failure-admission backpressure.
-    loop {
-        match server.core.room([0xfe; 64], None) {
-            Ok(temporary) => server.core.forget_room(temporary)?,
-            Err(core::Error::Protocol(Fault::WouldBlock)) => break,
-            Err(error) => return Err(error.into()),
-        }
-    }
+    fill_core_events(&mut server.core)?;
     for _ in 0..2 {
         if server.apply_retired_signature(draft, &mut |_| {})?
             || server.core.operation_phase(draft_binding.operation())?
@@ -145,7 +139,7 @@ pub(super) async fn recover_source<'c, 'slots, 'p>(
         || server.signs.iter().any(Option::is_some)
         || server
             .core
-            .service_attribution(room, operations[1].1.message())?
+            .service_attribution(room, operations[1].1.message(), server.room_history(room)?)?
             .sender
             != gnunet_crypto::hash512(previous.peer().as_bytes())
     {

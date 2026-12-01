@@ -11,7 +11,7 @@ use crate::{Buffers, Control, Progress};
 use gnunet_client_host::EndpointSource;
 use gnunet_fs::{
     Content,
-    content::{BLOCK_BYTES, BlockKey, Layout, RangeReader, TAG_BYTES, VerifiedRange},
+    content::{BLOCK_BYTES, Layout, RangeReader, TAG_BYTES, VerifiedRange},
 };
 use gnunet_types::{AbsoluteTime, Duration, Error as ProtocolError};
 use gnunet_wire::official::fs::{BlockType, Response};
@@ -186,11 +186,10 @@ pub fn revalidate_prefix(
     if frames.len() > usize::from(layout.levels()) {
         return Err(ProtocolError::Malformed.into());
     }
-    crate::resize(
-        &mut buffers.keys,
-        layout.required_keys(),
-        BlockKey::default(),
-    )?;
+    if frames.is_empty() {
+        return Ok((Progress::default(), None));
+    }
+    buffers.reserve_layout(layout)?;
     let mut reader = RangeReader::new(content, range, &mut buffers.keys)?;
     let mut progress = Progress::default();
     for frame in frames {
@@ -210,7 +209,7 @@ pub fn revalidate_prefix(
         }
         // The original pending NodeRef validates query, size, tag and plaintext
         // key before it authenticates the child references or selected data.
-        if let Some(chunk) = reader.open_next(put.block, &mut buffers.plain)? {
+        if let Some(chunk) = reader.open_next(put.block, &mut buffers.block)? {
             progress.plaintext_bytes += chunk.bytes().len() as u64;
         }
         progress.blocks += 1;
@@ -531,9 +530,7 @@ impl Buffers {
         {
             return Err(snapshot.refuse(cause));
         }
-        if let Err(cause) =
-            crate::resize(&mut self.keys, layout.required_keys(), BlockKey::default())
-        {
+        if let Err(cause) = self.reserve_layout(layout) {
             return Err(snapshot.refuse(cause.into()));
         }
         if snapshot
@@ -569,7 +566,7 @@ impl Buffers {
                 }
                 let bytes = lookup.block()?;
                 let length = bytes.len();
-                if let Some(chunk) = reader.open_next(bytes, &mut self.plain)? {
+                if let Some(chunk) = reader.open_next(bytes, &mut self.block)? {
                     snapshot.progress.plaintext_bytes += chunk.bytes().len() as u64;
                 }
                 snapshot.progress.blocks += 1;

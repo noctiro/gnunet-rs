@@ -2,6 +2,7 @@
 use crate::{
     engine::Core,
     graph::{epoch_kind, peer_kind},
+    operation::OperationDraft,
     state::*,
     *,
 };
@@ -88,7 +89,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             } => (group_keys, recipient),
             DraftAuthority::HistoryRequest { .. } => ([None; 2], None),
         };
-        let slot = self.next_operation_slot(source.room, class)?;
         let timestamp = if epoch_kind(body.kind()) { 0 } else { now };
         let len = body.encoded_len(self.profile)?;
         let full = len
@@ -102,60 +102,48 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         if physical > self.limits.frame_bytes || physical > usize::from(u16::MAX) {
             return Err(Fault::TooLarge.into());
         }
-        let budget = self.remaining_bytes();
-        let vacant = self.rooms.get_mut(source.room)?.operations.vacant()?;
-        let mut hash = [0; 64];
-        let draft = self.work.write(len, budget, |output| {
-            hash = signing::encode(
-                body,
-                self.profile,
-                crypto::signature::SigningHeader {
-                    timestamp: AbsoluteTime::from_micros(timestamp),
-                    sender_id: &sender,
-                    previous: &previous,
-                },
-                output,
-            )?;
-            Ok(())
-        })?;
-        let capacity = draft.capacity();
-        let operation = self.instance.operation_id(source.room, slot);
-        let binding = OperationBinding {
-            source: source.slot,
-            member,
-            message: hash,
-            epoch,
-            identifier: [0; 32],
-            epoch_revision: 0,
-        };
-        let row = OperationRow {
+        let profile = self.profile;
+        self.write_operation(
+            source.room,
             class,
-            #[cfg(feature = "alloc")]
-            join_echo: false,
-            binding,
-            #[cfg(feature = "alloc")]
-            signed_kind: Some(body.kind()),
-            #[cfg(feature = "alloc")]
-            group_keys,
-            #[cfg(feature = "alloc")]
-            recipient,
-            job: Job::Sign {
-                body: Some(draft),
-                kind: body.kind(),
-                public,
-                sender,
-                previous,
-                timestamp,
+            len,
+            |output| {
+                signing::encode(
+                    body,
+                    profile,
+                    crypto::signature::SigningHeader {
+                        timestamp: AbsoluteTime::from_micros(timestamp),
+                        sender_id: &sender,
+                        previous: &previous,
+                    },
+                    output,
+                )
             },
-            phase: OperationPhase::Prepared,
-            deadline,
-            written: 0,
-            charged_bytes: capacity,
-        };
-        vacant.insert(row);
-        self.used += capacity;
-        self.event(Event::OperationChanged(operation, OperationPhase::Prepared))?;
-        Ok((operation, hash))
+            |draft, hash| {
+                let operation = OperationDraft::new(
+                    OperationBinding {
+                        source: source.slot,
+                        member,
+                        message: *hash,
+                        epoch,
+                        identifier: [0; 32],
+                        epoch_revision: 0,
+                    },
+                    Job::Sign {
+                        body: Some(draft),
+                        kind: body.kind(),
+                        public,
+                        sender,
+                        previous,
+                        timestamp,
+                    },
+                    deadline,
+                );
+                #[cfg(feature = "alloc")]
+                let operation = operation.with_signing(body.kind(), group_keys, recipient);
+                operation
+            },
+        )
     }
 
     /// Prepare an official raw peer message for the original caller-owned peer
@@ -261,7 +249,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     request.encode(output)?;
                     Ok(())
                 }) {
-                    Ok(frame) => frame,
+                    Ok((frame, ())) => frame,
                     Err(error) => return Err((error, input)),
                 }
             }
@@ -504,12 +492,8 @@ fn observe_deadline(min: &mut Option<u64>, time: u64) {
 
 fn semantic_deadline(room: &RoomRow<'_>) -> Option<u64> {
     let mut min = None;
-    for (_, node) in room.nodes.iter() {
-        if node.phase != MessagePhase::Deleted
-            && let Some(deadline) = node.delete_at
-        {
-            observe_deadline(&mut min, deadline);
-        }
+    if let Some(deadline) = room.history.deletion_deadline() {
+        observe_deadline(&mut min, deadline);
     }
     for (_, subscription) in room.subscriptions.iter() {
         if !subscription.keep_alive {
@@ -529,9 +513,7 @@ fn semantic_deadline(room: &RoomRow<'_>) -> Option<u64> {
             if group.appeal.is_some() {
                 observe_deadline(&mut min, group.appeal_until);
             }
-            if group.proposal.is_some() {
-                observe_deadline(&mut min, group.expires);
-            }
+            observe_deadline(&mut min, group.expires);
         }
     }
     min

@@ -27,7 +27,7 @@ use gnunet_service_runtime::{
     clock::{ClockSubscription, RuntimeClock},
     framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
 };
-use gnunet_types::Error as ProtocolError;
+use gnunet_types::{Error as ProtocolError, Rejected};
 use gnunet_wire::official::AbsoluteTime;
 use std::{
     future::{Future, poll_fn},
@@ -129,7 +129,7 @@ pub enum Progress<'a> {
         /// Retained bounded logical state after retirement.
         retained: Snapshot,
     },
-    /// Retained complete input could not be copied; no logical state was applied.
+    /// Complete input remains available for retry; no logical state was applied.
     Capacity(Epoch<'a>),
     /// Failed original native connect with retained source scheduling.
     ConnectRetry {
@@ -158,13 +158,12 @@ pub enum Progress<'a> {
 pub struct Client<'a> {
     physical: Physical<'a>,
     core: Core<'a>,
-    hello_scratch: Vec<u8>,
     read_first: bool,
     closed: bool,
 }
 impl<'a> Client<'a> {
-    /// Reserve bounded protocol metadata, HELLO scratch and one canonical-clock
-    /// subscription without starting native IO.
+    /// Reserve bounded protocol metadata and a canonical clock subscription
+    /// without starting native IO.
     pub fn new(
         instance: &'a mut Instance,
         source: EndpointSource,
@@ -172,16 +171,10 @@ impl<'a> Client<'a> {
     ) -> Result<Self, Error> {
         limits.validate()?;
         let core = Core::new(instance, limits.protocol)?;
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(limits.hello.maximum_address_bytes)
-            .map_err(|_| ProtocolError::Capacity)?;
-        scratch.resize(limits.hello.maximum_address_bytes, 0);
         let physical = Physical::new(source, limits)?;
         Ok(Self {
             physical,
             core,
-            hello_scratch: scratch,
             read_first: false,
             closed: false,
         })
@@ -201,6 +194,18 @@ impl<'a> Client<'a> {
     /// Admit one original PUT; no service ACK exists and loss never replays it.
     pub fn put(&mut self, put: ipc::Put<'_>) -> Result<OperationId<'a>, Error> {
         Ok(self.core.put(put)?)
+    }
+    /// Use one owned frame's suffix for an official PUT, reusing its allocation when it fits.
+    ///
+    /// # Errors
+    /// Rejection returns the original frame and does not admit a one-shot operation.
+    pub fn put_from_frame(
+        &mut self,
+        prefix: &ipc::PutPrefix,
+        source: OwnedFrame,
+        payload_offset: usize,
+    ) -> Result<OperationId<'a>, Rejected<OwnedFrame>> {
+        self.core.put_from_frame(prefix, source, payload_offset)
     }
     /// Cancel only this original one-shot. Issued bytes keep their immutable FIFO.
     pub fn cancel(&mut self, operation: OperationId<'a>) -> Result<Cancel, Error> {
@@ -229,9 +234,10 @@ impl<'a> Client<'a> {
         url: &[u8],
         now: AbsoluteTime,
     ) -> Result<(OperationId<'a>, gnunet_hello::SignatureCoverage), Error> {
+        let mut workspace = gnunet_hello::Workspace::default();
         Ok(self.core.offer_hello(
             url,
-            &mut self.hello_scratch,
+            gnunet_hello::Scratch::Growable(&mut workspace),
             self.physical.limits.hello,
             now,
         )?)
@@ -330,27 +336,21 @@ impl<'a> Client<'a> {
         self.physical.recover_ports()
     }
     fn dispatch(&mut self, epoch: Epoch<'a>) -> Result<Progress<'a>, Error> {
-        let input = self
+        let framed = self
             .physical
             .framed
-            .as_ref()
-            .ok_or(ProtocolError::NotReady)?
-            .frame()
+            .as_mut()
             .ok_or(ProtocolError::NotReady)?;
-        let received = match self.core.receive(epoch, input) {
+        let received = match framed
+            .with_frame_input(|input| self.core.receive_input(epoch, input))
+            .ok_or(ProtocolError::NotReady)?
+        {
             Ok(event) => event,
             Err(ProtocolError::Capacity) => return Ok(Progress::Capacity(epoch)),
             Err(error) => return self.retire_failed(LossCause::Protocol(error)),
         };
-        if !self
-            .physical
-            .framed
-            .as_mut()
-            .ok_or(ProtocolError::NotReady)?
-            .release_frame()
-        {
-            return Err(ProtocolError::Stale.into());
-        }
+        // A transfer already advanced the cursor; cached and ignored frames still need release.
+        framed.release_frame();
         // An accepted connection alone may immediately close again. Reset the
         // failure streak only after a whole valid response addresses an
         // original live recipient; unrelated/canceled input grants no health.
@@ -373,10 +373,8 @@ impl<'a> Client<'a> {
         }
         framed.reserve(n, Class::Ordinary)?;
         let output = self.core.outbound()?.ok_or(ProtocolError::Stale)?;
-        let (attempt, bytes) = output.into_parts();
-        if let Err(rejected) =
-            framed.enqueue_owned(OwnedFrame::new(bytes), attempt, Class::Ordinary)
-        {
+        let (attempt, frame) = output.into_parts();
+        if let Err(rejected) = framed.enqueue_owned(frame, attempt, Class::Ordinary) {
             return self
                 .retire_failed(LossCause::Resource(rejected.reason))
                 .map(Some);

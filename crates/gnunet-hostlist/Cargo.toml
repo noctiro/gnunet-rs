@@ -6,12 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = []
-alloc = ["dep:zeroize"]
+alloc = ["dep:gnunet-hello", "dep:gnunet-resources", "dep:zeroize"]
 std = ["alloc", "gnunet-types/std"]
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
-gnunet-hello.workspace = true
+gnunet-hello = { workspace = true, optional = true }
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 zeroize = { workspace = true, features = ["alloc"], optional = true }
+[dev-dependencies]
+gnunet-crypto.workspace = true
 [lints]
 workspace = true

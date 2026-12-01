@@ -112,6 +112,47 @@ fn keyword_task(path: &Path, query: &[u8]) -> TestResult<Task> {
         Limits::default(),
     )?)
 }
+
+#[test]
+fn parking_keeps_the_original_lock_and_rechecks_the_wal() -> TestResult {
+    let temporary = Temporary::new()?;
+    let path = temporary.0.join("keywords");
+    let query = b"gnunet://fs/ksk/alpha+beta";
+    let task = keyword_task(&path, query)?;
+    let id = *task.task_id();
+    let parked = task.park();
+    let second_writer = Task::open(&path, store::Limits::default())
+        .err()
+        .ok_or("parked task released its original lock")?;
+    assert!(matches!(
+        &second_writer.cause,
+        Some(Cause::Storage(e)) if e.failure().kind == store::FailureKind::Locked
+    ));
+    assert_eq!(parked.task_id(), &id);
+
+    let reloaded = parked.activate()?;
+    assert_eq!(reloaded.task_id(), &id);
+    assert_eq!(reloaded.status().phase, Phase::Ready);
+    assert!(matches!(
+        &reloaded.manifest().plan.artifact,
+        Artifact::Keywords { query_uri, .. } if query_uri == query
+    ));
+    let parked = reloaded.park();
+    let wal = path.join("records.wal");
+    let mut bytes = fs::read(&wal)?;
+    *bytes.last_mut().ok_or("missing WAL checksum")? ^= 1;
+    fs::write(wal, &bytes)?;
+    let refused = parked
+        .activate()
+        .err()
+        .ok_or("activation accepted altered original history")?;
+    assert!(matches!(
+        &refused.cause,
+        Some(Cause::Storage(e)) if e.failure().kind == store::FailureKind::Checksum
+    ));
+    Ok(())
+}
+
 async fn frame(stream: &mut UnixStream) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     stream.read_exact(&mut header).await?;

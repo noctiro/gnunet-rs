@@ -7,24 +7,30 @@
 //! Datagram callbacks remain live, and retries continue, until cancel or stop.
 #![forbid(unsafe_code)]
 
+mod admission;
+mod sockets;
+pub use admission::{resolve_vacant_with_system_entropy, resolve_with_system_entropy};
 use gnunet_dnsstub::{Action, HeapDnsStub as Core};
 pub use gnunet_dnsstub::{
     Admission, DropReason, Family, RequestId, ServerId, SocketId, Stopped, UnverifiedDatagram,
 };
-use gnunet_service_runtime::network::SocketPolicy;
+pub use gnunet_service_runtime::network::DatagramScratch;
+use gnunet_service_runtime::network::{
+    DatagramRead, DatagramReceiveError, ReceivedDatagram, SocketPolicy,
+};
 use gnunet_types::{Duration, Error, MonoInstant};
 use socket2::SockRef;
+use sockets::Sockets;
 use std::{
     fmt,
     future::Future,
     io,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    pin::Pin,
+    pin::{Pin, pin},
     task::{Context, Poll},
     time::Duration as StdDuration,
 };
 use tokio::{
-    io::ReadBuf,
     net::UdpSocket,
     time::{Instant, Sleep},
 };
@@ -99,7 +105,7 @@ pub enum Discard {
         limit: usize,
     },
 }
-/// Synchronous actual I/O observations, borrowing response data for one callback.
+/// Synchronous actual I/O observations, including the original receive buffer loan.
 #[derive(Debug)]
 pub enum Event<'a> {
     /// The lazy bind/registration really completed or failed.
@@ -122,7 +128,7 @@ pub enum Event<'a> {
         result: io::Result<usize>,
     },
     /// Raw source-matching data, without DNS-ID/QR validation or completion.
-    Datagram(UnverifiedDatagram<'a>),
+    Datagram(Datagram<'a>),
     /// One consumed packet was ignored; its truncated bytes are not exposed.
     Discarded {
         /// Original cache generation that consumed the datagram.
@@ -148,11 +154,40 @@ pub enum Event<'a> {
         error: io::Error,
     },
 }
-struct Cached {
-    id: SocketId,
-    local: SocketAddr,
-    socket: std::sync::Arc<UdpSocket>,
+
+/// Complete source-matching data and its original DNSSTUB request token.
+///
+/// Source matching does not authenticate the data or match its DNS ID.
+#[derive(Debug)]
+pub struct Datagram<'a> {
+    request: RequestId,
+    packet: ReceivedDatagram<'a>,
 }
+
+impl Datagram<'_> {
+    /// Borrow the original token, numeric sender and complete wire bytes.
+    #[must_use]
+    pub fn as_unverified(&self) -> UnverifiedDatagram<'_> {
+        UnverifiedDatagram {
+            request: self.request,
+            source: self.packet.source(),
+            bytes: self.packet.bytes(),
+        }
+    }
+
+    /// Keep the original receive buffer and token beyond this callback.
+    ///
+    /// No bytes are copied. Dropping the returned datagram releases its buffer
+    /// for reuse; other receives may need temporary storage while it is held.
+    #[must_use]
+    pub fn into_retained(self) -> Datagram<'static> {
+        Datagram {
+            request: self.request,
+            packet: self.packet.into_retained(),
+        }
+    }
+}
+
 struct ReservedSocket {
     id: SocketId,
     local: SocketAddr,
@@ -199,14 +234,10 @@ impl SocketReservations {
         !stub.core.is_stopped()
             && self.sockets.len() == stub.core.slot_count()
             && self.sockets.iter().all(|reserved| {
-                stub.caches
-                    .get(reserved.id.slot() as usize)
-                    .and_then(|slot| slot[family_index(reserved.id.family())].as_ref())
-                    .is_some_and(|cached| {
-                        cached.id == reserved.id
-                            && stub.core.owns_socket(cached.id)
-                            && std::sync::Arc::ptr_eq(&cached.socket, &reserved._socket)
-                    })
+                stub.caches.get(reserved.id).is_some_and(|cached| {
+                    stub.core.owns_socket(cached.id)
+                        && std::sync::Arc::ptr_eq(&cached.socket, &reserved._socket)
+                })
             })
     }
     /// Borrow the actual original UDP socket owners for native policy setup.
@@ -219,68 +250,27 @@ impl SocketReservations {
         self.sockets.iter().map(|socket| (socket.id, socket.local))
     }
 }
-type CacheSlot = [Option<Cached>; 2];
 #[derive(Default)]
 struct RetryTimer {
     at: Option<MonoInstant>,
     sleep: Option<Pin<Box<Sleep>>>,
-}
-fn family_index(f: Family) -> usize {
-    match f {
-        Family::V4 => 0,
-        Family::V6 => 1,
-    }
 }
 fn clock(epoch: Instant) -> Result<MonoInstant, Error> {
     u64::try_from(epoch.elapsed().as_micros())
         .map(MonoInstant)
         .map_err(|_| Error::Overflow)
 }
-fn unbiased_with(
-    bound: u32,
-    mut draw: impl FnMut() -> Result<u32, getrandom::Error>,
-) -> Result<u32, getrandom::Error> {
-    // Bound is nonzero because Core::start validates the request pool.
-    let threshold = bound.wrapping_neg() % bound;
-    loop {
-        let n = draw()?;
-        if n >= threshold {
-            return Ok(n % bound);
-        }
-    }
-}
-fn admit<const R: usize, const N: usize, const S: usize>(
-    core: &mut Core<R, N, S>,
-    epoch: Instant,
-    query: &[u8],
-) -> Result<Admission, HostError> {
-    let mut error = None;
-    let result = core.resolve(query, clock(epoch)?, |bound| {
-        unbiased_with(bound, getrandom::u32).map_err(|e| {
-            error = Some(e);
-            Error::Io
-        })
-    });
-    if let Some(e) = error {
-        return Err(HostError::Entropy(e));
-    }
-    result.map_err(Into::into)
-}
 fn stop<const R: usize, const N: usize, const S: usize>(
     core: &mut Core<R, N, S>,
-    caches: &mut [CacheSlot],
+    caches: &mut Sockets,
     timer: &mut RetryTimer,
 ) -> Stopped {
     let stopped = core.stop();
     clear_socket_cache(caches, timer);
     stopped
 }
-fn clear_socket_cache(caches: &mut [CacheSlot], timer: &mut RetryTimer) {
-    for pair in caches {
-        for cached in pair {
-            *cached = None;
-        }
-    }
+fn clear_socket_cache(caches: &mut Sockets, timer: &mut RetryTimer) {
+    caches.clear();
     *timer = RetryTimer::default();
 }
 /// Restricted synchronous callback operations. Mutations take effect before the
@@ -288,7 +278,7 @@ fn clear_socket_cache(caches: &mut [CacheSlot], timer: &mut RetryTimer) {
 /// Resolve returns its evicted failure token explicitly, even within callbacks.
 pub struct CallbackContext<'a, const R: usize, const N: usize, const S: usize> {
     core: &'a mut Core<R, N, S>,
-    caches: &'a mut [CacheSlot],
+    caches: &'a mut Sockets,
     timer: &'a mut RetryTimer,
     epoch: Instant,
 }
@@ -309,7 +299,7 @@ impl<const R: usize, const N: usize, const S: usize> CallbackContext<'_, R, N, S
     /// request's explicit failure is Admission.evicted; it is not silently lost.
     #[must_use = "Inspect Admission.evicted and notify that original request of replacement failure."]
     pub fn resolve(&mut self, query: &[u8]) -> Result<Admission, HostError> {
-        admit(self.core, self.epoch, query)
+        resolve_with_system_entropy(self.core, query, clock(self.epoch)?)
     }
     /// Retained packet for this exact active request, used by the UDP runtime.
     /// This read proves neither transmission nor response validity.
@@ -332,7 +322,7 @@ impl<const R: usize, const N: usize, const S: usize> CallbackContext<'_, R, N, S
     /// Count of real cached sockets, including canceled request slots.
     #[must_use]
     pub fn cached_socket_count(&self) -> usize {
-        self.caches.iter().flatten().filter(|v| v.is_some()).count()
+        self.caches.len()
     }
 }
 /// All seven official stub operations with a caller-driven UDP runtime.
@@ -340,20 +330,18 @@ impl<const R: usize, const N: usize, const S: usize> CallbackContext<'_, R, N, S
 /// At most two actual sockets are retained per slot, independently by family.
 pub struct DnsStub<const R: usize, const N: usize, const S: usize> {
     core: Core<R, N, S>,
-    caches: Vec<CacheSlot>,
-    buffer: Vec<u8>,
-    max_response: usize,
+    caches: Sockets,
+    datagrams: DatagramScratch,
     epoch: Instant,
     timer: RetryTimer,
-    read_cursor: usize,
     action_first: bool,
     reserved: Option<Family>,
     socket_policy: SocketPolicy,
 }
 impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
     /// Construct outside or inside Tokio, without opening sockets. Responses are
-    /// limited explicitly (12..=65535); receive storage is limit+1, so oversize
-    /// datagrams cannot be mistaken for complete packets.
+    /// limited explicitly (12..=65535). Receive storage is allocated on first
+    /// readiness and includes an extra byte to detect oversized datagrams.
     pub fn start(num_sockets: usize, max_response: usize) -> Result<Self, Error> {
         Self::start_with_socket_policy(num_sockets, max_response, SocketPolicy::default())
     }
@@ -365,28 +353,32 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         max_response: usize,
         socket_policy: SocketPolicy,
     ) -> Result<Self, Error> {
-        if !(12..=65535).contains(&max_response) {
+        Self::start_with_datagram_scratch(
+            num_sockets,
+            DatagramScratch::new(max_response)?,
+            socket_policy,
+        )
+    }
+
+    /// Construct a stub with independent sockets, requests and retry state.
+    /// A cloned workspace reuses receive storage across those stubs. Its
+    /// packet limit must be at least one DNS header (12 bytes).
+    pub fn start_with_datagram_scratch(
+        num_sockets: usize,
+        datagrams: DatagramScratch,
+        socket_policy: SocketPolicy,
+    ) -> Result<Self, Error> {
+        if datagrams.maximum() < 12 {
             return Err(Error::InvalidInput);
         }
         let core = gnunet_dnsstub::DnsStub::<R, N, S>::start_heap(num_sockets)?;
-        let mut caches = Vec::new();
-        caches
-            .try_reserve_exact(core.slot_count())
-            .map_err(|_| Error::Capacity)?;
-        caches.resize_with(core.slot_count(), || [None, None]);
-        let mut buffer = Vec::new();
-        buffer
-            .try_reserve_exact(max_response + 1)
-            .map_err(|_| Error::Capacity)?;
-        buffer.resize(max_response + 1, 0);
+        let caches = Sockets::new(core.slot_count())?;
         Ok(Self {
             core,
             caches,
-            buffer,
-            max_response,
+            datagrams,
             epoch: Instant::now(),
             timer: RetryTimer::default(),
-            read_cursor: 0,
             action_first: true,
             reserved: None,
             socket_policy,
@@ -425,7 +417,20 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
     /// I/O occurs until drive; evicted is a required original failure notification.
     #[must_use = "Inspect Admission.evicted and notify that original request of replacement failure."]
     pub fn resolve(&mut self, query: &[u8]) -> Result<Admission, HostError> {
-        admit(&mut self.core, self.epoch, query)
+        resolve_with_system_entropy(&mut self.core, query, clock(self.epoch)?)
+    }
+    /// Copy a query into an empty slot without replacing any live request.
+    ///
+    /// # Errors
+    /// Preserves DNSSTUB capacity, query, clock and entropy failures.
+    pub fn resolve_vacant(&mut self, query: &[u8]) -> Result<RequestId, HostError> {
+        resolve_vacant_with_system_entropy(&mut self.core, query, clock(self.epoch)?)
+    }
+    /// Whether a live request must retire before a slot can accept new work.
+    /// Generation exhaustion is a permanent refusal rather than a wait.
+    #[must_use]
+    pub fn vacant_admission_blocked(&self) -> bool {
+        self.core.vacant_admission_blocked()
     }
     /// Retained packet for this exact active request, used by the UDP runtime.
     /// This read proves neither transmission nor response validity.
@@ -473,14 +478,12 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
     /// Number of actual sockets retained, including canceled request slots.
     #[must_use]
     pub fn cached_socket_count(&self) -> usize {
-        self.caches.iter().flatten().filter(|v| v.is_some()).count()
+        self.caches.len()
     }
     /// Actual bound address and exact cache token, without an extra syscall.
     #[must_use]
     pub fn cached_socket(&self, slot: usize, family: Family) -> Option<(SocketId, SocketAddr)> {
-        self.caches.get(slot)?[family_index(family)]
-            .as_ref()
-            .map(|c| (c.id, c.local))
+        self.caches.at(slot, family).map(|c| (c.id, c.local))
     }
     /// Bind every configured slot for one family, then freeze the socket set.
     /// Use before capture-filter installation and before admitting queries. No
@@ -506,20 +509,13 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
                 } else {
                     self.core.prepare_socket(slot, family)?
                 };
-                let cached = match self.bind(id) {
-                    Ok(cached) => cached,
-                    Err(error) => {
-                        self.core.socket_opened(id, false)?;
-                        return Err(error.into());
-                    }
-                };
-                self.core.socket_opened(id, true)?;
+                let local = self.open_cached(id)??;
+                let cached = self.caches.get(id).ok_or(Error::StaleGeneration)?;
                 sockets.push(ReservedSocket {
                     id,
-                    local: cached.local,
+                    local,
                     _socket: std::sync::Arc::clone(&cached.socket),
                 });
-                self.caches[slot][family_index(family)] = Some(cached);
             }
             Ok(())
         })();
@@ -530,12 +526,12 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         self.reserved = Some(family);
         Ok(SocketReservations { sockets })
     }
-    fn bind(&self, socket: SocketId) -> io::Result<Cached> {
+    fn bind(policy: &SocketPolicy, socket: SocketId) -> io::Result<(SocketAddr, UdpSocket)> {
         let address = match socket.family() {
             Family::V4 => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
             Family::V6 => SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
         };
-        let raw = self.socket_policy.open_udp(address)?;
+        let raw = policy.open_udp(address)?;
         #[cfg(windows)]
         {
             use std::os::windows::io::AsSocket;
@@ -549,12 +545,24 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         raw.bind(&address.into())?;
         let standard: std::net::UdpSocket = raw.into();
         let local = standard.local_addr()?;
-        let socket_io = UdpSocket::from_std(standard)?;
-        Ok(Cached {
-            id: socket,
-            local,
-            socket: std::sync::Arc::new(socket_io),
-        })
+        Ok((local, UdpSocket::from_std(standard)?))
+    }
+    fn open_cached(&mut self, socket: SocketId) -> Result<io::Result<SocketAddr>, Error> {
+        let result = if self.reserved.is_some() {
+            Err(io::Error::other(
+                "reserved DNSSTUB sockets cannot be replaced or extended",
+            ))
+        } else {
+            self.caches
+                .open(socket, || Self::bind(&self.socket_policy, socket))
+        };
+        if let Err(error) = self.core.socket_opened(socket, result.is_ok()) {
+            if result.is_ok() {
+                self.caches.retire(socket, false);
+            }
+            return Err(error);
+        }
+        Ok(result)
     }
     fn context(&mut self) -> CallbackContext<'_, R, N, S> {
         CallbackContext {
@@ -570,26 +578,10 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         callback: &mut impl FnMut(Event<'_>, &mut CallbackContext<'_, R, N, S>) -> Flow,
     ) -> Result<Flow, HostError> {
         let event = match action {
-            Action::OpenSocket { socket } => {
-                let cached = if self.reserved.is_some() {
-                    Err(io::Error::other(
-                        "reserved DNSSTUB sockets cannot be replaced or extended",
-                    ))
-                } else {
-                    self.bind(socket)
-                };
-                self.core.socket_opened(socket, cached.is_ok())?;
-                let result = match cached {
-                    Ok(cached) => {
-                        let local = cached.local;
-                        self.caches[socket.slot() as usize][family_index(socket.family())] =
-                            Some(cached);
-                        Ok(local)
-                    }
-                    Err(e) => Err(e),
-                };
-                Event::SocketOpened { socket, result }
-            }
+            Action::OpenSocket { socket } => Event::SocketOpened {
+                socket,
+                result: self.open_cached(socket)?,
+            },
             Action::Send {
                 attempt,
                 request,
@@ -597,10 +589,7 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
                 destination,
                 len,
             } => {
-                let cached = self.caches[socket.slot() as usize][family_index(socket.family())]
-                    .as_ref()
-                    .filter(|c| c.id == socket)
-                    .ok_or(Error::StaleGeneration)?;
+                let cached = self.caches.get(socket).ok_or(Error::StaleGeneration)?;
                 let bytes = self.core.query(request)?;
                 if bytes.len() != len {
                     return Err(Error::InvalidInput.into());
@@ -609,7 +598,9 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
                 // cache. All send errors keep the request/socket and its retry.
                 let result =
                     SockRef::from(cached.socket.as_ref()).send_to(bytes, &destination.into());
-                self.core.sent(attempt)?;
+                for id in self.core.sent(attempt)?.into_iter().flatten() {
+                    self.caches.arm(id)?;
+                }
                 Event::Sent {
                     request,
                     socket,
@@ -642,9 +633,7 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         // Validate the original core generation before dropping any real owner.
         // A stale read result cannot close its replacement cache generation.
         self.core.socket_failed(socket)?;
-        if self.reserved.is_none() {
-            self.caches[socket.slot() as usize][family_index(socket.family())] = None;
-        }
+        self.caches.retire(socket, self.reserved.is_some());
         Ok(callback(
             Event::ReceiveFailed { socket, error },
             &mut self.context(),
@@ -655,47 +644,39 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         context: &mut Context<'_>,
         callback: &mut impl FnMut(Event<'_>, &mut CallbackContext<'_, R, N, S>) -> Flow,
     ) -> Result<Option<Flow>, HostError> {
-        let total = self.core.slot_count() * 2;
-        for offset in 0..total {
-            let index = (self.read_cursor + offset) % total;
-            let slot = index / 2;
-            let family = if index.is_multiple_of(2) {
-                Family::V4
-            } else {
-                Family::V6
+        let (id, error) = {
+            let Poll::Ready((id, result)) = self.caches.poll(context, &self.datagrams, |id| {
+                self.core
+                    .readable_socket_at(id.slot() as usize, id.family())
+                    == Some(id)
+            }) else {
+                return Ok(None);
             };
-            let Some(id) = self.core.readable_socket_at(slot, family) else {
-                continue;
-            };
-            let Some(cached) = self.caches[slot][family_index(family)]
-                .as_ref()
-                .filter(|c| c.id == id)
-            else {
-                return Err(Error::StaleGeneration.into());
-            };
-            let mut buffer = ReadBuf::new(&mut self.buffer);
-            match cached.socket.poll_recv_from(context, &mut buffer) {
-                Poll::Pending => {}
-                Poll::Ready(Ok(source)) => {
-                    let len = buffer.filled().len();
-                    self.read_cursor = (index + 1) % total;
-                    let event = if len > self.max_response {
-                        Event::Discarded {
+            match result {
+                Err(error) => (id, error),
+                Ok(datagram) => {
+                    let event = match datagram {
+                        DatagramRead::Complete(packet) => {
+                            let source = packet.source();
+                            match self.core.receive(id, source, packet.bytes()) {
+                                Ok(data) => Event::Datagram(Datagram {
+                                    request: data.request,
+                                    packet,
+                                }),
+                                Err(reason) => Event::Discarded {
+                                    socket: id,
+                                    source,
+                                    reason: Discard::Core(reason),
+                                },
+                            }
+                        }
+                        DatagramRead::Oversized { source, .. } => Event::Discarded {
                             socket: id,
                             source,
                             reason: Discard::Oversize {
-                                limit: self.max_response,
+                                limit: self.datagrams.maximum(),
                             },
-                        }
-                    } else {
-                        match self.core.receive(id, source, &self.buffer[..len]) {
-                            Ok(data) => Event::Datagram(data),
-                            Err(reason) => Event::Discarded {
-                                socket: id,
-                                source,
-                                reason: Discard::Core(reason),
-                            },
-                        }
+                        },
                     };
                     let mut callback_context = CallbackContext {
                         core: &mut self.core,
@@ -705,13 +686,14 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
                     };
                     return Ok(Some(callback(event, &mut callback_context)));
                 }
-                Poll::Ready(Err(error)) => {
-                    self.read_cursor = (index + 1) % total;
-                    return self.receive_failed(id, error, callback).map(Some);
-                }
             }
+        };
+        match error {
+            DatagramReceiveError::Socket(error) => {
+                self.receive_failed(id, error, callback).map(Some)
+            }
+            DatagramReceiveError::Allocation(_) => Err(Error::Capacity.into()),
         }
-        Ok(None)
     }
     fn poll_retry(&mut self, context: &mut Context<'_>) -> Result<Poll<()>, HostError> {
         let next = self.core.next_wakeup();
@@ -740,7 +722,7 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
     fn poll_drive(
         &mut self,
         context: &mut Context<'_>,
-        budget: &mut Option<Pin<Box<Sleep>>>,
+        mut budget: Pin<&mut Option<Sleep>>,
         callback: &mut impl FnMut(Event<'_>, &mut CallbackContext<'_, R, N, S>) -> Flow,
     ) -> Poll<Result<Progress, HostError>> {
         for _ in 0..32 {
@@ -749,7 +731,8 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
             }
             if budget
                 .as_mut()
-                .is_some_and(|sleep| sleep.as_mut().poll(context).is_ready())
+                .as_pin_mut()
+                .is_some_and(|sleep| Instant::now() >= sleep.deadline())
             {
                 return Poll::Ready(Ok(Progress::WaitDeadline));
             }
@@ -784,6 +767,14 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
             if self.poll_retry(context)?.is_ready() {
                 continue;
             }
+            // The timer wakes an idle turn; its resolution cannot admit work past the deadline.
+            if budget
+                .as_mut()
+                .as_pin_mut()
+                .is_some_and(|sleep| sleep.poll(context).is_ready())
+            {
+                return Poll::Ready(Ok(Progress::WaitDeadline));
+            }
             return Poll::Pending;
         }
         context.waker().wake_by_ref();
@@ -798,8 +789,9 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         deadline: Option<Instant>,
         mut callback: impl FnMut(Event<'_>, &mut CallbackContext<'_, R, N, S>) -> Flow,
     ) -> Result<Progress, HostError> {
-        let mut budget = deadline.map(|at| Box::pin(tokio::time::sleep_until(at)));
-        std::future::poll_fn(|context| self.poll_drive(context, &mut budget, &mut callback)).await
+        let mut budget = pin!(deadline.map(tokio::time::sleep_until));
+        std::future::poll_fn(|context| self.poll_drive(context, budget.as_mut(), &mut callback))
+            .await
     }
 }
 impl<const R: usize, const N: usize, const S: usize> Drop for DnsStub<R, N, S> {
@@ -809,7 +801,6 @@ impl<const R: usize, const N: usize, const S: usize> Drop for DnsStub<R, N, S> {
 }
 #[cfg(test)]
 mod tests {
-    use super::unbiased_with;
     #[test]
     fn heap_tables_keep_the_native_owner_independent_of_capacity() -> Result<(), gnunet_types::Error>
     {
@@ -822,21 +813,15 @@ mod tests {
             return Err(Error::Conflict);
         }
         let stub = Resolver::start(3, 512)?;
-        if stub.caches.len() != 3 || stub.cached_socket_count() != 0 || stub.buffer.len() != 513 {
+        if stub.slot_count() != 3
+            || stub.cached_socket_count() != 0
+            || stub.datagrams.maximum() != 512
+        {
             return Err(Error::Conflict);
         }
         Ok(())
     }
 
-    #[test]
-    fn unbiased_sampling_rejects_low_residue_instead_of_modulo_bias() {
-        let mut draws = [0_u32, 1, 5, 6].into_iter();
-        let result = unbiased_with(10, || Ok(draws.next().unwrap_or(100)));
-        assert_eq!(result, Ok(6)); // 2^32 mod10=6: all smaller samples rejected.
-        assert_eq!(draws.next(), None);
-        assert_eq!(unbiased_with(1, || Ok(u32::MAX)), Ok(0));
-        assert_eq!(unbiased_with(u32::MAX, || Ok(u32::MAX)), Ok(0));
-    }
     #[test]
     #[expect(
         clippy::panic_in_result_fn,

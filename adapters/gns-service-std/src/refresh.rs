@@ -2,20 +2,26 @@
 //! retained and no background failure is delivered as a caller lookup result.
 use crate::{Bounds, Close, Operation, Provider, Value};
 use gnunet_gns::{CacheRefresh, EffectKind};
+use gnunet_resources::PackedSlot;
 use gnunet_types::{AbsoluteTime, Duration, Error};
+use gnunet_wire::official::OwnedFrame;
 use std::{
     future::Future,
+    mem,
     pin::Pin,
     task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
+
+mod jobs;
+use jobs::{Jobs, Lane, Phase, Start, Task};
 
 /// Explicit background resource policy, independent of foreground admission.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Original active/queued/retiring refresh jobs; zero really disables refresh.
     pub jobs: usize,
-    /// Aggregate actual Vec capacity of selected encrypted candidates. Label
+    /// Aggregate retained capacity of selected encrypted candidates. Label
     /// metadata additionally has at most jobs original bounded names plus one hint.
     pub bytes: usize,
     /// One new original GET-through-cache bound, never renewed across phases.
@@ -171,52 +177,26 @@ pub struct Stats {
     /// only during retirement remain in their original typed native reports.
     pub stored: u64,
 }
-struct Task<O: Operation> {
-    operation: O,
-    stage: Stage,
-    closing: bool,
-    error: Option<O::Error>,
+type Observation<O> = Event<<O as Operation>::Error, <O as Operation>::Report>;
+
+enum Retirement<O: Operation> {
+    Pending,
+    Done,
+    Closing(Observation<O>),
+    Closed(Observation<O>),
 }
-struct Row<O: Operation> {
-    id: Id,
-    intent: CacheRefresh,
-    hard: Instant,
-    bounds: Option<Bounds>,
-    task: Option<Task<O>>,
-    pending: Option<(Vec<u8>, u64)>,
-    cache: bool,
-    done: bool,
-}
-impl<O: Operation> Row<O> {
-    fn stop(&mut self) {
-        self.done = true;
-        self.pending = None;
-        self.retire();
-    }
-    fn retire(&mut self) {
-        if let Some(task) = &mut self.task
-            && !task.closing
-        {
-            task.closing = true;
-            task.error = task.operation.begin_close();
-            if task.error.is_some() {
-                self.done = true;
-                self.pending = None;
-            }
-        }
-    }
-}
+
 pub(crate) struct Pool<O: Operation> {
-    rows: Vec<Row<O>>,
+    jobs: Jobs<O>,
     limits: Limits,
     core: gnunet_gns::Limits,
     serial: u64,
-    cursor: usize,
+    turn: usize,
     closing: bool,
     stats: Stats,
     alarm: Option<Pin<Box<Sleep>>>,
-    alarm_at: Option<Instant>,
 }
+
 impl<O: Operation> Pool<O> {
     pub(crate) fn new(limits: Limits, core: gnunet_gns::Limits) -> Result<Self, Error> {
         if limits.jobs > 64
@@ -230,325 +210,301 @@ impl<O: Operation> Pool<O> {
         {
             return Err(Error::InvalidInput);
         }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(limits.jobs)
-            .map_err(|_| Error::Capacity)?;
         Ok(Self {
-            rows,
+            jobs: Jobs::new(limits.jobs)?,
             limits,
             core,
             serial: 0,
-            cursor: 0,
+            turn: 0,
             closing: false,
             stats: Stats::default(),
             alarm: None,
-            alarm_at: None,
         })
     }
+
     pub(crate) const fn enabled(&self) -> bool {
         self.limits.jobs > 0 && !self.closing
     }
+
     pub(crate) const fn stats(&self) -> Stats {
         self.stats
     }
+
     pub(crate) fn operations(&self) -> usize {
-        self.rows.iter().filter(|r| r.task.is_some()).count()
+        self.jobs.operations()
     }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.jobs.is_empty()
     }
+
     pub(crate) fn next_until(&self) -> Option<AbsoluteTime> {
-        self.rows
-            .iter()
-            .filter(|r| !r.done)
-            .filter_map(|r| r.bounds.map(Bounds::until))
-            .min()
+        self.jobs.canonical().map(|(at, _)| at)
     }
+
     pub(crate) fn next_hard(&self) -> Option<Instant> {
-        self.rows.iter().filter(|r| !r.done).map(|r| r.hard).min()
+        self.jobs.native().map(|(at, _)| at)
     }
-    fn bytes(&self) -> Result<usize, Error> {
-        self.rows
-            .iter()
-            .filter_map(|r| r.pending.as_ref())
-            .try_fold(0usize, |total, (block, _)| {
-                total.checked_add(block.capacity()).ok_or(Error::Overflow)
-            })
-    }
-    /// Native time is captured here in the manager's native-only first phase,
-    /// before its next canonical sample and before any actual provider admission.
-    pub(crate) fn admit(&mut self, intent: CacheRefresh) -> Option<Event<O::Error, O::Report>> {
+
+    /// Capture the native bound before the manager can acquire its next canonical sample.
+    pub(crate) fn admit(&mut self, intent: CacheRefresh) -> Option<Observation<O>> {
         if !self.enabled() {
             return None;
         }
-        if self.rows.iter().any(|r| r.intent.key() == intent.key()) {
+        if self.jobs.contains(&intent) {
             self.stats.duplicates = self.stats.duplicates.saturating_add(1);
             return None;
         }
         let result = (|| {
-            if self.rows.len() == self.limits.jobs {
+            if self.jobs.is_full() {
                 return Err(Error::Capacity);
             }
             let serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
             let hard = Instant::now()
                 .checked_add(std::time::Duration::from_micros(self.limits.timeout.0))
                 .ok_or(Error::Overflow)?;
-            Ok((serial, hard))
+            self.jobs.admit(Id(serial), intent, hard)?;
+            Ok(serial)
         })();
-        let (serial, hard) = match result {
-            Ok(value) => value,
+        match result {
+            Ok(serial) => {
+                self.serial = serial;
+                self.stats.admitted = self.stats.admitted.saturating_add(1);
+                Some(Event::Queued { id: Id(serial) })
+            }
             Err(reason) => {
                 self.stats.refused = self.stats.refused.saturating_add(1);
-                return Some(Event::Refused { id: None, reason });
+                Some(Event::Refused { id: None, reason })
             }
-        };
-        self.serial = serial;
-        let id = Id(serial);
-        self.rows.push(Row {
-            id,
-            intent,
-            hard,
-            bounds: None,
-            task: None,
-            pending: None,
-            cache: false,
-            done: false,
-        });
-        self.stats.admitted = self.stats.admitted.saturating_add(1);
-        Some(Event::Queued { id })
+        }
     }
+
     pub(crate) fn begin_close(&mut self) {
         self.closing = true;
-        for row in &mut self.rows {
-            row.stop();
+        self.jobs.stop_all();
+    }
+
+    pub(crate) fn guard(&mut self, cx: &mut Context<'_>) -> Option<Observation<O>> {
+        if let Some((at, slot)) = self.jobs.native() {
+            if Instant::now() >= at {
+                return Some(self.expire(slot));
+            }
+            let alarm = self
+                .alarm
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+            if alarm.deadline() != at {
+                alarm.as_mut().reset(at);
+            }
+            if alarm.as_mut().poll(cx).is_ready() {
+                if Instant::now() >= at {
+                    return Some(self.expire(slot));
+                }
+                cx.waker().wake_by_ref();
+            }
+        } else {
+            self.alarm = None;
+        }
+        self.jobs
+            .guards(cx)
+            .map(|(id, stage, error)| Event::GuardFailed { id, stage, error })
+    }
+
+    fn expire(&mut self, slot: PackedSlot) -> Observation<O> {
+        Event::Expired {
+            id: self.jobs.stop(slot),
         }
     }
-    pub(crate) fn guard(&mut self, cx: &mut Context<'_>) -> Option<Event<O::Error, O::Report>> {
-        let target = self.next_hard();
-        if self.alarm_at != target {
-            self.alarm_at = target;
-            self.alarm = target.map(|at| Box::pin(tokio::time::sleep_until(at)));
+
+    fn refuse(&mut self, slot: PackedSlot, reason: Error) -> Observation<O> {
+        Event::Refused {
+            id: Some(self.jobs.stop(slot)),
+            reason,
         }
-        if let Some(alarm) = &mut self.alarm {
-            let _ready = alarm.as_mut().poll(cx);
-        }
-        for row in &mut self.rows {
-            if !row.done && Instant::now() >= row.hard {
-                row.stop();
-                return Some(Event::Expired { id: row.id });
-            }
-            if let Some(task) = &mut row.task
-                && let Some(error) = task.operation.poll_native_guard(cx)
-            {
+    }
+
+    pub(crate) fn poll_close(&mut self) -> Option<Observation<O>> {
+        while let Some(slot) = self.jobs.next(Lane::Retire) {
+            let progress: Retirement<O> = self.jobs.edit(slot, |row| {
                 let id = row.id;
-                let stage = task.stage;
-                row.stop();
-                return Some(Event::GuardFailed { id, stage, error });
-            }
-        }
-        None
-    }
-    fn retirement_at(
-        &mut self,
-        i: usize,
-        cx: &mut Context<'_>,
-    ) -> Option<Event<O::Error, O::Report>> {
-        let row = &mut self.rows[i];
-        let id = row.id;
-        if let Some(task) = &mut row.task
-            && task.closing
-        {
-            let stage = task.stage;
-            if let Some(error) = task.error.take() {
-                return Some(Event::RetireFailed { id, stage, error });
-            }
-            match task.operation.poll_close(cx) {
-                Poll::Pending => {}
-                Poll::Ready(Close::Activity) => return Some(Event::Retiring { id, stage }),
-                Poll::Ready(Close::Failed(error)) => {
-                    row.done = true;
-                    row.pending = None;
-                    return Some(Event::RetireFailed { id, stage, error });
+                let retiring = match &mut row.phase {
+                    Phase::Retiring(retiring) => retiring,
+                    Phase::Done => return Retirement::Done,
+                    #[expect(
+                        clippy::unreachable,
+                        reason = "the retirement queue only accepts stopped or retiring refreshes"
+                    )]
+                    _ => unreachable!("retirement owns only stopped or retiring slots"),
+                };
+                let stage = retiring.task.stage;
+                if let Some(error) = retiring.error.take() {
+                    return Retirement::Closing(Event::RetireFailed { id, stage, error });
                 }
-                Poll::Ready(Close::Closed(report)) => {
-                    row.task = None;
-                    return Some(Event::Retired { id, stage, report });
+                let task = &mut retiring.task;
+                match task
+                    .operation
+                    .poll_close(&mut Context::from_waker(&task.wake))
+                {
+                    Poll::Pending => Retirement::Pending,
+                    Poll::Ready(Close::Activity) => {
+                        Retirement::Closing(Event::Retiring { id, stage })
+                    }
+                    Poll::Ready(Close::Failed(error)) => {
+                        retiring.pending = None;
+                        Retirement::Closing(Event::RetireFailed { id, stage, error })
+                    }
+                    Poll::Ready(Close::Closed(report)) => {
+                        row.phase = retiring
+                            .pending
+                            .take()
+                            .map_or(Phase::Done, |pending| Phase::Start(Start::Cache(pending)));
+                        Retirement::Closed(Event::Retired { id, stage, report })
+                    }
+                }
+            });
+            match progress {
+                Retirement::Pending => {}
+                Retirement::Done => {
+                    return Some(Event::Finished {
+                        id: self.jobs.finish(slot),
+                    });
+                }
+                Retirement::Closing(event) => {
+                    self.jobs.progress(slot);
+                    return Some(event);
+                }
+                Retirement::Closed(event) => {
+                    self.jobs.forget_wake(slot);
+                    self.jobs.progress(slot);
+                    return Some(event);
                 }
             }
         }
-        if row.done && row.task.is_none() {
-            self.rows.swap_remove(i);
-            return Some(Event::Finished { id });
-        }
         None
     }
-    pub(crate) fn poll_close(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Option<Event<O::Error, O::Report>> {
-        for _ in 0..self.rows.len() {
-            let i = self.cursor % self.rows.len();
-            self.cursor = (i + 1) % self.rows.len();
-            if let Some(event) = self.retirement_at(i, cx) {
-                return Some(event);
-            }
-        }
-        None
-    }
+
     pub(crate) fn poll<P: Provider<Operation = O>>(
         &mut self,
-        cx: &mut Context<'_>,
         now: AbsoluteTime,
         provider: &mut P,
-    ) -> Option<Event<O::Error, O::Report>> {
-        for _ in 0..self.rows.len() {
-            let i = self.cursor % self.rows.len();
-            self.cursor = (i + 1) % self.rows.len();
-            if let Some(event) = self.retirement_at(i, cx) {
-                return Some(event);
-            }
-            let row = &mut self.rows[i];
-            let id = row.id;
-            if row.done {
-                continue;
-            }
-            if Instant::now() >= row.hard || row.bounds.is_some_and(|b| b.expired(now)) {
-                row.stop();
-                return Some(Event::Expired { id });
-            }
-            if row.task.is_none() {
-                if self.closing {
-                    row.stop();
-                    continue;
-                }
-                if row.bounds.is_none() {
-                    let until = match row.intent.created_at().checked_add(self.limits.timeout.0) {
-                        Some(v) if v != u64::MAX => AbsoluteTime::from_micros(v),
-                        _ => {
-                            row.stop();
-                            return Some(Event::Refused {
-                                id: Some(id),
-                                reason: Error::Overflow,
-                            });
-                        }
-                    };
-                    match Bounds::new(until, row.hard) {
-                        Ok(bounds) => row.bounds = Some(bounds),
-                        Err(reason) => {
-                            row.stop();
-                            return Some(Event::Refused {
-                                id: Some(id),
-                                reason,
-                            });
-                        }
-                    }
-                }
-                let bounds = match row.bounds {
-                    Some(bounds) => bounds,
-                    None => {
-                        row.stop();
-                        return Some(Event::Refused {
-                            id: Some(id),
-                            reason: Error::NotReady,
-                        });
-                    }
-                };
-                if bounds.expired(now) {
-                    row.stop();
-                    return Some(Event::Expired { id });
-                }
-                let stage = if row.cache {
-                    Stage::Cache
-                } else {
-                    Stage::Remote
-                };
-                let effect = if row.cache {
-                    let Some((block, expiration)) = row.pending.take() else {
-                        row.stop();
-                        return Some(Event::Refused {
-                            id: Some(id),
-                            reason: Error::NotReady,
-                        });
-                    };
-                    if expiration <= now.as_micros() {
-                        row.stop();
-                        return Some(Event::Refused {
-                            id: Some(id),
-                            reason: Error::Timeout,
-                        });
-                    }
-                    EffectKind::CachePut {
-                        key: *row.intent.key(),
-                        block,
-                    }
-                } else {
-                    match row.intent.effect() {
-                        Ok(effect) => effect,
-                        Err(reason) => {
-                            row.stop();
-                            return Some(Event::Refused {
-                                id: Some(id),
-                                reason,
-                            });
-                        }
-                    }
-                };
-                if bounds.expired(now) {
-                    row.stop();
-                    return Some(Event::Expired { id });
-                }
-                match provider.start(&effect, bounds) {
-                    Ok(operation) => {
-                        row.task = Some(Task {
-                            operation,
-                            stage,
-                            closing: false,
-                            error: None,
-                        });
-                        let expired = bounds.expired(now);
-                        if expired {
-                            row.stop();
-                        }
-                        return Some(Event::Started { id, stage, expired });
-                    }
-                    Err(error) => {
-                        let expired = bounds.expired(now);
-                        row.stop();
-                        return Some(Event::Failed {
-                            id,
-                            stage,
-                            error,
-                            expired,
-                        });
-                    }
-                }
-            }
-            let (stage, value) = {
-                let row = &mut self.rows[i];
-                let Some(task) = &mut row.task else {
-                    continue;
-                };
-                if task.closing {
-                    continue;
-                }
-                let value = match task.operation.poll(cx, now) {
-                    Poll::Pending => continue,
-                    Poll::Ready(value) => value,
-                };
-                (task.stage, value)
+    ) -> Option<Observation<O>> {
+        if let Some((until, slot)) = self.jobs.canonical()
+            && now >= until
+        {
+            return Some(self.expire(slot));
+        }
+        const LANES: [Lane; 3] = [Lane::Retire, Lane::Start, Lane::Value];
+        for _ in LANES {
+            let lane = LANES[self.turn];
+            self.turn = (self.turn + 1) % LANES.len();
+            let event = match lane {
+                Lane::Retire => self.poll_close(),
+                Lane::Start => self
+                    .jobs
+                    .next(lane)
+                    .map(|slot| self.start(slot, now, provider)),
+                Lane::Value => self.receive(now),
             };
-            let row = &mut self.rows[i];
-            if row.bounds.is_some_and(|b| b.expired(now)) {
+            if event.is_some() {
+                return event;
+            }
+        }
+        None
+    }
+
+    #[expect(
+        clippy::unreachable,
+        reason = "the start queue only accepts prepared refreshes"
+    )]
+    fn start<P: Provider<Operation = O>>(
+        &mut self,
+        slot: PackedSlot,
+        now: AbsoluteTime,
+        provider: &mut P,
+    ) -> Observation<O> {
+        let bounds = match self.jobs.edit(slot, |row| row.arm(self.limits.timeout)) {
+            Ok(bounds) => bounds,
+            Err(reason) => return self.refuse(slot, reason),
+        };
+        if bounds.expired(now) {
+            return self.expire(slot);
+        }
+        let wake = match self.jobs.install(slot) {
+            Ok(wake) => wake,
+            Err(reason) => {
+                self.jobs.forget_wake(slot);
+                return self.refuse(slot, reason);
+            }
+        };
+        let event = self.jobs.edit(slot, |row| {
+            let id = row.id;
+            let Phase::Start(start) = mem::replace(&mut row.phase, Phase::Done) else {
+                unreachable!("the start queue only holds prepared refreshes");
+            };
+            let (stage, effect) = match start {
+                Start::Remote => (Stage::Remote, row.intent.effect()),
+                Start::Cache(block) if block.expiration() <= now.as_micros() => {
+                    return Event::Refused {
+                        id: Some(id),
+                        reason: Error::Timeout,
+                    };
+                }
+                Start::Cache(block) => (Stage::Cache, EffectKind::CachePut { block }),
+            };
+            if bounds.expired(now) {
+                return Event::Expired { id };
+            }
+            match provider.start(&effect, bounds) {
+                Ok(operation) => {
+                    row.phase = Phase::Running(Task {
+                        operation,
+                        stage,
+                        wake,
+                    });
+                    let expired = bounds.expired(now);
+                    if expired {
+                        row.retire(None);
+                    }
+                    Event::Started { id, stage, expired }
+                }
+                Err(error) => Event::Failed {
+                    id,
+                    stage,
+                    error,
+                    expired: bounds.expired(now),
+                },
+            }
+        });
+        if !matches!(event, Event::Started { .. }) {
+            self.jobs.forget_wake(slot);
+        }
+        self.jobs.progress(slot);
+        event
+    }
+
+    fn receive(&mut self, now: AbsoluteTime) -> Option<Observation<O>> {
+        while let Some(slot) = self.jobs.next(Lane::Value) {
+            let (id, bounds, task) = self.jobs.running(slot);
+            if bounds.expired(now) {
+                return Some(self.expire(slot));
+            }
+            let stage = task.stage;
+            let Poll::Ready(value) = task
+                .operation
+                .poll(&mut Context::from_waker(&task.wake), now)
+            else {
+                continue;
+            };
+            if bounds.expired(now) {
                 if stage == Stage::Cache && matches!(&value, Ok(Value::Stored(1))) {
                     self.stats.stored = self.stats.stored.saturating_add(1);
                 }
-                row.stop();
+                self.jobs.stop(slot);
                 return Some(Event::LateObservation { id, stage, value });
             }
             let value = match value {
                 Ok(value) => value,
                 Err(error) => {
-                    row.stop();
+                    self.jobs.stop(slot);
                     return Some(Event::Failed {
                         id,
                         stage,
@@ -557,79 +513,66 @@ impl<O: Operation> Pool<O> {
                     });
                 }
             };
-            match (stage, value) {
+            return Some(match (stage, value) {
                 (Stage::Remote, Value::Block(block)) => {
-                    self.stats.candidates = self.stats.candidates.saturating_add(1);
-                    let result = self.rows[i]
-                        .intent
-                        .candidate(&block, now.as_micros(), self.core);
-                    let row = &mut self.rows[i];
-                    if row.bounds.is_some_and(|b| b.expired(now)) {
-                        row.stop();
-                        return Some(Event::Expired { id });
-                    }
-                    match result {
-                        Ok(Some(expiration)) => {
-                            let space = self
-                                .bytes()
-                                .and_then(|bytes| {
-                                    bytes.checked_add(block.capacity()).ok_or(Error::Overflow)
-                                })
-                                .is_ok_and(|bytes| bytes <= self.limits.bytes);
-                            let row = &mut self.rows[i];
-                            if !space {
-                                row.stop();
-                                return Some(Event::Refused {
-                                    id: Some(id),
-                                    reason: Error::Capacity,
-                                });
-                            }
-                            row.pending = Some((block, expiration));
-                            row.cache = true;
-                            row.retire();
-                            self.stats.selected = self.stats.selected.saturating_add(1);
-                            return Some(Event::Selected { id, expiration });
-                        }
-                        Ok(None) => {
-                            if row.intent.remaining() == 0 {
-                                row.stop();
-                            }
-                            return Some(Event::Ignored { id, reason: None });
-                        }
-                        Err(reason) => {
-                            if row.intent.remaining() == 0 {
-                                row.stop();
-                            }
-                            return Some(Event::Ignored {
-                                id,
-                                reason: Some(reason),
-                            });
-                        }
-                    }
+                    self.candidate(slot, id, bounds, now, block)
                 }
                 (Stage::Cache, Value::Stored(status)) => {
                     if status == 1 {
                         self.stats.stored = self.stats.stored.saturating_add(1);
                     }
-                    self.rows[i].stop();
-                    return Some(Event::Stored { id, status });
+                    self.jobs.stop(slot);
+                    Event::Stored { id, status }
                 }
-                (Stage::Remote, Value::End) => {
-                    self.rows[i].stop();
-                    return Some(Event::Refused {
-                        id: Some(id),
-                        reason: Error::NotFound,
-                    });
-                }
-                _ => {
-                    self.rows[i].stop();
-                    return Some(Event::Refused {
-                        id: Some(id),
-                        reason: Error::Malformed,
-                    });
-                }
-            }
+                (Stage::Remote, Value::End) => self.refuse(slot, Error::NotFound),
+                _ => self.refuse(slot, Error::Malformed),
+            });
         }
         None
     }
+
+    fn candidate(
+        &mut self,
+        slot: PackedSlot,
+        id: Id,
+        bounds: Bounds,
+        now: AbsoluteTime,
+        block: OwnedFrame,
+    ) -> Observation<O> {
+        self.stats.candidates = self.stats.candidates.saturating_add(1);
+        let (result, exhausted) = self.jobs.edit(slot, |row| {
+            let result = row.intent.candidate(block, now.as_micros(), self.core);
+            (result, row.intent.remaining() == 0)
+        });
+        if bounds.expired(now) {
+            return self.expire(slot);
+        }
+        match result {
+            Ok(Some(block)) => {
+                if block.retained_bytes() > self.limits.bytes - self.jobs.bytes() {
+                    return self.refuse(slot, Error::Capacity);
+                }
+                let expiration = block.expiration();
+                self.jobs.edit(slot, |row| row.retire(Some(block)));
+                self.jobs.progress(slot);
+                self.stats.selected = self.stats.selected.saturating_add(1);
+                Event::Selected { id, expiration }
+            }
+            other => {
+                if exhausted {
+                    self.jobs.stop(slot);
+                } else {
+                    // A consumed candidate can reveal the next one without a new source wake.
+                    self.jobs.progress(slot);
+                }
+                Event::Ignored {
+                    id,
+                    reason: other.err(),
+                }
+            }
+        }
+    }
 }
+
+#[cfg(test)]
+mod tests;

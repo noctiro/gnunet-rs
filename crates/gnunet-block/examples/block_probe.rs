@@ -1,6 +1,6 @@
 //! Test-only line control stream matching normal C oracle calls, not a wire API.
 use gnunet_block::{
-    BlockType, GroupState, Hash, ReturnValue,
+    BlockType, GroupState, Hash, Reply, ReturnValue,
     bloom::{BloomGroup, NativeEndian, compute_size, mingle_hash},
     plugins::{Context, GroupSizing, Plugin, RevocationConfig, Work},
     pow,
@@ -313,34 +313,21 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .collect();
                 let marked = gnunet_block::group_set_seen(group.as_mut(), &hashes);
                 let mut work = Work {
-                    hello: &mut addresses,
+                    hello: gnunet_hello::Scratch::Fixed(&mut addresses),
                     hello_limits: gnunet_hello::Limits {
                         maximum_input_bytes: 65535,
                         maximum_address_bytes: 65535,
                         maximum_addresses: 1024,
                     },
                     hello_profile: profile,
-                    pow: &mut memory,
+                    pow: gnunet_block::revocation::Scratch::Fixed(&mut memory),
                 };
                 let mut now = || utc;
-                let first = context.check_reply(
-                    kind,
-                    group.as_mut(),
-                    &query,
-                    xquery.as_deref(),
-                    &block,
-                    &mut work,
-                    &mut now,
-                )?;
-                let second = context.check_reply(
-                    kind,
-                    group.as_mut(),
-                    &query,
-                    xquery.as_deref(),
-                    &block,
-                    &mut work,
-                    &mut now,
-                )?;
+                let reply = Reply::new(&query, xquery.as_deref(), &block);
+                let first =
+                    context.check_reply(kind, group.as_mut(), reply, &mut work, &mut now)?;
+                let second =
+                    context.check_reply(kind, group.as_mut(), reply, &mut work, &mut now)?;
                 let mut out = vec![0; 32772];
                 let (code, n) = match gnunet_block::group_serialize(group.as_ref(), &mut out) {
                     Ok(Some(n)) => (1, n),
@@ -368,14 +355,14 @@ fn run() -> Result<(), Box<dyn Error>> {
                 let xquery = decode(fields[4])?;
                 let block = decode(fields[5])?.unwrap_or_default();
                 let mut work = Work {
-                    hello: &mut addresses,
+                    hello: gnunet_hello::Scratch::Fixed(&mut addresses),
                     hello_limits: gnunet_hello::Limits {
                         maximum_input_bytes: 65535,
                         maximum_address_bytes: 65535,
                         maximum_addresses: 1024,
                     },
                     hello_profile: profile,
-                    pow: &mut memory,
+                    pow: gnunet_block::revocation::Scratch::Fixed(&mut memory),
                 };
                 let mut now = || utc;
                 let mut key = [0xa5; 64];
@@ -393,9 +380,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                     "R" => context.check_reply(
                         kind,
                         None,
-                        &query,
-                        xquery.as_deref(),
-                        &block,
+                        Reply::new(&query, xquery.as_deref(), &block),
                         &mut work,
                         &mut now,
                     )? as i32,

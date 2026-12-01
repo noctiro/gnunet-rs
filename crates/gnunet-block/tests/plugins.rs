@@ -4,22 +4,22 @@
     reason = "Test assertions accompany fallible signed fixtures"
 )]
 use gnunet_block::{
-    BlockType, ReplyEvaluation, ReturnValue,
-    bloom::NativeEndian,
+    BlockType, Reply, ReplyEvaluation, ReturnValue,
+    bloom::{BloomGroup, NativeEndian},
     plugins::{Context, Plugin, Work},
 };
-use gnunet_crypto::EddsaPrivateKey;
+use gnunet_crypto::{EddsaPrivateKey, hash512};
 use gnunet_types::Error;
 fn work<'a>(hello: &'a mut [u8]) -> Work<'a> {
     Work {
-        hello,
+        hello: gnunet_hello::Scratch::Fixed(hello),
         hello_limits: gnunet_hello::Limits {
             maximum_input_bytes: 65535,
             maximum_address_bytes: 65535,
             maximum_addresses: 1024,
         },
         hello_profile: gnunet_hello::SignatureProfile::Gnunet029,
-        pow: &mut [],
+        pow: gnunet_block::revocation::Scratch::Fixed(&mut []),
     }
 }
 fn dns(expiration: u64) -> Result<[u8; 112], Error> {
@@ -70,9 +70,7 @@ fn dns_exact_expiration_readpoint_and_reply_does_not_revalidate() -> Result<(), 
         ctx.check_reply(
             BlockType::DNS,
             None,
-            &[0; 64],
-            None,
-            &wrong,
+            Reply::new(&[0; 64], None, &wrong),
             &mut work,
             &mut clock
         )?,
@@ -115,7 +113,65 @@ fn hello_capacity_is_resource_failure_and_cannot_be_invalid_or_fallback() -> Res
         ctx.get_key(BlockType::DHT_HELLO, &block, &mut scratch, &mut clock),
         Err(Error::Capacity)
     );
+    assert_eq!(
+        ctx.check_hello(&block, &mut scratch, &mut clock),
+        Err(Error::Capacity)
+    );
     assert_eq!(calls, 0);
+    Ok(())
+}
+
+#[test]
+fn hello_group_filters_by_peer_even_when_both_payload_hashes_are_available() -> Result<(), Error> {
+    let key = EddsaPrivateKey::from_seed([9; 32]);
+    let mut scratch = [0; 64];
+    let mut work = work(&mut scratch);
+    let mut address = [0; 64];
+    let mut builder = gnunet_hello::HelloBuilder::new(&mut address, work.hello_limits);
+    builder.add_address(b"tcp://127.0.0.1:1234")?;
+    let profile = NativeEndian::native();
+    let context = Context::new(&[Plugin::Dht], profile);
+    let mut bits = [0; 128];
+    let mut group = BloomGroup::new(&mut bits, BlockType::DHT_HELLO, 16, None, 0, profile)?;
+    let mut now = || 1;
+    for (expiry, expected) in [
+        (100, ReplyEvaluation::More),
+        (200, ReplyEvaluation::Duplicate),
+    ] {
+        let hello = builder.sign(
+            &key,
+            gnunet_hello::AbsoluteTime::from_micros(expiry),
+            work.hello_profile,
+        )?;
+        let mut block = vec![0; hello.block_len()?];
+        hello.encode_block(&mut block)?;
+        let hash = hash512(&block);
+        let mut reads = 0;
+        let mut at_expiry = || {
+            reads += 1;
+            expiry
+        };
+        assert_eq!(
+            context.check_hello(&block, &mut work, &mut at_expiry)?,
+            Some(hash512(key.public_key().as_bytes()))
+        );
+        assert_eq!(reads, 1);
+        let reply = Reply::new(&[0; 64], None, &block).with_payload_hash(&hash);
+        assert_eq!(
+            context.check_reply(
+                BlockType::DHT_HELLO,
+                Some(&mut group),
+                reply,
+                &mut work,
+                &mut now
+            )?,
+            expected
+        );
+        assert_eq!(
+            context.check_reply(BlockType::DHT_HELLO, None, reply, &mut work, &mut now)?,
+            ReplyEvaluation::More
+        );
+    }
     Ok(())
 }
 #[test]
@@ -155,9 +211,7 @@ fn source_assertion_or_pointer_preconditions_are_safe_errors_without_partial_gro
         ctx.check_reply(
             BlockType::REGEX_ACCEPT,
             None,
-            &[0; 64],
-            None,
-            &[],
+            Reply::new(&[0; 64], None, &[]),
             &mut scratch,
             &mut now
         ),
@@ -167,9 +221,7 @@ fn source_assertion_or_pointer_preconditions_are_safe_errors_without_partial_gro
         ctx.check_reply(
             BlockType::SETI_TEST,
             None,
-            &[0; 64],
-            None,
-            b"bad",
+            Reply::new(&[0; 64], None, b"bad"),
             &mut scratch,
             &mut now
         ),

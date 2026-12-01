@@ -4,7 +4,7 @@
     reason = "Independent reference and rejection assertions."
 )]
 use gnunet_crypto::gns::{EdkeySecret, PkeySecret};
-use gnunet_gnscrypto::{Block, Label, ZoneSecret, query};
+use gnunet_gnscrypto::{Authority, Block, Label, LabelArray, ZoneSecret, query};
 use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};
 use gnunet_types::Error;
 
@@ -19,11 +19,8 @@ fn vector(
 ) -> Result<(), Error> {
     let mut scalars = ['\0'; 256];
     let mut label_storage = [0; 256];
-    let label = Label::normalize(
-        core::str::from_utf8(input_label).map_err(|_| Error::Malformed)?,
-        &mut scalars,
-        &mut label_storage,
-    )?;
+    let input_label_str = core::str::from_utf8(input_label).map_err(|_| Error::Malformed)?;
+    let label = Label::normalize(input_label_str, &mut scalars, &mut label_storage)?;
     let zone = ZoneKey::from_wire(expected_zone)?;
     assert_eq!(owner.public_key(), zone);
     let decoded = Block::decode(expected_block)?;
@@ -54,7 +51,11 @@ fn vector(
     );
     assert_eq!(query(zone, label)?.as_slice(), expected_query);
     assert_eq!(decoded.query()?.as_slice(), expected_query);
-    let verified = decoded.verify_for(zone, label)?;
+    let inline = LabelArray::<256>::normalize(input_label_str, &mut scalars)?;
+    let mut authority = Authority::new(zone, inline);
+    assert_eq!(authority.prepare()?.query().as_slice(), expected_query);
+    let prepared = authority.prepared()?;
+    let verified = prepared.verify(decoded)?;
     let mut plaintext = [0xa5; 512];
     let opened = verified.open_at(expiry, &mut plaintext)?;
     let mut count = 0;
@@ -85,6 +86,29 @@ fn vector(
         decoded.verify_for(zone, wrong_label),
         Err(Error::Authentication)
     ));
+    #[cfg(feature = "shared-frame")]
+    {
+        use gnunet_wire::official::FrameBuffer;
+
+        let candidate = FrameBuffer::copy_from(expected_block, 16)?.freeze();
+        let address = candidate.as_ptr();
+        let signed = prepared
+            .verify_owned(candidate)?
+            .into_signed_frame(expected_block.len() + 16)?;
+        assert_eq!(signed.bytes().as_ptr(), address);
+        assert_eq!(signed.expiration(), expiry);
+        assert!(matches!(
+            signed.bind(zone, wrong_label),
+            Err(Error::Authentication)
+        ));
+        let rebound = prepared.bind_signed(&signed)?;
+        rebound.open_at(expiry, &mut plaintext)?;
+        assert_eq!(&plaintext[..expected_records.len()], expected_records);
+        assert!(matches!(
+            rebound.open_at(expiry + 1, &mut plaintext),
+            Err(Error::Timeout)
+        ));
+    }
     let other_type = if zone.kind() == ZoneKeyType::Pkey {
         ZoneKeyType::Edkey
     } else {
@@ -109,7 +133,7 @@ fn vector(
         corrupted[index] ^= 1;
         if let Ok(block) = Block::decode(&corrupted[..expected_block.len()]) {
             assert!(
-                block.verify_for(zone, label).is_err(),
+                prepared.verify(block).is_err(),
                 "accepted mutation at {index}"
             );
         }

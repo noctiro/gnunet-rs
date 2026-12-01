@@ -1,4 +1,26 @@
 use super::*;
+use gnunet_service_runtime::framing::{ReceiveLayout, ReceiveStorage};
+use gnunet_wire::official::message_type;
+
+const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[
+    ReceiveLayout {
+        message_type: message_type::DHT_CLIENT_RESULT,
+        headroom: 0,
+    },
+    ReceiveLayout {
+        message_type: message_type::DHT_MONITOR_GET_RESP,
+        headroom: 0,
+    },
+    ReceiveLayout {
+        message_type: message_type::DHT_MONITOR_PUT,
+        headroom: 0,
+    },
+    ReceiveLayout {
+        message_type: message_type::DHT_CLIENT_HELLO_URL,
+        headroom: 0,
+    },
+]);
+
 // Native CLIENT lifecycle only; the pure DHT client owns protocol/epoch authority.
 pub(super) struct Physical<'a> {
     pub(super) attempt: Option<ConnectionAttempt>,
@@ -172,7 +194,11 @@ impl<'a> Physical<'a> {
             }
             Poll::Ready(Ok(connection)) => {
                 self.attempt = None;
-                self.framed = Some(Framed::new(connection, self.limits.framing())?);
+                self.framed = Some(Framed::with_receive_storage(
+                    connection,
+                    self.limits.framing(),
+                    RECEIVE_STORAGE,
+                )?);
                 Poll::Ready(Ok(ConnectionStep::Attached))
             }
         }

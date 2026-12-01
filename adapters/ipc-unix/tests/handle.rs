@@ -13,6 +13,7 @@ use gnunet_ipc_unix::{
     server,
 };
 use gnunet_statistics::Statistics;
+use gnunet_types::Error as ProtocolError;
 use std::{
     error::Error,
     io,
@@ -390,6 +391,60 @@ fn cancelling_a_drive_future_preserves_partial_header_and_original_get() -> Resu
         }
         assert_eq!(values, [7]);
         client.destroy(false)?;
+        peer.await??;
+        Ok(())
+    })
+}
+
+#[test]
+fn oversized_header_retires_the_original_get_without_waiting_for_a_body() -> Result<()> {
+    runtime()?.block_on(async {
+        let dir = Directory::new()?;
+        let listener = UnixListener::bind(dir.path())?;
+        let peer = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            assert_eq!(frame(&mut stream).await?, b"\0\x08\0\xa9s\0n\0");
+            stream.write_all(b"\x01\x01\0\xaa").await?;
+            assert_eq!(stream.read(&mut [0]).await?, 0);
+            Ok::<_, io::Error>(())
+        });
+        let mut instance = gnunet_ipc_unix::handle::Instance::new();
+        let mut client = handle(&mut instance, &dir.path(), 256)?;
+        let get = client.get(Selector {
+            subsystem: b"s",
+            name: b"n",
+        })?;
+        let epoch = client.connection_epoch().ok_or("missing admitted epoch")?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (mut lost, mut completed) = (false, false);
+        let mut rows = 0;
+        while !completed {
+            progressed(
+                client
+                    .drive(Some(deadline), |event, _| {
+                        match event {
+                            Event::ConnectionLost { epoch: id, cause } => {
+                                assert_eq!(id, epoch);
+                                assert_eq!(cause, ProtocolError::Capacity);
+                                assert!(!lost);
+                                lost = true;
+                            }
+                            Event::GetComplete(done) => {
+                                assert!(lost);
+                                assert_eq!(done.get, get);
+                                assert_eq!(done.result, Err(ProtocolError::Capacity));
+                                completed = true;
+                            }
+                            Event::GetValue { .. } => rows += 1,
+                            _ => {}
+                        }
+                        GetFlow::Continue
+                    })
+                    .await?,
+            )?;
+        }
+        assert_eq!(rows, 0);
+        assert!(!client.owns_get(get));
         peer.await??;
         Ok(())
     })

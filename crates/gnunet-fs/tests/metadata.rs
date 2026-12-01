@@ -162,6 +162,7 @@ fn invalid_entries_and_unused_payload_never_become_complete_containers() -> Resu
             Mode::ReferencePrefix,
         )?)?;
         assert!(!recovered.is_complete());
+        assert!(recovered.wire().is_none());
         assert_eq!(recovered.accepted_entries(), index);
         assert_eq!(
             recovered.recovery(),
@@ -186,6 +187,7 @@ fn invalid_entries_and_unused_payload_never_become_complete_containers() -> Resu
     )?)?;
     assert_eq!(recovered.accepted_entries(), 0);
     assert_eq!(recovered.recovery(), Some(Recovery::Trailing));
+    assert!(recovered.wire().is_none());
     assert_eq!(recovered.unused_payload_bytes(), 1);
     Ok(())
 }

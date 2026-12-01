@@ -2,10 +2,17 @@
 //! Physical loss retires every channel and never replays application data. Open
 //! logical ports remain available for explicit announcement on the next MQ.
 
-use core::{fmt, ptr};
+mod channels;
+
+pub use channels::ChannelSlot;
+use channels::{Channels, Phase, Record as ChannelRecord};
+use core::{fmt, num::NonZeroU64, ptr};
 use gnunet_types::Error;
-use gnunet_wire::official::cadet::{
-    CLIENT_CHANNEL_BOUNDARY, MAX_APPLICATION_MESSAGE_SIZE, Request, Response,
+use gnunet_wire::official::{
+    HEADER_LEN,
+    cadet::{
+        self, CLIENT_CHANNEL_BOUNDARY, DATA_PREFIX, MAX_APPLICATION_MESSAGE_SIZE, Request, Response,
+    },
 };
 
 /// Distinct nonzero-sized identity exclusively borrowed by one client lifetime.
@@ -94,7 +101,7 @@ impl<'a> Channel<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Delivery<'a> {
     channel: Channel<'a>,
-    serial: u64,
+    serial: NonZeroU64,
 }
 impl<'a> Delivery<'a> {
     /// Original channel of the unacknowledged application packet.
@@ -219,38 +226,6 @@ impl Default for PortSlot {
         Self::new()
     }
 }
-#[derive(Clone, Copy)]
-struct ChannelRecord {
-    wire: u32,
-    serial: u64,
-    peer: [u8; 32],
-    port: [u8; 64],
-    options: u32,
-    direction: Direction,
-    credit: u32,
-    receive: Option<u64>,
-    ready: bool,
-    closing: bool,
-}
-/// Caller-owned bounded channel metadata. Payload bytes remain with the host's
-/// original received frame, never an implicit heap queue in this owner.
-#[derive(Clone, Copy)]
-pub struct ChannelSlot {
-    record: Option<ChannelRecord>,
-}
-impl ChannelSlot {
-    /// Empty fixed storage without allocation.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { record: None }
-    }
-}
-impl Default for ChannelSlot {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// Explicit local resource policy. It does not impose invented protocol bits.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -364,13 +339,13 @@ struct Pending<'a> {
 pub struct Client<'id, 'slots> {
     brand: Brand<'id>,
     ports: &'slots mut [PortSlot],
-    channels: &'slots mut [ChannelSlot],
+    channels: Channels<'slots>,
     limits: Limits,
     epoch: Option<Epoch<'id>>,
     next_epoch: u64,
     next_object: u64,
     next_transmit: u64,
-    next_delivery: u64,
+    next_delivery: Option<NonZeroU64>,
     next_outbound: Option<u32>,
     pending: Option<Pending<'id>>,
 }
@@ -389,19 +364,19 @@ impl<'id, 'slots> Client<'id, 'slots> {
         {
             return Err(Error::InvalidInput);
         }
-        if ports.iter().any(|p| p.record.is_some()) || channels.iter().any(|c| c.record.is_some()) {
+        if ports.iter().any(|p| p.record.is_some()) {
             return Err(Error::Conflict);
         }
         Ok(Self {
             brand: Brand(instance),
             ports,
-            channels,
+            channels: Channels::new(channels)?,
             limits,
             epoch: None,
             next_epoch: 0,
             next_object: 0,
             next_transmit: 0,
-            next_delivery: 0,
+            next_delivery: None,
             next_outbound: Some(CLIENT_CHANNEL_BOUNDARY),
             pending: None,
         })
@@ -453,14 +428,18 @@ impl<'id, 'slots> Client<'id, 'slots> {
     pub fn channel_info(&self, channel: Channel<'id>) -> Result<ChannelInfo, Error> {
         let r = self.channel_record(channel)?;
         Ok(ChannelInfo {
-            wire_id: r.wire,
+            wire_id: channel.wire,
             peer: r.peer,
             port: r.port,
             options: r.options,
-            direction: r.direction,
+            direction: if channel.wire >= CLIENT_CHANNEL_BOUNDARY {
+                Direction::Outbound
+            } else {
+                Direction::Incoming
+            },
             send_credit: r.credit,
             receive_pending: r.receive.is_some(),
-            closing: r.closing,
+            closing: r.phase == Phase::Closing,
         })
     }
     /// Original immutable hash of a still-open logical port.
@@ -504,10 +483,25 @@ impl<'id, 'slots> Client<'id, 'slots> {
             return Err(Error::StaleGeneration);
         }
         self.channels
-            .get(channel.slot)
-            .and_then(|c| c.record.as_ref())
-            .filter(|c| c.serial == channel.serial && c.wire == channel.wire)
+            .get(channel.slot, channel.wire)
+            .filter(|c| c.serial == channel.serial)
             .ok_or(Error::StaleGeneration)
+    }
+    fn channel_record_mut(&mut self, channel: Channel<'id>) -> Option<&mut ChannelRecord> {
+        if Some(channel.epoch) != self.epoch {
+            return None;
+        }
+        self.channels
+            .get_mut(channel.slot, channel.wire)
+            .filter(|c| c.serial == channel.serial)
+    }
+    fn retire_channel(&mut self, channel: Channel<'id>) -> Result<(), Error> {
+        if self.channel_record(channel).is_ok()
+            && self.channels.remove(channel.wire)? != Some((channel.slot, channel.serial))
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
     }
     fn original(&self) -> Result<Epoch<'id>, Error> {
         self.epoch.ok_or(Error::Closed)
@@ -655,19 +649,10 @@ impl<'id, 'slots> Client<'id, 'slots> {
     ) -> Result<(Channel<'id>, Prepared<'id, 'bytes>), Error> {
         let epoch = self.ready()?;
         let wire = self.next_outbound.ok_or(Error::Capacity)?;
-        let slot = self
-            .channels
-            .iter()
-            .position(|c| c.record.is_none())
-            .ok_or(Error::Capacity)?;
+        self.channels.require_capacity()?;
         let serial = self.next_object.checked_add(1).ok_or(Error::Overflow)?;
-        let channel = Channel {
-            epoch,
-            slot,
-            serial,
-            wire,
-        };
         let tx = self.tx(epoch, TransmitKind::ChannelCreate)?;
+        let vacant = self.channels.vacant(wire)?;
         let size = Request::ChannelCreate {
             channel: wire,
             peer,
@@ -675,18 +660,13 @@ impl<'id, 'slots> Client<'id, 'slots> {
             options: 0,
         }
         .encode(output)?;
-        self.channels[slot].record = Some(ChannelRecord {
-            wire,
+        let slot = vacant.install(serial, peer, port, 0, Phase::Creating)?;
+        let channel = Channel {
+            epoch,
+            slot,
             serial,
-            peer,
-            port,
-            options: 0,
-            direction: Direction::Outbound,
-            credit: 0,
-            receive: None,
-            ready: false,
-            closing: false,
-        });
+            wire,
+        };
         self.next_object = serial;
         self.next_outbound = wire.checked_add(1);
         self.next_transmit = tx.serial;
@@ -711,8 +691,10 @@ impl<'id, 'slots> Client<'id, 'slots> {
         output: &'bytes mut [u8],
     ) -> Result<Prepared<'id, 'bytes>, Error> {
         let epoch = self.ready()?;
-        if self.channel_record(channel)?.closing {
-            return Err(Error::Conflict);
+        match self.channel_record(channel)?.phase {
+            Phase::Closing => return Err(Error::Conflict),
+            Phase::Creating => return Err(Error::NotReady),
+            Phase::Open => {}
         }
         let tx = self.tx(epoch, TransmitKind::ChannelDestroy)?;
         let prepared = self.prepare(
@@ -723,11 +705,9 @@ impl<'id, 'slots> Client<'id, 'slots> {
             Action::ChannelDestroy(channel),
             output,
         )?;
-        self.channels[channel.slot]
-            .record
-            .as_mut()
+        self.channel_record_mut(channel)
             .ok_or(Error::StaleGeneration)?
-            .closing = true;
+            .phase = Phase::Closing;
         Ok(prepared)
     }
     /// Configure the standard diagnostic drop on one original channel, without
@@ -742,7 +722,7 @@ impl<'id, 'slots> Client<'id, 'slots> {
     ) -> Result<Prepared<'id, 'bytes>, Error> {
         let epoch = self.ready()?;
         let record = self.channel_record(channel)?;
-        if record.closing {
+        if record.phase == Phase::Closing {
             return Err(Error::Closed);
         }
         let tx = self.tx(epoch, TransmitKind::DropMessage)?;
@@ -768,37 +748,82 @@ impl<'id, 'slots> Client<'id, 'slots> {
         messages: &[u8],
         output: &'bytes mut [u8],
     ) -> Result<Prepared<'id, 'bytes>, Error> {
+        let epoch = self.check_send_length(channel, messages.len())?;
+        Self::check_one_message(messages)?;
+        let transmit = self.tx(epoch, TransmitKind::Data)?;
+        let size = Request::Data {
+            channel: channel.wire,
+            priority,
+            messages,
+        }
+        .encode(output)?;
+        self.commit_send(channel, transmit, &output[..size])
+    }
+
+    /// Write the CADET prefix and reserve one local send credit around one
+    /// complete message already encoded after [`DATA_PREFIX`]. `output` is
+    /// the exact length of the final frame. The nested bytes are not copied.
+    ///
+    /// # Errors
+    /// Refuses an unavailable original channel or credit, invalid nested frame,
+    /// or insufficient storage before changing the prefix or reserving credit.
+    pub fn prepare_send_in_place<'bytes>(
+        &mut self,
+        channel: Channel<'id>,
+        priority: u32,
+        output: &'bytes mut [u8],
+    ) -> Result<Prepared<'id, 'bytes>, Error> {
+        let message = output.get(DATA_PREFIX..).ok_or(Error::Capacity)?;
+        let epoch = self.check_send_length(channel, message.len())?;
+        Self::check_one_message(message)?;
+        let transmit = self.tx(epoch, TransmitKind::Data)?;
+        cadet::encode_data_in_place(channel.wire, priority, output)?;
+        self.commit_send(channel, transmit, output)
+    }
+
+    fn check_send_length(
+        &self,
+        channel: Channel<'id>,
+        message_len: usize,
+    ) -> Result<Epoch<'id>, Error> {
         let epoch = self.ready()?;
         let r = self.channel_record(channel)?;
-        if !r.ready || r.closing || r.credit == 0 {
+        if r.phase != Phase::Open || r.credit == 0 {
             return Err(Error::WouldBlock);
         }
-        if messages.len() > self.limits.max_payload_bytes {
+        if message_len > self.limits.max_payload_bytes {
             return Err(Error::Capacity);
         }
-        if messages.len() < 4 || messages.len() > MAX_APPLICATION_MESSAGE_SIZE {
+        if !(HEADER_LEN..=MAX_APPLICATION_MESSAGE_SIZE).contains(&message_len) {
             return Err(Error::Malformed);
         }
-        if usize::from(u16::from_be_bytes([messages[0], messages[1]])) != messages.len() {
+        Ok(epoch)
+    }
+
+    fn check_one_message(message: &[u8]) -> Result<(), Error> {
+        let size = message.first_chunk().ok_or(Error::Malformed)?;
+        if usize::from(u16::from_be_bytes(*size)) != message.len() {
             return Err(Error::Malformed);
         }
-        let tx = self.tx(epoch, TransmitKind::Data)?;
-        let prepared = self.prepare(
-            Request::Data {
-                channel: channel.wire,
-                priority,
-                messages,
-            },
-            tx,
-            Action::Data(channel),
-            output,
-        )?;
-        self.channels[channel.slot]
-            .record
-            .as_mut()
+        Ok(())
+    }
+
+    fn commit_send<'bytes>(
+        &mut self,
+        channel: Channel<'id>,
+        transmit: Transmit<'id>,
+        bytes: &'bytes [u8],
+    ) -> Result<Prepared<'id, 'bytes>, Error> {
+        self.channel_record_mut(channel)
             .ok_or(Error::StaleGeneration)?
             .credit -= 1;
-        Ok(prepared)
+        self.next_transmit = transmit.serial;
+        self.pending = Some(Pending {
+            transmit,
+            action: Action::Data(channel),
+            exposed: false,
+        });
+        Ok(Prepared { transmit, bytes })
     }
     /// Release exactly the original outer packet after all nested messages have
     /// been handled. This is local processing credit, not remote delivery proof.
@@ -809,7 +834,7 @@ impl<'id, 'slots> Client<'id, 'slots> {
     ) -> Result<Prepared<'id, 'bytes>, Error> {
         let epoch = self.ready()?;
         let r = self.channel_record(delivery.channel)?;
-        if r.closing || r.receive != Some(delivery.serial) {
+        if r.phase == Phase::Closing || r.receive != Some(delivery.serial) {
             return Err(Error::StaleGeneration);
         }
         let tx = self.tx(epoch, TransmitKind::ReceiveDone)?;
@@ -833,11 +858,7 @@ impl<'id, 'slots> Client<'id, 'slots> {
         if wire >= CLIENT_CHANNEL_BOUNDARY {
             return Err(Error::InvalidInput);
         }
-        if self
-            .channels
-            .iter()
-            .any(|c| c.record.is_some_and(|c| c.wire == wire))
-        {
+        if self.channels.find(wire)?.is_some() {
             return Err(Error::Conflict);
         }
         let tx = self.tx(epoch, TransmitKind::RejectIncoming)?;
@@ -882,28 +903,16 @@ impl<'id, 'slots> Client<'id, 'slots> {
                 }
             }
             Action::ChannelCreate(channel) => {
-                if self.channel_record(channel).is_ok() {
-                    self.channels[channel.slot]
-                        .record
-                        .as_mut()
-                        .ok_or(Error::StaleGeneration)?
-                        .ready = true;
+                if let Some(record) = self.channel_record_mut(channel) {
+                    record.phase = Phase::Open;
                 }
             }
-            Action::ChannelDestroy(channel) => {
-                if self.channel_record(channel).is_ok() {
-                    self.channels[channel.slot].record = None;
-                }
-            }
+            Action::ChannelDestroy(channel) => self.retire_channel(channel)?,
             Action::Ack(delivery) => {
-                if self.channel_record(delivery.channel).is_ok() {
-                    let r = self.channels[delivery.channel.slot]
-                        .record
-                        .as_mut()
-                        .ok_or(Error::StaleGeneration)?;
-                    if r.receive == Some(delivery.serial) {
-                        r.receive = None;
-                    }
+                if let Some(record) = self.channel_record_mut(delivery.channel)
+                    && record.receive == Some(delivery.serial)
+                {
+                    record.receive = None;
                 }
             }
             Action::Data(_) | Action::DropMessage | Action::Reject => {}
@@ -932,27 +941,15 @@ impl<'id, 'slots> Client<'id, 'slots> {
                         .closing = false;
                 }
             }
-            Action::ChannelCreate(channel) => {
-                if self.channel_record(channel).is_ok() {
-                    self.channels[channel.slot].record = None;
-                }
-            }
+            Action::ChannelCreate(channel) => self.retire_channel(channel)?,
             Action::ChannelDestroy(channel) => {
-                if self.channel_record(channel).is_ok() {
-                    self.channels[channel.slot]
-                        .record
-                        .as_mut()
-                        .ok_or(Error::StaleGeneration)?
-                        .closing = false;
+                if let Some(record) = self.channel_record_mut(channel) {
+                    record.phase = Phase::Open;
                 }
             }
             Action::Data(channel) => {
-                if self.channel_record(channel).is_ok() {
-                    self.channels[channel.slot]
-                        .record
-                        .as_mut()
-                        .ok_or(Error::StaleGeneration)?
-                        .credit += 1;
+                if let Some(record) = self.channel_record_mut(channel) {
+                    record.credit += 1;
                 }
             }
             Action::PortOpen { fresh: false, .. }
@@ -1004,13 +1001,7 @@ impl<'id, 'slots> Client<'id, 'slots> {
                 if wire >= CLIENT_CHANNEL_BOUNDARY {
                     return Ok(Inbound::Ignored(Ignored::InvalidIncomingNumber));
                 }
-                if self
-                    .channels
-                    .iter()
-                    .any(|c| c.record.is_some_and(|c| c.wire == wire))
-                {
-                    return Err(Error::Conflict);
-                }
+                let vacant = self.channels.vacant(wire)?;
                 let Some((port_slot, p)) = self.ports.iter().enumerate().find_map(|(slot, p)| {
                     p.record
                         .filter(|p| {
@@ -1020,30 +1011,15 @@ impl<'id, 'slots> Client<'id, 'slots> {
                 }) else {
                     return Ok(Inbound::RejectedIncoming { channel: wire });
                 };
-                let slot = self
-                    .channels
-                    .iter()
-                    .position(|c| c.record.is_none())
-                    .ok_or(Error::Capacity)?;
+                vacant.require_capacity()?;
                 let serial = self.next_object.checked_add(1).ok_or(Error::Overflow)?;
+                let slot = vacant.install(serial, peer, port, options, Phase::Open)?;
                 let channel = Channel {
                     epoch,
                     slot,
                     serial,
                     wire,
                 };
-                self.channels[slot].record = Some(ChannelRecord {
-                    wire,
-                    serial,
-                    peer,
-                    port,
-                    options,
-                    direction: Direction::Incoming,
-                    credit: 0,
-                    receive: None,
-                    ready: true,
-                    closing: false,
-                });
                 self.next_object = serial;
                 Ok(Inbound::Incoming {
                     channel,
@@ -1055,40 +1031,24 @@ impl<'id, 'slots> Client<'id, 'slots> {
                 })
             }
             Response::ChannelDestroy { channel: wire } => {
-                let Some(slot) = self
-                    .channels
-                    .iter()
-                    .position(|c| c.record.is_some_and(|c| c.wire == wire))
-                else {
+                let Some((slot, serial)) = self.channels.remove(wire)? else {
                     return Ok(Inbound::Ignored(Ignored::UnknownChannel));
                 };
-                let r = self.channels[slot].record.ok_or(Error::StaleGeneration)?;
-                let channel = Channel {
+                Ok(Inbound::Destroyed(Channel {
                     epoch,
                     slot,
-                    serial: r.serial,
+                    serial,
                     wire,
-                };
-                self.channels[slot].record = None;
-                Ok(Inbound::Destroyed(channel))
+                }))
             }
             Response::Ack { channel: wire } => {
-                let Some(slot) = self
-                    .channels
-                    .iter()
-                    .position(|c| c.record.is_some_and(|c| c.wire == wire))
-                else {
+                let Some((slot, r)) = self.channels.find_mut(wire)? else {
                     return Ok(Inbound::Ignored(Ignored::UnknownChannel));
                 };
-                let r = self.channels[slot]
-                    .record
-                    .as_mut()
-                    .ok_or(Error::StaleGeneration)?;
-                if r.closing {
-                    return Ok(Inbound::Ignored(Ignored::ClosingChannel));
-                }
-                if !r.ready {
-                    return Err(Error::NotReady);
+                match r.phase {
+                    Phase::Closing => return Ok(Inbound::Ignored(Ignored::ClosingChannel)),
+                    Phase::Creating => return Err(Error::NotReady),
+                    Phase::Open => {}
                 }
                 if r.credit >= self.limits.max_send_credit {
                     return Err(Error::Capacity);
@@ -1109,22 +1069,13 @@ impl<'id, 'slots> Client<'id, 'slots> {
                 priority,
                 messages,
             } => {
-                let Some(slot) = self
-                    .channels
-                    .iter()
-                    .position(|c| c.record.is_some_and(|c| c.wire == wire))
-                else {
+                let Some((slot, r)) = self.channels.find_mut(wire)? else {
                     return Ok(Inbound::Ignored(Ignored::UnknownChannel));
                 };
-                let r = self.channels[slot]
-                    .record
-                    .as_mut()
-                    .ok_or(Error::StaleGeneration)?;
-                if r.closing {
-                    return Ok(Inbound::Ignored(Ignored::ClosingChannel));
-                }
-                if !r.ready {
-                    return Err(Error::NotReady);
+                match r.phase {
+                    Phase::Closing => return Ok(Inbound::Ignored(Ignored::ClosingChannel)),
+                    Phase::Creating => return Err(Error::NotReady),
+                    Phase::Open => {}
                 }
                 if r.receive.is_some() {
                     return Err(Error::WouldBlock);
@@ -1132,7 +1083,10 @@ impl<'id, 'slots> Client<'id, 'slots> {
                 if messages.len() > self.limits.max_payload_bytes {
                     return Err(Error::Capacity);
                 }
-                let serial = self.next_delivery.checked_add(1).ok_or(Error::Overflow)?;
+                let serial = self
+                    .next_delivery
+                    .map_or(Some(NonZeroU64::MIN), |previous| previous.checked_add(1))
+                    .ok_or(Error::Overflow)?;
                 let channel = Channel {
                     epoch,
                     slot,
@@ -1140,7 +1094,7 @@ impl<'id, 'slots> Client<'id, 'slots> {
                     wire,
                 };
                 r.receive = Some(serial);
-                self.next_delivery = serial;
+                self.next_delivery = Some(serial);
                 Ok(Inbound::Data {
                     delivery: Delivery { channel, serial },
                     priority,
@@ -1168,12 +1122,7 @@ impl<'id, 'slots> Client<'id, 'slots> {
         {
             self.ports[port.slot].record = None;
         }
-        let mut channels = 0;
-        for slot in self.channels.iter_mut() {
-            if slot.record.take().is_some() {
-                channels += 1;
-            }
-        }
+        let channels = self.channels.clear();
         for slot in self.ports.iter_mut() {
             if let Some(port) = slot.record.as_mut() {
                 port.announced = None;

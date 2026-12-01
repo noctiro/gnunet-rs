@@ -15,7 +15,64 @@ pub struct DetachedDeletion {
     erase: bool,
 }
 
+/// Authenticated facts needed to plan deletion independent of byte custody.
+pub(in crate::archive) struct DeletionTarget {
+    pub(in crate::archive) hash: Hash,
+    pub(in crate::archive) sequence: NonZeroU64,
+    pub(in crate::archive) kind: wire::envelope::Kind,
+    pub(in crate::archive) phase: MessagePhase,
+    pub(in crate::archive) owner: Option<Owner>,
+    pub(in crate::archive) deadline: Option<u64>,
+}
+
+impl DeletionTarget {
+    pub(in crate::archive) fn plan(
+        self,
+        page: GraphPageIdentity,
+        session: &SessionRow,
+        deadline: u64,
+        cause: Hash,
+        now: u64,
+    ) -> Result<Option<DetachedDeletion>, Error> {
+        if !owns_author(session, self.owner) {
+            return Err(Error::Permission);
+        }
+        if self.phase == MessagePhase::Deleted {
+            return Ok(None);
+        }
+        if !DetachedKind::of(self.kind).is_some_and(DetachedKind::is_deletable) {
+            return Err(Error::Permission);
+        }
+        let deadline = self.deadline.map_or(deadline, |old| old.min(deadline));
+        Ok(Some(DetachedDeletion {
+            page,
+            target: self.hash,
+            sequence: self.sequence,
+            deadline,
+            cause,
+            erase: deadline <= now,
+        }))
+    }
+}
+
 impl DetachedDeletion {
+    pub(in crate::archive) const fn expired(
+        page: GraphPageIdentity,
+        target: Hash,
+        sequence: NonZeroU64,
+        deadline: u64,
+        cause: Hash,
+    ) -> Self {
+        Self {
+            page,
+            target,
+            sequence,
+            deadline,
+            cause,
+            erase: true,
+        }
+    }
+
     /// The original committed page identity. The caller also checks the exact
     /// storage receipt selecting this page before publication.
     #[must_use]
@@ -37,8 +94,8 @@ impl DetachedDeletion {
     }
 
     /// Prepare a different immutable page carrying the same accepted graph.
-    /// The destination must have a later emission in the same namespace, peer
-    /// and room. Publication still belongs to the original storage owner.
+    /// The destination must have a later emission in the same namespace and
+    /// room. Publication still belongs to the original storage owner.
     ///
     /// # Errors
     /// Refuses a different source page or acceptance sequence, a foreign or
@@ -52,7 +109,6 @@ impl DetachedDeletion {
         if source.identity != self.page
             || destination.emission <= self.page.emission
             || destination.room != self.page.room
-            || destination.peer != self.page.peer
             || destination.namespace != self.page.namespace
         {
             return Err(Fault::StaleGeneration.into());
@@ -69,7 +125,7 @@ impl DetachedDeletion {
         )?;
         if row.hash != self.target
             || row.sequence != self.sequence.get()
-            || row.phase != MessagePhase::Applied
+            || row.phase == MessagePhase::Deleted
         {
             return Err(Fault::StaleGeneration.into());
         }
@@ -108,23 +164,15 @@ impl CommittedGraphPage<'_, '_> {
         now: u64,
     ) -> Result<Option<DetachedDeletion>, Error> {
         let row = self.record(index)?;
-        if !DetachedKind::of(row.kind).is_some_and(DetachedKind::is_deletable)
-            || !owns_author(session, row.owner)
-        {
-            return Err(Error::Permission);
-        }
-        if row.phase == MessagePhase::Deleted {
-            return Ok(None);
-        }
-        let deadline = row.delete_at.map_or(deadline, |old| old.min(deadline));
-        Ok(Some(DetachedDeletion {
-            page: self.identity,
-            target: row.hash,
+        DeletionTarget {
+            hash: row.hash,
             sequence: NonZeroU64::new(row.sequence).ok_or(Fault::Malformed)?,
-            deadline,
-            cause,
-            erase: deadline <= now,
-        }))
+            kind: row.kind,
+            phase: row.phase,
+            owner: row.owner,
+            deadline: row.delete_at,
+        }
+        .plan(self.identity, session, deadline, cause, now)
     }
 
     pub(in crate::archive) fn next_deletion(&self) -> Option<u64> {
@@ -140,13 +188,12 @@ impl CommittedGraphPage<'_, '_> {
             return Ok(None);
         };
         let row = self.record(index)?;
-        Ok(Some(DetachedDeletion {
-            page: self.identity,
-            target: row.hash,
-            sequence: NonZeroU64::new(row.sequence).ok_or(Fault::Malformed)?,
+        Ok(Some(DetachedDeletion::expired(
+            self.identity,
+            row.hash,
+            NonZeroU64::new(row.sequence).ok_or(Fault::Malformed)?,
             deadline,
-            cause: row.deleted_by.ok_or(Fault::Malformed)?,
-            erase: true,
-        }))
+            row.deleted_by.ok_or(Fault::Malformed)?,
+        )))
     }
 }

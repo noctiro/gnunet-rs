@@ -1,41 +1,86 @@
 //! Fixed directories, shared actual-length payload accounting and original
 //! effects. No hidden resolver, process, native source or output success exists.
-use crate::{Decision, MAX_DNS_BYTES, Query, wire};
+use crate::{Decision, MAX_CLIENTS, MAX_DNS_BYTES, Query, wire};
 use gnunet_types::Error;
 mod decisions;
 mod output;
 mod retirement;
+mod schedule;
 mod storage;
 mod types;
+pub use schedule::ProviderRound;
+use schedule::{Callbacks, Lane, Node, Schedule};
 use storage::{Directory, Payload, Payloads};
 use types::Scope;
 pub use types::{
-    Client, Destination, Effect, Instance, Limits, OutputPhase, Phase, PreparedReply, Request,
-    Resolve, Source, Work,
+    CallbackWork, Client, Destination, Effect, Instance, Limits, OutputPhase, Phase, PreparedReply,
+    Request, Resolve, Source, Work,
 };
 #[derive(Clone, Copy)]
 struct App {
     serial: u64,
     flags: u32,
 }
+#[derive(Default)]
+struct AppSlot {
+    owner: Option<App>,
+    callbacks: Callbacks,
+}
 #[derive(Clone, Copy)]
-struct Output<'id> {
-    effect: Effect<'id>,
+struct Output {
+    serial: u64,
     phase: OutputPhase,
+}
+#[derive(Clone, Copy, Default)]
+enum Delivery<'id> {
+    #[default]
+    Idle,
+    Selected(Client<'id>),
+    Client(Client<'id>, Output),
+    Source(Output),
+}
+impl<'id> Delivery<'id> {
+    fn effect(
+        self,
+        request: Request<'id>,
+        source: Source<'id>,
+    ) -> Option<(Effect<'id>, OutputPhase)> {
+        let (destination, output) = match self {
+            Self::Client(client, output) => (Destination::Client(client), output),
+            Self::Source(output) => (Destination::Source(source), output),
+            _ => return None,
+        };
+        Some((
+            Effect {
+                request,
+                serial: output.serial,
+                destination,
+            },
+            output.phase,
+        ))
+    }
+
+    const fn has_output(self) -> bool {
+        matches!(self, Self::Client(..) | Self::Source(_))
+    }
 }
 struct Row<'id> {
     serial: u64,
     source: Source<'id>,
-    id: [u8; 8],
     payload: Payload,
     phase: Phase,
     eligible: u64,
     water: u64,
-    current: Option<Client<'id>>,
-    output: Option<Output<'id>>,
+    delivery: Delivery<'id>,
     resolver: Option<Resolve<'id>>,
     until: u64,
     expired: bool,
+}
+#[derive(Default)]
+struct RequestSlot<'id> {
+    owner: Option<Row<'id>>,
+    ready: Node,
+    expiry: gnunet_types::slot_heap::Cell,
 }
 /// Interception engine with heap directories and a shared payload budget.
 #[cfg(feature = "alloc")]
@@ -49,13 +94,15 @@ pub type FixedEngine<'id, 'space, const CLIENTS: usize, const REQUESTS: usize> =
 pub struct Owner<'id, 'space, const CLIENTS: usize, const REQUESTS: usize> {
     scope: Scope<'id>,
     limits: Limits,
-    apps: Directory<App, CLIENTS>,
-    rows: Directory<Row<'id>, REQUESTS>,
+    apps: Directory<AppSlot, CLIENTS>,
+    rows: Directory<RequestSlot<'id>, REQUESTS>,
+    request_slot_mask: u64,
+    schedule: Schedule,
+    registered: [u64; 4],
     payloads: Payloads<'space>,
     source: Option<Source<'id>>,
     used: usize,
     last_client: u64,
-    closed: bool,
 }
 #[cfg(feature = "alloc")]
 impl<'id> Engine<'id> {
@@ -110,8 +157,8 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
     fn from_storage(
         instance: &'id Instance,
         limits: Limits,
-        apps: Directory<App, C>,
-        rows: Directory<Row<'id>, R>,
+        apps: Directory<AppSlot, C>,
+        rows: Directory<RequestSlot<'id>, R>,
         payloads: Payloads<'space>,
     ) -> Result<Self, Error> {
         let scope = Scope {
@@ -123,34 +170,28 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
             limits,
             apps,
             rows,
+            request_slot_mask: (limits.requests as u64).next_power_of_two() - 1,
+            schedule: Schedule::default(),
+            registered: [0; 4],
             payloads,
             source: None,
             used: 0,
             last_client: 0,
-            closed: false,
         })
     }
-    fn live(&self) -> Result<(), Error> {
-        if self.closed {
-            Err(Error::Closed)
-        } else {
-            Ok(())
-        }
-    }
     fn app(&self, c: Client<'id>) -> Result<App, Error> {
-        self.live()?;
         if c.scope != self.scope {
             return Err(Error::StaleGeneration);
         }
         let app = self
             .apps
             .get(c.row)
-            .and_then(Option::as_ref)
+            .and_then(|slot| slot.owner)
             .ok_or(Error::StaleGeneration)?;
         if app.serial != c.serial {
             return Err(Error::StaleGeneration);
         }
-        Ok(*app)
+        Ok(app)
     }
     fn row(&self, r: Request<'id>) -> Result<&Row<'id>, Error> {
         if r.scope != self.scope {
@@ -159,7 +200,7 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
         let row = self
             .rows
             .get(r.row)
-            .and_then(Option::as_ref)
+            .and_then(|slot| slot.owner.as_ref())
             .ok_or(Error::StaleGeneration)?;
         if row.serial != r.serial {
             return Err(Error::StaleGeneration);
@@ -168,13 +209,17 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
     }
     fn row_mut(&mut self, r: Request<'id>) -> Result<&mut Row<'id>, Error> {
         self.row(r)?;
-        self.rows[r.row].as_mut().ok_or(Error::StaleGeneration)
+        self.rows[r.row]
+            .owner
+            .as_mut()
+            .ok_or(Error::StaleGeneration)
     }
     fn handle(&self, row: usize) -> Result<Request<'id>, Error> {
         Ok(Request {
             scope: self.scope,
             row,
             serial: self.rows[row]
+                .owner
                 .as_ref()
                 .ok_or(Error::StaleGeneration)?
                 .serial,
@@ -183,7 +228,6 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
     /// Mint only after actual original native source ownership was attached. This
     /// is source identity, not proof that routing/interception setup is finished.
     pub fn attach_source(&mut self) -> Result<Source<'id>, Error> {
-        self.live()?;
         if self.source.is_some() {
             return Err(Error::Conflict);
         }
@@ -196,45 +240,59 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
     }
     /// Actual accepted MQ allocation; INIT flags initially zero as official.
     pub fn attach_client(&mut self) -> Result<Client<'id>, Error> {
-        self.live()?;
+        self.attach_client_with(|_| Ok(()))
+            .map(|(client, ())| client)
+    }
+
+    /// Prepare host storage for the original client before publishing its token.
+    /// The proposed slot grants no client authority on its own.
+    ///
+    /// # Errors
+    /// Returns capacity, serial exhaustion or preparation errors without attaching a client.
+    pub fn attach_client_with<T>(
+        &mut self,
+        prepare: impl FnOnce(usize) -> Result<T, Error>,
+    ) -> Result<(Client<'id>, T), Error> {
         let row = self
             .apps
             .iter()
-            .position(Option::is_none)
+            .position(|slot| slot.owner.is_none())
             .ok_or(Error::Capacity)?;
         let serial = self.scope.domain.allocate()?;
-        self.apps[row] = Some(App { serial, flags: 0 });
+        let storage = prepare(row)?;
+        self.apps[row].owner = Some(App { serial, flags: 0 });
         self.last_client = serial;
-        Ok(Client {
-            scope: self.scope,
-            row,
-            serial,
-        })
+        Ok((
+            Client {
+                scope: self.scope,
+                row,
+                serial,
+            },
+            storage,
+        ))
     }
     /// Actual decoded original INIT, with raw future flag bits preserved.
     pub fn init(&mut self, client: Client<'id>, flags: u32) -> Result<(), Error> {
-        self.app(client)?;
-        self.apps[client.row]
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .flags = flags;
+        let mut app = self.app(client)?;
+        let changed = flags ^ app.flags;
+        let bit = 1u64 << client.row;
+        for (registered, flag) in self.registered.iter_mut().zip(CALLBACK_FLAGS) {
+            if changed & flag != 0 {
+                *registered ^= bit;
+            }
+        }
+        app.flags = flags;
+        self.apps[client.row].owner = Some(app);
         Ok(())
     }
     fn mask(&self, phase: Phase) -> u64 {
-        let flag = match phase {
-            Phase::RequestMonitor => wire::REQUEST_MONITOR,
-            Phase::PreResolution => wire::PRE_RESOLUTION,
-            Phase::PostResolution => wire::POST_RESOLUTION,
-            Phase::ResponseMonitor => wire::RESPONSE_MONITOR,
+        match phase {
+            Phase::RequestMonitor => self.registered[0],
+            Phase::PreResolution => self.registered[1],
+            Phase::PostResolution => self.registered[2],
+            Phase::ResponseMonitor => self.registered[3],
             _ => 0,
-        };
-        self.apps.iter().enumerate().fold(0, |bits, (i, a)| {
-            if a.is_some_and(|a| a.flags & flag != 0) {
-                bits | (1u64 << i)
-            } else {
-                bits
-            }
-        })
+        }
     }
     fn enter(&mut self, r: Request<'id>, phase: Phase) -> Result<(), Error> {
         let mask = self.mask(phase);
@@ -243,8 +301,8 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
         row.phase = phase;
         row.eligible = mask;
         row.water = water;
-        row.current = None;
-        row.output = None;
+        row.delivery = Delivery::Idle;
+        self.refresh(r.row);
         Ok(())
     }
     /// Admit a validated DNS query from the original attached source. Duplicate
@@ -261,7 +319,23 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
         now: u64,
         until: u64,
     ) -> Result<Request<'id>, Error> {
-        self.live()?;
+        self.intercept_with(source, query, now, until, |_| Ok(()))
+    }
+
+    /// Admit a query after the host reserves parallel storage for its slot.
+    /// The reservation receives only an index, which grants no request authority.
+    ///
+    /// # Errors
+    /// Preserves query validation, reservation and allocation failures. An
+    /// unused reservation may remain if payload admission fails afterwards.
+    pub fn intercept_with(
+        &mut self,
+        source: Source<'id>,
+        query: Query<'_>,
+        now: u64,
+        until: u64,
+        reserve: impl FnOnce(usize) -> Result<(), Error>,
+    ) -> Result<Request<'id>, Error> {
         if self.source != Some(source) {
             return Err(Error::StaleGeneration);
         }
@@ -272,14 +346,15 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
         if payload.len() > self.limits.payload_bytes {
             return Err(Error::TooLarge);
         }
-        let row = self
-            .rows
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
+        let row = self.vacant_request().ok_or(Error::Capacity)?;
+        reserve(row)?;
         let free = self.free_bytes();
-        let serial = self.scope.domain.allocate()?;
+        let serial = self
+            .scope
+            .domain
+            .allocate_in_slot(row, self.request_slot_mask)?;
         let payload = self.payloads.insert(row, free, payload)?;
+        self.occupy_request(row);
         let r = Request {
             scope: self.scope,
             row,
@@ -287,20 +362,20 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
         };
         let mask = self.mask(Phase::RequestMonitor);
         self.used += payload.charge();
-        self.rows[row] = Some(Row {
+        self.rows[row].owner = Some(Row {
             serial,
             source,
-            id: serial.to_be_bytes(),
             payload,
             phase: Phase::RequestMonitor,
             eligible: mask,
             water: self.last_client,
-            current: None,
-            output: None,
+            delivery: Delivery::Idle,
             resolver: None,
             until,
             expired: false,
         });
+        self.refresh(row);
+        self.update_expiry(row);
         Ok(r)
     }
     /// Original finite deadline metadata.
@@ -332,15 +407,15 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
         for _ in 0..6 {
             let row = self.row(r)?;
             if row.expired || row.phase == Phase::Dropped {
-                if let Some(out) = row.output {
-                    return Ok(Work::Close(out.effect.destination));
+                if let Some((effect, _)) = row.delivery.effect(r, row.source) {
+                    return Ok(Work::Close(effect.destination));
                 }
                 if let Some(job) = row.resolver {
                     return Ok(Work::Cancel(job));
                 }
                 return Ok(Work::Retire(r));
             }
-            if row.output.is_some() {
+            if row.delivery.has_output() {
                 return Err(Error::WouldBlock);
             }
             if row.phase == Phase::Resolver {
@@ -356,24 +431,9 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
                     source: row.source,
                 });
             }
-            let eligible = row.eligible;
-            let water = row.water;
-            let next = self
-                .apps
-                .iter()
-                .enumerate()
-                .filter_map(|(i, a)| {
-                    let a = a.as_ref()?;
-                    (eligible & (1u64 << i) != 0 && a.serial <= water).then_some((i, *a))
-                })
-                .max_by_key(|(_, a)| a.serial);
-            if let Some((index, app)) = next {
-                let client = Client {
-                    scope: self.scope,
-                    row: index,
-                    serial: app.serial,
-                };
-                self.row_mut(r)?.current = Some(client);
+            if let Lane::Ready(index) = self.rows[r.row].ready.lane {
+                let client = self.client_at(usize::from(index))?;
+                self.row_mut(r)?.delivery = Delivery::Selected(client);
                 return Ok(Work::Client { request: r, client });
             }
             let phase = match self.row(r)?.phase {
@@ -400,8 +460,9 @@ impl<'id, 'space, const C: usize, const R: usize> Owner<'id, 'space, C, R> {
 }
 
 fn check_limits(limits: Limits) -> Result<(), Error> {
-    if !(1..=64).contains(&limits.clients)
+    if !(1..=MAX_CLIENTS).contains(&limits.clients)
         || limits.requests == 0
+        || u32::try_from(limits.requests).is_err()
         || !(12..=MAX_DNS_BYTES).contains(&limits.payload_bytes)
         || limits.bytes < limits.payload_bytes
     {
@@ -409,3 +470,10 @@ fn check_limits(limits: Limits) -> Result<(), Error> {
     }
     Ok(())
 }
+
+const CALLBACK_FLAGS: [u32; 4] = [
+    wire::REQUEST_MONITOR,
+    wire::PRE_RESOLUTION,
+    wire::POST_RESOLUTION,
+    wire::RESPONSE_MONITOR,
+];

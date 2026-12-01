@@ -118,7 +118,8 @@ fn official_identity_transaction_model() -> Result<(), Error> {
         })?,
         Decision::Immediate(Code::NAME_CONFLICT)
     ));
-    create(&mut core, b"example")?;
+    create(&mut core, b"ExAmPlE")?;
+    assert_eq!(core.snapshot().egos()[0].name(), b"example");
     create(&mut core, b"sub.example")?;
     assert_eq!(core.lookup(b"x.sub.example", true)?, Some(0));
     assert_eq!(core.lookup(b"x.SUB.EXAMPLE", true)?, None);
@@ -148,7 +149,7 @@ fn official_identity_transaction_model() -> Result<(), Error> {
         Err(Error::OutcomeUnknown)
     ));
 
-    let rows = vec![Ego::new(b"one".to_vec(), SecretKey::new(PUBLIC_MOCK)?)?];
+    let rows = vec![Ego::new(b"one", SecretKey::new(PUBLIC_MOCK)?)?];
     // A budget allowing the committed image but no second image rejects staging.
     let mut small = Core::new(
         Limits {
@@ -163,5 +164,69 @@ fn official_identity_transaction_model() -> Result<(), Error> {
         Err(Error::Capacity)
     ));
     assert_eq!(small.snapshot().egos().len(), 1);
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Assert observable revision and capacity behavior across retained snapshots"
+)]
+fn retained_revisions_share_unchanged_egos_and_release_capacity() -> Result<(), Error> {
+    let suffix = "x".repeat(248);
+    let count = 32;
+    let mut rows = Vec::with_capacity(count);
+    for index in 0..count {
+        rows.push(Ego::new(
+            format!("row-{index:02}-{suffix}"),
+            SecretKey::new(PUBLIC_MOCK)?,
+        )?);
+    }
+    let original = rows[0].name().to_vec();
+    let unaffected = rows[1].name().to_vec();
+    let mut core = Core::new(
+        Limits {
+            egos: count,
+            snapshot_bytes: 16 * 1024,
+            ..Limits::default()
+        },
+        rows,
+    )?;
+    let rename = |revision: usize| {
+        let (old, new): (&[u8], &[u8]) = if revision.is_multiple_of(2) {
+            (&original, b"renamed")
+        } else {
+            (b"renamed", &original)
+        };
+        Mutation::Rename { old, new }
+    };
+    let mut history = vec![core.snapshot()];
+    let mut blocked = None;
+    for revision in 0..64 {
+        let decision = match core.begin(rename(revision)) {
+            Ok(decision) => decision,
+            Err(Error::Capacity) => {
+                blocked = Some(revision);
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        let token = prepared(decision)?;
+        core.queued(&token)?;
+        history.push(core.commit(&token)?.after);
+    }
+    let blocked = blocked.ok_or(Error::Capacity)?;
+    assert!(blocked >= 3, "unchanged egos should fit across revisions");
+    assert_eq!(history[0].egos()[0].name(), original);
+    assert!(core.staged().is_none());
+    assert_eq!(core.snapshot().revision(), blocked as u64);
+
+    drop(history);
+    let token = prepared(core.begin(rename(blocked))?)?;
+    core.queued(&token)?;
+    let after = core.commit(&token)?.after;
+    assert_eq!(after.revision(), blocked as u64 + 1);
+    assert_eq!(after.egos()[1].name(), unaffected);
+    assert_eq!(after.egos()[1].key().expose_serialized(), &PUBLIC_MOCK);
     Ok(())
 }

@@ -1,5 +1,7 @@
 //! One caller-polled owner for original port-zero CREATEs and clear prototypes.
 //! Clear probes select expected signers; only the existing Session verifies them.
+mod queue;
+
 use super::publication;
 use crate::{AdmissionError, Reversal, addresses, preamble};
 use gnunet_crypto::{EddsaPublicKey, Entropy};
@@ -11,6 +13,7 @@ use gnunet_service_runtime::{
 use gnunet_tcp_communicator_core::{registry::REVERSAL_US, session::PROTO_US};
 use gnunet_tcp_communicator_host::{Clock, CreateId, HandshakeBounds, SessionId};
 use gnunet_types::{Error, Rejected};
+use queue::{Id, NativeDeadline, Queue};
 use std::{
     future::Future,
     net::{Ipv4Addr, SocketAddr},
@@ -20,6 +23,9 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+
+// The initial wait for the local NAT submission, before the reversal phase starts.
+const NAT_SUBMISSION_US: u64 = 30_000_000;
 
 /// Read-only diagnostic identity of a genuinely canceled original NAT write.
 /// These numbers cannot reconstruct the original tokens or authorize new work.
@@ -169,24 +175,51 @@ struct Pending<'nat, 'pool> {
     proof: Option<addresses::ReverseWrite<'nat, 'pool>>,
     until: u64,
     hard: Instant,
-    alarm: Pin<Box<Sleep>>,
 }
+
+impl NativeDeadline for Pending<'_, '_> {
+    fn hard(&self) -> Instant {
+        self.hard
+    }
+}
+
 struct Accepted {
     admission: preamble::Admission,
     remote: SocketAddr,
 }
+
+impl NativeDeadline for Accepted {
+    fn hard(&self) -> Instant {
+        self.admission.bounds().hard()
+    }
+}
+
 struct ConnectBack {
     original: preamble::ConnectBack,
     remote: SocketAddr,
 }
+
+impl NativeDeadline for ConnectBack {
+    fn hard(&self) -> Instant {
+        self.original.bounds().hard()
+    }
+}
+
+enum Due {
+    Parent(Id),
+    Accepted(Id),
+    ConnectBack(Id),
+}
+
 /// Fixed metadata/native owner sets. All payload buffers remain in the one Pool.
 pub(super) struct Driver<'nat, 'pool> {
     source: Arc<dyn RuntimeClock>,
     subscription: Option<Box<dyn ClockSubscription>>,
     revision: u64,
-    pending: Vec<Pending<'nat, 'pool>>,
-    accepted: Vec<Accepted>,
-    connectback: Vec<ConnectBack>,
+    pending: Queue<Pending<'nat, 'pool>>,
+    accepted: Queue<Accepted>,
+    connectback: Queue<ConnectBack>,
+    alarm: Option<Pin<Box<Sleep>>>,
     capacity: usize,
     cursor: usize,
     closing: bool,
@@ -196,26 +229,14 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
         if capacity == 0 || capacity > 4096 {
             return Err(Error::Capacity);
         }
-        let mut pending = Vec::new();
-        let mut accepted = Vec::new();
-        let mut connectback = Vec::new();
-        pending
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::Capacity)?;
-        accepted
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::Capacity)?;
-        connectback
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::Capacity)?;
-        let subscription = source.subscribe()?;
         Ok(Self {
+            subscription: Some(source.subscribe()?),
             source,
-            subscription: Some(subscription),
             revision: 0,
-            pending,
-            accepted,
-            connectback,
+            pending: Queue::new(capacity)?,
+            accepted: Queue::new(capacity)?,
+            connectback: Queue::new(capacity)?,
+            alarm: None,
             capacity,
             cursor: 0,
             closing: false,
@@ -247,10 +268,11 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
         owner: &mut publication::Owner<'nat, 'pool, '_>,
         mut observe: impl FnMut(CreateId, bool, Option<Error>),
     ) {
-        let mut index = 0;
-        while index < self.pending.len() {
-            if self.pending[index].proof.is_none() {
-                let row = self.pending.remove(index);
+        let mut next = self.pending.front();
+        while let Some(id) = next {
+            next = self.pending.next(id);
+            if self.pending[id].proof.is_none() {
+                let row = self.pending.remove(id);
                 let cancellation = owner.pool_mut().map_or(Some(Error::Closed), |pool| {
                     if pool.reversal_live(&row.original) {
                         pool.cancel_reversal(&row.original).err()
@@ -261,11 +283,8 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
                 if let Some(create) = row.create {
                     observe(create, false, cancellation);
                 }
-            } else {
-                if let Some(create) = self.pending[index].create.take() {
-                    observe(create, true, None);
-                }
-                index += 1;
+            } else if let Some(create) = self.pending.edit(id).create.take() {
+                observe(create, true, None);
             }
         }
     }
@@ -308,28 +327,31 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
         peer: EddsaPublicKey,
         address: &[u8],
     ) -> Result<(), Rejected<CreateId>> {
+        if self.closing {
+            return Err(Rejected {
+                reason: Error::Closed,
+                value: id,
+            });
+        }
+        let first = Instant::now();
+        let vacancy = match self.pending.reserve() {
+            Ok(vacancy) => vacancy,
+            Err(reason) => return Err(Rejected { reason, value: id }),
+        };
         let admitted = (|| {
-            if self.closing {
-                return Err(Error::Closed);
-            }
-            if self.pending.len() == self.capacity {
-                return Err(Error::Capacity);
-            }
-            let first = Instant::now();
             let now = self.source.sample()?.now.as_micros();
-            let bounds = Self::bounds_at(now, 30_000_000, first)?;
+            let bounds = Self::bounds_at(now, NAT_SUBMISSION_US, first)?;
             let original = pool.plan_reversal(peer, address)?;
             Ok((original, bounds))
         })();
         match admitted {
             Ok((original, bounds)) => {
-                self.pending.push(Pending {
+                vacancy.insert(Pending {
                     original,
                     create: Some(id),
                     proof: None,
                     until: bounds.until(),
                     hard: bounds.hard(),
-                    alarm: Box::pin(tokio::time::sleep_until(bounds.hard())),
                 });
                 Ok(())
             }
@@ -345,8 +367,9 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
             return Err(Error::Capacity);
         }
         let first = Instant::now();
+        let vacancy = self.accepted.reserve()?;
         let bounds = Self::bounds_at(self.source.sample()?.now.as_micros(), PROTO_US, first)?;
-        self.accepted.push(Accepted {
+        vacancy.insert(Accepted {
             admission: preamble::Admission::new(connection, bounds),
             remote,
         });
@@ -354,13 +377,13 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
     }
     fn retire_parent(
         &mut self,
-        index: usize,
+        id: Id,
         owner: &mut publication::Owner<'nat, 'pool, '_>,
         cx: &mut Context<'_>,
         reason: Error,
         original: Option<addresses::Failure>,
     ) -> Step {
-        let row = self.pending.remove(index);
+        let row = self.pending.remove(id);
         let mut cancelled = None;
         let mut cancellation = None;
         if let Some(proof) = &row.proof
@@ -398,31 +421,57 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
             fatal: None,
         }
     }
-    /// Original native guards are checked before any canonical clock or IO class.
+    fn next_deadline(&self) -> Option<(Instant, Due)> {
+        [
+            self.pending
+                .earliest()
+                .map(|(at, id)| (at, Due::Parent(id))),
+            self.accepted
+                .earliest()
+                .map(|(at, id)| (at, Due::Accepted(id))),
+            self.connectback
+                .earliest()
+                .map(|(at, id)| (at, Due::ConnectBack(id))),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(at, _)| *at)
+    }
+
+    /// Check native expiry before sampling the clock or polling socket I/O.
     pub(super) fn guard(
         &mut self,
         cx: &mut Context<'_>,
         owner: &mut publication::Owner<'nat, 'pool, '_>,
     ) -> Option<Step> {
-        for index in 0..self.pending.len() {
-            let row = &mut self.pending[index];
-            if Instant::now() >= row.hard || row.alarm.as_mut().poll(cx).is_ready() {
-                return Some(self.retire_parent(index, owner, cx, Error::Deadline, None));
+        let Some((at, due)) = self.next_deadline() else {
+            self.alarm = None;
+            return None;
+        };
+        if Instant::now() < at {
+            let alarm = self
+                .alarm
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
+            // A previously armed row may have retired and its slot been reused.
+            // The alarm carries only the next live deadline, never a slot ID.
+            if alarm.deadline() != at {
+                alarm.as_mut().reset(at);
+            }
+            if alarm.as_mut().poll(cx).is_pending() {
+                return None;
             }
         }
-        for index in 0..self.accepted.len() {
-            if let Some(error) = self.accepted[index].admission.poll_native_guard(cx) {
-                self.accepted.remove(index);
-                return Some(Step::event(Event::Failed(Failure::Prototype(error))));
+        Some(match due {
+            Due::Parent(id) => self.retire_parent(id, owner, cx, Error::Deadline, None),
+            Due::Accepted(id) => {
+                let error = self.accepted.remove(id).admission.expire();
+                Step::event(Event::Failed(Failure::Prototype(error)))
             }
-        }
-        for index in 0..self.connectback.len() {
-            if let Some(error) = self.connectback[index].original.poll_native_guard(cx) {
-                self.connectback.remove(index);
-                return Some(Step::event(Event::Failed(Failure::Prototype(error))));
+            Due::ConnectBack(id) => {
+                let error = self.connectback.remove(id).original.expire();
+                Step::event(Event::Failed(Failure::Prototype(error)))
             }
-        }
-        None
+        })
     }
     fn stopped(
         &mut self,
@@ -431,19 +480,20 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
     ) -> Option<Step> {
         self.closing = true;
         self.subscription = None;
-        if !self.pending.is_empty() {
-            return Some(self.retire_parent(0, owner, cx, Error::Closed, None));
+        if let Some(id) = self.pending.front() {
+            return Some(self.retire_parent(id, owner, cx, Error::Closed, None));
         }
-        if let Some(mut row) = self.accepted.pop() {
+        if let Some(mut row) = self.accepted.pop_back() {
             let read = row.admission.retained();
             row.admission.abort();
             return Some(Step::event(Event::PrototypeRetired { read, written: 0 }));
         }
-        if let Some(mut row) = self.connectback.pop() {
+        if let Some(mut row) = self.connectback.pop_back() {
             let written = row.original.written();
             row.original.abort();
             return Some(Step::event(Event::PrototypeRetired { read: 0, written }));
         }
+        self.alarm = None;
         None
     }
     fn failure(error: Error) -> Step {
@@ -497,18 +547,21 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
         owner: &mut publication::Owner<'nat, 'pool, '_>,
         now: u64,
     ) -> Option<Step> {
-        for index in 0..self.pending.len() {
-            if now >= self.pending[index].until || Instant::now() >= self.pending[index].hard {
-                return Some(self.retire_parent(index, owner, cx, Error::Deadline, None));
+        let mut next = self.pending.front();
+        while let Some(id) = next {
+            next = self.pending.next(id);
+            let row = &self.pending[id];
+            if now >= row.until || Instant::now() >= row.hard {
+                return Some(self.retire_parent(id, owner, cx, Error::Deadline, None));
             }
-            if self.pending[index].proof.is_some() {
+            if row.proof.is_some() {
                 let completed = owner
                     .pool_mut()
                     .ok_or(Error::Closed)
-                    .and_then(|pool| pool.complete_reversal(&self.pending[index].original, now));
+                    .and_then(|pool| pool.complete_reversal(&row.original, now));
                 match completed {
                     Ok(true) => {
-                        let row = self.pending.remove(index);
+                        let row = self.pending.remove(id);
                         return Some(Step::event(Event::Authenticated {
                             peer: row.original.peer(),
                             remote: row.original.remote(),
@@ -516,7 +569,7 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
                     }
                     Ok(false) => {}
                     Err(Error::Stale | Error::Deadline) => {
-                        return Some(self.retire_parent(index, owner, cx, Error::Deadline, None));
+                        return Some(self.retire_parent(id, owner, cx, Error::Deadline, None));
                     }
                     Err(error) => return Some(Self::failure(error)),
                 }
@@ -530,23 +583,22 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
             if now.checked_add(REVERSAL_US).is_none_or(|v| v == u64::MAX) {
                 return Some(Self::failure(Error::Overflow));
             }
-            let row = &self.pending[index];
             let receipt = owner
                 .published_mut()
                 .ok_or(addresses::Failure::Protocol(Error::Closed))
                 .and_then(|published| published.request_reversal(cx, &row.original, row.until));
             match receipt {
                 Ok(proof) => {
-                    let applied = owner.pool_mut().ok_or(Error::Closed).and_then(|pool| {
-                        pool.reversal_admitted(&mut self.pending[index].original, &proof)
-                    });
-                    let row = &mut self.pending[index];
+                    let mut row = self.pending.edit(id);
+                    let applied = owner
+                        .pool_mut()
+                        .ok_or(Error::Closed)
+                        .and_then(|pool| pool.reversal_admitted(&mut row.original, &proof));
                     row.until = proof
                         .admitted_at()
                         .checked_add(REVERSAL_US)
                         .unwrap_or(row.until);
                     row.hard = hard;
-                    row.alarm.as_mut().reset(hard);
                     row.proof = Some(proof);
                     let event = match applied {
                         Ok(()) => Event::NatAdmitted {
@@ -566,7 +618,7 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
                 )) => {}
                 Err(error) => {
                     return Some(self.retire_parent(
-                        index,
+                        id,
                         owner,
                         cx,
                         Error::Unavailable,
@@ -596,7 +648,12 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
             )) => return None,
             Err(error) => return Some(Step::event(Event::Failed(Failure::Nat(error)))),
         };
-        let bounds = match Self::bounds_at(now, PROTO_US, Instant::now()) {
+        let first = Instant::now();
+        let vacancy = match self.connectback.reserve() {
+            Ok(vacancy) => vacancy,
+            Err(error) => return Some(Self::failure(error)),
+        };
+        let bounds = match Self::bounds_at(now, PROTO_US, first) {
             Ok(bounds) => bounds,
             Err(error) => return Some(Self::failure(error)),
         };
@@ -613,7 +670,7 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
         let released = published.release_reverse(&callback);
         match (connected, released) {
             (Ok(original), Ok(())) => {
-                self.connectback.push(ConnectBack { original, remote });
+                vacancy.insert(ConnectBack { original, remote });
                 cx.waker().wake_by_ref();
                 None
             }
@@ -654,22 +711,24 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
         entropy: &mut impl Entropy,
         now: u64,
     ) -> Option<Step> {
-        for index in 0..self.accepted.len() {
-            let progress = match self.accepted[index].admission.poll(cx, now) {
+        let mut next = self.accepted.front();
+        while let Some(id) = next {
+            next = self.accepted.next(id);
+            let progress = match self.accepted.edit(id).admission.poll_io(cx, now) {
                 Poll::Pending => continue,
                 Poll::Ready(result) => result,
             };
             let progress = match progress {
                 Ok(progress) => progress,
                 Err(error) => {
-                    self.accepted.remove(index);
+                    self.accepted.remove(id);
                     return Some(Step::event(Event::Failed(Failure::Prototype(error))));
                 }
             };
             if !progress.complete {
                 return Some(Step::event(Event::Read(progress)));
             }
-            let row = self.accepted.remove(index);
+            let row = self.accepted.remove(id);
             return self.accepted_handoff(row, progress.retained, owner, clock, entropy, now);
         }
         None
@@ -775,15 +834,17 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
         entropy: &mut impl Entropy,
         now: u64,
     ) -> Option<Step> {
-        for index in 0..self.connectback.len() {
-            let progress = match self.connectback[index].original.poll(cx, now) {
+        let mut next = self.connectback.front();
+        while let Some(id) = next {
+            next = self.connectback.next(id);
+            let progress = match self.connectback.edit(id).original.poll_io(cx, now) {
                 Poll::Pending => continue,
                 Poll::Ready(result) => result,
             };
             let progress = match progress {
                 Ok(progress) => progress,
                 Err(error) => {
-                    self.connectback.remove(index);
+                    self.connectback.remove(id);
                     return Some(Step::event(Event::Failed(Failure::Prototype(error))));
                 }
             };
@@ -793,7 +854,7 @@ impl<'nat, 'pool> Driver<'nat, 'pool> {
             ) {
                 return Some(Step::event(Event::ConnectBack(progress)));
             }
-            let row = self.connectback.remove(index);
+            let row = self.connectback.remove(id);
             let written = row.original.written();
             let (connection, bounds) = match row.original.into_connection(now) {
                 Ok(parts) => parts,
@@ -861,13 +922,107 @@ mod tests {
     use crate::Setup;
     use gnunet_crypto::EddsaPrivateKey;
     use gnunet_service_runtime::clock::SystemClock;
-    use gnunet_tcp_communicator_core::{
-        registry::Slot,
-        session::{Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, KeyRing, Policy, Scope},
-        wire,
-    };
+    use gnunet_tcp_communicator_core::session::{Identity, KeyRing, Policy, Scope};
     use gnunet_tcp_communicator_host::{Capacity, ManagerCapacity};
-    use std::{num::NonZeroUsize, task::Waker};
+    use std::{future::poll_fn, num::NonZeroUsize, task::Waker};
+    use tokio::{io::AsyncWriteExt, time::timeout_at};
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert that a native wake expires only the original due socket"
+    )]
+    async fn earlier_deadline_wakes_driver_and_reused_slot_keeps_its_new_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let keys = KeyRing::from_seed([1; 32]);
+        let mut scope = Scope::new();
+        let (peerstore, _peerstore_remote) = crate::test_support::pair().await?;
+        let (transport, _transport_remote) = crate::test_support::pair().await?;
+        let mut owner = publication::Owner::unpublished(crate::Pool::new(Setup {
+            services: [
+                Connection::from_tcp(peerstore),
+                Connection::from_tcp(transport),
+            ],
+            identity: Identity::from_keys(&keys),
+            scope: &mut scope,
+            policy: Policy::reference(NonZeroUsize::MIN),
+            ipc: Capacity {
+                ipc_bytes: 65535,
+                ipc_frames: 8,
+                callbacks: 8,
+            },
+            capacity: ManagerCapacity {
+                sessions: 1,
+                pending_sends: 8,
+                commands: 8,
+            },
+            disable_v6: false,
+        })?);
+        let (first, _first_remote) = crate::test_support::pair().await?;
+        let (second, mut second_remote) = crate::test_support::pair().await?;
+        let (replacement, _replacement_remote) = crate::test_support::pair().await?;
+        let start = Instant::now();
+        let early = start + Duration::from_secs(5);
+        let late = start + Duration::from_secs(20);
+        let later = start + Duration::from_secs(30);
+        let row =
+            |socket: tokio::net::TcpStream, at| -> Result<Accepted, Box<dyn std::error::Error>> {
+                let remote = socket.peer_addr()?;
+                let admission = preamble::Admission::new(
+                    Connection::from_tcp(socket),
+                    preamble::Bounds::new(1, at)?,
+                );
+                Ok(Accepted { admission, remote })
+            };
+        // Retain a partial read on the row whose native deadline arrives first.
+        let mut second = row(second, early)?;
+        second_remote.write_all(&[1, 2]).await?;
+        let read = poll_fn(|cx| second.admission.poll_io(cx, 0)).await?;
+        assert_eq!(read.retained, 2);
+
+        let mut driver = Driver::new(Arc::new(SystemClock), 2)?;
+        let mut cx = Context::from_waker(Waker::noop());
+        driver.accepted.reserve()?.insert(row(first, late)?);
+        assert!(driver.guard(&mut cx, &mut owner).is_none());
+        driver.accepted.reserve()?.insert(second);
+
+        let step = timeout_at(
+            early + Duration::from_secs(1),
+            poll_fn(|cx| {
+                driver
+                    .guard(cx, &mut owner)
+                    .map_or(Poll::Pending, Poll::Ready)
+            }),
+        )
+        .await?;
+        assert!(
+            matches!(step.event, Event::Failed(Failure::Prototype(error))
+            if matches!(error.cause, preamble::Cause::Deadline)
+                && error.bounds.hard() == early && error.read == 2 && error.written == 0)
+        );
+        assert!(Instant::now() >= early);
+
+        driver.accepted.reserve()?.insert(row(replacement, later)?);
+        assert!(driver.guard(&mut cx, &mut owner).is_none());
+        for at in [late, later] {
+            let step = timeout_at(
+                at + Duration::from_secs(1),
+                poll_fn(|cx| {
+                    driver
+                        .guard(cx, &mut owner)
+                        .map_or(Poll::Pending, Poll::Ready)
+                }),
+            )
+            .await?;
+            assert!(
+                matches!(step.event, Event::Failed(Failure::Prototype(error))
+                if matches!(error.cause, preamble::Cause::Deadline) && error.bounds.hard() == at)
+            );
+            assert!(Instant::now() >= at);
+        }
+        assert!(driver.is_empty());
+        Ok(())
+    }
 
     #[tokio::test(flavor = "current_thread")]
     #[expect(
@@ -881,13 +1036,6 @@ mod tests {
         let remote = Ipv4Addr::new(192, 0, 2, 7);
         let address = b"tcp-192.0.2.7:0";
         let mut scope = Scope::new();
-        let mut slots = [Slot::new(), Slot::new()];
-        let mut receive = vec![0; wire::MAX_RECORD];
-        let mut transmit = vec![0; CIPHERTEXT_CAPACITY];
-        let mut plaintext = vec![0; wire::MAX_RECORD];
-        let mut completions = (0..8)
-            .map(|_| CompletionSlot::default())
-            .collect::<Vec<_>>();
         let (peerstore, _peerstore_remote) = crate::test_support::pair().await?;
         let (transport, _transport_remote) = crate::test_support::pair().await?;
         let mut pool = crate::Pool::new(Setup {
@@ -897,13 +1045,6 @@ mod tests {
             ],
             identity: Identity::from_keys(&keys),
             scope: &mut scope,
-            slots: &mut slots,
-            buffers: vec![Buffers {
-                receive: &mut receive,
-                transmit: &mut transmit,
-                plaintext: &mut plaintext,
-                completions: &mut completions,
-            }],
             policy: Policy::reference(NonZeroUsize::new(1).ok_or(Error::InvalidInput)?),
             ipc: Capacity {
                 ipc_bytes: 65535,
@@ -927,14 +1068,13 @@ mod tests {
         let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
         let now = clock.sample()?.now.as_micros();
         let mut driver = Driver::new(clock, 1)?;
-        let bounds = Driver::bounds_at(now, 30_000_000, Instant::now())?;
-        driver.pending.push(Pending {
+        let bounds = Driver::bounds_at(now, NAT_SUBMISSION_US, Instant::now())?;
+        driver.pending.reserve()?.insert(Pending {
             original,
             create: None,
             proof: None,
             until: bounds.until(),
             hard: bounds.hard(),
-            alarm: Box::pin(tokio::time::sleep_until(bounds.hard())),
         });
         let mut cx = Context::from_waker(Waker::noop());
         let step = driver

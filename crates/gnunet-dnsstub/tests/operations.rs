@@ -185,6 +185,63 @@ fn receive_filters_peer_port_minimum_header_and_actual_socket_interest() -> Resu
     Ok(())
 }
 #[test]
+fn out_of_order_binds_keep_send_order_and_do_not_hide_an_earlier_retry() -> Result<(), Error> {
+    let mut stub = DnsStub::<3, 64, 4>::new()?;
+    stub.add_dns_sa(endpoint(1))?;
+    let first = admit(&mut stub, b"first", 2, 10)?.request;
+    let Some(Action::OpenSocket {
+        socket: first_socket,
+    }) = stub.next_action(MonoInstant(10))?
+    else {
+        return Err(Error::NotReady);
+    };
+    let second = admit(&mut stub, b"second", 0, 20)?.request;
+    let Some(Action::OpenSocket {
+        socket: second_socket,
+    }) = stub.next_action(MonoInstant(20))?
+    else {
+        return Err(Error::NotReady);
+    };
+    let earlier = admit(&mut stub, b"earlier retry", 1, 5)?.request;
+
+    stub.socket_opened(second_socket, true)?;
+    stub.socket_opened(first_socket, true)?;
+    // A ready send has work priority even when a different slot has the
+    // earliest wake time. Bind completion and slot order do not break ties.
+    assert_eq!(stub.next_wakeup(), Some(MonoInstant(5)));
+    let Some(Action::Send {
+        request, attempt, ..
+    }) = stub.next_action(MonoInstant(20))?
+    else {
+        return Err(Error::NotReady);
+    };
+    assert_eq!(request, first);
+    stub.resolve_cancel(second)?;
+    assert!(stub.owns_socket(second_socket));
+    let Some(Action::OpenSocket {
+        socket: earlier_socket,
+    }) = stub.next_action(MonoInstant(20))?
+    else {
+        return Err(Error::NotReady);
+    };
+    assert_eq!(earlier_socket.slot(), earlier.resource_id().index);
+    assert_eq!(stub.next_wakeup(), None);
+    stub.sent(attempt)?;
+    assert_eq!(stub.next_wakeup(), Some(MonoInstant(250_010)));
+
+    // Replacement invalidates the issued send, even when its physical socket
+    // is still the one used by the next request.
+    let Some(Action::Send { attempt: old, .. }) = stub.next_action(MonoInstant(250_010))? else {
+        return Err(Error::NotReady);
+    };
+    let replacement = admit(&mut stub, b"new", 2, 250_011)?;
+    assert_eq!(replacement.evicted, Some(first));
+    assert_eq!(stub.sent(old), Err(Error::StaleGeneration));
+    assert_eq!(send(&mut stub, 250_011)?.0, replacement.request);
+    Ok(())
+}
+
+#[test]
 fn retry_changes_only_subsequent_period_and_forever_has_no_fake_timeout() -> Result<(), Error> {
     let mut c = Core::new()?;
     c.add_dns_sa(endpoint(1))?;

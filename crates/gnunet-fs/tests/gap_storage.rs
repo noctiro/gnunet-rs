@@ -34,6 +34,28 @@ fn time(elapsed: u64) -> storage::Time {
     }
 }
 
+fn cache_slot<'id, 'bytes>(bytes: &'bytes mut [u8]) -> storage::CacheSlot<'id, 'bytes> {
+    #[cfg(feature = "alloc")]
+    {
+        storage::CacheSlot::with_frame_limit(bytes.len())
+    }
+    #[cfg(not(feature = "alloc"))]
+    {
+        storage::CacheSlot::new(bytes)
+    }
+}
+
+fn migration_slot<'id, 'bytes>(bytes: &'bytes mut [u8]) -> storage::MigrationSlot<'id, 'bytes> {
+    #[cfg(feature = "alloc")]
+    {
+        storage::MigrationSlot::with_frame_limit(bytes.len())
+    }
+    #[cfg(not(feature = "alloc"))]
+    {
+        storage::MigrationSlot::new(bytes)
+    }
+}
+
 #[test]
 fn cache_advances_only_original_status_and_pressure_encodes_real_stop_duration() -> Result<(), Error>
 {
@@ -55,9 +77,9 @@ fn cache_advances_only_original_status_and_pressure_encodes_real_stop_duration()
     let mut id = storage::Instance::new();
     let mut peers = [storage::PeerSlot::new(); 2];
     let mut cache_bytes = [0; 256];
-    let mut cache = [storage::CacheSlot::new(&mut cache_bytes)];
+    let mut cache = [cache_slot(&mut cache_bytes)];
     let mut migration_bytes = [0; 256];
-    let mut migrations = [storage::MigrationSlot::new(&mut migration_bytes)];
+    let mut migrations = [migration_slot(&mut migration_bytes)];
     let mut owner = storage::Owner::new(
         &mut id,
         &mut peers,
@@ -150,10 +172,12 @@ fn selected_uid_score_and_anonymity_survive_push_pause_without_closing_queries()
     let mut a = [0; 256];
     let mut b = [0; 256];
     let mut c = [0; 256];
+    let mut d = [0; 256];
     let mut routes = [
         RouteSlot::new(&mut a),
         RouteSlot::new(&mut b),
         RouteSlot::new(&mut c),
+        RouteSlot::new(&mut d),
     ];
     let mut paths = [PathSlot::default(); 4];
     let mut output = [0; 256];
@@ -170,12 +194,12 @@ fn selected_uid_score_and_anonymity_survive_push_pause_without_closing_queries()
     let mut id = storage::Instance::new();
     let mut peers = [storage::PeerSlot::new(); 3];
     let mut cache_bytes = [0; 256];
-    let mut cache = [storage::CacheSlot::new(&mut cache_bytes)];
+    let mut cache = [cache_slot(&mut cache_bytes)];
     let mut migration_bytes = [0; 256];
     let mut other_migration_bytes = [0; 256];
     let mut migrations = [
-        storage::MigrationSlot::new(&mut migration_bytes),
-        storage::MigrationSlot::new(&mut other_migration_bytes),
+        migration_slot(&mut migration_bytes),
+        migration_slot(&mut other_migration_bytes),
     ];
     let mut owner = storage::Owner::new(
         &mut id,
@@ -250,6 +274,9 @@ fn selected_uid_score_and_anonymity_survive_push_pause_without_closing_queries()
         next.neighbor, target,
         "old target attempt must not replay on another epoch"
     );
+    let (next_token, next_neighbor) = (next.token, next.neighbor);
+    let next_path = gap.queue_push(next_neighbor, next.frame, next.metadata.anonymity, 11)?;
+    owner.bind_push(next_token, next_neighbor, next_path.path)?;
     owner.pause(target, RelativeTime::FOREVER, 12)?;
     assert!(owner.blocked(target, u64::MAX));
     owner.pause(target, RelativeTime::ZERO, 13)?;
@@ -263,6 +290,14 @@ fn selected_uid_score_and_anonymity_survive_push_pause_without_closing_queries()
     assert_eq!(owner.report().unknown, 1);
     assert!(owner.next_command(time(100_003))?.is_none());
     owner.request_shutdown();
+    assert!(!owner.quiesced());
+    assert_eq!(
+        owner.ready().next().and_then(|row| row.3),
+        Some(next_path.path)
+    );
+    gap.cancel(next_path.path)?;
+    owner.retire_path(next_path.path)?;
+    assert!(owner.ready().next().is_none());
     assert!(owner.quiesced());
     gap.request_shutdown();
     assert!(gap.quiesced());

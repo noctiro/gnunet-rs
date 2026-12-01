@@ -1,10 +1,12 @@
 //! Actual bounded room/source/operation ownership and official IPC lifecycle.
 #[cfg(feature = "alloc")]
-use crate::room_storage::RoomParts;
+use crate::room_storage::{RoomParts, RoomStorageLayout};
 use crate::{
     graph::*,
+    operation::{MIN_CLIENT_OPERATIONS, OperationDraft},
     room_storage::{RoomDirectory, RoomPartition, RoomPartitions},
     state::*,
+    storage::RetainedBudget,
     *,
 };
 use core::fmt;
@@ -317,6 +319,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         if limits.rooms != ROOMS
             || buffers.work.slot_capacity() == 0
             || buffers.work.capacity() < limits.frame_bytes
+            || buffers.tables.contacts.len() != limits.contacts
             || buffers.tables.names.slot_capacity() < limits.contacts
             || buffers.tables.names.capacity() < limits.name_bytes
             || buffers.ancestry.len() < limits.messages_per_room
@@ -354,16 +357,17 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         storage: CoreStorage<'id, ROOMS>,
     ) -> Result<Self, Error> {
         limits.validate()?;
-        if mode.is_client() && limits.operations_per_room < 3 {
+        if mode.is_client() && limits.operations_per_room < MIN_CLIENT_OPERATIONS {
             return Err(Fault::InvalidInput.into());
         }
         profile.validate()?;
         let instance = Brand::new(instance);
-        let (ancestry_bytes, partition_bytes, signer_bytes) = match &storage {
+        let (ancestry_bytes, partition_bytes, signer_bytes, contact_bytes) = match &storage {
             CoreStorage::Fixed(buffers) => (
                 HistoryWorkspace::required_bytes(buffers.ancestry.len())?,
                 RoomPartitions::<ROOMS>::required_bytes(limits.rooms)?,
                 SignerTable::required_bytes(limits.own_signers)?,
+                ContactTable::required_bytes(limits.contacts)?,
             ),
             #[cfg(feature = "alloc")]
             CoreStorage::Heap { history, .. } => (
@@ -374,11 +378,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     0
                 },
                 0,
+                0,
             ),
         };
         let event_bytes = EventQueue::required_bytes(limits.events)?;
         let lower = RoomDirectory::<ROOMS>::required_bytes(limits.rooms)?
-            .checked_add(ContactTable::required_bytes(limits.contacts)?)
+            .checked_add(contact_bytes)
             .and_then(|n| n.checked_add(partition_bytes))
             .and_then(|n| n.checked_add(event_bytes))
             .and_then(|n| n.checked_add(signer_bytes))
@@ -404,7 +409,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                         )?),
                         Self::fixed_frames(limits, buffers.history, buffers.workspace)?,
                         ByteStore::Fixed(buffers.work),
-                        ContactTable::fixed(contacts, limits.contacts)?,
+                        ContactTable::fixed(contacts),
                         ByteStore::Fixed(names),
                         EventQueue::fixed(events, limits.events)?,
                         SignerTable::fixed(own_signers, limits.own_signers)?,
@@ -419,7 +424,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                         .transpose()?,
                     frames,
                     ByteStore::Heap,
-                    ContactTable::new(limits.contacts)?,
+                    ContactTable::owned(limits.contacts),
                     ByteStore::Heap,
                     EventQueue::new(limits.events)?,
                     SignerTable::new(),
@@ -487,8 +492,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     pub(crate) fn member_id(&self, room: Slot, slot: Slot) -> MemberSession<'id> {
         self.instance.member_id(room, slot)
     }
-    pub(crate) fn contact_id(&self, slot: Slot) -> Contact<'id> {
-        self.instance.contact_id(slot)
+    pub(crate) fn contact_id(&self, key: ContactKey) -> ContactId<'id> {
+        self.instance.contact_id(key)
     }
     pub(crate) fn check_room(&self, id: Room<'id>) -> Result<Slot, Error> {
         if id.core != self.instance || id.room != id.slot {
@@ -540,12 +545,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         Ok(())
     }
     pub(crate) fn charge(&mut self, n: usize) -> Result<(), Error> {
-        let next = self.used.checked_add(n).ok_or(Fault::Overflow)?;
-        if next > self.limits.total_bytes {
-            return Err(Fault::Capacity.into());
-        }
-        self.used = next;
-        Ok(())
+        RetainedBudget::new(&mut self.used, self.limits.total_bytes).charge(n)
     }
     pub(crate) fn release(&mut self, n: usize) -> Result<(), Error> {
         self.used = self.used.checked_sub(n).ok_or(Fault::Conflict)?;
@@ -623,17 +623,20 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         local_public: Option<PublicKey>,
         profile: Profile,
     ) -> Result<RoomRow<'id>, Error> {
-        let fixed = match &self.room_partitions {
-            Some(partitions) => partitions.fixed_capacities(index)?,
-            None => None,
+        let layout = match &self.room_partitions {
+            Some(partitions) => partitions.layout(index)?,
+            #[cfg(feature = "alloc")]
+            None => RoomStorageLayout::Owned,
+            #[cfg(not(feature = "alloc"))]
+            None => return Err(Fault::Conflict.into()),
         };
-        if RoomRow::required_bytes(self.limits, fixed)? > self.remaining_bytes() {
+        if RoomRow::required_bytes(self.limits, layout)? > self.remaining_bytes() {
             return Err(Fault::Capacity.into());
         }
         let parts = match &mut self.room_partitions {
             Some(partitions) => partitions.take(index, self.limits)?,
             #[cfg(feature = "alloc")]
-            None => RoomParts::owned(self.limits)?,
+            None => RoomParts::owned(self.limits, self.mode)?,
             #[cfg(not(feature = "alloc"))]
             None => return Err(Fault::Conflict.into()),
         };
@@ -661,6 +664,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     }
     /// Register one actually attached original native source. The native owner
     /// remains responsible for mapping its real epoch to this opaque generation.
+    ///
+    /// # Errors
+    /// Refuses an invalid room, source role or public key, or insufficient
+    /// source, event or retained byte capacity.
     pub fn attach_source(
         &mut self,
         room: Room<'id>,
@@ -673,16 +680,15 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         if let Some(p) = public {
             wire::PublicKey::new(&p)?;
         }
-        self.reserve_events(1)?;
+        let event = self.events.vacant()?;
+        let mut budget = RetainedBudget::new(&mut self.used, self.limits.total_bytes);
+        let row = self.rooms.get_mut(r)?;
         let fresh_view = self.mode.is_client()
             && role == SourceRole::Client
-            && self.rooms.get(r)?.sources.len() == 0
-            && self.rooms.get(r)?.nodes.len() != 0;
-        let slot = self
-            .rooms
-            .get_mut(r)?
-            .sources
-            .insert(SourceRow {
+            && row.sources.len() == 0
+            && row.history.len() != 0;
+        let slot = row.sources.admit(
+            SourceRow {
                 role,
                 attached: true,
                 padding: decode_padding,
@@ -692,14 +698,17 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 pending_member_id: None,
                 join_required: false,
                 join_operation: None,
-            })
-            .map_err(|(e, _)| e)?;
+            },
+            &mut budget,
+        )?;
         if fresh_view {
-            self.rooms.get_mut(r)?.frontier_reset = true;
+            row.frontier_reset = true;
         }
-        let source = self.source_id(r, slot);
-        self.event(Event::SourceAttached(source))?;
-        Ok(source)
+        event.insert(QueuedEvent::SourceAttached {
+            room: r,
+            source: slot,
+        });
+        Ok(self.source_id(r, slot))
     }
     /// Observe the native adapter's actual complete local CREATE write. There
     /// is no wire ACK or service-ready response for this original message.
@@ -715,50 +724,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         row.create_written = true;
         Ok(())
-    }
-    /// Remaining ordinary/provider/history rows after client protocol credits.
-    /// This read-only preflight reserves nothing and does not retire any job.
-    /// Service rooms report the remaining full configured operation table.
-    pub fn ordinary_operation_capacity(&self, room: Room<'id>) -> Result<usize, Error> {
-        let row = self.rooms.get(self.check_room(room)?)?;
-        let (limit, used) = if self.mode.is_client() {
-            (
-                row.operations.limit().saturating_sub(2),
-                row.operations
-                    .iter()
-                    .filter(|(_, operation)| operation.class == OperationClass::Ordinary)
-                    .count(),
-            )
-        } else {
-            (row.operations.limit(), row.operations.len())
-        };
-        Ok(limit.saturating_sub(used))
-    }
-    /// Client rooms retain independent protocol credits: one SYNC and one
-    /// required GET cannot be consumed by ordinary/provider/history jobs.
-    /// Service ownership uses the full configured table without these credits.
-    pub(crate) fn next_operation_slot(
-        &self,
-        room: Slot,
-        _class: OperationClass,
-    ) -> Result<Slot, Error> {
-        let row = self.rooms.get(room)?;
-        #[cfg(feature = "alloc")]
-        if self.mode.is_client() {
-            let used = row
-                .operations
-                .iter()
-                .filter(|(_, operation)| operation.class == _class)
-                .count();
-            let limit = match _class {
-                OperationClass::Ordinary => row.operations.limit().saturating_sub(2),
-                OperationClass::Sync | OperationClass::Dependency => 1,
-            };
-            if used >= limit {
-                return Err(Fault::WouldBlock.into());
-            }
-        }
-        row.operations.next_key()
     }
     pub(crate) fn queue_wire(
         &mut self,
@@ -793,8 +758,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             }
             _ => OperationClass::Ordinary,
         };
-        let slot = self.next_operation_slot(source.room, class)?;
-        let operation = self.instance.operation_id(source.room, slot);
         let binding = OperationBinding {
             source: source.slot,
             member,
@@ -803,44 +766,25 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             identifier: [0; 32],
             epoch_revision: 0,
         };
-        let budget = self.remaining_bytes();
-        let event = self.events.vacant()?;
-        let vacant = self.rooms.get_mut(source.room)?.operations.vacant()?;
-        let frame = self.work.write(len, budget, |output| {
-            request.encode(output)?;
-            Ok(())
-        })?;
-        let capacity = frame.capacity();
-        let row = OperationRow {
+        self.write_operation(
+            source.room,
             class,
-            #[cfg(feature = "alloc")]
-            join_echo: false,
-            binding,
-            #[cfg(feature = "alloc")]
-            signed_kind: None,
-            #[cfg(feature = "alloc")]
-            group_keys: [None; 2],
-            #[cfg(feature = "alloc")]
-            recipient: None,
-            job: Job::Wire {
-                purpose,
-                frame: Some(frame),
-                length: len,
-                encoding: Encoding::Ipc,
+            len,
+            |output| Ok(request.encode(output)?),
+            |frame, _| {
+                OperationDraft::new(
+                    binding,
+                    Job::Wire {
+                        purpose,
+                        frame: Some(frame),
+                        length: len,
+                        encoding: Encoding::Ipc,
+                    },
+                    deadline,
+                )
             },
-            phase: OperationPhase::Prepared,
-            deadline,
-            written: 0,
-            charged_bytes: capacity,
-        };
-        vacant.insert(row);
-        self.used += capacity;
-        event.insert(QueuedEvent::OperationChanged {
-            room: source.room,
-            operation: slot,
-            phase: OperationPhase::Prepared,
-        });
-        Ok(operation)
+        )
+        .map(|(operation, _)| operation)
     }
     pub(crate) fn room_request(
         &mut self,
@@ -971,7 +915,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             let operation = row.operations.get(control)?;
             let echo = row
                 .find_node(&operation.binding.message)
-                .and_then(|slot| row.nodes.get(slot).ok());
+                .and_then(|slot| row.history.get(slot).ok());
             if operation.binding.source != source.slot
                 || operation.phase != OperationPhase::Complete
                 || !echo.is_some_and(|node| {
@@ -1381,7 +1325,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             room.phase = RoomPhase::Detached;
         }
         #[cfg(feature = "alloc")]
-        let count = self.rooms.get(source.room)?.operations.limit();
+        let count = self.rooms.get(source.room)?.operations.backed_slots();
         #[cfg(feature = "alloc")]
         for i in 0..count {
             if let Some(s) = self.rooms.get(source.room)?.operations.slot_at(i) {
@@ -1405,12 +1349,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     pub fn message(&self, room: Room<'id>, hash: &Hash) -> Result<MessageRef<'_, 'id>, Error> {
         let r = self.rooms.get(self.check_room(room)?)?;
         let slot = r.find_node(hash).ok_or(Fault::NotFound)?;
-        MessageRef::new(r.nodes.get(slot)?, r, &self.frames, self.instance)
+        MessageRef::new(r.history.get(slot)?, r, &self.frames, self.instance)
     }
-    /// Resolve the actual completed private message's recipient Contact. A
+    /// Resolve the actual completed private message's recipient identity. A
     /// recovered zone key without matching historical membership remains None.
     #[cfg(feature = "alloc")]
-    pub fn recipient(&self, room: Room<'id>, hash: &Hash) -> Result<Option<Contact<'id>>, Error> {
+    pub fn recipient(&self, room: Room<'id>, hash: &Hash) -> Result<Option<ContactId<'id>>, Error> {
         Ok(self.message(room, hash)?.recipient())
     }
     /// Start a bounded iterative walk authorized by the original member session.
@@ -1445,41 +1389,58 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         Ok(self.rooms.get(r)?.sessions.iter().map(move |(s, m)| {
             (
                 instance.member_id(r, s),
-                instance.contact_id(m.contact),
+                instance.contact(m.contact),
                 m.id,
                 m.phase,
             )
         }))
     }
-    /// Borrow the actual current public contact key without secret material.
-    pub fn contact_public(&self, contact: Contact<'id>) -> Result<&PublicKey, Error> {
-        if contact.core != self.instance {
+    /// Resolve the identity to its working contact, if it still has one.
+    /// Identities from another Core are refused.
+    pub fn resolve_contact(&self, identity: ContactId<'id>) -> Result<Option<Contact<'id>>, Error> {
+        if identity.core != self.instance {
             return Err(Fault::StaleGeneration.into());
         }
-        Ok(&self.contacts.get(contact.slot)?.key)
+        Ok((self.contacts.slot_at(identity.key.index) == Some(identity.key))
+            .then(|| self.instance.contact(identity.key)))
+    }
+
+    /// Number of contacts occupying working slots across all rooms.
+    pub fn working_contacts(&self) -> usize {
+        self.contacts.len()
+    }
+
+    /// Borrow the actual current public contact key without secret material.
+    pub fn contact_public(&self, contact: Contact<'id>) -> Result<&PublicKey, Error> {
+        let identity = contact.identity();
+        if identity.core != self.instance {
+            return Err(Fault::StaleGeneration.into());
+        }
+        Ok(&self.contacts.get(identity.key)?.key)
     }
     /// Borrow the actual first-NUL name content retained by NAME application.
     pub fn contact_name(&self, contact: Contact<'id>) -> Result<Option<&[u8]>, Error> {
-        if contact.core != self.instance {
+        let identity = contact.identity();
+        if identity.core != self.instance {
             return Err(Fault::StaleGeneration.into());
         }
-        self.contact_name_at(contact.slot)
+        self.contact_name_at(identity.key)
     }
 
-    pub(crate) fn contact_name_at(&self, slot: Slot) -> Result<Option<&[u8]>, Error> {
+    pub(crate) fn contact_name_at(&self, key: ContactKey) -> Result<Option<&[u8]>, Error> {
         self.contacts
-            .get(slot)?
+            .get(key)?
             .name
             .as_ref()
             .map(|name| self.names.expose(name))
             .transpose()
     }
 
-    pub(crate) fn replace_contact_name(&mut self, slot: Slot, content: &[u8]) -> Result<(), Error> {
+    pub(crate) fn replace_contact_name(&mut self, contact: ContactKey, content: &[u8]) -> Result<(), Error> {
         if content.len() > self.limits.name_bytes {
             return Err(Fault::TooLarge.into());
         }
-        let row = self.contacts.get_mut(slot)?;
+        let row = self.contacts.get_mut(contact)?;
         let base = self
             .used
             .checked_sub(row.name.as_ref().map_or(0, RetainedFrame::capacity))
@@ -1524,9 +1485,35 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     }
 }
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
-    /// Whether another bounded advance turn can progress queued graph work.
+    /// Whether a bounded advance turn has queued work apart from timers.
     pub fn has_work(&self, room: Room<'id>) -> Result<bool, Error> {
-        let row = self.rooms.get(self.check_room(room)?)?;
+        self.room_has_work(self.check_room(room)?, Default::default())
+    }
+
+    /// Whether SERVICE has queued work using the currently selected history.
+    /// The owner checks timer deadlines independently.
+    ///
+    /// # Errors
+    /// Refuses a foreign room or a history view that cannot serve the room.
+    pub fn has_work_with_committed_history(
+        &self,
+        room: Room<'id>,
+        history: &crate::archive::CommittedRoomHistory<'_, '_>,
+    ) -> Result<bool, Error> {
+        if self.mode != Mode::Service {
+            return Err(Error::Permission);
+        }
+        let slot = self.check_room(room)?;
+        self.check_working_history(slot, history)?;
+        self.room_has_work(slot, history.epochs())
+    }
+
+    fn room_has_work(
+        &self,
+        slot: Slot,
+        archived: crate::archive::ArchivedEpochs<'_>,
+    ) -> Result<bool, Error> {
+        let row = self.rooms.get(slot)?;
         #[cfg(feature = "alloc")]
         if row.derivation.pending()
             || row
@@ -1536,18 +1523,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         {
             return Ok(true);
         }
-        Ok(!row.ready.is_empty()
+        Ok(row.history.has_ready()
             || row.has_completion_work()
-            || row.epochs.iter().any(|(_, e)| {
-                !e.complete
-                    && e.parents.iter().all(|p| {
-                        *p == [0; 64]
-                            || row
-                                .find_epoch(p)
-                                .and_then(|s| row.epochs.get(s).ok())
-                                .is_some_and(|e| e.complete)
-                    })
-            }))
+            || self.mode == Mode::Service && row.history.has_discourse_work()
+            || row.epochs.next_completable(archived)?.is_some())
     }
     /// Actual room flags, interpreted using the pinned producer bitfield profile.
     pub fn room_capabilities(&self, room: Room<'id>) -> Result<RoomCapabilities, Error> {
@@ -1597,7 +1576,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         Ok(self
             .rooms
             .get(self.check_room(room)?)?
-            .nodes
+            .history
             .iter()
             .filter(|(_, n)| {
                 matches!(
@@ -1608,28 +1587,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 )
             })
             .map(|(_, n)| (&n.hash, n.phase)))
-    }
-    /// Authenticated retained ciphertext awaiting a plaintext interpretation.
-    /// Presence here does not prove membership, key availability or AEAD success.
-    /// Other deferred graph/control work is excluded from crypto scheduling.
-    #[cfg(feature = "alloc")]
-    pub fn pending_decryption(
-        &self,
-        room: Room<'id>,
-    ) -> Result<impl Iterator<Item = &Hash> + '_, Error> {
-        Ok(self
-            .rooms
-            .get(self.check_room(room)?)?
-            .nodes
-            .iter()
-            .filter(|(_, node)| {
-                node.phase == MessagePhase::AwaitingEpoch
-                    && node.auth.is_some()
-                    && node.frame.as_ref().is_some_and(RetainedFrame::is_resident)
-                    && node.plaintext.is_none()
-                    && matches!(node.kind, Kind::SECRET | Kind::PRIVATE)
-            })
-            .map(|(_, node)| &node.hash))
     }
     /// Exact member/session subscription gate for a real TALK delivery. It uses
     /// inclusive official timestamp bounds and never global public-key aliases.
@@ -1643,7 +1600,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let row = self.rooms.get(member.room)?;
         let m = row.sessions.get(member.slot)?;
         Ok(m.phase != SessionPhase::Completed
-            && row.subscription_covers(m.lineage, discourse, timestamp))
+            && row.subscription_covers(m.key.lineage(), discourse, timestamp))
     }
     /// Dispose an actual detached room only after all native sources are gone
     /// and original work is terminal. This erases owned keys/plaintext/frames
@@ -1651,7 +1608,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     pub fn forget_room(&mut self, room: Room<'id>) -> Result<(), Error> {
         let r = self.check_room(room)?;
         let row = self.rooms.get(r)?;
-        if row.sources.len() != 0
+        if row.has_detached_facts
+            || row.sources.len() != 0
             || row.operations.iter().any(|(_, o)| {
                 !matches!(
                     o.phase,
@@ -1664,7 +1622,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let bytes = row.retained_bytes()?;
         let remaining = self.used.checked_sub(bytes).ok_or(Fault::Conflict)?;
         // Validate custody before invalidating the room or publishing its slot.
-        for (_, node) in row.nodes.iter() {
+        for (_, node) in row.history.iter() {
             node.original(&self.frames)?;
         }
         for (_, operation) in row.operations.iter() {
@@ -1678,7 +1636,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             .map(|history| history.vacant_partition(r.index))
             .transpose()?;
         let row = self.rooms.get_mut(r)?;
-        for (_, node) in row.nodes.iter_mut() {
+        for (_, node) in row.history.iter_mut() {
             if let Some(frame) = node.frame.take() {
                 self.frames.remove(frame)?;
             }
@@ -1695,7 +1653,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             drop(row);
         }
         self.used = remaining;
-        for i in 0..self.contacts.limit() {
+        for i in 0..self.contacts.backed_slots() {
             let Some(contact) = self.contacts.slot_at(i) else {
                 continue;
             };

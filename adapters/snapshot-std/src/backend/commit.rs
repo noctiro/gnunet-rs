@@ -11,7 +11,16 @@ impl Store {
     pub fn commit(
         &mut self,
         expected: u64,
-        body: Zeroizing<Vec<u8>>,
+        body: impl Into<Body>,
+    ) -> Result<Committed, Arc<Failure>> {
+        self.commit_cut(expected, SnapshotCut::checkpoint(body))
+    }
+
+    pub(super) fn commit_image(
+        &mut self,
+        expected: u64,
+        body: Body,
+        require_directory_sync: bool,
     ) -> Result<Committed, Arc<Failure>> {
         if let Some(error) = &self.failure {
             return Err(error.clone());
@@ -85,12 +94,22 @@ impl Store {
             let directory_sync =
                 publication::synchronize_published(&self.dir, target, &published.file)
                     .map_err(|error| os(error.stage, error.cause))?;
+            if require_directory_sync && directory_sync != DirectorySync::Synchronized {
+                return Err(failure("root-directory-sync", Error::OutcomeUnknown, None));
+            }
             self.fence()?;
             let published = self
                 .image
                 .as_mut()
                 .ok_or_else(|| failure("published-owner", Error::OutcomeUnknown, None))?;
-            image::verify(&self.dir, target, &mut published.file, &header, &body)?;
+            image::verify(
+                &self.dir,
+                target,
+                &mut published.file,
+                &header,
+                body.len(),
+                |out| body.write(out),
+            )?;
             self.fence()?;
             Ok(directory_sync)
         })();

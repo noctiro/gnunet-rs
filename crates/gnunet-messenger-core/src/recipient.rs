@@ -1,8 +1,15 @@
 //! Immutable recipient facts, separate from signature/sender authorization.
 use crate::{
-    state::{Owner, RecipientKey, RecipientKeyOrigin, RoomRow},
+    state::{Owner, RoomRow},
     *,
 };
+use keys::{KeyOrigin, RecipientKey};
+
+mod decryption;
+mod keys;
+pub use decryption::DecryptionStep;
+pub(crate) use keys::RecipientKeys;
+pub use keys::{RecipientKeyAdmission, RejectedRecipientKey};
 
 /// Evidence for a private message's recipient. This never grants current
 /// membership, sender attribution, signing or decryption authority.
@@ -64,14 +71,14 @@ impl RecipientAttribution {
     }
     pub(crate) fn from_key(key: &RecipientKey) -> Self {
         match key.origin {
-            RecipientKeyOrigin::Member(member) => Self::member(member),
-            RecipientKeyOrigin::Zone(public) => Self {
+            KeyOrigin::Member(member) => Self::member(member),
+            KeyOrigin::Zone(public) => Self {
                 fact: Fact::Zone {
                     public,
-                    hpke: *key.secret.public_key().as_bytes(),
+                    hpke: *key.public.as_bytes(),
                 },
             },
-            RecipientKeyOrigin::Ambiguous => Self {
+            KeyOrigin::Ambiguous => Self {
                 fact: Fact::Ambiguous,
             },
         }
@@ -99,11 +106,13 @@ impl RecipientAttribution {
     /// present at key retention or outgoing admission. Not a current capability.
     pub const fn member_lineage(&self) -> Option<(u64, u64)> {
         match self.fact {
-            Fact::Member(MemberRecipient { owner, .. }) => Some((owner.lineage, owner.generation)),
+            Fact::Member(MemberRecipient { owner, .. }) => {
+                Some((owner.session.lineage(), owner.session.generation()))
+            }
             _ => None,
         }
     }
-    pub(crate) fn contact_slot(&self, room: &RoomRow<'_>) -> Option<Slot> {
+    pub(crate) fn contact_key(&self, room: &RoomRow<'_>) -> Option<ContactKey> {
         match self.fact {
             Fact::Member(MemberRecipient { owner, .. }) => return Some(owner.contact),
             Fact::Ambiguous => return None,
@@ -131,37 +140,5 @@ impl RecipientAttribution {
         contact
     }
 }
-impl RecipientKey {
-    /// A key reused across distinct real identities has no unique recipient in
-    /// the PRIVATE ciphertext. Preserve decryption without guessing an owner.
-    pub(crate) fn merge_origin(&mut self, incoming: RecipientKeyOrigin) {
-        let next = match (self.origin, incoming) {
-            (RecipientKeyOrigin::Member(member), RecipientKeyOrigin::Member(other))
-                if member.owner.contact == other.owner.contact && member.public == other.public =>
-            {
-                return;
-            }
-            (RecipientKeyOrigin::Member(member), RecipientKeyOrigin::Zone(public))
-                if member.public == public =>
-            {
-                return;
-            }
-            (RecipientKeyOrigin::Zone(public), RecipientKeyOrigin::Member(member))
-                if member.public == public =>
-            {
-                RecipientKeyOrigin::Member(member)
-            }
-            (RecipientKeyOrigin::Zone(public), RecipientKeyOrigin::Zone(other))
-                if public == other =>
-            {
-                return;
-            }
-            (RecipientKeyOrigin::Ambiguous, _) => return,
-            _ => RecipientKeyOrigin::Ambiguous,
-        };
-        self.origin = next;
-    }
-}
-
 #[cfg(test)]
 mod tests;

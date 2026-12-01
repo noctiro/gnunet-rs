@@ -1,5 +1,10 @@
 //! Native FS routing transitions over original owners.
-use super::*;
+use super::{
+    Arc, CLIENT_PUT_PREFIX, ClientPut, Context, Error, Event, FailureScope, Instant,
+    LocationSigner, OwnedFrame, PeerProgress, PeerReply, PeerResult, PeerRouter, PeerShutdown,
+    Poll, ProtocolError, ProviderFailure, Response, RetainedPeerReply, Route, RouteAdmission,
+    Server, Service, StorePort, fs_cadet, peers,
+};
 impl PeerReply {
     /// Decode the retained original shape without replacing its raw bytes.
     fn local_input(&self) -> Result<ClientPut<'_>, ProtocolError> {
@@ -38,10 +43,60 @@ impl PeerReply {
             }
         }
     }
+
+    fn into_payload_source(self) -> (OwnedFrame, usize) {
+        match self {
+            Self::Local(frame) => (frame, CLIENT_PUT_PREFIX),
+            Self::Cadet { frame, .. } => (frame, fs_cadet::REPLY_PREFIX),
+            Self::Gap { frame, .. } => (frame, gnunet_wire::official::fs_gap::PUT_PREFIX),
+        }
+    }
 }
 impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
     Server<'id, 'slots, 'seen, S, L, R>
 {
+    pub(super) fn cancel_routes<T>(
+        &mut self,
+        observe: &mut impl FnMut(Event),
+        retire: impl FnOnce(&mut Service<'id, 'slots, 'seen>, &mut dyn FnMut(Route<'id>)) -> T,
+    ) -> T {
+        let mut stop = false;
+        let result = retire(&mut self.protocol, &mut |route| {
+            if let Err(cause) = self.router.cancel(route.value()) {
+                let cause = Arc::new(Error::Route(cause));
+                stop |= self.report.remember_fatal(&cause);
+                observe(Event::Fault {
+                    client: Some(route.client().value()),
+                    cause,
+                });
+            }
+        });
+        if stop {
+            self.request_shutdown();
+        }
+        result
+    }
+
+    fn park_route(&mut self, route: Route<'id>, observe: &mut impl FnMut(Event)) {
+        if let Err(error) = self.protocol.route_idle(route) {
+            self.fault(
+                Some(route.client().value()),
+                Arc::new(Error::Protocol(error)),
+                observe,
+            );
+        }
+    }
+
+    fn retain_peer_reply(&mut self, serial: u64, frame: PeerReply) {
+        if let Some(route) = self.protocol.current_route(serial) {
+            self.peer_reply = Some(RetainedPeerReply {
+                route,
+                frame,
+                ended: false,
+            });
+        }
+    }
+
     fn peer_failure(&mut self, error: Arc<Error>, observe: &mut impl FnMut(Event)) {
         // A failed provider cannot remain as an unpolled source owner. Preserve
         // its primary cause independently of any actual physical close refusal.
@@ -67,31 +122,13 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         self.report.peer_failure = Some(error.clone());
         self.fault(None, error, observe);
         self.peer_failed = true;
-        let retained = self.peer_reply.as_ref().map(|(serial, _)| *serial);
-        let mut i = 0;
-        while i < self.routes.len() {
-            let (serial, route) = self.routes[i];
-            if retained == Some(serial) {
-                self.peer_reply_ended = true;
-                i += 1;
-                continue;
-            }
-            self.routes.swap_remove(i);
-            if let Err(error) = self.router.cancel(serial) {
-                self.fault(
-                    Some(route.client().value()),
-                    Arc::new(Error::Route(error)),
-                    observe,
-                );
-            }
-            if let Err(error) = self.protocol.route_idle(route) {
-                self.fault(
-                    Some(route.client().value()),
-                    Arc::new(Error::Protocol(error)),
-                    observe,
-                );
-            }
-        }
+        let retained = self.peer_reply.as_mut().map(|reply| {
+            reply.ended = true;
+            reply.route
+        });
+        self.cancel_routes(observe, |protocol, cancel| {
+            protocol.park_peer_routes(retained, cancel);
+        });
     }
     /// Recover the explicit failed provider only after its retained original
     /// result has settled. Recovery never replays an old route or changes IDs.
@@ -99,7 +136,10 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         &mut self,
         recover: impl FnOnce(&mut R) -> Result<(), ProviderFailure>,
     ) -> Result<(), Arc<Error>> {
-        if self.closing || !self.peer_failed || !self.routes.is_empty() || self.peer_reply.is_some()
+        if self.closing
+            || !self.peer_failed
+            || self.protocol.owned_routes() != 0
+            || self.peer_reply.is_some()
         {
             return Err(Arc::new(Error::Protocol(ProtocolError::WouldBlock)));
         }
@@ -125,10 +165,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 Poll::Pending => {}
                 Poll::Ready(Ok(PeerProgress::Activity)) => io_progress = true,
                 Poll::Ready(Ok(PeerProgress::Reply { route, frame })) if deliver => {
-                    if self.routes.iter().any(|(serial, _)| *serial == route) {
-                        self.peer_reply = Some((route, PeerReply::Local(frame)));
-                        self.peer_reply_ended = false;
-                    }
+                    self.retain_peer_reply(route, PeerReply::Local(frame));
                     io_progress = true;
                 }
                 Poll::Ready(Ok(PeerProgress::CadetReply {
@@ -136,10 +173,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                     frame,
                     metadata,
                 })) if deliver => {
-                    if self.routes.iter().any(|(serial, _)| *serial == route) {
-                        self.peer_reply = Some((route, PeerReply::Cadet { frame, metadata }));
-                        self.peer_reply_ended = false;
-                    }
+                    self.retain_peer_reply(route, PeerReply::Cadet { frame, metadata });
                     io_progress = true;
                 }
                 Poll::Ready(Ok(PeerProgress::GapReply {
@@ -147,10 +181,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                     frame,
                     metadata,
                 })) if deliver => {
-                    if self.routes.iter().any(|(serial, _)| *serial == route) {
-                        self.peer_reply = Some((route, PeerReply::Gap { frame, metadata }));
-                        self.peer_reply_ended = false;
-                    }
+                    self.retain_peer_reply(route, PeerReply::Gap { frame, metadata });
                     io_progress = true;
                 }
                 Poll::Ready(Ok(
@@ -162,21 +193,14 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                     io_progress = true;
                 }
                 Poll::Ready(Ok(PeerProgress::Ended(serial))) => {
-                    if self
+                    if let Some(reply) = self
                         .peer_reply
-                        .as_ref()
-                        .is_some_and(|(held, _)| *held == serial)
+                        .as_mut()
+                        .filter(|reply| reply.route.value() == serial)
                     {
-                        self.peer_reply_ended = true;
-                    } else if let Some(i) = self.routes.iter().position(|(id, _)| *id == serial) {
-                        let (_, route) = self.routes.swap_remove(i);
-                        if let Err(error) = self.protocol.route_idle(route) {
-                            self.fault(
-                                Some(route.client().value()),
-                                Arc::new(Error::Protocol(error)),
-                                observe,
-                            );
-                        }
+                        reply.ended = true;
+                    } else if let Some(route) = self.protocol.current_route(serial) {
+                        self.park_route(route, observe);
                     }
                     io_progress = true;
                 }
@@ -190,10 +214,9 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             && !self.peer_failed
             && let Some(serial) = self.router.input_needed()
         {
-            let result = if let Some((_, route)) = self.routes.iter().find(|(id, _)| *id == serial)
-            {
+            let result = if let Some(route) = self.protocol.current_route(serial) {
                 self.protocol
-                    .route_snapshot(*route)
+                    .route_snapshot(route)
                     .map_err(|e| Arc::new(Error::Protocol(e)))
                     .and_then(|(search, seen)| {
                         self.router
@@ -211,32 +234,28 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             }
             io_progress = true;
         }
-        if let Some((serial, frame)) = self.peer_reply.take() {
-            let Some((_, route)) = self.routes.iter().find(|(id, _)| *id == serial).copied() else {
-                self.peer_reply_ended = false;
-                return Poll::Ready(());
-            };
-            if !self.ready(route.client()) {
-                self.peer_reply = Some((serial, frame));
+        if let Some(held) = self.peer_reply.take() {
+            if !self.ready(held.route.client()) {
+                self.peer_reply = Some(held);
                 return if io_progress {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
                 };
             }
+            let RetainedPeerReply {
+                route,
+                frame,
+                ended,
+            } = held;
             let result = (|| {
                 let put = frame
                     .local_input()
                     .map_err(|e| Arc::new(Error::Protocol(e)))?;
-                // CADET's reply prefix is 16 bytes; local ClientPut needs 32.
-                // Allocate for the actual local result rather than its source.
-                let length = Response::Put(put)
-                    .encoded_len()
-                    .map_err(|e| Arc::new(Error::Protocol(e)))?;
-                let mut output = bytes(length)?;
+                let now = self.now()?;
                 match self
                     .protocol
-                    .prepare_peer(route, put, &mut output, self.now()?)
+                    .prepare_peer(route, put, now)
                     .map_err(|e| Arc::new(Error::Protocol(e)))?
                 {
                     PeerResult::Ignored(reason) => observe(Event::Skipped {
@@ -244,11 +263,8 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                         reason,
                     }),
                     PeerResult::Reply(reply) => {
-                        output.truncate(reply.bytes());
-                        self.queue(reply.client(), OwnedFrame::new(output))?;
-                        self.protocol
-                            .commit_reply(reply)
-                            .map_err(|e| Arc::new(Error::Protocol(e)))?;
+                        let (frame, prefix) = frame.into_payload_source();
+                        self.queue_reply(reply, frame, prefix)?;
                         self.report.peer_results = self.report.peer_results.saturating_add(1);
                         self.release_done(route.query_id(), observe)?;
                     }
@@ -259,21 +275,15 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 self.fault(Some(route.client().value()), error, observe);
                 self.close_client(route.client(), observe);
             }
-            if std::mem::replace(&mut self.peer_reply_ended, false)
-                && let Some(i) = self.routes.iter().position(|(id, _)| *id == serial)
-            {
-                let (_, route) = self.routes.swap_remove(i);
-                if let Err(error) = self.protocol.route_idle(route) {
-                    self.fault(
-                        Some(route.client().value()),
-                        Arc::new(Error::Protocol(error)),
-                        observe,
-                    );
-                }
+            if ended && self.protocol.current_route(route.value()) == Some(route) {
+                self.park_route(route, observe);
             }
             return Poll::Ready(());
         }
-        if self.closing || self.peer_failed || self.routes.len() >= self.limits.route_slots {
+        if self.closing
+            || self.peer_failed
+            || self.protocol.owned_routes() >= self.limits.route_slots
+        {
             return if io_progress {
                 Poll::Ready(())
             } else {
@@ -295,45 +305,23 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 return Poll::Ready(());
             }
         };
-        let Some(serial) = self.route_serial.checked_add(1) else {
-            self.fault(
-                None,
-                Arc::new(Error::Protocol(ProtocolError::Overflow)),
-                observe,
-            );
-            self.closing = true;
-            return Poll::Ready(());
-        };
         let result = self
             .protocol
-            .seen(route.query_id())
+            .route_snapshot(route)
             .map_err(|e| Arc::new(Error::Protocol(e)))
-            .and_then(|seen| {
+            .and_then(|(search, seen)| {
                 self.router
-                    .start(serial, route.search(), seen)
+                    .start(route.value(), search, seen)
                     .map_err(|e| Arc::new(Error::Route(e)))
             });
-        self.route_serial = serial;
         match result {
-            Ok(RouteAdmission::Queued) => self.routes.push((serial, route)),
+            Ok(RouteAdmission::Queued) => {}
             Ok(RouteAdmission::Idle | RouteAdmission::Refused) => {
-                if let Err(e) = self.protocol.route_idle(route) {
-                    self.fault(
-                        Some(route.client().value()),
-                        Arc::new(Error::Protocol(e)),
-                        observe,
-                    );
-                }
+                self.park_route(route, observe);
             }
             Err(e) => {
                 self.fault(Some(route.client().value()), e, observe);
-                if let Err(e) = self.protocol.route_idle(route) {
-                    self.fault(
-                        Some(route.client().value()),
-                        Arc::new(Error::Protocol(e)),
-                        observe,
-                    );
-                }
+                self.park_route(route, observe);
             }
         }
         Poll::Ready(())

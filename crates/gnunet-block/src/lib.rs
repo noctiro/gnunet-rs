@@ -1,15 +1,20 @@
 //! Source-pinned GNUnet BLOCK context and duplicate-group primitives.
 //!
-//! Caller buffers, time, entropy and plugin selection are explicit. No dynamic
-//! C plugin loading, allocation, OS access or private wire format is introduced.
+//! Caller buffers, time, entropy and plugin selection are explicit. The `alloc`
+//! feature adds owned Bloom groups alongside the allocation-free interfaces.
 #![no_std]
 #![forbid(unsafe_code)]
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 pub mod bloom;
 pub mod callbacks;
 pub mod plugins;
 /// Shared GNUnet PoW primitive with caller-owned work memory.
 pub use gnunet_crypto::pow;
 pub mod regex;
+mod reply;
+pub use reply::Reply;
 pub mod revocation;
 use gnunet_types::Error;
 /// Explicit resource/malformed error shared by core and caller plugin implementations.

@@ -206,17 +206,13 @@ impl<'a> Fixture<'a> {
         self.sign_prepared(certificate, now)
     }
     fn sign_hello(&mut self, mut hello: HelloCandidate, now: u64) -> Result<HelloCandidate, Error> {
-        let mut scratch = [0; 4096];
         let identity = self.client.identity().ok_or(Error::NotReady)?;
-        let expiry = hello.expiry();
-        hello.with_builder(&mut scratch, |builder| {
-            self.client
-                .sign_hello(builder, expiry, pc::KeyTarget::Exact(identity))
-        })?;
+        self.client
+            .sign(hello.signed_region(), pc::KeyTarget::Exact(identity))?;
         let id = hello.id().clone();
         hello.signing_admitted(&id)?;
         let (peer, signature) = self.complete_signature(now)?;
-        assert!(hello.signed(&id, peer, signature, &mut scratch)?);
+        assert!(hello.signed(&id, peer, signature)?);
         Ok(hello)
     }
     fn hello(&mut self, now: u64) -> Result<HelloCandidate, Error> {

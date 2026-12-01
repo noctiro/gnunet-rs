@@ -1,30 +1,37 @@
 # Caller-driven GNUnet DNSSTUB UDP host
 
 The `gnunet-dnsstub-host` package owns nonblocking IPv4/IPv6 UDP sockets
-for the pure `gnunet-dnsstub` owner. Host query buffers use its explicit heap
-profile, avoiding maximum-packet pool temporaries on the native stack; the
-allocation-free inline core profile remains available for embedded callers. Enable the SDK's optional `official-dns`
+for the pure `gnunet-dnsstub` owner. Its [heap query storage](../../crates/gnunet-dnsstub/README.md#query-storage)
+allocates on admission. Enable the SDK's optional `official-dns`
 feature to use `gnunet::dns_host`. Construction and configuration do no network
 I/O. `resolve` copies bytes and draws unbiased OS entropy; `drive` opens sockets
 and performs sends and receives inside an I/O/time-enabled Tokio runtime.
+`resolve_vacant` draws among reusable empty slots and returns `WouldBlock`
+while all reusable slots are occupied, leaving active queries intact.
 
-Each slot retains at most two family-specific sockets. IPv6 sockets use
-`IPV6_V6ONLY`; Windows sockets select exclusive address use and disable ICMP-induced connection resets before
-bind. Isolated receive errors emit `ReceiveRejected` with the original cause,
-retaining the same socket generation, requests and retry schedule. Fatal receive
-errors emit `ReceiveFailed` and invalidate only that generation. Sending uses one nonblocking syscall and reports its actual
-result; any error leaves the already scheduled retry active. Receive storage is
-the explicit maximum plus one byte, so oversized data is never delivered as silently truncated data. Winsock
-`WSAEMSGSIZE` is reported as an isolated receive rejection without a known sender. Read and due-send priorities alternate
-across drive calls, preventing either a receive backlog or zero retry interval
-from starving the other direction.
+Each request slot can retain one lazily allocated socket per address family.
+A send attempt enables read interest; the host then polls queued sockets in
+readiness order. IPv6 sockets use `IPV6_V6ONLY`. Windows sockets select
+exclusive address use and disable ICMP-induced connection resets before bind.
+Isolated receive errors emit `ReceiveRejected` and preserve requests, retries
+and the socket generation. This includes Winsock `WSAEMSGSIZE`, which has no
+known sender. Fatal receive errors emit `ReceiveFailed` and invalidate only
+that generation. Each send reports the result of one nonblocking syscall and
+keeps the scheduled retry. Reads and due sends take turns across drive calls.
 
-Callbacks receive borrowed `UnverifiedDatagram` data and a restricted controller. The controller can add servers, change retry, resolve, cancel or stop. It cannot
-recursively drive the owner. `Admission.evicted` explicitly represents a replaced
-consumer's failure. Stop releases cached socket references, including inside a
-callback; cancellation keeps them for reuse. Dropping a drive future keeps the
-original request, socket owners and absolute retry schedule. Dropping the owner
-releases its socket references.
+Receive storage is allocated on readability, with one extra byte to detect
+oversized datagrams. `start_with_datagram_scratch` lets independent stubs reuse
+that space while retaining their own sockets and callbacks.
+
+Callbacks receive a `Datagram` and a restricted controller. They can borrow
+its unverified wire bytes with `as_unverified` or keep the original receive
+buffer without copying with `into_retained`. Dropping the datagram releases
+the buffer for reuse. The controller can add servers, change retry, resolve,
+cancel or stop. It cannot recursively drive the owner. `Admission.evicted`
+represents a replaced consumer's failure. Stop releases cached socket
+references, including inside a callback; cancellation keeps them for reuse.
+Dropping a drive future keeps the original request, socket owners and absolute
+retry schedule. Dropping the owner releases its socket references.
 
 ## Capture-port reservations
 
@@ -42,9 +49,10 @@ existing retry and socket replacement behavior.
 
 ## Response and deadline contracts
 
-A drive deadline limits how long the caller waits. The raw stub compares the
-native IPv6 source zone with the configured resolver endpoint. Configured-source
-replies may repeat, and retries continue until cancel or stop. The resolver above
+A drive deadline bounds the caller's wait and prevents new I/O once it expires.
+The raw stub compares the native IPv6 source zone with the configured resolver
+endpoint. Configured-source replies may repeat, and retries continue until
+cancel or stop. The resolver above
 this layer validates DNS ID, QR, questions, names and DNSSEC as required by its
 protocol and manages its original request deadline.
 

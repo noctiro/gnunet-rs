@@ -1,11 +1,12 @@
 //! Caller-polled official Linux VPN helper transport. A child/pipe epoch is not
 //! a TUN descriptor or proof that this process owns the observed kernel device.
 //! Read-only kernel observations and actual child wait results remain separate.
+use crate::transmit::{Framing, HELPER_PREFIX as PACKET_PREFIX, Original, Output};
 use crate::{
     AdminFailure, Epoch, Info, Ipv6Watch, Ipv6WatchOptions, Limits, Loss, LossCause, Mode,
-    NativeSnapshot, PacketError, ReadEvent, Received, RouteQuery, Stamp, Unsent, WriteEvent,
-    WriteId, decode, prefix, version,
+    NativeSnapshot, ReadEvent, RouteQuery, Stamp, Unsent, WriteEvent, WriteId,
 };
+use gnunet_wire::official::{FrameInput, HEADER_LEN as HEADER, message_type::VPN_HELPER};
 use std::{
     cell::Cell,
     future::Future,
@@ -23,9 +24,11 @@ use tokio::{
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
     time::{Instant, Sleep},
 };
-const HEADER: usize = 4;
-const TYPE: u16 = 185;
 const DIAGNOSTIC_BYTES: usize = 4096;
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(20);
+mod receive;
+#[cfg(test)]
+mod tests;
 /// Original configuration, using the official five positional helper arguments.
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -147,14 +150,6 @@ enum Guard {
     WriteExpired(WriteId),
     Lost(Loss),
 }
-struct Pending {
-    id: WriteId,
-    frame: Vec<u8>,
-    raw: usize,
-    at: usize,
-    until: Instant,
-    alarm: Pin<Box<Sleep>>,
-}
 /// Original child, its unique pipes and immutable packet debt. No detached
 /// task, replacement registration, private ACK or fallback device is created.
 pub struct Link {
@@ -165,14 +160,8 @@ pub struct Link {
     epoch: Epoch,
     info: Info,
     options: Options,
-    maximum: usize,
-    next: u64,
-    pending: Option<Pending>,
-    rx: Vec<u8>,
-    tx_spare: Vec<u8>,
-    rx_used: usize,
-    rx_needed: usize,
-    partial: Option<(Instant, Pin<Box<Sleep>>)>,
+    rx: receive::Input,
+    tx: Output,
     interval: Pin<Box<Sleep>>,
     startup: Pin<Box<Sleep>>,
     status: Option<ExitStatus>,
@@ -185,12 +174,11 @@ pub struct Link {
     reported: bool,
     exit_profile: bool,
     prepared: bool,
-    read_bytes: u64,
     partial_bytes: usize,
 }
 impl Link {
-    /// Validate and reserve all packet memory before real spawn. Successful spawn
-    /// admits only a child and pipes; poll_prepare still needs native state.
+    /// Validate limits and reserve receive memory before real spawn. Successful
+    /// spawn admits only a child and pipes; poll_prepare still needs native state.
     pub fn spawn(options: Options, limits: Limits) -> io::Result<Self> {
         Self::spawn_profile(options, None, limits)
     }
@@ -260,7 +248,7 @@ impl Link {
                 ) => {}
             Err(e) => return Err(e),
         }
-        let maximum = limits.packet_bytes.min(u16::MAX as usize - HEADER - 4);
+        let maximum = limits.packet_bytes.min(u16::MAX as usize - PACKET_PREFIX);
         let minimum = if options.ipv6.is_some() { 1280 } else { 68 };
         if maximum < minimum {
             return Err(io::Error::new(
@@ -279,16 +267,9 @@ impl Link {
             ));
         }
         let capacity = maximum
-            .checked_add(HEADER + 4)
+            .checked_add(PACKET_PREFIX)
             .ok_or_else(|| io::Error::other("helper capacity overflow"))?;
-        let mut rx = Vec::new();
-        rx.try_reserve_exact(capacity)
-            .map_err(|_| io::Error::other("helper RX capacity"))?;
-        rx.resize(capacity, 0);
-        let mut tx_spare = Vec::new();
-        tx_spare
-            .try_reserve_exact(capacity)
-            .map_err(|_| io::Error::other("helper TX capacity"))?;
+        let rx = receive::Input::new(capacity)?;
         let mut diagnostic = Vec::new();
         diagnostic
             .try_reserve_exact(DIAGNOSTIC_BYTES)
@@ -361,14 +342,8 @@ impl Link {
             })),
             info,
             options,
-            maximum,
-            next: 0,
-            pending: None,
             rx,
-            tx_spare,
-            rx_used: 0,
-            rx_needed: HEADER,
-            partial: None,
+            tx: Output::new(Framing::Helper, maximum),
             interval: Box::pin(tokio::time::sleep(Duration::ZERO)),
             startup,
             status: None,
@@ -381,7 +356,6 @@ impl Link {
             reported: false,
             exit_profile,
             prepared: false,
-            read_bytes: 0,
             partial_bytes: 0,
         })
     }
@@ -394,6 +368,11 @@ impl Link {
     #[must_use]
     pub fn info(&self) -> &Info {
         &self.info
+    }
+    /// Space for the official helper message header and Linux packet information.
+    #[must_use]
+    pub const fn write_headroom(&self) -> usize {
+        self.tx.headroom()
     }
     /// Exact-MTU mode is used only for an explicit Rust helper override.
     #[must_use]
@@ -414,7 +393,7 @@ impl Link {
             68
         };
         mtu >= minimum
-            && mtu as usize <= self.maximum
+            && mtu as usize <= self.tx.maximum()
             && self.options.mtu.is_none_or(|explicit| mtu == explicit)
     }
     fn stopped(&mut self) -> Option<io::Error> {
@@ -443,12 +422,23 @@ impl Link {
             _ => None,
         }
     }
-    fn wake_interval(&mut self, cx: &mut Context<'_>) {
+    fn wake_interval(&mut self, cx: &mut Context<'_>, now: Instant) {
+        let current = self.interval.deadline();
+        let periodic = if current <= now {
+            now + CHILD_POLL_INTERVAL
+        } else {
+            current
+        };
+        let next = self
+            .rx
+            .deadline()
+            .filter(|&until| until > now)
+            .map_or(periodic, |until| periodic.min(until));
+        if next != current {
+            self.interval.as_mut().reset(next);
+        }
         if self.interval.as_mut().poll(cx).is_ready() {
-            self.interval
-                .as_mut()
-                .reset(Instant::now() + Duration::from_millis(20));
-            let _registered = self.interval.as_mut().poll(cx);
+            cx.waker().wake_by_ref();
         }
     }
     /// Await actual kernel snapshot equality, not a process-ready ACK. The
@@ -477,7 +467,7 @@ impl Link {
             )
             .into()));
         }
-        self.wake_interval(cx);
+        self.wake_interval(cx, Instant::now());
         if self.info.index == 0 {
             match crate::platform::index(&self.info.name) {
                 Ok(index) => self.info.index = index,
@@ -564,6 +554,7 @@ impl Link {
         }
         self.closing = true;
         self.epoch.0.alive.set(false);
+        self.partial_bytes = self.rx.retire();
         self.input.take();
         self.output.take();
         if self.status.is_none()
@@ -610,16 +601,11 @@ impl Link {
         }
     }
     fn loss(&mut self, cause: LossCause) -> Loss {
-        let mut pending = self.pending.take();
-        if let Some(p) = &mut pending {
-            p.frame.fill(0);
-        }
-        self.partial_bytes = self.rx_used;
-        self.rx.fill(0);
+        let pending = self.tx.retire();
         self.begin_close();
         Loss {
             epoch: self.epoch(),
-            pending: pending.map(|p| p.id),
+            pending,
             cause,
             close_error: None,
             #[cfg(target_os = "freebsd")]
@@ -682,7 +668,7 @@ impl Link {
             stderr_eof: self.diagnostic.eof,
             submitted: self.submitted,
             interface: self.info.clone(),
-            read_bytes: self.read_bytes,
+            read_bytes: self.rx.read_bytes(),
             partial_bytes: self.partial_bytes,
         })
     }
@@ -703,105 +689,64 @@ impl Link {
                 "helper stderr read failed; original cause retained",
             )))));
         }
+        let now = Instant::now();
         if !self.prepared
-            && (Instant::now() >= self.options.until || self.startup.as_mut().poll(cx).is_ready())
+            && (now >= self.options.until || self.startup.as_mut().poll(cx).is_ready())
         {
             return Some(Guard::Lost(
                 self.loss(LossCause::Io(io::ErrorKind::TimedOut.into())),
             ));
         }
-        if let Some((until, alarm)) = &mut self.partial
-            && (Instant::now() >= *until || alarm.as_mut().poll(cx).is_ready())
-        {
+        if self.rx.deadline().is_some_and(|until| now >= until) {
             return Some(Guard::Lost(
                 self.loss(LossCause::Io(io::ErrorKind::TimedOut.into())),
             ));
         }
-        if let Some(p) = &mut self.pending
-            && (Instant::now() >= p.until || p.alarm.as_mut().poll(cx).is_ready())
-        {
-            if p.at > 0 {
+        if self.tx.expired(cx) {
+            if self.tx.original()?.id.helper_accepted_prefix() > 0 {
                 return Some(Guard::Lost(
                     self.loss(LossCause::Io(io::ErrorKind::TimedOut.into())),
                 ));
             }
-            let mut p = self.pending.take()?;
-            p.frame.fill(0);
-            p.frame.clear();
-            self.tx_spare = p.frame;
-            return Some(Guard::WriteExpired(p.id));
+            return Some(Guard::WriteExpired(self.tx.take()?.id));
         }
         if let Some(error) = self.stopped() {
             return Some(Guard::Lost(self.loss(LossCause::Io(error))));
         }
-        self.wake_interval(cx);
+        self.wake_interval(cx, now);
         None
     }
     /// Admit one immutable packet into the original bounded helper writer. Whole
     /// acceptance later proves only pipe acceptance, not helper kernel delivery.
     pub fn queue(&mut self, raw: &[u8], until: Instant) -> io::Result<WriteId> {
+        self.queue_input(raw.into(), until)
+    }
+    /// Admit a raw IP input, writing the helper header into reserved headroom
+    /// when the input can transfer its backing allocation. Borrowed input is
+    /// copied into one bounded reusable buffer. Refusal leaves input unchanged.
+    pub fn queue_input(&mut self, raw: FrameInput<'_>, until: Instant) -> io::Result<WriteId> {
         if self.closing || !self.epoch.current() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        if self.pending.is_some() {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        if Instant::now() >= until {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        if raw.len() > self.maximum {
-            return Err(PacketError::TooLarge.into());
-        }
-        let version = version(raw)?;
-        let size = raw.len() + HEADER + 4;
-        let next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("helper write serial exhausted"))?;
-        let mut frame = std::mem::take(&mut self.tx_spare);
-        frame.clear();
-        frame.extend_from_slice(
-            &(u16::try_from(size).map_err(|_| PacketError::TooLarge)?).to_be_bytes(),
-        );
-        frame.extend_from_slice(&TYPE.to_be_bytes());
-        frame.extend_from_slice(&prefix(Mode::LinuxPi, version));
-        frame.extend_from_slice(raw);
-        self.next = next;
-        let id = WriteId {
-            epoch: self.epoch(),
-            serial: self.next,
-            helper_prefix: 0,
-        };
-        self.pending = Some(Pending {
-            id: id.clone(),
-            frame,
-            raw: raw.len(),
-            at: 0,
-            until,
-            alarm: Box::pin(tokio::time::sleep_until(until)),
-        });
-        Ok(id)
+        self.tx.queue(&self.epoch, raw, until)
     }
     /// Cancel this exact original retained frame. An exposed prefix cannot be
     /// withdrawn from a stream: stop the original source and retain real wait
     /// debt instead of splicing another packet into the incomplete frame.
     pub fn cancel(&mut self, id: &WriteId) -> io::Result<WriteEvent> {
-        let Some(p) = self.pending.as_ref() else {
+        let Some(p) = self.tx.original() else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
         if &p.id != id {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        if p.at > 0 {
+        if p.id.helper_accepted_prefix() > 0 {
             return Ok(WriteEvent::Lost(self.loss(LossCause::Closed)));
         }
-        let mut p = self
-            .pending
+        let p = self
+            .tx
             .take()
             .ok_or_else(|| io::Error::other("original helper frame absent"))?;
-        p.frame.fill(0);
-        p.frame.clear();
-        self.tx_spare = p.frame;
         Ok(WriteEvent::Unsent {
             write: p.id,
             reason: if Instant::now() >= p.until {
@@ -832,45 +777,23 @@ impl Link {
                 io::Error::other("helper stderr read failed; original cause retained"),
             ))));
         }
-        let Some(p) = &mut self.pending else {
-            return Poll::Ready(WriteEvent::Idle);
-        };
-        let Some(input) = &mut self.input else {
-            return Poll::Ready(WriteEvent::Lost(self.loss(LossCause::Eof)));
-        };
-        match Pin::new(input).poll_write(cx, &p.frame[p.at..]) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Poll::Ready(Err(error)) => {
-                Poll::Ready(WriteEvent::Lost(self.loss(LossCause::Io(error))))
-            }
-            Poll::Ready(Ok(0)) => Poll::Ready(WriteEvent::Lost(self.loss(LossCause::WriteZero))),
-            Poll::Ready(Ok(n)) => {
-                p.at += n;
-                p.id.helper_prefix = p.at;
-                if p.at != p.frame.len() {
-                    cx.waker().wake_by_ref();
-                    return Poll::Pending;
+        Poll::Ready(
+            match std::task::ready!(poll_stdin(&mut self.tx, self.input.as_mut(), cx)) {
+                Err(cause) => WriteEvent::Lost(self.loss(cause)),
+                Ok(None) => WriteEvent::Idle,
+                Ok(Some(p)) => {
+                    self.submitted = self.submitted.saturating_add(1);
+                    WriteEvent::Written {
+                        write: p.id,
+                        raw_bytes: p.raw_bytes,
+                    }
                 }
-                let Some(mut p) = self.pending.take() else {
-                    return Poll::Ready(WriteEvent::Closed);
-                };
-                p.frame.fill(0);
-                p.frame.clear();
-                self.tx_spare = p.frame;
-                self.submitted = self.submitted.saturating_add(1);
-                Poll::Ready(WriteEvent::Written {
-                    write: p.id,
-                    raw_bytes: p.raw,
-                })
-            }
-        }
+            },
+        )
     }
     /// At most one real stdout read per turn. The four-byte message header and
     /// complete Linux PI packet are retained across caller-future cancellation.
+    /// A packet loan holds the read slot until dropped; it does not hold the pipes open.
     pub fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<ReadEvent> {
         if let Some(event) = self.poll_native_guard(cx) {
             return Poll::Ready(event);
@@ -887,78 +810,55 @@ impl Link {
         let Some(output) = &mut self.output else {
             return Poll::Ready(ReadEvent::Lost(self.loss(LossCause::Eof)));
         };
-        let mut buffer = ReadBuf::new(&mut self.rx[self.rx_used..self.rx_needed]);
-        let n = match Pin::new(output).poll_read(cx, &mut buffer) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::Interrupted => {
+        let event = std::task::ready!(self.rx.poll_read(
+            cx,
+            output,
+            &self.epoch,
+            self.options.partial_lifetime,
+        ));
+        Poll::Ready(match event {
+            receive::Event::Packet(packet) => ReadEvent::Packet(packet),
+            receive::Event::Rejected(error) => ReadEvent::Rejected(error),
+            receive::Event::Lost(cause) => ReadEvent::Lost(self.loss(cause)),
+        })
+    }
+}
+
+fn poll_stdin(
+    tx: &mut Output,
+    input: Option<&mut (impl AsyncWrite + Unpin)>,
+    cx: &mut Context<'_>,
+) -> Poll<Result<Option<Original>, LossCause>> {
+    let Some((p, frame)) = tx.pending() else {
+        return Poll::Ready(Ok(None));
+    };
+    let Some(input) = input else {
+        return Poll::Ready(Err(LossCause::Eof));
+    };
+    let at = p.id.helper_accepted_prefix();
+    let size = frame.len();
+    match std::task::ready!(Pin::new(input).poll_write(cx, &frame[at..])) {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        Err(error) => Poll::Ready(Err(LossCause::Io(error))),
+        Ok(0) => Poll::Ready(Err(LossCause::WriteZero)),
+        Ok(n) => {
+            let accepted = at + n;
+            tx.record_helper_prefix(accepted);
+            if accepted != size {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            Poll::Ready(Err(error)) => {
-                return Poll::Ready(ReadEvent::Lost(self.loss(LossCause::Io(error))));
-            }
-            Poll::Ready(Ok(())) => buffer.filled().len(),
-        };
-        if n == 0 {
-            return Poll::Ready(ReadEvent::Lost(self.loss(LossCause::Eof)));
+            Poll::Ready(Ok(tx.take()))
         }
-        if self.partial.is_none() {
-            let Some(until) = Instant::now().checked_add(self.options.partial_lifetime) else {
-                return Poll::Ready(ReadEvent::Lost(self.loss(LossCause::Capacity)));
-            };
-            self.partial = Some((until, Box::pin(tokio::time::sleep_until(until))));
-        }
-        self.read_bytes = self.read_bytes.saturating_add(n as u64);
-        self.rx_used += n;
-        if self.rx_used == HEADER && self.rx_needed == HEADER {
-            let size = usize::from(u16::from_be_bytes([self.rx[0], self.rx[1]]));
-            if u16::from_be_bytes([self.rx[2], self.rx[3]]) != TYPE
-                || size < HEADER + 4 + 20
-                || size > self.rx.len()
-            {
-                return Poll::Ready(ReadEvent::Lost(self.loss(LossCause::Io(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "official VPN helper frame header",
-                )))));
-            }
-            self.rx_needed = size;
-        }
-        if self.rx_used != self.rx_needed {
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        let decoded = decode(Mode::LinuxPi, &self.rx[HEADER..self.rx_needed]);
-        let event = match decoded {
-            Ok((version, _)) => {
-                let mut frame = Vec::new();
-                if frame.try_reserve_exact(self.rx_needed - HEADER).is_err() {
-                    return Poll::Ready(ReadEvent::Lost(self.loss(LossCause::Capacity)));
-                }
-                frame.extend_from_slice(&self.rx[HEADER..self.rx_needed]);
-                ReadEvent::Packet(Received {
-                    epoch: self.epoch(),
-                    mode: Mode::LinuxPi,
-                    version,
-                    frame,
-                })
-            }
-            Err(error) => ReadEvent::Rejected(error),
-        };
-        self.rx[..self.rx_needed].fill(0);
-        self.rx_used = 0;
-        self.rx_needed = HEADER;
-        self.partial = None;
-        Poll::Ready(event)
     }
 }
+
 impl Drop for Link {
     fn drop(&mut self) {
         self.begin_close();
-        self.rx.fill(0);
-        self.tx_spare.fill(0);
-        if let Some(p) = &mut self.pending {
-            p.frame.fill(0);
-        }
         // Drop makes only the explicit same-Child authorized stop attempt. Both
         // profiles disable Tokio kill_on_drop: an unknown/ECHILD wait error must
         // not leave a later implicit PID signal armed. No wait/reap is claimed;

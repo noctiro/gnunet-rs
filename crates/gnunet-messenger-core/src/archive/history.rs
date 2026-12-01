@@ -1,6 +1,9 @@
 //! Borrowed, revision-qualified graph facts without a resident message table.
 
+#[cfg(feature = "alloc")]
+use super::index::IndexedRoom;
 use super::*;
+use crate::room_history::AcceptedFacts;
 use crate::room_history::{HistoryEntry, HistoryId, HistoryRead};
 use core::num::NonZeroU64;
 
@@ -60,24 +63,39 @@ impl CommittedGraphSequence {
 /// the trusted [`CommittedArchive`] boundary.
 #[derive(Clone, Copy)]
 pub struct CommittedRoomHistory<'archive, 'index> {
-    archive: &'archive [u8],
-    offsets: &'index [ArchiveHistoryCell],
-    detached: &'index [CommittedGraphPage<'archive, 'index>],
+    source: HistorySource<'archive, 'index>,
+    page_revision: Option<NonZeroU64>,
     width: usize,
     generation: NonZeroU64,
     coordinates: NonZeroU64,
     historical_peer: Option<ShortHash>,
     room_key: Hash,
     room_position: (usize, u64),
-    limits: Limits,
     sequence: u64,
+}
+
+#[derive(Clone, Copy)]
+enum HistorySource<'archive, 'index> {
+    Borrowed(Checkpoint<'archive, 'index>),
+    #[cfg(feature = "alloc")]
+    Indexed {
+        room: &'index IndexedRoom,
+        page: Option<CommittedGraphPage<'archive, 'index>>,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct Checkpoint<'archive, 'index> {
+    archive: &'archive [u8],
+    offsets: &'index [ArchiveHistoryCell],
+    detached: &'index [CommittedGraphPage<'archive, 'index>],
+    limits: Limits,
 }
 
 /// Only the immutable pages; checkpoints mirror the working room here.
 #[derive(Clone, Copy)]
 pub(crate) struct DetachedHistory<'view, 'archive, 'index> {
     room: &'view CommittedRoomHistory<'archive, 'index>,
-    revision: Option<NonZeroU64>,
 }
 
 /// Facts lent to SERVICE after selecting the exact local checkpoint. The
@@ -95,10 +113,175 @@ pub(crate) struct ArchivedLocalOriginal<'archive> {
 
 pub(crate) struct DetachedParent {
     pub(crate) complete: bool,
-    pub(crate) epoch: Hash,
+    pub(crate) epoch: DetachedEpoch,
+}
+
+pub(crate) enum DetachedEpoch {
+    Recorded(Hash),
+    Inherit(Hash),
+}
+
+impl DetachedEpoch {
+    pub(super) fn from_row(kind: wire::envelope::Kind, epoch: Hash, previous: Hash) -> Self {
+        if crate::graph::discourse_kind(kind) {
+            Self::Inherit(previous)
+        } else {
+            Self::Recorded(epoch)
+        }
+    }
+}
+
+/// One located row of the current borrowed page directory.
+struct DetachedRow<'view, 'archive, 'index> {
+    page: &'view CommittedGraphPage<'archive, 'index>,
+    row: usize,
+    start: usize,
+}
+
+impl<'archive> DetachedRow<'_, 'archive, '_> {
+    fn coordinate(&self) -> usize {
+        self.start + self.row
+    }
+
+    fn record(&self) -> Result<MessageRecord<'archive>, Error> {
+        self.page.record(self.row)
+    }
 }
 
 impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
+    #[cfg(feature = "alloc")]
+    pub(crate) fn bootstrap_after(
+        self,
+        after: u64,
+    ) -> Result<impl Iterator<Item = (wire::envelope::Kind, GraphOriginal)> + use<'index>, Error>
+    {
+        match self.source {
+            HistorySource::Indexed { room, .. } => Ok(room.bootstrap_after(after)),
+            HistorySource::Borrowed(_) => Err(Fault::InvalidInput.into()),
+        }
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(super) fn from_index(
+        generation: NonZeroU64,
+        historical_peer: Option<ShortHash>,
+        room: &'index IndexedRoom,
+    ) -> Self {
+        Self {
+            source: HistorySource::Indexed { room, page: None },
+            page_revision: Some(room.revision),
+            width: room.rows.len(),
+            generation,
+            coordinates: room.revision,
+            historical_peer,
+            room_key: room.key,
+            room_position: (room.at.index, room.at.generation),
+            sequence: room.sequence,
+        }
+    }
+
+    fn checkpoint(self) -> Option<Checkpoint<'archive, 'index>> {
+        match self.source {
+            HistorySource::Borrowed(checkpoint) => Some(checkpoint),
+            #[cfg(feature = "alloc")]
+            HistorySource::Indexed { .. } => None,
+        }
+    }
+
+    fn working_len(self) -> usize {
+        self.checkpoint()
+            .map_or(0, |checkpoint| checkpoint.offsets.len())
+    }
+
+    pub(crate) fn detached_len(self) -> usize {
+        self.width - self.working_len()
+    }
+
+    fn borrowed_pages(self) -> &'index [CommittedGraphPage<'archive, 'index>] {
+        self.checkpoint()
+            .map_or(&[], |checkpoint| checkpoint.detached)
+    }
+
+    pub(crate) fn epochs(&self) -> super::ArchivedEpochs<'_> {
+        match self.source {
+            HistorySource::Borrowed(checkpoint) => super::ArchivedEpochs::Pages {
+                key: &self.room_key,
+                pages: checkpoint.detached,
+            },
+            #[cfg(feature = "alloc")]
+            HistorySource::Indexed { room, .. } => super::ArchivedEpochs::Index(room),
+        }
+    }
+
+    pub(crate) fn sessions(&self) -> super::ArchivedSessions<'_> {
+        match self.source {
+            HistorySource::Borrowed(checkpoint) => super::ArchivedSessions::Pages {
+                key: &self.room_key,
+                pages: checkpoint.detached,
+            },
+            #[cfg(feature = "alloc")]
+            HistorySource::Indexed { room, .. } => super::ArchivedSessions::Index(room),
+        }
+    }
+
+    /// Locate the exact selected page for a detached original. A tombstone
+    /// has no location. Selection and delivery rights are checked separately.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub fn detached_original_location(self, hash: &Hash) -> Option<GraphOriginal> {
+        match self.source {
+            HistorySource::Indexed { room, .. } => room.original(hash),
+            HistorySource::Borrowed(_) => None,
+        }
+    }
+
+    /// Lend the verified bytes of a single selected object to an indexed room
+    /// view. The owner checks that the exact object is still selected before
+    /// lending it, and the current room and source authorize use separately.
+    ///
+    /// # Errors
+    /// Rejects a replaced page, removed original or incorrect room incarnation.
+    #[cfg(feature = "alloc")]
+    pub fn with_indexed_page(
+        mut self,
+        original: GraphOriginal,
+        page: CommittedGraphPage<'archive, 'index>,
+    ) -> Result<Self, Error> {
+        let HistorySource::Indexed { room, .. } = self.source else {
+            return Err(Fault::InvalidInput.into());
+        };
+        if room.original(original.hash()) != Some(original)
+            || *page.identity() != original.page()
+            || page.room_position() != self.room_position
+            || page.accepted_through() > self.sequence
+        {
+            return Err(Fault::StaleGeneration.into());
+        }
+        self.source = HistorySource::Indexed {
+            room,
+            page: Some(page),
+        };
+        Ok(self)
+    }
+
+    /// Authenticated producer layout from the selected history, including a
+    /// tombstone. Relay padding belongs to the current transport separately.
+    ///
+    /// # Errors
+    /// Refuses an inconsistent borrowed page.
+    pub fn detached_layout(
+        self,
+        hash: &Hash,
+    ) -> Result<Option<(wire::envelope::Kind, OriginalLayout)>, Error> {
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            return Ok(room.get(hash).map(|row| (row.kind, row.layout)));
+        }
+        Ok(self
+            .detached_record(hash)?
+            .map(|row| (row.kind, row.layout)))
+    }
+
     /// Select one room and index its immutable archived message records. A
     /// single scan reads the existing archive; only the selected room consumes
     /// caller cells. Original frames remain borrowed from the native guard.
@@ -120,9 +303,10 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
         }
         let mut r = Decoder::new(archive);
         let (peer, signers) = read_header(&mut r, limits)?;
+        let _contact_generation = r.u64()?;
         let contacts = r.size(limits.contacts)?;
         for _ in 0..contacts {
-            ContactRecord::read(&mut r, limits)?;
+            ContactRecord::read(&mut r, limits, 0)?;
         }
         let rooms = r.size(limits.rooms)?;
         if peer.is_none() && (contacts != 0 || rooms != 0 || !signers.is_empty()) {
@@ -155,16 +339,19 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
         }
         r.end()?;
         Ok(found.map(|(count, sequence, at)| Self {
-            archive,
-            offsets: &index[..count],
-            detached: &[],
+            source: HistorySource::Borrowed(Checkpoint {
+                archive,
+                offsets: &index[..count],
+                detached: &[],
+                limits,
+            }),
+            page_revision: None,
             width: count,
             generation,
             coordinates: generation,
             historical_peer: peer,
             room_key: *room,
             room_position: (at.index, at.generation),
-            limits,
             sequence,
         }))
     }
@@ -187,38 +374,45 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
         coordinates: NonZeroU64,
         pages: &'index [CommittedGraphPage<'archive, 'index>],
     ) -> Result<Self, Error> {
-        if !self.detached.is_empty() {
+        let mut checkpoint = self.checkpoint().ok_or(Fault::Conflict)?;
+        if !checkpoint.detached.is_empty() {
             return Err(Fault::Conflict.into());
         }
         let mut width = self.width;
+        let mut page_revision = None;
         for (index, page) in pages.iter().enumerate() {
             let id = page.identity();
             if id.namespace() != namespace
                 || id.room() != &self.room_key
-                || Some(id.peer().as_bytes()) != self.historical_peer.as_ref()
                 || page.room_position() != self.room_position
                 || page.accepted_through() > self.sequence
             {
                 return Err(Fault::StaleGeneration.into());
             }
             let earlier = &pages[..index];
-            if earlier.iter().any(|old| old.identity() == id) {
-                return Err(Fault::Conflict.into());
+            for old in earlier {
+                if old.identity() == id {
+                    return Err(Fault::Conflict.into());
+                }
+                page.check_disjoint_sessions(old)?;
             }
             width = width.checked_add(page.len()).ok_or(Fault::Overflow)?;
+            page_revision = page_revision.max(Some(id.emission()));
             for (hash, sequence) in page.index_keys() {
-                if find_offset(self.archive, self.offsets, hash).is_some()
-                    || self
+                if find_offset(checkpoint.archive, checkpoint.offsets, hash).is_some()
+                    || checkpoint
                         .offsets
                         .iter()
-                        .any(|offset| sequence_at(self.archive, *offset) == sequence)
+                        .any(|offset| sequence_at(checkpoint.archive, *offset) == sequence)
                     || earlier.iter().any(|old| old.contains_key(hash, sequence))
                 {
                     return Err(Fault::Conflict.into());
                 }
             }
         }
-        self.detached = pages;
+        checkpoint.detached = pages;
+        self.source = HistorySource::Borrowed(checkpoint);
+        self.page_revision = page_revision;
         self.width = width;
         self.coordinates = coordinates;
         Ok(self)
@@ -241,97 +435,49 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
         self.find(hash)
             .map(|index| {
                 let sequence =
-                    NonZeroU64::new(self.record(index)?.sequence).ok_or(Fault::Malformed)?;
+                    NonZeroU64::new(self.graph_facts(index)?.sequence).ok_or(Fault::Malformed)?;
                 Ok(CommittedGraphSequence(sequence))
             })
             .transpose()
     }
 
-    pub(crate) const fn room_key(self) -> Hash {
-        self.room_key
-    }
-
-    pub(crate) const fn room_position(self) -> (usize, u64) {
-        self.room_position
-    }
-
-    pub(crate) const fn room_sequence(self) -> u64 {
-        self.sequence
-    }
-
-    pub(crate) const fn historical_peer(self) -> Option<ShortHash> {
-        self.historical_peer
-    }
-
-    /// Bind detached facts to the room's current incarnation. The native caller
-    /// separately pins the exact committed receipt; the live cursor may advance.
-    pub(crate) fn check_working_room(
-        self,
-        room: &RoomRow<'_>,
-        at: Slot,
-        local_peer: Option<ShortHash>,
-    ) -> Result<(), Error> {
-        if self.room_key != room.key || self.historical_peer != local_peer {
-            return Err(Error::Permission);
-        }
-        if self.room_position != (at.index, at.generation) || self.sequence > room.sequence {
-            return Err(Fault::StaleGeneration.into());
-        }
-        Ok(())
-    }
-
     pub(crate) fn detached_parent(&self, hash: &Hash) -> Result<Option<DetachedParent>, Error> {
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            return Ok(room.get(hash).map(|row| DetachedParent {
+                complete: true,
+                epoch: row.epoch_link(),
+            }));
+        }
         Ok(self.detached_record(hash)?.map(|row| DetachedParent {
             complete: row.complete,
-            epoch: row.epoch,
+            epoch: DetachedEpoch::from_row(row.kind, row.epoch, row.parents[0]),
         }))
     }
 
-    pub(crate) fn detached_history(&self) -> DetachedHistory<'_, 'archive, 'index> {
+    pub(crate) const fn detached_history(&self) -> DetachedHistory<'_, 'archive, 'index> {
         // Routine working writes do not move a page. Restarting a walk on
         // every checkpoint could starve it across bounded service turns.
-        let revision = self
-            .detached
-            .iter()
-            .map(|page| page.identity().emission())
-            .max();
-        DetachedHistory {
-            room: self,
-            revision,
-        }
+        DetachedHistory { room: self }
     }
 
     pub(crate) fn detached_sequence(&self, hash: &Hash) -> Result<Option<u64>, Error> {
-        Ok(self.detached_record(hash)?.map(|row| row.sequence))
-    }
-
-    // A found target is already deleted or has its authorized mutation
-    // staged in the caller's original transaction slot.
-    pub(crate) fn stage_detached_deletion(
-        &self,
-        target: &Hash,
-        session: &SessionRow,
-        deadline: u64,
-        cause: Hash,
-        now: u64,
-        stage: impl FnOnce(DetachedDeletion) -> Result<(), Error>,
-    ) -> Result<bool, Error> {
-        for page in self.detached {
-            if let Some(index) = page.position(target) {
-                if let Some(mutation) = page.plan_deletion(index, session, deadline, cause, now)? {
-                    stage(mutation)?;
-                }
-                return Ok(true);
-            }
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            return Ok(room.get(hash).map(|row| row.sequence.get()));
         }
-        Ok(false)
+        Ok(self.detached_record(hash)?.map(|row| row.sequence))
     }
 
     /// The earliest admitted detached DELETE timer from the selected pages.
     /// The native owner combines this with the room's working deadline.
     #[must_use]
     pub fn next_detached_deletion(&self) -> Option<u64> {
-        self.detached
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            return room.next_deletion();
+        }
+        self.borrowed_pages()
             .iter()
             .filter_map(CommittedGraphPage::next_deletion)
             .min()
@@ -344,8 +490,12 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
     /// # Errors
     /// Refuses an inconsistent committed page or invalid timer row.
     pub fn expire_detached_deletion(&self, now: u64) -> Result<Option<DetachedDeletion>, Error> {
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            return room.expire_deletion(now);
+        }
         let earliest = self
-            .detached
+            .borrowed_pages()
             .iter()
             .filter_map(|page| page.next_deletion().map(|at| (at, page)))
             .min_by_key(|(at, _)| *at);
@@ -367,8 +517,12 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
         destination: GraphPageIdentity,
         output: &'output mut [u8],
     ) -> Result<PreparedGraphPageRef<'output>, Error> {
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { page, .. } = self.source {
+            return deletion.prepare_into(&page.ok_or(Fault::NotReady)?, destination, output);
+        }
         let page = self
-            .detached
+            .borrowed_pages()
             .iter()
             .find(|page| *page.identity() == deletion.page())
             .ok_or(Fault::StaleGeneration)?;
@@ -381,17 +535,15 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
         self,
         hash: &Hash,
     ) -> Result<Option<(wire::envelope::Kind, OriginalSigner)>, Error> {
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            return Ok(room.get(hash).map(|row| (row.kind, row.signer)));
+        }
         self.detached_record(hash)?
             .map(|row| {
-                let signer =
-                    DetachedKind::of(row.kind)
-                        .ok_or(Fault::Malformed)?
-                        .signer(Authentication {
-                            owner: row.owner,
-                            session: row.session,
-                            public: row.public,
-                            peer: row.peer,
-                        })?;
+                let signer = DetachedKind::of(row.kind)
+                    .ok_or(Fault::Malformed)?
+                    .signer(row.auth())?;
                 row.layout.check_signer(row.public, row.peer)?;
                 Ok((row.kind, signer))
             })
@@ -399,9 +551,13 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
     }
 
     fn detached_record(&self, hash: &Hash) -> Result<Option<MessageRecord<'archive>>, Error> {
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            return room.locate(hash).map(|at| self.record(at)).transpose();
+        }
         self.find_detached(hash)
-            .map(|index| {
-                let row = self.detached_at(index)?;
+            .map(|located| {
+                let row = located.record()?;
                 if row.hash != *hash {
                     return Err(Fault::Conflict.into());
                 }
@@ -410,15 +566,48 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
             .transpose()
     }
 
-    fn find_detached(&self, hash: &Hash) -> Option<usize> {
+    fn find_detached(&self, hash: &Hash) -> Option<DetachedRow<'_, 'archive, 'index>> {
         let mut start = 0;
-        for page in self.detached {
-            if let Some(index) = page.position(hash) {
-                return Some(start + index);
+        for page in self.borrowed_pages() {
+            if let Some(row) = page.position(hash) {
+                return Some(DetachedRow { page, row, start });
             }
             start += page.len();
         }
         None
+    }
+
+    // A found target is already deleted or has its authorized mutation
+    // staged in the caller's original transaction slot.
+    pub(crate) fn stage_detached_deletion(
+        &self,
+        hash: &Hash,
+        session: &SessionRow,
+        deadline: u64,
+        cause: Hash,
+        now: u64,
+        stage: impl FnOnce(DetachedDeletion) -> Result<(), Error>,
+    ) -> Result<bool, Error> {
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            let Some(row) = room.get(hash) else {
+                return Ok(false);
+            };
+            if let Some(mutation) = room.plan_deletion(row, session, deadline, cause, now)? {
+                stage(mutation)?;
+            }
+            return Ok(true);
+        }
+        let Some(row) = self.find_detached(hash) else {
+            return Ok(false);
+        };
+        if let Some(mutation) = row
+            .page
+            .plan_deletion(row.row, session, deadline, cause, now)?
+        {
+            stage(mutation)?;
+        }
+        Ok(true)
     }
 
     /// Lend the original for an authorized leaf from this same history view.
@@ -463,9 +652,10 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
         if after >= through {
             return Ok(None);
         }
-        let working = (0..self.offsets.len()).map(|index| self.record(index));
+        let checkpoint = self.checkpoint().ok_or(Fault::NotReady)?;
+        let working = (0..checkpoint.offsets.len()).map(|index| self.record(index));
         let detached = self
-            .detached
+            .borrowed_pages()
             .iter()
             .flat_map(|page| (0..page.len()).map(move |index| page.record(index)));
         let mut next: Option<ArchivedLocalOriginal<'archive>> = None;
@@ -500,12 +690,7 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
         }
         Ok(Some(ArchivedLocalOriginal {
             original,
-            auth: Authentication {
-                owner: row.owner,
-                session: row.session,
-                public: row.public,
-                peer: row.peer,
-            },
+            auth: row.auth(),
             position: row.at,
             provenance: row.provenance,
             epoch: row.epoch,
@@ -519,7 +704,8 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
         self,
         range: ArchiveOriginalRange,
     ) -> Result<&'archive [u8], Error> {
-        let bytes = range.in_image(self.archive)?;
+        let checkpoint = self.checkpoint().ok_or(Fault::NotReady)?;
+        let bytes = range.in_image(checkpoint.archive)?;
         range.verify(bytes)?;
         Ok(bytes)
     }
@@ -543,20 +729,60 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
     }
 
     fn find(self, hash: &Hash) -> Option<usize> {
-        find_offset(self.archive, self.offsets, hash)
-            .or_else(|| self.find_detached(hash).map(|at| self.offsets.len() + at))
+        let working = self
+            .checkpoint()
+            .and_then(|checkpoint| find_offset(checkpoint.archive, checkpoint.offsets, hash));
+        working.or_else(|| {
+            self.find_detached_position(hash)
+                .map(|at| self.working_len() + at)
+        })
+    }
+
+    fn find_detached_position(&self, hash: &Hash) -> Option<usize> {
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            return room.locate(hash);
+        }
+        self.find_detached(hash).map(|row| row.coordinate())
     }
 
     fn record(self, index: usize) -> Result<MessageRecord<'archive>, Error> {
-        if let Some(offset) = self.offsets.get(index) {
-            let mut decoder = Decoder::at(self.archive, offset.row as usize);
-            return MessageRecord::read(&mut decoder, self.limits, self.sequence);
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, page } = self.source {
+            let expected = room.rows.get(index).ok_or(Fault::Conflict)?;
+            let page = page
+                .filter(|page| *page.identity() == room.page(expected))
+                .ok_or(Fault::NotReady)?;
+            let at = page
+                .position(&expected.hash)
+                .ok_or(Fault::StaleGeneration)?;
+            let record = page.record(at)?;
+            if record.sequence != expected.sequence.get()
+                || record.phase != expected.phase
+                || record.layout != expected.layout
+            {
+                return Err(Fault::StaleGeneration.into());
+            }
+            return Ok(record);
         }
-        self.detached_at(index - self.offsets.len())
+        let checkpoint = self.checkpoint().ok_or(Fault::NotReady)?;
+        if let Some(offset) = checkpoint.offsets.get(index) {
+            let mut decoder = Decoder::at(checkpoint.archive, offset.row as usize);
+            return MessageRecord::read(&mut decoder, checkpoint.limits, self.sequence);
+        }
+        self.detached_at(index - checkpoint.offsets.len())
+    }
+
+    fn graph_facts(self, index: usize) -> Result<AcceptedFacts, Error> {
+        #[cfg(feature = "alloc")]
+        if let HistorySource::Indexed { room, .. } = self.source {
+            return Ok(room.rows.get(index).ok_or(Fault::Conflict)?.facts());
+        }
+        Ok(self.record(index)?.graph_facts())
     }
 
     fn detached_at(&self, mut at: usize) -> Result<MessageRecord<'archive>, Error> {
-        for page in self.detached {
+        for page in self.borrowed_pages() {
             if at < page.len() {
                 return page.record(at);
             }
@@ -605,6 +831,55 @@ impl<'archive, 'index> CommittedRoomHistory<'archive, 'index> {
     }
 }
 
+impl<const ROOMS: usize> Core<'_, ROOMS> {
+    /// Use detached graph facts across a local identity change. The native
+    /// caller must still pin the exact committed root, and live operations
+    /// establish their own authority independently.
+    pub(crate) fn check_working_history(
+        &self,
+        at: Slot,
+        history: &CommittedRoomHistory<'_, '_>,
+    ) -> Result<(), Error> {
+        let room = self.rooms.get(at)?;
+        if history.room_key != room.key
+            || !history
+                .historical_peer
+                .is_some_and(|peer| self.is_own_signer(&peer))
+        {
+            return Err(Error::Permission);
+        }
+        if history.room_position != (at.index, at.generation) || history.sequence > room.sequence {
+            return Err(Fault::StaleGeneration.into());
+        }
+        Ok(())
+    }
+
+    /// A borrowed checkpoint may lend the working originals and therefore
+    /// must describe the current cut. An indexed detached directory supplies
+    /// only older, already settled rows while the working graph advances.
+    pub(crate) fn check_service_history(
+        &self,
+        at: Slot,
+        history: Option<CommittedRoomHistory<'_, '_>>,
+    ) -> Result<(), Error> {
+        let Some(history) = history else {
+            return Ok(());
+        };
+        #[cfg(feature = "alloc")]
+        if matches!(history.source, HistorySource::Indexed { .. }) {
+            return self.check_working_history(at, &history);
+        }
+        let room = self.rooms.get(at)?;
+        if history.room_key != room.key || history.historical_peer != self.local_peer {
+            return Err(Error::Permission);
+        }
+        if history.room_position != (at.index, at.generation) || history.sequence != room.sequence {
+            return Err(Fault::StaleGeneration.into());
+        }
+        Ok(())
+    }
+}
+
 impl HistoryRead for CommittedRoomHistory<'_, '_> {
     fn limit(&self) -> usize {
         self.width
@@ -621,35 +896,34 @@ impl HistoryRead for CommittedRoomHistory<'_, '_> {
     }
 
     fn read(&mut self, index: usize) -> Result<(HistoryId, HistoryEntry), Error> {
-        let row = self.record(index)?;
         Ok((
             HistoryId::new(index, self.coordinates),
-            HistoryEntry::Accepted(row.graph_facts()),
+            HistoryEntry::Accepted(self.graph_facts(index)?),
         ))
     }
 }
 
 impl HistoryRead for DetachedHistory<'_, '_, '_> {
     fn limit(&self) -> usize {
-        self.room.width - self.room.offsets.len()
+        self.room.detached_len()
     }
 
     fn coordinate_revision(&self) -> Option<NonZeroU64> {
-        self.revision
+        self.room.page_revision
     }
 
     fn locate(&mut self, hash: &Hash) -> Result<Option<HistoryId>, Error> {
         Ok(self
             .room
-            .find_detached(hash)
-            .zip(self.revision)
-            .map(|(at, generation)| HistoryId::new(at, generation)))
+            .find_detached_position(hash)
+            .zip(self.room.page_revision)
+            .map(|(index, generation)| HistoryId::new(index, generation)))
     }
 
     fn read(&mut self, index: usize) -> Result<(HistoryId, HistoryEntry), Error> {
         Ok((
-            HistoryId::new(index, self.revision.ok_or(Fault::Conflict)?),
-            HistoryEntry::Accepted(self.room.detached_at(index)?.graph_facts()),
+            HistoryId::new(index, self.room.page_revision.ok_or(Fault::Conflict)?),
+            HistoryEntry::Accepted(self.room.graph_facts(self.room.working_len() + index)?),
         ))
     }
 }
@@ -696,7 +970,7 @@ fn skip_room_tail(r: &mut Decoder<'_>, limits: Limits) -> Result<(), Error> {
     for _ in 0..r.size(limits.epochs_per_room)? {
         let record = EpochRecord::read(r, limits)?;
         for _ in 0..record.members {
-            r.slot(limits.contacts)?;
+            r.contact()?;
         }
         record.finish(r)?;
     }

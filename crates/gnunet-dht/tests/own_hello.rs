@@ -10,9 +10,9 @@ use gnunet_block::{
 };
 use gnunet_crypto::Entropy;
 use gnunet_dht::{
-    network::{Filter, JobKind, NetworkBlocks, NetworkOwner, Policy, Work},
+    network::{Filter, JobKind, KeyedValidity, NetworkBlocks, NetworkOwner, Policy, Work},
     routing::{Estimate, peer_key},
-    service::{Blocks, Instance, Limits, LocalOwner, TypeCapability, Validity},
+    service::{Blocks, Instance, Limits, LocalOwner, TypeCapability, ValidatedReply, Validity},
 };
 use gnunet_types::Error;
 use gnunet_wire::official::{
@@ -62,13 +62,9 @@ impl Blocks for Registry {
     fn reply(
         &mut self,
         requested: u32,
-        _: &[u8; 64],
-        _: &[u8],
-        kind: u32,
-        _: &[u8],
-        _: u64,
+        candidate: ValidatedReply<'_>,
     ) -> Result<ReplyEvaluation, Error> {
-        if matches!(requested, 0 | 13) && kind == 13 {
+        if matches!(requested, 0 | 13) && candidate.kind() == 13 {
             Ok(ReplyEvaluation::More)
         } else {
             Err(Error::Unsupported)
@@ -76,17 +72,28 @@ impl Blocks for Registry {
     }
 }
 impl NetworkBlocks for Registry {
-    fn derive_key(&mut self, kind: u32, payload: &[u8], _: u64) -> Result<Option<[u8; 64]>, Error> {
+    fn validate_derived(
+        &mut self,
+        kind: u32,
+        payload: &[u8],
+        _: Option<&[u8; 64]>,
+        now: u64,
+    ) -> Result<KeyedValidity, Error> {
         if kind != 13 {
             return Err(Error::Unsupported);
         }
-        Ok(Some(peer_key(
+        let key = peer_key(
             payload
                 .get(..32)
                 .ok_or(Error::Truncated)?
                 .try_into()
                 .map_err(|_| Error::Truncated)?,
-        )))
+        );
+        Ok(match self.validate(kind, &key, payload, now)? {
+            Validity::Valid => KeyedValidity::Valid(key),
+            Validity::Invalid => KeyedValidity::Invalid,
+            Validity::Unsupported => KeyedValidity::Unsupported,
+        })
     }
     fn filter(
         &mut self,
@@ -94,29 +101,32 @@ impl NetworkBlocks for Registry {
         raw: Option<&[u8]>,
         size: usize,
         nonce: u32,
-        profile: NativeEndian,
     ) -> Result<Filter, Error> {
         let mut bytes = vec![0; size];
-        let mut group = BloomGroup::new(&mut bytes, BlockType(kind), 16, raw, nonce, profile)?;
+        let mut group = BloomGroup::new(
+            &mut bytes,
+            BlockType(kind),
+            16,
+            raw,
+            nonce,
+            NativeEndian::native(),
+        )?;
         // The selected port supplies this already-known state. This case does
         // not assert a native serialized-filter sizing profile.
         if let Some(key) = self.known {
             group.test_and_set(&key);
         }
-        Filter::from_group(kind, profile, Some(group))
+        Filter::from_group(Some(&group))
     }
     fn filtered_reply(
         &mut self,
         requested: u32,
-        key: &[u8; 64],
-        xquery: &[u8],
-        kind: u32,
-        payload: &[u8],
-        now: u64,
+        candidate: ValidatedReply<'_>,
         filter: &mut Filter,
     ) -> Result<ReplyEvaluation, Error> {
-        let result = self.reply(requested, key, xquery, kind, payload, now)?;
-        if let Some(mut group) = filter.bloom()?
+        let key = candidate.input().query;
+        let result = self.reply(requested, candidate)?;
+        if let Some(mut group) = filter.bloom()
             && group.test_and_set(key)
         {
             Ok(ReplyEvaluation::Duplicate)
@@ -183,25 +193,21 @@ fn a_nonterminal_cache_reply_cannot_hide_the_only_forwarding_slot() -> Result<()
     };
     owner.observe_local_hello(&hello([1; 32], 1_000), 10, &mut blocks)?;
     let target = peer_key(&[1; 32]);
-    owner.ingest_peer(
-        source,
-        &get(13, &target, &[])?,
-        10,
-        &mut blocks,
-        &mut FixedEntropy,
-    )?;
+    let request = get(13, &target, &[])?;
+    owner.ingest_peer(source, &request, 10, &mut blocks, &mut FixedEntropy)?;
 
-    let mut work = owner.work();
     let Some(Work::Send {
+        job,
         kind: JobKind::Get,
         peer,
         frame,
         ..
-    }) = work.next()
+    }) = owner.next_work()
     else {
         return Err(Error::NotReady);
     };
-    let forwarded = GetMessage::decode(frame)?;
+    let bytes = frame.to_vec()?;
+    let forwarded = GetMessage::decode(&bytes)?;
     assert_eq!(peer, neighbor);
     assert_eq!(forwarded.key, &target);
     assert!(
@@ -210,7 +216,31 @@ fn a_nonterminal_cache_reply_cannot_hide_the_only_forwarding_slot() -> Result<()
             .get(4..)
             .is_some_and(|bits| bits.iter().all(|&byte| byte == 0))
     );
-    assert!(work.next().is_none());
+    assert_eq!(owner.snapshot().jobs, 1);
+    owner.admitted(job, neighbor)?;
+
+    // The retained reverse route must not remember the discarded reply either.
+    let retry = GetMessage {
+        peer_bloom: &[255; 128],
+        ..GetMessage::decode(&request)?
+    };
+    let mut request = vec![0; retry.encoded_len()?];
+    retry.encode(&mut request)?;
+    owner.ingest_peer(source, &request, 11, &mut blocks, &mut FixedEntropy)?;
+    let Some(Work::Send {
+        kind: JobKind::Result,
+        peer,
+        frame,
+        ..
+    }) = owner.next_work()
+    else {
+        return Err(Error::NotReady);
+    };
+    assert_eq!(peer, source);
+    assert_eq!(
+        ResultMessage::decode(&frame.to_vec()?)?.payload,
+        hello([1; 32], 1_000)
+    );
     Ok(())
 }
 fn get(kind: u32, key: &[u8; 64], filter: &[u8]) -> Result<Vec<u8>, Error> {
@@ -264,7 +294,8 @@ fn full_cache_and_nearest_key_cannot_hide_newest_own_hello() -> Result<(), Error
             ..
         } = work
         {
-            let result = ResultMessage::decode(frame)?;
+            let bytes = frame.to_vec()?;
+            let result = ResultMessage::decode(&bytes)?;
             assert_eq!(result.key, &target);
             if result.payload == latest {
                 own += 1;
@@ -296,6 +327,15 @@ fn full_cache_and_nearest_key_cannot_hide_newest_own_hello() -> Result<(), Error
     );
     // A later remote replay cannot overwrite it, even with longer expiration.
     owner.observe_hello(&latest, 20, &mut blocks)?;
+    assert!(owner.work().any(|work| matches!(
+        work,
+        Work::Send {
+            kind: JobKind::Result,
+            frame,
+            until: 2_000,
+            ..
+        } if frame.slices()[1] == latest
+    )));
     let client = owner.connect_client()?;
     let key = peer_key(&[1; 32]);
     let message = ipc::Get {
@@ -309,11 +349,12 @@ fn full_cache_and_nearest_key_cannot_hide_newest_own_hello() -> Result<(), Error
     let mut wire = [0; 88];
     message.encode(&mut wire)?;
     owner.ingest_client(client, &wire, 20, &mut blocks, &mut FixedEntropy)?;
-    let output = owner.take_output().ok_or(Error::NotFound)?;
-    assert_eq!(
-        ipc::ResultMessage::decode(output.bytes())?.payload,
-        &changed
-    );
+    let output = owner.take_local_output().ok_or(Error::NotFound)?;
+    let reply = output.deliveries().next().ok_or(Error::NotFound)?;
+    let wire = reply.wire()?;
+    let mut bytes = vec![0; wire.encoded_len()];
+    wire.encode(&mut bytes)?;
+    assert_eq!(ipc::ResultMessage::decode(&bytes)?.payload, &changed);
     owner.tick(1_001, &mut blocks, &mut FixedEntropy)?;
     assert_eq!(owner.local_snapshot().own_hello_bytes, 0);
     assert_eq!(owner.local_snapshot().cache_records, 1);

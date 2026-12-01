@@ -5,9 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+alloc = ["dep:gnunet-resources", "dep:triomphe", "gnunet-wire/shared-frame"]
+
 [dependencies]
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
+triomphe = { workspace = true, optional = true }
 
 [lints]
 workspace = true

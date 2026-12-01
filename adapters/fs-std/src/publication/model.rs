@@ -5,7 +5,10 @@ use super::{
     plan::{self, Plan},
     registration,
 };
-use crate::{durable::store::Store, network::BlockOptions};
+use crate::{
+    durable::store::{RecordView, Store},
+    network::BlockOptions,
+};
 use gnunet_datastore_host::{Interruption, Outcome};
 use gnunet_wire::official::datastore::Response;
 use std::fmt;
@@ -183,8 +186,6 @@ pub struct AcceptedRef {
 /// Small checked events and borrowed actual native replies.
 #[derive(Debug)]
 pub enum Event<'a> {
-    /// First immutable manifest; boxed only for this large one-time record.
-    Manifest(Box<Manifest>),
     /// Independent original FS INDEX_START history, never inferred from PUT ACKs.
     Index(registration::Event<'a>),
     /// An original actual graph effect after the real namespace PUT was accepted.
@@ -271,18 +272,28 @@ pub struct State {
     applied: u64,
     interrupted_run: bool,
 }
+pub(super) fn manifest_record(store: &mut Store) -> Result<RecordView<'_>, super::Cause> {
+    let record = store.read_record(0)?.ok_or(ModelError::Format)?;
+    if record.sequence != 1 {
+        return Err(ModelError::Order.into());
+    }
+    Ok(record)
+}
+
 impl State {
     /// Read and replay the checked WAL, without network or publication-payload I/O.
     pub fn load(store: &mut Store) -> Result<Self, super::Cause> {
-        let first = store.read_record(0)?.ok_or(ModelError::Format)?;
-        if first.sequence != 1 {
-            return Err(ModelError::Order.into());
-        }
-        let Event::Manifest(manifest) = codec::decode_event(first.kind, first.bytes)? else {
-            return Err(ModelError::Format.into());
-        };
+        let first = manifest_record(store)?;
+        let manifest = codec::decode_manifest(first.kind, first.bytes)?;
+        Self::replay(store, manifest)
+    }
+
+    pub(super) fn replay(
+        store: &mut Store,
+        manifest: codec::CheckedManifest,
+    ) -> Result<Self, super::Cause> {
         let mut state = Self {
-            manifest: *manifest,
+            manifest: manifest.into_inner(),
             phase: Phase::Ready,
             counts: Counts::default(),
             accepted: Vec::new(),
@@ -330,7 +341,6 @@ impl State {
     /// Validate the transition before any actual WAL append.
     pub fn check(&self, event: &Event<'_>) -> Result<(), ModelError> {
         match event {
-            Event::Manifest(_) => return Err(ModelError::Transition),
             Event::GraphRecorded(fact) => {
                 if matches!(self.phase, Phase::Ready | Phase::Complete)
                     || self.pending.is_some()
@@ -557,7 +567,6 @@ impl State {
             self.interrupted_run = true;
         }
         match event {
-            Event::Manifest(_) => return Err(ModelError::Transition),
             Event::Index(event) => self.indexes.apply(index, event)?,
             Event::GraphRecorded(fact) => self.graph.recorded = Some(fact),
             Event::Intent {

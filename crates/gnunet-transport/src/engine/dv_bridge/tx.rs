@@ -1,50 +1,58 @@
 //! Shared Job/Flow/reliability packet attempts. These are local branded leases,
 //! not new wire messages, a second Flow, or proof constructors.
+use super::paths::PathKey;
+use super::sends::ChunkBinding;
 use super::*;
+use crate::outbound::RecordId;
+use core::num::{NonZeroU64, NonZeroUsize};
+use gnunet_wire::official::FrameBuffer;
 mod cancel;
 pub use cancel::{StagedSend, TransferCancellation};
+mod transfers;
+use transfers::{Transfer, Transfers};
+mod virtual_queue;
+use virtual_queue::{
+    Admission as VirtualAdmission, Insertion as VirtualInsertion, Key as VirtualKey,
+    Queue as VirtualQueue,
+};
 
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
 mod order_tests;
 
-/// Original Engine-installed current eligible virtual path generation.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PathId {
-    source: Source,
-    serial: u64,
-}
 /// One original common-transmit inner packet attempt. It is moved into actual
 /// Actor J; retries of a remote ACK create a new attempt with the same inner
 /// UUID/span, and must obtain a fresh actual BOX nonce.
 #[derive(Debug)]
 pub struct VirtualAttempt {
-    source: Source,
-    serial: u64,
+    id: VirtualId,
     claim: u64,
 }
 /// Read-only identity does not release the original actor/Engine debt.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct VirtualId {
-    source: Source,
-    serial: u64,
+    instance: Arc<()>,
+    key: VirtualKey,
 }
+impl PartialEq for VirtualId {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && Arc::ptr_eq(&self.instance, &other.instance)
+    }
+}
+impl Eq for VirtualId {}
+
 impl VirtualAttempt {
     /// Exact original typed local attempt identity.
     pub fn id(&self) -> VirtualId {
-        VirtualId {
-            source: self.source.clone(),
-            serial: self.serial,
-        }
+        self.id.clone()
     }
 }
 /// Original common-transmit packet, borrowed until actual Actor admission.
 pub struct VirtualPacket<'a> {
-    /// Exact local attempt identity, not a wire RID.
-    pub id: VirtualId,
-    /// Same actual path generation preflighted by the original Job.
-    pub path: PathId,
+    instance: &'a Arc<()>,
+    key: VirtualKey,
+    path_key: PathKey,
     /// Original final peer Flow identity.
     pub target: PeerId,
     /// Original local submitter, distinct from the DV source and remote peer.
@@ -57,11 +65,34 @@ pub struct VirtualPacket<'a> {
     /// Original scheduling deadline in Engine coordinates.
     pub until: MonoInstant,
 }
+impl VirtualPacket<'_> {
+    /// Retain the exact local attempt identity beyond this packet borrow.
+    pub fn id(&self) -> VirtualId {
+        VirtualId {
+            instance: self.instance.clone(),
+            key: self.key,
+        }
+    }
+
+    /// Retain the installed path generation preflighted by the original Job.
+    pub fn path(&self) -> PathId {
+        self.path_key.branded(self.instance)
+    }
+}
+impl core::fmt::Debug for VirtualPacket<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("VirtualPacket")
+            .field("key", &self.key)
+            .field("len", &self.bytes.len())
+            .field("until", &self.until)
+            .finish_non_exhaustive()
+    }
+}
 /// Original actor output carried by a common direct Job, possibly fragmented.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TransferId {
     source: Source,
-    serial: u64,
+    job: u64,
 }
 /// Original local transfer disposition. Whole original logical bytes may span
 /// several real fragments; Written describes successful local communicator
@@ -178,454 +209,220 @@ pub struct TransferDiagnostic {
     /// Original additional control message/attempt slots.
     pub control_message_reserve: usize,
 }
-struct Path {
-    id: PathId,
-    mtu: usize,
-    until: u64,
+enum VirtualState {
+    Staged {
+        bytes: FrameBuffer,
+        origin: Option<ClientId>,
+        next: Option<NonZeroUsize>,
+    },
+    Admitted {
+        claim: u64,
+    },
 }
 struct VirtualRow {
-    id: VirtualId,
-    path: PathId,
+    serial: u64,
+    path: PathKey,
     job: u64,
     mid: [u8; 8],
-    peer: PeerId,
-    origin: Option<ClientId>,
-    bytes: Option<Zeroizing<Vec<u8>>>,
+    state: VirtualState,
     expires: u64,
     control: bool,
-    remote: Option<u64>,
-    claimed: bool,
-    claim: Option<u64>,
-    admitted: bool,
+    remote: Option<RecordId>,
     canceled: bool,
 }
 impl VirtualRow {
-    fn packet(&self) -> VirtualPacket<'_> {
-        VirtualPacket {
-            id: self.id.clone(),
-            path: self.path.clone(),
-            target: self.peer,
-            origin: self.origin.as_ref(),
-            bytes: self.bytes.as_deref().map_or(&[], |bytes| bytes.as_slice()),
+    fn staged(&self) -> bool {
+        matches!(self.state, VirtualState::Staged { .. })
+    }
+
+    fn packet<'a>(&'a self, engine: &'a Engine, slot: usize) -> Option<VirtualPacket<'a>> {
+        let VirtualState::Staged { bytes, origin, .. } = &self.state else {
+            return None;
+        };
+        Some(VirtualPacket {
+            instance: &engine.instance,
+            key: VirtualKey {
+                slot,
+                serial: self.serial,
+            },
+            path_key: self.path,
+            target: engine.peers[self.path.slot].id(),
+            origin: origin.as_ref(),
+            bytes,
             without_fc: self.control,
             until: MonoInstant(self.expires),
-        }
-    }
-}
-pub(super) struct Transfer {
-    pub(super) id: TransferId,
-    pub(super) job: u64,
-    pub(super) queue: DirectQueue,
-    pub(super) written: Coverage,
-    pub(super) state: TransferState,
-    pub(super) bypass: bool,
-    pub(super) packet_observed: bool,
-    // Only actual non-normal Job retirement sets this fact. Normal fresh-byte
-    // completion must retain unknown chunk callbacks as native debt.
-    pub(super) job_retired: bool,
-}
-pub(super) struct TxBook {
-    paths: Vec<(PeerId, Path)>,
-    virtuals: Vec<VirtualRow>,
-    pub(super) transfers: Vec<Transfer>,
-}
-impl TxBook {
-    pub(super) fn new(limits: Limits) -> Result<Self, Error> {
-        let mut paths = Vec::new();
-        let mut virtuals = Vec::new();
-        let mut transfers = Vec::new();
-        paths
-            .try_reserve_exact(limits.peers)
-            .map_err(|_| Error::Capacity)?;
-        virtuals
-            .try_reserve_exact(limits.messages)
-            .map_err(|_| Error::Capacity)?;
-        transfers
-            .try_reserve_exact(limits.messages)
-            .map_err(|_| Error::Capacity)?;
-        Ok(Self {
-            paths,
-            virtuals,
-            transfers,
         })
     }
-    fn can_claim_virtual(&self, candidate: &VirtualRow, now: u64) -> bool {
-        if candidate.claimed
-            || candidate.admitted
-            || candidate.canceled
-            || candidate.bytes.is_none()
-            || now >= candidate.expires
-        {
+}
+pub(super) struct TxBook {
+    virtuals: VirtualQueue,
+    transfers: Transfers,
+}
+impl TxBook {
+    pub(super) fn new(limits: Limits, queue_limit: usize) -> Result<Self, Error> {
+        Ok(Self {
+            virtuals: VirtualQueue::new(queue_limit)?,
+            transfers: Transfers::new(limits.messages)?,
+        })
+    }
+
+    pub(super) fn release_idle_storage(&mut self) {
+        self.virtuals.release_idle_storage();
+        self.transfers.release_idle_storage();
+    }
+
+    pub(super) fn transfer_queue(&self, job: u64) -> Option<&DirectQueue> {
+        let index = self.transfers.position_by_job(job)?;
+        Some(&self.transfers[index].queue)
+    }
+
+    pub(super) fn note_chunk_exposed(&mut self, job: u64) {
+        if let Some(index) = self.transfers.position_by_job(job) {
+            self.transfers[index].note_exposed();
+        }
+    }
+
+    pub(super) fn finish_chunk_if(
+        &mut self,
+        chunk: ChunkBinding,
+        state: SendState,
+        matches_queue: impl FnOnce(&DirectQueue) -> bool,
+    ) -> bool {
+        let index = self.transfers.position_by_job(chunk.job);
+        debug_assert!(index.is_some(), "live chunk has an original transfer");
+        let Some(index) = index else {
+            return false;
+        };
+        let transfer = &mut self.transfers[index];
+        if !matches_queue(&transfer.queue) {
             return false;
         }
-        // Physical Vec slots may move on retirement. Only the original serial
-        // orders one submitter's ordinary packets to one peer. A claimed but
-        // not admitted predecessor still owns its place; remote ACK debt does
-        // not, and neither canceled nor expired work can hold the stream.
-        candidate.control
-            || !self.virtuals.iter().any(|older| {
-                !older.control
-                    && !older.admitted
-                    && !older.canceled
-                    && older.bytes.is_some()
-                    && now < older.expires
-                    && older.id.source == candidate.id.source
-                    && older.origin == candidate.origin
-                    && older.peer == candidate.peer
-                    && older.id.serial < candidate.id.serial
-            })
+        transfer.finish_chunk(chunk.span, state);
+        true
     }
 }
 impl Book {
-    pub(in crate::engine) fn virtual_path(
-        &self,
-        peer: PeerId,
-        now: u64,
-    ) -> Option<(PathId, usize)> {
-        self.tx
-            .paths
-            .iter()
-            .find(|(p, v)| {
-                *p == peer && v.until > now && self.source.as_ref() == Some(&v.id.source)
-            })
-            .map(|(_, v)| (v.id.clone(), v.mtu))
+    pub(super) fn retire_tx_source(&mut self) {
+        self.tx.virtuals.cancel(|_| true);
     }
-    pub(super) fn retire_tx_source(&mut self, source: &Source) {
-        self.tx.paths.retain(|(_, p)| &p.id.source != source);
-        for v in &mut self.tx.virtuals {
-            if &v.id.source == source {
-                v.canceled = true;
-            }
-        }
-    }
-    pub(super) fn tx_debts(&self, source: &Source) -> usize {
+
+    pub(super) fn cancel_replaced_staging(&mut self, generation: NonZeroU64) {
         self.tx
             .virtuals
-            .iter()
-            .filter(|v| &v.id.source == source)
-            .count()
-            + self
-                .tx
-                .transfers
-                .iter()
-                .filter(|t| &t.id.source == source)
-                .count()
+            .cancel_staged(|v| v.path.generation == generation);
     }
-    pub(in crate::engine) fn external_bypass(&self, job: u64) -> bool {
-        self.tx.transfers.iter().any(|r| r.job == job && r.bypass)
+
+    pub(super) fn cancel_withdrawn_path(&mut self, slot: usize) {
+        self.tx.virtuals.cancel(|v| v.path.slot == slot);
     }
-    pub(in crate::engine) fn external(&self, job: u64) -> Option<TransferId> {
-        self.tx
-            .transfers
-            .iter()
-            .find(|r| r.job == job)
-            .map(|r| r.id.clone())
+    pub(super) fn tx_debts(&self, source: &Source) -> usize {
+        if self.source.as_ref() != Some(source) {
+            return 0;
+        }
+        self.tx.virtuals.len() + self.tx.transfers.source_debts(source)
     }
     pub(in crate::engine) fn virtual_room(&self, limit: usize) -> bool {
         self.tx.virtuals.len() < limit
     }
-    fn transfer_completion(&self, transfer: &Transfer) -> Option<TransferOutcome> {
-        if transfer.state.job_pending
-            || self.sends.iter().any(|row| {
-                row.parent
-                    .as_ref()
-                    .is_some_and(|(id, _)| id == &transfer.id)
-            })
+    pub(in crate::engine) fn job_finished(&mut self, job: &Job) {
+        if job.traffic.is_transfer()
+            && let Some(index) = self.tx.transfers.position_by_job(job.id)
         {
-            None
-        } else {
-            transfer.state.outcome
+            self.tx.transfers[index].finish_job();
         }
     }
-    pub(in crate::engine) fn job_finished(&mut self, job: u64) {
-        if let Some(t) = self.tx.transfers.iter_mut().find(|t| t.job == job) {
-            t.state.job_pending = false;
-        }
-    }
-    pub(in crate::engine) fn job_retired(&mut self, job: u64) {
-        let parent = self
-            .tx
-            .transfers
-            .iter_mut()
-            .find(|t| t.job == job)
-            .map(|t| {
-                t.state.job_pending = false;
-                t.job_retired = true;
-                t.id.clone()
-            });
-        for v in &mut self.tx.virtuals {
-            if v.job == job {
-                v.canceled = true;
-            }
-        }
-        if let Some(parent) = parent {
-            self.settle_retired_transfer(&parent);
-        }
-    }
-    /// A retired logical suffix is not unknown native debt once every actual
-    /// chunk has ended. Call only after removing the chunk's original SendRow;
-    /// its real failure/source result has already taken precedence.
-    pub(super) fn settle_retired_transfer(&mut self, parent: &TransferId) {
-        if self
-            .sends
-            .iter()
-            .any(|row| row.parent.as_ref().is_some_and(|(id, _)| id == parent))
+    pub(in crate::engine) fn job_retired(&mut self, job: &Job) {
+        if job.traffic.is_transfer()
+            && let Some(index) = self.tx.transfers.position_by_job(job.id)
         {
-            return;
+            self.tx.transfers[index].retire_job();
         }
-        if let Some(t) = self.tx.transfers.iter_mut().find(|t| &t.id == parent)
-            && t.job_retired
-            && t.state.outcome.is_none()
-            && !t.written.complete()
-        {
-            t.state.outcome = Some(if t.state.queued || t.state.exposed || t.packet_observed {
-                TransferOutcome::Incomplete
-            } else {
-                TransferOutcome::Unsent
-            });
-        }
-    }
-    pub(super) fn transfer_packet(&mut self, parent: &TransferId, span: Span, state: SendState) {
-        if let Some(t) = self.tx.transfers.iter_mut().find(|t| &t.id == parent) {
-            t.packet_observed |= state.packet.is_some();
-            t.state.exposed |= state.ipc_exposed;
-            if t.state.outcome.is_none() {
-                match state.packet {
-                    Some(PacketOutcome::Written) => {
-                        t.written.mark(span);
-                        if t.written.complete() {
-                            t.state.outcome = Some(TransferOutcome::Written);
-                        }
-                    }
-                    Some(PacketOutcome::Failed(code)) => {
-                        t.state.outcome = Some(TransferOutcome::Failed(code))
-                    }
-                    Some(PacketOutcome::SourceLost) => {
-                        t.state.outcome = Some(TransferOutcome::SourceLost)
-                    }
-                    None => {}
-                }
-            }
-        }
+        self.tx.virtuals.cancel(|v| v.job == job.id);
     }
 }
 impl Engine {
-    /// Actual host installs only the observed current eligible Actor path, using its
-    /// original fixed native deadline translated after this Times sample.
-    /// Replacing the same peer is atomic: its connection/Jobs survive. Only
-    /// unadmitted old staging is canceled; admitted Actor outputs keep their
-    /// exact original route, neighbour and deadline until their real receipt.
-    pub fn dv_install_path(
-        &mut self,
-        source: &Source,
-        peer: PeerId,
-        mtu: usize,
-        remaining: Duration,
-        times: Times,
-    ) -> Result<PathId, Error> {
-        self.dv_check_source(source)?;
-        if !(4..=65535).contains(&mtu) {
-            return Err(Error::InvalidInput);
+    fn virtual_id(&self, key: VirtualKey) -> VirtualId {
+        VirtualId {
+            instance: self.instance.clone(),
+            key,
         }
-        if self.dv_bridge.tx.paths.len() == self.limits.peers
-            && !self.dv_bridge.tx.paths.iter().any(|(p, _)| *p == peer)
-        {
-            return Err(Error::Capacity);
-        }
-        // Preflight the generation before publishing reachability. A failed
-        // replacement must leave the original path and its visibility intact.
-        let serial = self
-            .dv_bridge
-            .serial
-            .checked_add(1)
-            .ok_or(Error::Overflow)?;
-        let previous = self
-            .dv_bridge
-            .tx
-            .paths
-            .iter()
-            .find(|(p, _)| *p == peer)
-            .map(|(_, path)| path.id.clone());
-        self.dv_virtual_peer(source, peer, remaining, times)?;
-        let until = times
-            .monotonic()
-            .0
-            .checked_add(remaining.0)
-            .ok_or(Error::Overflow)?;
-        let id = PathId {
-            source: source.clone(),
-            serial,
-        };
-        let path = Path {
-            id: id.clone(),
-            mtu,
-            until,
-        };
-        if let Some(i) = self.dv_bridge.tx.paths.iter().position(|(p, _)| *p == peer) {
-            self.dv_bridge.tx.paths[i] = (peer, path);
-        } else {
-            self.dv_bridge.tx.paths.push((peer, path));
-        }
-        self.dv_bridge.serial = serial;
-        if let Some(previous) = previous {
-            // Actor admission has already copied the selected route and bound
-            // its original neighbour/deadline. A better path does not revoke
-            // that independent output or require closing its shared native MQ.
-            for original in &mut self.dv_bridge.tx.virtuals {
-                if original.path == previous && !original.admitted {
-                    original.canceled = true;
-                }
-            }
-        }
-        Ok(id)
     }
-    /// Withdraw only that source/path. Admitted old attempts keep their original
-    /// callback debt; a replacement cannot inherit their private lease.
-    pub fn dv_withdraw_path(&mut self, id: &PathId) -> Result<(), Error> {
-        self.dv_check_source(&id.source)?;
-        let i = self
-            .dv_bridge
-            .tx
-            .paths
-            .iter()
-            .position(|(_, p)| p.id == *id)
-            .ok_or(Error::Stale)?;
-        let peer = self.dv_bridge.tx.paths[i].0;
-        let virtual_live = self.dv_bridge.virtuals.iter().any(|v| {
-            v.peer == peer
-                && v.source != id.source
-                && v.until > self.last_monotonic
-                && self.dv_bridge.source.as_ref() == Some(&v.source)
-        });
-        let routes = virtual_live || self.routes.iter().any(|q| q.description.peer == peer);
-        let live = virtual_live
-            || self
-                .routes
-                .iter()
-                .any(|q| q.description.peer == peer && q.valid_until > self.last_monotonic);
-        let needed = self.refresh_outputs(peer, routes, live)?;
-        if self
-            .output
-            .len()
-            .checked_add(needed)
-            .is_none_or(|n| n > self.limits.messages + self.limits.control_messages)
-        {
-            return Err(Error::WouldBlock);
-        }
-        self.dv_bridge.tx.paths.swap_remove(i);
-        self.dv_bridge
-            .virtuals
-            .retain(|v| v.source != id.source || v.peer != peer);
-        for v in &mut self.dv_bridge.tx.virtuals {
-            // Actual target withdrawal also revokes admitted outputs retained
-            // across benign best-path replacements. Their old PathId must not
-            // hide them from the current source/peer's real retirement fence.
-            if v.id.source == id.source && v.peer == peer {
-                v.canceled = true;
-            }
-        }
-        // No other producer turns an authenticated inbound BOX into return
-        // reachability. A withdrawn final path must close the CORE/payload gate
-        // now, while admitted original Actor claims keep their own callbacks.
-        self.refresh(peer)
+
+    fn virtual_key(&self, id: &VirtualId) -> Option<VirtualKey> {
+        Arc::ptr_eq(&self.instance, &id.instance).then_some(id.key)
     }
-    /// Next immutable original packet in its stable submitter/peer order.
-    /// Explicit controls remain eligible ahead of ordinary blocked work.
+
+    /// Oldest live control frame, or the oldest live ordinary stream head.
     pub fn dv_virtual_packet(&self) -> Option<VirtualPacket<'_>> {
         self.dv_virtual_packet_where(|_| true)
     }
-    /// Select a currently claimable packet accepted by the caller's bounded
-    /// admission policy. A blocked peer need not hold unrelated peers or local
-    /// submitters. The predicate cannot bypass an original stream predecessor;
-    /// `dv_claim_virtual` independently enforces the same boundary.
+    /// Select the oldest eligible control or, if none, the oldest eligible
+    /// ordinary stream head. A stream belongs to one local submitter and target
+    /// on this source. Refusing its head leaves the live successors blocked;
+    /// admission, cancellation or expiry lets the next frame become its head.
+    /// The predicate sees at most one frame per stream; its call order is
+    /// unspecified. Retained Actor receipts do not participate in selection.
     pub fn dv_virtual_packet_where(
         &self,
-        mut eligible: impl FnMut(&VirtualPacket<'_>) -> bool,
+        eligible: impl FnMut(&VirtualPacket<'_>) -> bool,
     ) -> Option<VirtualPacket<'_>> {
-        if self.dv_bridge.retiring {
+        if !self.dv_accepting() {
             return None;
         }
-        self.dv_bridge
-            .tx
-            .virtuals
-            .iter()
-            .filter(|v| {
-                self.dv_bridge.source.as_ref() == Some(&v.id.source)
-                    && self.dv_bridge.tx.can_claim_virtual(v, self.last_monotonic)
-            })
-            .filter(|v| eligible(&v.packet()))
-            .min_by_key(|v| (!v.control, v.id.serial))
-            .map(VirtualRow::packet)
+        self.dv_bridge.tx.virtuals.select(self, eligible)
     }
-    /// Reserve original lease before actual fallible Actor copy. Native caller
-    /// returns it with dv_reject_virtual on zero-admission refusal.
-    pub fn dv_claim_virtual(&mut self, id: &VirtualId) -> Result<VirtualAttempt, Error> {
-        self.dv_check_source(&id.source)?;
-        let i = self
-            .dv_bridge
-            .tx
-            .virtuals
-            .iter()
-            .position(|v| v.id == *id)
-            .ok_or(Error::Stale)?;
-        let v = &self.dv_bridge.tx.virtuals[i];
-        if !self.dv_bridge.tx.can_claim_virtual(v, self.last_monotonic) {
-            return Err(Error::NotReady);
-        }
-        let claim = self.dv_bridge.next()?;
-        let v = &mut self.dv_bridge.tx.virtuals[i];
-        v.claimed = true;
-        v.claim = Some(claim);
-        Ok(VirtualAttempt {
-            source: id.source.clone(),
-            serial: id.serial,
-            claim,
-        })
-    }
-    /// Zero-admission refusal preserves the exact bytes/UUID/span and targets.
-    pub fn dv_reject_virtual(
+    /// Lend the staged packet to a synchronous Actor admission.
+    ///
+    /// Acceptance releases the Engine's staging allocation and keeps the
+    /// original Job and ACK association. Refusal keeps the same frame and
+    /// deadline staged; its attempt cannot complete a later admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns a source, order or lifetime error before calling the Actor.
+    /// A callback that detaches the allocation and then refuses violates the
+    /// contract; the Engine reports `Conflict` and retires that local attempt.
+    pub fn dv_try_virtual<T, E>(
         &mut self,
-        original: VirtualAttempt,
-    ) -> Result<(), Rejected<VirtualAttempt>> {
-        let id = original.id();
-        let Some(v) =
-            self.dv_bridge.tx.virtuals.iter_mut().find(|v| {
-                v.id == id && v.claimed && !v.admitted && v.claim == Some(original.claim)
-            })
-        else {
-            return Err(Rejected {
-                reason: Error::Stale,
-                value: original,
-            });
-        };
-        v.claimed = false;
-        v.claim = None;
-        Ok(())
-    }
-    /// Actual Actor copy/admission occurred; release only its former staging
-    /// bytes, keeping original Job/span/local MID/remote ACK association.
-    pub fn dv_virtual_queued(&mut self, id: &VirtualId) -> Result<(), Error> {
-        let v = self
+        id: &VirtualId,
+        accept: impl FnOnce(VirtualAttempt, FrameInput<'_>) -> Result<T, E>,
+    ) -> Result<Result<T, E>, Error> {
+        if !self.dv_accepting() {
+            return Err(Error::Stale);
+        }
+        let key = self.virtual_key(id).ok_or(Error::Stale)?;
+        let position = self
             .dv_bridge
             .tx
             .virtuals
-            .iter_mut()
-            .find(|v| v.id == *id && v.claimed && !v.admitted)
-            .ok_or(Error::Stale)?;
-        v.admitted = true;
-        if let Some(bytes) = v.bytes.take() {
-            self.buffered -= bytes.len();
+            .admission_position(key, self.last_monotonic)?;
+        let attempt = VirtualAttempt {
+            id: id.clone(),
+            claim: self.dv_bridge.next()?,
+        };
+        match self
+            .dv_bridge
+            .tx
+            .virtuals
+            .try_admit(position, attempt, accept)?
+        {
+            VirtualAdmission::Accepted { charge, value } => {
+                self.buffered_other -= charge;
+                Ok(Ok(value))
+            }
+            VirtualAdmission::Refused(error) => Ok(Err(error)),
+            VirtualAdmission::DetachedOnRefusal { charge } => {
+                self.buffered_other -= charge;
+                self.remove_virtual(key, VirtualRow::staged)?;
+                Err(Error::Conflict)
+            }
         }
-        Ok(())
     }
     /// Actual source/path/task retirement observed by the coordinator.
     pub fn dv_virtual_canceled(&self, id: &VirtualId) -> bool {
-        self.dv_bridge
-            .tx
-            .virtuals
-            .iter()
-            .find(|v| v.id == *id)
-            .is_none_or(|v| v.canceled || self.dv_bridge.source.as_ref() != Some(&v.id.source))
+        self.virtual_key(id)
+            .and_then(|key| self.dv_bridge.tx.virtuals.get(key))
+            .is_none_or(|v| v.canceled)
     }
     /// Return exact original Actor output metadata after its real local write or
     /// terminal failure. This only unlocks the existing remote-ACK retry record;
@@ -634,29 +431,22 @@ impl Engine {
         &mut self,
         original: VirtualAttempt,
     ) -> Result<(), Rejected<VirtualAttempt>> {
-        let id = original.id();
-        let Some(i) = self
-            .dv_bridge
-            .tx
-            .virtuals
-            .iter()
-            .position(|v| v.id == id && v.admitted && v.claim == Some(original.claim))
-        else {
+        let Some(key) = self.virtual_key(&original.id) else {
             return Err(Rejected {
                 reason: Error::Stale,
                 value: original,
             });
         };
-        let v = self.dv_bridge.tx.virtuals.swap_remove(i);
-        if let Some(bytes) = v.bytes {
-            self.buffered -= bytes.len();
-        }
-        if let Some(record) = v.remote {
-            self.remote_acks.local_done(record, v.mid);
-        }
-        if v.canceled
-            && let Some(peer) = self.peers.iter_mut().find(|p| p.id == v.peer)
-        {
+        let v = self
+            .remove_virtual(key, |row| {
+                matches!(row.state, VirtualState::Admitted { claim } if claim == original.claim)
+            })
+            .map_err(|reason| Rejected {
+                reason,
+                value: original,
+            })?;
+        if v.canceled {
+            let peer = &mut self.peers[v.path.slot];
             // A retired parent may have burned the ultimate peer's historical
             // FLOW charge before its BOX reached native admission. Preserve
             // that history and let a real FLOW exchange recover the window.
@@ -667,12 +457,13 @@ impl Engine {
     }
     /// Admit an actual Actor immutable output as one original existing direct
     /// Job. Common transmit_job selects fragments/reliability and actual queue
-    /// grants. This alone is NOT actual native MQ admission.
+    /// grants. Admission can take the original input allocation; refusal
+    /// leaves it with the caller. This alone is not native MQ admission.
     pub fn dv_enqueue_transfer(
         &mut self,
         source: &Source,
         queue: &DirectQueue,
-        input: &[u8],
+        input: FrameInput<'_>,
         bypass: bool,
         remaining: Duration,
         times: Times,
@@ -683,88 +474,80 @@ impl Engine {
             return Err(Error::Capacity);
         }
         if !matches!(
-            Frame::decode(input)?.header().message_type().value(),
+            Frame::decode(input.bytes())?
+                .header()
+                .message_type()
+                .value(),
             dv::LEARN_TYPE | dv::BOX_TYPE
         ) {
             return Err(Error::Unsupported);
         }
-        let written = Coverage::new(input.len(), 0)?;
+        let written = Coverage::new(input.bytes().len(), 0)?;
         let until = times
             .monotonic()
             .0
             .checked_add(remaining.0)
             .filter(|n| *n != u64::MAX && remaining.0 > 0)
             .ok_or(Error::Deadline)?;
-        let id = TransferId {
-            source: source.clone(),
-            serial: self.dv_bridge.next()?,
+        self.dv_bridge.tx.transfers.reserve(self.limits.messages)?;
+        let traffic = if bypass {
+            Traffic::DvFlowExempt
+        } else {
+            Traffic::DvPayload
         };
-        self.enqueue(Some(queue.route), queue.peer, input, None, false)?;
-        let job = self.jobs.back_mut().ok_or(Error::Stale)?;
+        let peer = self.peers.position(queue.peer).ok_or(Error::Stale)?;
+        let mut job = self.prepare_job(Some(queue.route), peer, input, None, traffic)?;
         job.expires = until;
-        self.dv_bridge.tx.transfers.push(Transfer {
-            id: id.clone(),
-            job: job.id,
-            queue: queue.clone(),
-            written,
-            state: TransferState {
-                queued: false,
-                exposed: false,
-                outcome: None,
-                job_pending: true,
-            },
-            bypass,
-            packet_observed: false,
-            job_retired: false,
-        });
+        let transfer = Transfer::new(&job, source, queue, written);
+        let id = transfer.id.clone();
+        self.commit_job(job);
+        self.dv_bridge.tx.transfers.push(transfer);
         Ok(id)
     }
     /// Actual immutable chunk1209 admission, reported synchronously before any
     /// physical write. Returns its original whole-packet parent if present.
     pub fn dv_chunk_queued(&mut self, id: &SendId) -> Result<Option<TransferId>, Error> {
-        let i = self.dv_send_index(id)?;
-        let Some((parent, _)) = &self.dv_bridge.sends[i].parent else {
+        let Some(chunk) = self.dv_send_receipt(id)?.chunk() else {
             return Ok(None);
         };
-        let parent = parent.clone();
-        let t = self
+        let index = self
             .dv_bridge
             .tx
             .transfers
-            .iter_mut()
-            .find(|t| t.id == parent)
+            .position_by_job(chunk.job)
             .ok_or(Error::Stale)?;
-        t.state.queued = true;
-        Ok(Some(parent))
+        let transfer = &mut self.dv_bridge.tx.transfers[index];
+        transfer.note_queued();
+        Ok(Some(transfer.id.clone()))
     }
     /// Exact current whole output parent of an original native chunk.
     pub fn dv_chunk_parent(&self, id: &SendId) -> Option<TransferId> {
-        self.dv_bridge
-            .sends
-            .iter()
-            .find(|r| r.id == *id)
-            .and_then(|r| r.parent.as_ref().map(|(id, _)| id.clone()))
+        let chunk = self.dv_send_receipt(id).ok()?.chunk()?;
+        let index = self.dv_bridge.tx.transfers.position_by_job(chunk.job)?;
+        Some(self.dv_bridge.tx.transfers[index].id.clone())
     }
     /// Recognize only an already-minted original common-transmit1209 record.
     pub fn dv_frame_tag(&self, owner: &ClientId, frame: &[u8]) -> Option<SendId> {
-        if Frame::decode(frame).ok()?.header().message_type().value() != 1209 || frame.len() < 48 {
+        if self.dv_bridge.sends.is_empty() {
             return None;
         }
-        let mid: [u8; 8] = frame.get(8..16)?.try_into().ok()?;
-        self.dv_bridge
-            .sends
-            .iter()
-            .find(|r| r.queue.owner == *owner && r.id.mid == mid)
-            .map(|r| r.id.clone())
+        let frame = SendFrame::decode(frame)?;
+        let receipt = self.dv_bridge.sends.get(frame.mid)?;
+        if !frame.matches(owner, receipt.queue(&self.dv_bridge.tx)?) {
+            return None;
+        }
+        Some(SendId {
+            instance: self.instance.clone(),
+            mid: frame.mid,
+        })
     }
     /// Actual native/job state; no polling generates a receipt.
     pub fn dv_transfer_state(&self, id: &TransferId) -> Result<TransferState, Error> {
         self.dv_bridge
             .tx
             .transfers
-            .iter()
-            .find(|r| r.id == *id)
-            .map(|r| r.state)
+            .find(id)
+            .map(Transfer::state)
             .ok_or(Error::Stale)
     }
     /// Actual terminal local disposition only after the original common Job
@@ -778,28 +561,21 @@ impl Engine {
         self.dv_bridge
             .tx
             .transfers
-            .iter()
-            .find(|transfer| transfer.id == *id)
-            .map(|transfer| self.dv_bridge.transfer_completion(transfer))
+            .find(id)
+            .map(Transfer::completion)
             .ok_or(Error::Stale)
     }
     /// Copy bounded facts from the same original transfer and retained records.
     /// Missing/foreign/retired IDs return None; no budget, preflight, queue or
     /// clock is advanced, and the copied labels cannot authorize any operation.
     pub fn dv_transfer_diagnostic(&self, id: &TransferId) -> Option<TransferDiagnostic> {
-        let transfer = self
-            .dv_bridge
-            .tx
-            .transfers
-            .iter()
-            .find(|row| row.id == *id)?;
+        let transfer = self.dv_bridge.tx.transfers.find(id)?;
         let queue = &transfer.queue;
         let queue_state = self
             .routes
-            .iter()
-            .find(|route| {
-                route.serial == queue.route
-                    && route.owner == queue.owner
+            .by_serial(queue.route)
+            .filter(|route| {
+                route.owner == queue.owner
                     && route.description.peer == queue.peer
                     && route.description.id == queue.queue
             })
@@ -808,7 +584,7 @@ impl Engine {
                 unlimited: route.unlimited,
                 inflight: route.inflight,
                 mtu: route.description.mtu,
-                valid_until: route.valid_until,
+                valid_until: route.valid_until(),
             });
         Some(TransferDiagnostic {
             peer: queue.peer,
@@ -817,26 +593,16 @@ impl Engine {
             route: queue.route,
             client_live: self.clients.iter().any(|client| client.id == queue.owner),
             queue_state,
-            state: transfer.state,
-            bypass: transfer.bypass,
+            state: transfer.state(),
+            bypass: transfer.flow_exempt,
             covered_bytes: transfer.written.covered_bytes(),
             total_bytes: transfer.written.total_bytes(),
-            live_chunks: self
-                .dv_bridge
-                .sends
-                .iter()
-                .filter(|chunk| {
-                    chunk
-                        .parent
-                        .as_ref()
-                        .is_some_and(|(parent, _)| parent == id)
-                })
-                .count(),
-            job_serial: transfer.job,
+            live_chunks: transfer.live_chunks(),
+            job_serial: id.job,
             job: self
                 .jobs
                 .iter()
-                .find(|job| job.id == transfer.job)
+                .find(|job| job.id == id.job)
                 .map(|job| JobDiagnostic {
                     serial: job.id,
                     bytes: job.message.len(),
@@ -845,16 +611,12 @@ impl Engine {
                     expires: job.expires,
                     deferred: job.deferred,
                 }),
-            flow: self
-                .peers
-                .iter()
-                .find(|peer| peer.id == queue.peer)
-                .map(|peer| FlowDiagnostic {
-                    used: peer.outbound_used,
-                    window: peer.outbound_window,
-                }),
+            flow: self.peers.find(queue.peer).map(|peer| FlowDiagnostic {
+                used: peer.outbound_used,
+                window: peer.outbound_window,
+            }),
             last_monotonic: MonoInstant(self.last_monotonic),
-            attempts: self.attempts.len(),
+            attempts: self.callbacks.len(),
             outputs: self.output.len(),
             message_limit: self.limits.messages,
             control_message_reserve: self.limits.control_messages,
@@ -865,8 +627,7 @@ impl Engine {
         self.dv_bridge
             .tx
             .transfers
-            .iter()
-            .find(|r| r.id == *id)
+            .find(id)
             .map(|r| r.queue.owner())
             .ok_or(Error::Stale)
     }
@@ -874,19 +635,12 @@ impl Engine {
     /// require actual same-MQ drain/close. Already settled incomplete work does
     /// not acquire a source-loss fact; normal completed Jobs are not retired.
     pub fn dv_cancel_transfer(&mut self, id: &TransferId) -> Result<(), Error> {
-        let t = self
-            .dv_bridge
-            .tx
-            .transfers
-            .iter()
-            .find(|r| r.id == *id)
-            .ok_or(Error::Stale)?;
-        let job = t.job;
-        if let Some(i) = self.jobs.iter().position(|j| j.id == job) {
+        self.dv_bridge.tx.transfers.find(id).ok_or(Error::Stale)?;
+        if let Some(i) = self.jobs.position(id.job) {
             let j = self.jobs.remove(i).ok_or(Error::Stale)?;
-            self.buffered -= j.charge();
-            self.remote_acks.remove_job(job);
-            self.dv_bridge.job_retired(job);
+            self.buffered_other -= j.charge();
+            self.remote_acks.remove_job(j.id);
+            self.dv_bridge.job_retired(&j);
         }
         Ok(())
     }
@@ -896,184 +650,140 @@ impl Engine {
         &mut self,
         id: TransferId,
     ) -> Result<TransferState, Rejected<TransferId>> {
-        let Some(i) = self.dv_bridge.tx.transfers.iter().position(|t| t.id == id) else {
+        let Some(i) = self.dv_bridge.tx.transfers.position(&id) else {
             return Err(Rejected {
                 reason: Error::Stale,
                 value: id,
             });
         };
-        if self
-            .dv_bridge
-            .transfer_completion(&self.dv_bridge.tx.transfers[i])
-            .is_none()
-        {
+        if self.dv_bridge.tx.transfers[i].completion().is_none() {
             return Err(Rejected {
                 reason: Error::NotReady,
                 value: id,
             });
         }
-        Ok(self.dv_bridge.tx.transfers.swap_remove(i).state)
+        self.dv_bridge
+            .tx
+            .transfers
+            .remove(i)
+            .map(|row| row.state())
+            .ok_or(Rejected {
+                reason: Error::Stale,
+                value: id,
+            })
     }
 }
 pub(in crate::engine) struct VirtualPlan {
     pub(in crate::engine) path: PathId,
     pub(in crate::engine) job: u64,
-    pub(in crate::engine) peer: PeerId,
     pub(in crate::engine) origin: Option<ClientId>,
     pub(in crate::engine) mid: [u8; 8],
-    pub(in crate::engine) remote: Option<u64>,
+    pub(in crate::engine) remote: Option<RecordId>,
     pub(in crate::engine) expires: u64,
     pub(in crate::engine) control: bool,
 }
 pub(in crate::engine) struct VirtualPrepared {
-    id: VirtualId,
+    serial: u64,
     plan: VirtualPlan,
+    insertion: VirtualInsertion,
 }
-pub(in crate::engine) struct Chunk(SendRow);
-impl Book {
+pub(in crate::engine) struct Chunk {
+    mid: [u8; 8],
+    receipt: Receipt,
+    transfer: usize,
+    upgrade: Option<Coverage>,
+}
+impl Engine {
     pub(in crate::engine) fn prepare_virtual(
         &mut self,
         plan: VirtualPlan,
+        limit: usize,
     ) -> Result<VirtualPrepared, Error> {
-        if self.source.as_ref() != Some(&plan.path.source) {
+        let peer = self.dv_path_peer(&plan.path)?;
+        if peer.virtual_mtu(self.last_monotonic).is_none() {
             return Err(Error::Stale);
         }
-        let id = VirtualId {
-            source: plan.path.source.clone(),
-            serial: self.next()?,
-        };
-        Ok(VirtualPrepared { id, plan })
+        let insertion = self.dv_bridge.tx.virtuals.reserve(&plan, limit)?;
+        Ok(VirtualPrepared {
+            serial: self.dv_bridge.next()?,
+            plan,
+            insertion,
+        })
     }
-    pub(in crate::engine) fn commit_virtual(&mut self, p: VirtualPrepared, packet: Vec<u8>) {
-        let VirtualPlan {
-            path,
-            job,
-            peer,
-            origin,
-            mid,
-            remote,
-            expires,
-            control,
-        } = p.plan;
-        self.tx.virtuals.push(VirtualRow {
-            id: p.id,
-            path,
-            job,
-            mid,
-            peer,
-            origin,
-            bytes: Some(Zeroizing::new(packet)),
-            expires,
-            control,
-            remote,
-            claimed: false,
-            claim: None,
-            admitted: false,
-            canceled: false,
-        });
+}
+impl Book {
+    pub(in crate::engine) fn commit_virtual(
+        &mut self,
+        p: VirtualPrepared,
+        packet: FrameBuffer,
+    ) -> VirtualKey {
+        self.tx.virtuals.push(p, packet)
     }
     pub(in crate::engine) fn commit_chunk(&mut self, chunk: Chunk) {
-        self.sends.push(chunk.0);
+        self.tx.transfers[chunk.transfer].stage_chunk(chunk.upgrade);
+        self.sends.push(chunk.mid, chunk.receipt);
     }
 }
 impl Engine {
     pub(in crate::engine) fn dv_prepare_chunk(
-        &self,
+        &mut self,
         job: u64,
         q: usize,
         mid: [u8; 8],
         span: Span,
-    ) -> Result<Option<Chunk>, Error> {
-        let Some(parent) = self.dv_bridge.external(job) else {
-            return Ok(None);
-        };
+    ) -> Result<Chunk, Error> {
+        let transfer = self
+            .dv_bridge
+            .tx
+            .transfers
+            .position_by_job(job)
+            .ok_or(Error::Stale)?;
         if self.dv_bridge.sends.len() == self.limits.messages {
             return Err(Error::WouldBlock);
         }
+        let original = &self.dv_bridge.tx.transfers[transfer];
         let route = &self.routes[q];
-        Ok(Some(Chunk(SendRow {
-            parent: Some((parent, span)),
-            id: SendId {
-                instance: self.instance.clone(),
-                mid,
-            },
-            queue: DirectQueue {
-                owner: route.owner.clone(),
-                peer: route.description.peer,
-                queue: route.description.id,
-                route: route.serial,
-            },
-            debit: 0,
-            queue_debit: !route.unlimited,
-            state: SendState {
-                ipc_exposed: false,
-                ipc_written: false,
-                packet: None,
-            },
-        })))
+        if original.queue.route != route.serial {
+            return Err(Error::Stale);
+        }
+        let upgrade = original.prepare_chunk(span)?;
+        self.dv_bridge.sends.reserve(self.limits.messages)?;
+        Ok(Chunk {
+            mid,
+            receipt: Receipt::fragment(job, span, !route.unlimited),
+            transfer,
+            upgrade,
+        })
     }
 }
 impl Engine {
-    /// Actual zero-admission generic-J refusal. Invalidates this claim so a
-    /// retained old refusal cannot later release a newly admitted actor's debt.
-    pub fn dv_unclaim_virtual(&mut self, id: &VirtualId) -> Result<(), Error> {
-        let v = self
-            .dv_bridge
-            .tx
-            .virtuals
-            .iter_mut()
-            .find(|v| v.id == *id && v.claimed && !v.admitted)
-            .ok_or(Error::Stale)?;
-        v.claimed = false;
-        v.claim = None;
-        Ok(())
-    }
-    /// Exact retained original packet, including while its actual admission
-    /// closure holds the non-clone lease. No bytes/nonce are regenerated.
-    pub fn dv_virtual_get(&self, id: &VirtualId) -> Result<VirtualPacket<'_>, Error> {
-        let v = self
-            .dv_bridge
-            .tx
-            .virtuals
-            .iter()
-            .find(|v| v.id == *id && !v.canceled)
-            .ok_or(Error::Stale)?;
-        v.bytes.as_ref().ok_or(Error::NotReady)?;
-        Ok(v.packet())
-    }
     /// Drop only an original never-admitted attempt after source/path retirement.
     /// This releases local staging, not remote coverage or a fabricated ACK.
     pub fn dv_discard_unadmitted(&mut self, id: &VirtualId) -> Result<(), Error> {
-        let i = self
-            .dv_bridge
-            .tx
-            .virtuals
-            .iter()
-            .position(|v| v.id == *id && !v.admitted && !v.claimed)
-            .ok_or(Error::Stale)?;
-        let v = self.dv_bridge.tx.virtuals.swap_remove(i);
-        if let Some(bytes) = v.bytes {
-            self.buffered -= bytes.len();
+        let key = self.virtual_key(id).ok_or(Error::Stale)?;
+        self.remove_virtual(key, VirtualRow::staged).map(|_| ())
+    }
+    fn remove_virtual(
+        &mut self,
+        key: VirtualKey,
+        accept: impl FnOnce(&VirtualRow) -> bool,
+    ) -> Result<VirtualRow, Error> {
+        let v = self.dv_bridge.tx.virtuals.remove(key, accept)?;
+        if let VirtualState::Staged { bytes, .. } = &v.state {
+            self.buffered_other -= bytes.retained_bytes();
         }
         if let Some(record) = v.remote {
             self.remote_acks.local_done(record, v.mid);
         }
-        Ok(())
+        Ok(v)
     }
     /// Local expired/source-retired staging work, no native authority.
     pub fn dv_unadmitted_retired(&self, times: Times) -> Option<VirtualId> {
         self.dv_bridge
             .tx
             .virtuals
-            .iter()
-            .find(|v| {
-                !v.admitted
-                    && !v.claimed
-                    && (v.canceled
-                        || times.monotonic().0 >= v.expires
-                        || self.dv_bridge.source.as_ref() != Some(&v.id.source))
-            })
-            .map(|v| v.id.clone())
+            .retired(times.monotonic().0)
+            .map(|key| self.virtual_id(key))
     }
 }
 impl Engine {
@@ -1083,17 +793,10 @@ impl Engine {
         if self.dv_bridge.source.as_ref() != Some(source) || !self.dv_bridge.retiring {
             return Err(Error::NotReady);
         }
-        let Some(id) = self
-            .dv_bridge
-            .tx
-            .virtuals
-            .iter()
-            .find(|v| &v.id.source == source && !v.admitted && !v.claimed)
-            .map(|v| v.id.clone())
-        else {
+        let Some(key) = self.dv_bridge.tx.virtuals.last_staged() else {
             return Ok(false);
         };
-        self.dv_discard_unadmitted(&id)?;
+        let _row = self.remove_virtual(key, VirtualRow::staged)?;
         Ok(true)
     }
 }

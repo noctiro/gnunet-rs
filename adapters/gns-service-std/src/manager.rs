@@ -1,7 +1,7 @@
 //! Multi-query ownership and failure isolation around the existing resolver.
 use crate::ports::{Bounds, Close, NativeFailure, Operation, Provider, Shared, Value};
 use crate::refresh;
-use gnunet_gns::{EffectId, EffectKind, Failure, Lookup, QueryId, Record, Resolver};
+use gnunet_gns::{EffectId, Failure, Lookup, QueryId, Record, Resolver};
 use gnunet_types::{AbsoluteTime, Error};
 use std::{
     future::Future,
@@ -9,6 +9,14 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
+
+mod queries;
+mod task;
+#[cfg(test)]
+mod tests;
+
+use queries::{Completion, GuardFailure};
+use task::{GuardFault, Kind, StartError, Tasks};
 
 type Op<P> = <P as Provider>::Operation;
 type NativeError<P> = <Op<P> as Operation>::Error;
@@ -142,61 +150,6 @@ pub enum Event<'a, E, R> {
     /// Untaken logical results may remain for the caller to consume.
     Stopped,
 }
-#[derive(Clone, Copy)]
-enum Kind {
-    Revocation,
-    Cache,
-    Remote,
-    CachePut,
-    Nameserver,
-    Dns,
-    System,
-    Service,
-}
-impl Kind {
-    fn of(effect: &EffectKind) -> Self {
-        match effect {
-            EffectKind::Revocation { .. } => Self::Revocation,
-            EffectKind::Cache { .. } => Self::Cache,
-            EffectKind::Remote { .. } => Self::Remote,
-            EffectKind::CachePut { .. } => Self::CachePut,
-            EffectKind::Nameserver { .. } => Self::Nameserver,
-            EffectKind::Dns { .. } => Self::Dns,
-            EffectKind::System { .. } => Self::System,
-            EffectKind::Service { .. } => Self::Service,
-        }
-    }
-    fn accepts(self, value: &Value) -> bool {
-        matches!(
-            (self, value),
-            (Self::Revocation, Value::Revocation(_))
-                | (Self::Cache, Value::Cache(_))
-                | (Self::Remote, Value::Block(_) | Value::End)
-                | (Self::CachePut, Value::Stored(_))
-                | (Self::Service, Value::Service(_))
-                | (Self::Nameserver, Value::Addresses { .. })
-                | (Self::Dns | Self::System, Value::Records { .. })
-        )
-    }
-}
-struct Task<'a, O: Operation> {
-    effect: EffectId<'a>,
-    kind: Kind,
-    operation: O,
-    closing: bool,
-    close_error: Option<O::Error>,
-}
-struct Entry<'a, O: Operation> {
-    query: QueryId<'a>,
-    bounds: Bounds,
-    alarm: Option<Pin<Box<Sleep>>>,
-    task: Option<Task<'a, O>>,
-    // A guard can fail while canonical time is unavailable. Do not sample time
-    // here or silently turn a CachePut failure into a fabricated Stored reply.
-    failed: Option<(EffectId<'a>, Error, u32)>,
-    result: Option<Result<Vec<Record>, Failure>>,
-    announced: bool,
-}
 /// Bounded business manager. It creates no listener, dependency source, broker,
 /// key, thread or detached task. The future SERVICE owns the same SharedClock
 /// and calls poll_native_guard before reading it, then poll with that sample.
@@ -204,12 +157,13 @@ struct Entry<'a, O: Operation> {
 /// Native failures are per operation. A shared-source failure is an event and
 /// never clears unrelated requests. A later source recovery does not recreate
 /// an old query, renew its Bounds, or replay an exposed CachePut.
+/// One native alarm follows the earliest unfinished query's hard deadline.
 pub struct Manager<'a, P: Provider> {
     resolver: Resolver<'a>,
     provider: P,
-    entries: Vec<Entry<'a, Op<P>>>,
-    limits: gnunet_gns::Limits,
-    cursor: usize,
+    queries: queries::Table<'a>,
+    tasks: Tasks<'a, Op<P>>,
+    alarm: Option<Pin<Box<Sleep>>>,
     phase: usize,
     closing: bool,
     stopped: bool,
@@ -217,7 +171,7 @@ pub struct Manager<'a, P: Provider> {
     refresh: refresh::Pool<Op<P>>,
 }
 impl<'a, P: Provider> Manager<'a, P> {
-    /// Reserve one bounded query/operation table; starts no native work.
+    /// Configure a bounded query/operation table; starts no native work.
     pub fn new(
         instance: &'a mut gnunet_gns::Instance,
         provider: P,
@@ -243,16 +197,12 @@ impl<'a, P: Provider> Manager<'a, P> {
         let mut resolver = Resolver::new(instance, limits)?;
         let refresh = refresh::Pool::new(refresh_limits, limits)?;
         resolver.enable_cache_refresh(refresh.enabled());
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(limits.queries)
-            .map_err(|_| Error::Capacity)?;
         Ok(Self {
             resolver,
             provider,
-            entries,
-            limits,
-            cursor: 0,
+            queries: queries::Table::new(limits.queries)?,
+            tasks: Tasks::new(limits.queries)?,
+            alarm: None,
             phase: 0,
             closing: false,
             stopped: false,
@@ -274,37 +224,35 @@ impl<'a, P: Provider> Manager<'a, P> {
         if bounds.expired(now) {
             return Err(Error::Timeout);
         }
-        if self.entries.len() == self.limits.queries {
-            return Err(Error::WouldBlock);
-        }
         let query = self.resolver.lookup(request)?;
-        if bounds.expired(now) {
-            self.resolver.cancel(query)?;
-            let _cancelled = self.resolver.take_result(query)?;
-            return Err(Error::Timeout);
-        }
-        self.entries.push(Entry {
-            query,
-            bounds,
-            alarm: None,
-            task: None,
-            failed: None,
-            result: None,
-            announced: false,
+        let admission = self.queries.reserve(query).and_then(|()| {
+            if bounds.expired(now) {
+                Err(Error::Timeout)
+            } else {
+                Ok(())
+            }
         });
+        if let Err(error) = admission {
+            if !self.resolver.is_finished(query)? {
+                self.resolver.cancel(query)?;
+            }
+            let _retired = self.resolver.take_result(query)?.ok_or(Error::NotReady)?;
+            return Err(error);
+        }
+        self.queries.insert_reserved(query, bounds);
         Ok(query)
     }
     /// Original requests, including untaken results and retiring operations.
     pub fn queries(&self) -> usize {
-        self.entries.len()
+        self.queries.len()
+    }
+    /// The IPC frontend and interception share the same original query slots.
+    pub(crate) fn accepts_query(&self) -> bool {
+        !self.closing && !self.queries.is_full()
     }
     /// Actual operation owners, including all cancellation/close debt.
     pub fn operations(&self) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| entry.task.is_some())
-            .count()
-            + self.refresh.operations()
+        self.tasks.len() + self.refresh.operations()
     }
     /// Actual bounded background observations, independent of caller results.
     pub fn refresh_stats(&self) -> refresh::Stats {
@@ -312,20 +260,20 @@ impl<'a, P: Provider> Manager<'a, P> {
     }
     /// Earliest original canonical bound. Native alarms remain independent.
     pub fn next_wakeup(&self) -> Option<AbsoluteTime> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.result.is_none())
-            .map(|entry| entry.bounds.until())
+        self.queries
+            .next_canonical()
+            .map(|(_, at)| at)
+            .into_iter()
             .chain(self.refresh.next_until())
             .min()
     }
     /// Earliest original native query bound; provider native guards additionally
     /// cover their source/partial-frame/cancellation deadlines.
     pub fn next_native_deadline(&self) -> Option<Instant> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.result.is_none())
-            .map(|entry| entry.bounds.hard())
+        self.queries
+            .next_native()
+            .map(|(_, at)| at)
+            .into_iter()
             .chain(self.refresh.next_hard())
             .min()
     }
@@ -348,8 +296,7 @@ impl<'a, P: Provider> Manager<'a, P> {
     /// Cancel only the exact original query, clock-free. Its original operation
     /// remains until poll_close reports actual Closed. Foreign/stale IDs fail.
     pub fn cancel(&mut self, query: QueryId<'_>) -> Result<(), Error> {
-        let i = self.index(query)?;
-        self.finish(i, Failure::Cancelled)
+        self.finish(self.queries.get(query)?.query, Failure::Cancelled)
     }
     /// Stop new admissions once. Every original operation is fenced/retired;
     /// all native causes remain in per-operation or shared events. No new grace
@@ -359,11 +306,14 @@ impl<'a, P: Provider> Manager<'a, P> {
             return Ok(());
         }
         self.closing = true;
+        self.alarm = None;
         self.resolver.enable_cache_refresh(false);
         self.refresh.begin_close();
         let mut first = None;
-        for i in 0..self.entries.len() {
-            if let Err(error) = self.finish(i, Failure::Cancelled) {
+        for i in 0..self.queries.extent() {
+            if let Some(query) = self.queries.query_at(i)
+                && let Err(error) = self.finish(query, Failure::Cancelled)
+            {
                 first.get_or_insert(error);
             }
         }
@@ -376,57 +326,68 @@ impl<'a, P: Provider> Manager<'a, P> {
         &mut self,
         query: QueryId<'_>,
     ) -> Result<Option<Result<Vec<Record>, Failure>>, Error> {
-        let i = self.index(query)?;
-        if self.entries[i].task.is_some()
-            || self.entries[i].failed.is_some()
-            || self.entries[i].result.is_none()
-        {
+        let row = self.queries.get(query)?;
+        let Some(completion) = row.completion() else {
             return Ok(None);
-        }
-        Ok(self.entries.swap_remove(i).result)
+        };
+        let query = row.query;
+        let result = self.resolver.take_result(query)?.ok_or(Error::NotReady)?;
+        self.queries.remove_completed(query);
+        Ok(Some(match completion {
+            Completion::Resolved => result,
+            Completion::Cancelled(failure) => Err(failure),
+        }))
     }
-    fn index(&self, query: QueryId<'_>) -> Result<usize, Error> {
-        self.entries
-            .iter()
-            .position(|entry| entry.query == query)
-            .ok_or(Error::Stale)
-    }
-    fn retire(&mut self, i: usize) {
-        if let Some(task) = &mut self.entries[i].task
-            && !task.closing
-        {
-            task.closing = true;
-            task.close_error = task.operation.begin_close();
-        }
-    }
-    fn collect(&mut self, i: usize) -> Result<(), Error> {
-        if self.entries[i].result.is_none() {
-            let query = self.entries[i].query;
-            if let Some(result) = self.resolver.take_result(query)? {
-                self.entries[i].result = Some(result);
-                self.entries[i].alarm = None;
-                self.entries[i].failed = None;
-                self.retire(i);
-            }
+
+    fn retire(&mut self, query: QueryId<'a>) -> Result<(), Error> {
+        if let Some(slot) = self.queries.get(query)?.task() {
+            self.tasks.begin_close(slot, query)?;
         }
         Ok(())
     }
-    fn finish(&mut self, i: usize, failure: Failure) -> Result<(), Error> {
-        self.collect(i)?;
-        if self.entries[i].result.is_none() {
-            let query = self.entries[i].query;
-            self.resolver.cancel(query)?;
-            let _cancelled = self.resolver.take_result(query)?.ok_or(Error::NotReady)?;
-            self.entries[i].result = Some(Err(failure));
+
+    fn collect(&mut self, query: QueryId<'a>) -> Result<(), Error> {
+        if !self.queries.get(query)?.is_complete() && self.resolver.is_finished(query)? {
+            self.queries.complete(query, Completion::Resolved)?;
+            self.retire(query)?;
         }
-        self.entries[i].failed = None;
-        self.entries[i].alarm = None;
-        self.retire(i);
         Ok(())
     }
+
+    fn finish(&mut self, query: QueryId<'a>, failure: Failure) -> Result<(), Error> {
+        if !self.queries.get(query)?.is_complete() {
+            let completion = if self.resolver.is_finished(query)? {
+                Completion::Resolved
+            } else {
+                self.resolver.cancel(query)?;
+                Completion::Cancelled(failure)
+            };
+            self.queries.complete(query, completion)?;
+        }
+        self.retire(query)
+    }
+
+    fn expire(&mut self, query: QueryId<'a>) -> Result<Option<ProviderEvent<'a, P>>, Error> {
+        self.finish(query, Failure::Fault(Error::Timeout))?;
+        Ok(Some(Event::Expired { query }))
+    }
+
+    fn poll_alarm(&mut self, cx: &mut Context<'_>, hard: Instant) -> bool {
+        if Instant::now() >= hard {
+            return true;
+        }
+        let alarm = self
+            .alarm
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(hard)));
+        if alarm.deadline() != hard {
+            alarm.as_mut().reset(hard);
+        }
+        alarm.as_mut().poll(cx).is_ready()
+    }
+
     fn fail_effect(
         &mut self,
-        i: usize,
+        query: QueryId<'a>,
         effect: EffectId<'a>,
         reason: Error,
         spent: u32,
@@ -436,23 +397,25 @@ impl<'a, P: Provider> Manager<'a, P> {
             .resolver
             .failed_counted(effect, reason, spent, now.as_micros());
         let mut secondary = result.err();
-        if let Err(error) = self.collect(i) {
+        if let Err(error) = self.collect(query) {
             secondary.get_or_insert(error);
         }
         // An unsuccessful receipt may leave the pure effect pending. Fence that
         // request explicitly instead of dropping the native task and silently
         // admitting the same action again on a replacement source.
-        if secondary.is_some()
-            && self.entries[i].result.is_none()
-            && let Err(error) = self.finish(i, Failure::Fault(reason))
-        {
+        let retirement = if secondary.is_some() {
+            self.finish(query, Failure::Fault(reason))
+        } else {
+            self.retire(query)
+        };
+        if let Err(error) = retirement {
             secondary.get_or_insert(error);
         }
-        self.retire(i);
+        self.queries.retry_preparation(query);
         secondary
     }
     /// Native-only first phase, also usable when the canonical clock is lost.
-    /// Checks original request alarms and all retained native source guards;
+    /// Checks original request deadlines and ready native source guards;
     /// never admits a new effect or processes records with a guessed timestamp.
     pub fn poll_native_guard(
         &mut self,
@@ -461,35 +424,44 @@ impl<'a, P: Provider> Manager<'a, P> {
         if let Some(error) = self.shared_close_error.take() {
             return Ok(Some(Event::Shared(Shared::Failed(error))));
         }
-        for i in 0..self.entries.len() {
-            if self.entries[i].result.is_none() {
-                let bounds = self.entries[i].bounds;
-                let alarm = self.entries[i]
-                    .alarm
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(bounds.hard())));
-                let expired = Instant::now() >= bounds.hard() || alarm.as_mut().poll(cx).is_ready();
-                if expired {
-                    let query = self.entries[i].query;
-                    self.finish(i, Failure::Fault(Error::Timeout))?;
-                    return Ok(Some(Event::Expired { query }));
-                }
-            }
-            let entry = &mut self.entries[i];
-            if let Some(task) = &mut entry.task
-                && let Some(error) = task.operation.poll_native_guard(cx)
-            {
-                let query = entry.query;
-                let effect = task.effect;
-                if !task.closing && entry.result.is_none() && entry.failed.is_none() {
-                    entry.failed = Some((effect, error.reason(), error.spent()));
-                }
-                self.retire(i);
-                return Ok(Some(Event::GuardFailed {
+        let next = self.queries.next_native();
+        if !self.tasks.is_empty()
+            && let Some((query, hard)) = next
+            && Instant::now() >= hard
+        {
+            return self.expire(query);
+        }
+        if let Some(GuardFault {
+            slot,
+            query,
+            effect,
+            was_running,
+            error,
+        }) = self.tasks.poll_guards(cx.waker())?
+        {
+            debug_assert_eq!(self.queries.get(query)?.task(), Some(slot));
+            if was_running {
+                self.queries.defer_guard_failure(
                     query,
-                    effect,
-                    error,
-                }));
+                    GuardFailure {
+                        effect,
+                        reason: error.reason(),
+                        spent: error.spent(),
+                    },
+                )?;
             }
+            return Ok(Some(Event::GuardFailed {
+                query,
+                effect,
+                error,
+            }));
+        }
+        if let Some((query, hard)) = next {
+            if self.poll_alarm(cx, hard) {
+                return self.expire(query);
+            }
+        } else {
+            self.alarm = None;
         }
         if !self.closing
             && let Some(intent) = self.resolver.take_cache_refresh()
@@ -505,47 +477,37 @@ impl<'a, P: Provider> Manager<'a, P> {
         }
         Ok(None)
     }
-    fn retirement(&mut self, cx: &mut Context<'_>) -> Option<ProviderEvent<'a, P>> {
-        for _ in 0..self.entries.len() {
-            let i = self.cursor % self.entries.len();
-            self.cursor = (i + 1) % self.entries.len();
-            let entry = &mut self.entries[i];
-            let Some(task) = &mut entry.task else {
-                continue;
-            };
-            if !task.closing {
-                continue;
-            }
-            let query = entry.query;
+    fn retirement(&mut self) -> Result<Option<ProviderEvent<'a, P>>, Error> {
+        while let Some((slot, task)) = self.tasks.next_retirement() {
+            let query = task.query;
             let effect = task.effect;
-            if let Some(error) = task.close_error.take() {
-                return Some(Event::RetireFailed {
-                    query,
-                    effect,
-                    error,
-                });
-            }
-            match task.operation.poll_close(cx) {
-                Poll::Pending => {}
-                Poll::Ready(Close::Activity) => return Some(Event::Retiring { query, effect }),
+            let event = match task.poll_close() {
+                Poll::Pending => continue,
+                Poll::Ready(Close::Activity) => {
+                    self.tasks.schedule_guard(slot);
+                    Event::Retiring { query, effect }
+                }
                 Poll::Ready(Close::Failed(error)) => {
-                    return Some(Event::RetireFailed {
+                    self.tasks.schedule_guard(slot);
+                    Event::RetireFailed {
                         query,
                         effect,
                         error,
-                    });
+                    }
                 }
                 Poll::Ready(Close::Closed(report)) => {
-                    entry.task = None;
-                    return Some(Event::Retired {
+                    self.queries.retired(query, slot)?;
+                    self.tasks.remove_retired(slot)?;
+                    Event::Retired {
                         query,
                         effect,
                         report,
-                    });
+                    }
                 }
-            }
+            };
+            return Ok(Some(event));
         }
-        None
+        Ok(None)
     }
     /// Continue original cleanup during clock failure/Stop. This method starts
     /// no ordinary provider effect and requires no canonical-clock sample.
@@ -556,47 +518,34 @@ impl<'a, P: Provider> Manager<'a, P> {
         if let Some(event) = self.poll_native_guard(cx)? {
             return Poll::Ready(Ok(event));
         }
-        if let Some(event) = self.retirement(cx) {
+        if let Some(event) = self.retirement()? {
             return Poll::Ready(Ok(event));
         }
-        if let Some(event) = self.refresh.poll_close(cx) {
+        if let Some(event) = self.refresh.poll_close() {
             return Poll::Ready(Ok(Event::Refresh(event)));
         }
         if let Poll::Ready(event) = self.provider.poll_shared(cx) {
             return Poll::Ready(Ok(Event::Shared(event)));
         }
-        if self.is_quiescent() && !self.stopped {
-            self.stopped = true;
-            return Poll::Ready(Ok(Event::Stopped));
-        }
-        Poll::Pending
+        self.park()
     }
-    fn receive(
-        &mut self,
-        cx: &mut Context<'_>,
-        now: AbsoluteTime,
-    ) -> Result<Option<ProviderEvent<'a, P>>, Error> {
-        for _ in 0..self.entries.len() {
-            let i = self.cursor % self.entries.len();
-            self.cursor = (i + 1) % self.entries.len();
-            let entry = &mut self.entries[i];
-            let Some(task) = &mut entry.task else {
-                continue;
-            };
-            if task.closing || entry.failed.is_some() || entry.result.is_some() {
-                continue;
-            }
-            let query = entry.query;
+    fn receive(&mut self, now: AbsoluteTime) -> Result<Option<ProviderEvent<'a, P>>, Error> {
+        while let Some((slot, task)) = self.tasks.next_value() {
+            let kind = task.kind().ok_or(Error::NotReady)?;
+            let query = task.query;
             let effect = task.effect;
-            let kind = task.kind;
-            let value = match task.operation.poll(cx, now) {
+            let entry = self.queries.get(query)?;
+            debug_assert_eq!(entry.task(), Some(slot));
+            debug_assert!(!entry.is_complete());
+            let bounds = entry.bounds;
+            let value = match task.poll_value(now) {
                 Poll::Pending => continue,
                 Poll::Ready(value) => value,
             };
             // A callback arriving after either original boundary cannot acquire
             // receipt authority merely because polling it made native progress.
-            if self.entries[i].bounds.expired(now) {
-                self.finish(i, Failure::Fault(Error::Timeout))?;
+            if bounds.expired(now) {
+                self.finish(query, Failure::Fault(Error::Timeout))?;
                 return Ok(Some(Event::LateObservation {
                     query,
                     effect,
@@ -607,7 +556,7 @@ impl<'a, P: Provider> Manager<'a, P> {
                 Ok(value) => value,
                 Err(error) => {
                     let receipt_error =
-                        self.fail_effect(i, effect, error.reason(), error.spent(), now);
+                        self.fail_effect(query, effect, error.reason(), error.spent(), now);
                     return Ok(Some(Event::Failed {
                         query,
                         effect,
@@ -621,7 +570,7 @@ impl<'a, P: Provider> Manager<'a, P> {
                 _ => 0,
             };
             if !kind.accepts(&value) {
-                let receipt_error = self.fail_effect(i, effect, Error::Malformed, spent, now);
+                let receipt_error = self.fail_effect(query, effect, Error::Malformed, spent, now);
                 return Ok(Some(Event::Failed {
                     query,
                     effect,
@@ -633,7 +582,7 @@ impl<'a, P: Provider> Manager<'a, P> {
                 && *status != 1
             {
                 let status = *status;
-                let receipt_error = self.fail_effect(i, effect, Error::Storage, spent, now);
+                let receipt_error = self.fail_effect(query, effect, Error::Storage, spent, now);
                 return Ok(Some(Event::Failed {
                     query,
                     effect,
@@ -646,7 +595,7 @@ impl<'a, P: Provider> Manager<'a, P> {
                 Value::Revocation(revoked) => self.resolver.revoked(effect, revoked),
                 Value::Cache(block) => {
                     self.resolver
-                        .cached(effect, block.as_deref(), now.as_micros())
+                        .cached_signed(effect, block.as_ref(), now.as_micros())
                 }
                 Value::Stored(_) => self.resolver.cache_stored(effect, now.as_micros()),
                 Value::Service(selector) => self.resolver.service(effect, selector),
@@ -654,42 +603,29 @@ impl<'a, P: Provider> Manager<'a, P> {
                     self.resolver.addresses(effect, &addresses, spent)
                 }
                 Value::Records { records, spent } => {
-                    let mut total = 0usize;
-                    let mut valid = records.len() <= self.limits.records;
-                    for record in &records {
-                        match total.checked_add(record.data.len()) {
-                            Some(next) if next <= self.limits.record_bytes => total = next,
-                            _ => {
-                                valid = false;
-                                break;
-                            }
-                        }
-                    }
-                    if valid {
-                        let mut views = Vec::new();
-                        match views.try_reserve_exact(records.len()) {
-                            Ok(()) => {
-                                views.extend(records.iter().map(Record::as_data));
-                                self.resolver
-                                    .resolved(effect, &views, spent, now.as_micros())
-                            }
-                            Err(_) => Err(Error::Capacity),
-                        }
-                    } else {
-                        Err(Error::Capacity)
-                    }
+                    self.resolver
+                        .resolved_owned(effect, records, spent, now.as_micros())
                 }
-                Value::Block(block) => self.resolver.remote_block(effect, &block, now.as_micros()),
+                Value::Block(block) => {
+                    self.resolver
+                        .remote_block_owned(effect, block, now.as_micros())
+                }
                 Value::End => self
                     .resolver
                     .failed(effect, Error::NotFound, now.as_micros()),
             };
-            self.collect(i)?;
-            let same = self.entries[i].result.is_none()
+            self.collect(query)?;
+            let same = !self.queries.get(query)?.is_complete()
                 && self
                     .resolver
                     .effect(query)?
                     .is_some_and(|current| current.id == effect);
+            if !same {
+                self.retire(query)?;
+            } else if remote_candidate {
+                // A GET can yield a candidate without registering another wake.
+                self.tasks.schedule_guard(slot);
+            }
             if remote_candidate
                 && same
                 && let Err(reason) = result
@@ -700,12 +636,9 @@ impl<'a, P: Provider> Manager<'a, P> {
                     reason,
                 }));
             }
-            if !same {
-                self.retire(i);
-            }
             if let Err(reason) = result {
                 let receipt_error = if same {
-                    self.fail_effect(i, effect, reason, spent, now)
+                    self.fail_effect(query, effect, reason, spent, now)
                 } else {
                     None
                 };
@@ -721,85 +654,111 @@ impl<'a, P: Provider> Manager<'a, P> {
         Ok(None)
     }
     fn prepare(&mut self, now: AbsoluteTime) -> Result<Option<ProviderEvent<'a, P>>, Error> {
-        for _ in 0..self.entries.len() {
-            let i = self.cursor % self.entries.len();
-            self.cursor = (i + 1) % self.entries.len();
-            let query = self.entries[i].query;
-            if let Some((effect, reason, spent)) = self.entries[i].failed.take() {
-                let receipt_error = self.fail_effect(i, effect, reason, spent, now);
-                return Ok(Some(Event::Failed {
-                    query,
-                    effect,
-                    cause: Cause::Protocol(reason),
-                    receipt_error,
-                }));
+        if let Some((query, until)) = self.queries.next_canonical()
+            && now >= until
+        {
+            // A native guard that already failed has an exact deferred
+            // receipt. Apply it before the canonical timeout of that query.
+            if let Some(failure) = self.queries.take_guard_failure(query)? {
+                return Ok(Some(self.apply_guard_failure(query, failure, now)));
             }
-            if self.entries[i].result.is_none() && self.entries[i].bounds.expired(now) {
-                self.finish(i, Failure::Fault(Error::Timeout))?;
-                return Ok(Some(Event::Expired { query }));
+            return self.expire(query);
+        }
+        while let Some(query) = self.queries.next_preparation() {
+            if let Some(failure) = self.queries.take_guard_failure(query)? {
+                return Ok(Some(self.apply_guard_failure(query, failure, now)));
             }
-            if self.entries[i].task.is_some() {
-                continue;
-            }
-            self.collect(i)?;
-            if self.entries[i].result.is_some() {
-                if !self.entries[i].announced {
-                    self.entries[i].announced = true;
-                    return Ok(Some(Event::Ready { query }));
-                }
-                continue;
+            self.collect(query)?;
+            if self.queries.announce(query)? {
+                return Ok(Some(Event::Ready { query }));
             }
             if self.closing {
                 continue;
             }
-            let Some(effect) = self.resolver.effect(query)? else {
-                return Err(Error::NotReady);
-            };
-            let id = effect.id;
-            let kind = Kind::of(&effect.kind);
-            let bounds = self.entries[i].bounds;
-            // Pure effect derivation may consume time. Recheck the original
-            // native boundary immediately before admitting a native operation.
-            if bounds.expired(now) {
-                self.finish(i, Failure::Fault(Error::Timeout))?;
-                return Ok(Some(Event::Expired { query }));
-            }
-            match self.provider.start(&effect.kind, bounds) {
-                Ok(operation) => {
-                    self.entries[i].task = Some(Task {
-                        effect: id,
-                        kind,
-                        operation,
-                        closing: false,
-                        close_error: None,
-                    });
-                    // A slow constructor is still charged to original hard.
-                    if bounds.expired(now) {
-                        self.finish(i, Failure::Fault(Error::Timeout))?;
-                        return Ok(Some(Event::Expired { query }));
-                    }
-                    return Ok(Some(Event::Started { query, effect: id }));
-                }
-                Err(error) => {
-                    if bounds.expired(now) {
-                        self.finish(i, Failure::Fault(Error::Timeout))?;
-                        return Ok(Some(Event::LateRefusal {
-                            query,
-                            effect: id,
-                            error,
-                        }));
-                    }
-                    let receipt_error = self.fail_effect(i, id, error.reason(), error.spent(), now);
-                    return Ok(Some(Event::Failed {
-                        query,
-                        effect: id,
-                        cause: Cause::Native(error),
-                        receipt_error,
-                    }));
-                }
-            }
+            return self.start(query, now);
         }
         Ok(None)
+    }
+
+    fn apply_guard_failure(
+        &mut self,
+        query: QueryId<'a>,
+        failure: GuardFailure<'a>,
+        now: AbsoluteTime,
+    ) -> ProviderEvent<'a, P> {
+        let GuardFailure {
+            effect,
+            reason,
+            spent,
+        } = failure;
+        let receipt_error = self.fail_effect(query, effect, reason, spent, now);
+        Event::Failed {
+            query,
+            effect,
+            cause: Cause::Protocol(reason),
+            receipt_error,
+        }
+    }
+
+    fn start(
+        &mut self,
+        query: QueryId<'a>,
+        now: AbsoluteTime,
+    ) -> Result<Option<ProviderEvent<'a, P>>, Error> {
+        let effect = self.resolver.effect(query)?.ok_or(Error::NotReady)?;
+        let id = effect.id;
+        let kind = Kind::of(&effect.kind);
+        let bounds = self.queries.get(query)?.bounds;
+        let result = match self.tasks.reserve() {
+            Ok(reservation) => reservation.start(query, id, kind, || {
+                // Recheck after reserving ownership and readiness, before I/O.
+                if bounds.expired(now) {
+                    return Err(StartError::Expired);
+                }
+                self.provider
+                    .start(&effect.kind, bounds)
+                    .map_err(StartError::Provider)
+            }),
+            Err(reason) => Err(StartError::Local(reason)),
+        };
+        match result {
+            Err(StartError::Expired) => self.expire(query),
+            Err(StartError::Local(_)) if bounds.expired(now) => self.expire(query),
+            Err(StartError::Local(reason)) => {
+                let receipt_error = self.fail_effect(query, id, reason, 0, now);
+                Ok(Some(Event::Failed {
+                    query,
+                    effect: id,
+                    cause: Cause::Protocol(reason),
+                    receipt_error,
+                }))
+            }
+            Ok(slot) => {
+                self.queries.started(query, slot)?;
+                // A slow constructor is also charged to the original hard bound.
+                if bounds.expired(now) {
+                    return self.expire(query);
+                }
+                Ok(Some(Event::Started { query, effect: id }))
+            }
+            Err(StartError::Provider(error)) => {
+                if bounds.expired(now) {
+                    self.finish(query, Failure::Fault(Error::Timeout))?;
+                    return Ok(Some(Event::LateRefusal {
+                        query,
+                        effect: id,
+                        error,
+                    }));
+                }
+                let receipt_error = self.fail_effect(query, id, error.reason(), error.spent(), now);
+                Ok(Some(Event::Failed {
+                    query,
+                    effect: id,
+                    cause: Cause::Native(error),
+                    receipt_error,
+                }))
+            }
+        }
     }
     /// Drive one observation with a genuine same-clock sample. First call
     /// poll_native_guard before acquiring that sample; this method repeats the
@@ -816,8 +775,8 @@ impl<'a, P: Provider> Manager<'a, P> {
             let phase = self.phase;
             self.phase = (phase + 1) % 5;
             let event = match phase {
-                0 => self.retirement(cx),
-                1 if !self.closing => self.receive(cx, now)?,
+                0 => self.retirement()?,
+                1 if !self.closing => self.receive(now)?,
                 2 => self.prepare(now)?,
                 3 => match self.provider.poll_shared(cx) {
                     Poll::Pending => None,
@@ -825,10 +784,10 @@ impl<'a, P: Provider> Manager<'a, P> {
                 },
                 4 => {
                     if self.closing {
-                        self.refresh.poll_close(cx).map(Event::Refresh)
+                        self.refresh.poll_close().map(Event::Refresh)
                     } else {
                         self.refresh
-                            .poll(cx, now, &mut self.provider)
+                            .poll(now, &mut self.provider)
                             .map(Event::Refresh)
                     }
                 }
@@ -838,6 +797,12 @@ impl<'a, P: Provider> Manager<'a, P> {
                 return Poll::Ready(Ok(event));
             }
         }
+        self.park()
+    }
+
+    fn park(&mut self) -> Poll<Result<ProviderEvent<'a, P>, Error>> {
+        self.queries.reclaim();
+        self.tasks.reclaim();
         if self.is_quiescent() && !self.stopped {
             self.stopped = true;
             return Poll::Ready(Ok(Event::Stopped));

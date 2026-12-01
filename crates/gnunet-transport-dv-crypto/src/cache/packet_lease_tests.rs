@@ -26,6 +26,16 @@ impl Entropy for FixtureEntropy {
 fn check(value: bool) -> Result<(), Error> {
     if value { Ok(()) } else { Err(Error::Conflict) }
 }
+fn erased_loan(buffer: ReleasedBuffer<'_>) -> Result<&mut [u8], Error> {
+    match buffer {
+        ReleasedBuffer::Borrowed(bytes) => {
+            check(bytes.iter().all(|byte| *byte == 0))?;
+            Ok(bytes)
+        }
+        #[cfg(feature = "alloc")]
+        ReleasedBuffer::Owned { .. } => Err(Error::Conflict),
+    }
+}
 fn packet() -> Packet<'static> {
     Packet {
         route: &[],
@@ -119,6 +129,62 @@ fn in_place_seal_matches_the_canonical_box_bytes() -> Result<(), Error> {
     check(in_place[..actual.bytes()] == copied[..])
 }
 
+#[test]
+fn cached_staged_seal_matches_wire_bytes_after_refusal() -> Result<(), Error> {
+    let instance = Instance::new();
+    let key = EddsaPrivateKey::from_seed([61; 32]);
+    let source = instance.source(PeerId(*key.public_key().as_bytes()), 0, 100)?;
+    let (target, _) = recipient([62; 32])?;
+    let route = [PeerId([9; 32]), target];
+    let wrong_route = [route[0], PeerId([10; 32])];
+    let offset = dv::box_overhead(route.len())?;
+    let len = offset + MESSAGE.len();
+    let mut expected = certified(&source, &key, target)?;
+    let mut actual = certified(&source, &key, target)?;
+    let mut wire = vec![0x42; len];
+    wire[offset..].copy_from_slice(&MESSAGE);
+    check(matches!(
+        actual.seal_staged(
+            source.task(STAMP, 3, 80)?,
+            3,
+            StagedBox {
+                route: &wrong_route,
+                without_fc: true,
+                bytes: &mut wire,
+            },
+        ),
+        Err(Error::InvalidInput)
+    ))?;
+    check(wire[offset..] == MESSAGE && wire[..offset].iter().all(|&byte| byte == 0x42))?;
+
+    for now in [3, 4] {
+        let mut reference = vec![0; len];
+        expected.seal(
+            source.task(STAMP, now, 80)?,
+            now,
+            Packet {
+                route: &route,
+                without_fc: true,
+                message: &MESSAGE,
+            },
+            &mut [0; PLAIN],
+            &mut reference,
+        )?;
+        wire[offset..].copy_from_slice(&MESSAGE);
+        let sealed = actual.seal_staged(
+            source.task(STAMP, now, 80)?,
+            now,
+            StagedBox {
+                route: &route,
+                without_fc: true,
+                bytes: &mut wire,
+            },
+        )?;
+        check(sealed.bytes() == len && wire == reference)?;
+    }
+    Ok(())
+}
+
 struct DurableFixture {
     target: PeerId,
     sender: PeerId,
@@ -173,7 +239,12 @@ fn durable_grant_requires_the_original_commit_and_fences_unknown_outcome() -> Re
     let request = original
         .task(0, 6, 80)?
         .prepare_open(BoxPacket::decode(&first)?, 6)?;
-    let opened = cache.open(key_id, request, 6, &mut scratch, &mut buffer)?;
+    let opened = cache.open(
+        key_id,
+        request,
+        6,
+        OpenBuffers::separate(&mut scratch, &mut buffer),
+    )?;
     let denied = match store.admit(opened, 6) {
         Err(denied)
             if denied.reason == Refusal::Store(CommitFailure::Rejected(Error::WouldBlock)) =>
@@ -192,7 +263,12 @@ fn durable_grant_requires_the_original_commit_and_fences_unknown_outcome() -> Re
     let mut another_materials = [ReceiveSlot::new()];
     let mut another_cache = ReceiveCache::new(&mut another_materials)?;
     let another_id = another_cache.insert(0, material, 7)?;
-    let foreign = another_cache.open(another_id, request, 7, &mut scratch, &mut another)?;
+    let foreign = another_cache.open(
+        another_id,
+        request,
+        7,
+        OpenBuffers::separate(&mut scratch, &mut another),
+    )?;
     check(
         matches!(store.admit(foreign, 7), Err(denied) if denied.reason == Refusal::Source(Error::Stale)),
     )?;
@@ -200,7 +276,12 @@ fn durable_grant_requires_the_original_commit_and_fences_unknown_outcome() -> Re
     let request = original
         .task(0, 8, 80)?
         .prepare_open(BoxPacket::decode(&second)?, 8)?;
-    let opened = cache.open(key_id, request, 8, &mut scratch, &mut another)?;
+    let opened = cache.open(
+        key_id,
+        request,
+        8,
+        OpenBuffers::separate(&mut scratch, &mut another),
+    )?;
     check(matches!(store.admit(opened, 8), Err(denied)
         if denied.reason == Refusal::Store(CommitFailure::OutcomeUnknown(Error::Storage))))?;
     check(first.message(8) == Err(Error::Closed))
@@ -328,19 +409,26 @@ fn opened_packets_keep_their_tasks_after_material_expires() -> Result<(), Error>
     let material = ReceiveMaterial::local(source.task(0, 3, LEASE)?, encapsulation, &key, 3)?;
     let id = cache.insert(0, material, 3)?;
     let mut scratch = [0; PLAIN + 8];
-    let mut first_out = [42; 12];
+    let mut first_storage = [42; PLAIN + 8];
+    let first_address = first_storage.as_ptr();
     let mut second_out = [42; 12];
     let request = source
         .task(0, 4, 80)?
         .prepare_open(BoxPacket::decode(&first)?, 4)?;
     let first_token = request.token();
-    let opened = cache.open(id, request, 4, &mut scratch, &mut first_out)?;
+    let opened = cache.open(id, request, 4, OpenBuffers::in_place(&mut first_storage))?;
     check(opened.token() == first_token && opened.sender() == sender.local())?;
+    check(opened.message(4)?.as_ptr() == first_address.wrapping_add(dv::PAYLOAD_PREFIX))?;
     let request = source
         .task(0, 5, 70)?
         .prepare_open(BoxPacket::decode(&second)?, 5)?;
     let second_token = request.token();
-    let another = cache.open(id, request, 5, &mut scratch, &mut second_out)?;
+    let another = cache.open(
+        id,
+        request,
+        5,
+        OpenBuffers::separate(&mut scratch, &mut second_out),
+    )?;
     check(another.token() == second_token && opened.nonce() != another.nonce())?;
     check(cache.find(&source, &encapsulation, 9) == Some(id))?;
     check(cache.material(id)?.until() == LEASE)?;
@@ -348,7 +436,12 @@ fn opened_packets_keep_their_tasks_after_material_expires() -> Result<(), Error>
     let request = source
         .task(0, LEASE, 90)?
         .prepare_open(BoxPacket::decode(&first)?, LEASE)?;
-    let failure = match cache.open_recover(id, request, LEASE, &mut scratch, &mut rejected_out) {
+    let failure = match cache.open_recover(
+        id,
+        request,
+        LEASE,
+        OpenBuffers::separate(&mut scratch, &mut rejected_out),
+    ) {
         Ok(_) => return Err(Error::Conflict),
         Err(failure) => failure,
     };
@@ -364,8 +457,8 @@ fn opened_packets_keep_their_tasks_after_material_expires() -> Result<(), Error>
     check(matches!(another.message(70), Err(Error::NotReady)))?;
     check(opened.message(79)? == MESSAGE)?;
     check(matches!(opened.message(80), Err(Error::NotReady)))?;
-    check(opened.recycle().iter().all(|byte| *byte == 0))?;
-    check(another.recycle().iter().all(|byte| *byte == 0))?;
+    check(erased_loan(opened.recycle())?.as_ptr() == first_address)?;
+    erased_loan(another.recycle())?;
     check(scratch.iter().all(|byte| *byte == 0))
 }
 
@@ -388,7 +481,11 @@ fn independent_leases_keep_source_aead_and_live_replay_checks() -> Result<(), Er
         let request = other
             .task(0, 4, 80)?
             .prepare_open(BoxPacket::decode(&first)?, 4)?;
-        let failure = match material.open_recover(request, 4, &mut scratch, &mut rejected_out) {
+        let failure = match material.open_recover(
+            request,
+            4,
+            OpenBuffers::separate(&mut scratch, &mut rejected_out),
+        ) {
             Ok(_) => return Err(Error::Conflict),
             Err(failure) => failure,
         };
@@ -402,24 +499,36 @@ fn independent_leases_keep_source_aead_and_live_replay_checks() -> Result<(), Er
     let request = source
         .task(0, 4, 80)?
         .prepare_open(BoxPacket::decode(&first)?, 4)?;
-    let opened = material.open(request, 4, &mut scratch, &mut first_out)?;
+    let opened = material.open(
+        request,
+        4,
+        OpenBuffers::separate(&mut scratch, &mut first_out),
+    )?;
     let admitted = replay.admit(opened, 4).map_err(|_| Error::Conflict)?;
     let mut duplicate_out = [0; 12];
     let request = source
         .task(0, 5, 80)?
         .prepare_open(BoxPacket::decode(&first)?, 5)?;
-    let opened = material.open(request, 5, &mut scratch, &mut duplicate_out)?;
+    let opened = material.open(
+        request,
+        5,
+        OpenBuffers::separate(&mut scratch, &mut duplicate_out),
+    )?;
     let denied = match replay.admit(opened, 5) {
         Ok(_) => return Err(Error::Conflict),
         Err(denied) => denied,
     };
     check(denied.reason == Reason::Duplicate)?;
-    check(denied.value.recycle().iter().all(|byte| *byte == 0))?;
+    erased_loan(denied.value.recycle())?;
     let mut second_out = [0; 12];
     let request = source
         .task(0, 6, 80)?
         .prepare_open(BoxPacket::decode(&second)?, 6)?;
-    let opened = material.open(request, 6, &mut scratch, &mut second_out)?;
+    let opened = material.open(
+        request,
+        6,
+        OpenBuffers::separate(&mut scratch, &mut second_out),
+    )?;
     let another = replay.admit(opened, 6).map_err(|_| Error::Conflict)?;
     check(admitted.stamp() == another.stamp() && admitted.nonce() != another.nonce())?;
     check(replay.counts().peers == 1 && replay.counts().nonces == 2)?;
@@ -430,7 +539,11 @@ fn independent_leases_keep_source_aead_and_live_replay_checks() -> Result<(), Er
         .task(0, 7, 80)?
         .prepare_open(BoxPacket::decode(&tampered)?, 7)?;
     check(matches!(
-        material.open(request, 7, &mut scratch, &mut rejected_out),
+        material.open(
+            request,
+            7,
+            OpenBuffers::separate(&mut scratch, &mut rejected_out)
+        ),
         Err(Error::Authentication)
     ))?;
     check(rejected_out.iter().all(|byte| *byte == 0))?;
@@ -442,8 +555,9 @@ fn independent_leases_keep_source_aead_and_live_replay_checks() -> Result<(), Er
     source.retire();
     check(matches!(admitted.message(12), Err(Error::Closed)))?;
     check(matches!(another.message(12), Err(Error::Closed)))?;
-    check(admitted.recycle().iter().all(|byte| *byte == 0))?;
-    check(another.recycle().iter().all(|byte| *byte == 0))
+    erased_loan(admitted.recycle())?;
+    erased_loan(another.recycle())?;
+    Ok(())
 }
 
 #[test]
@@ -491,7 +605,12 @@ fn rebuilding_receive_material_keeps_live_replay_history() -> Result<(), Error> 
     let first_request = source
         .task(0, 6, 80)?
         .prepare_open(BoxPacket::decode(&wire[0])?, 6)?;
-    let opened = cache.open(old_id, first_request, 6, &mut scratch, &mut first_out)?;
+    let opened = cache.open(
+        old_id,
+        first_request,
+        6,
+        OpenBuffers::separate(&mut scratch, &mut first_out),
+    )?;
     let first = replay.admit(opened, 6).map_err(|_| Error::Conflict)?;
     // Retain the actual original packet tasks across key erasure and KEM work;
     // rebuilding material must neither replace nor shorten these packet tasks.
@@ -518,12 +637,22 @@ fn rebuilding_receive_material_keeps_live_replay_history() -> Result<(), Error> 
     check(new_id.token() != old_id.token())?;
     check(cache.material(new_id)?.proof.is_none())?;
     let mut second_out = [0; 12];
-    let opened = cache.open(new_id, second_request, 11, &mut scratch, &mut second_out)?;
+    let opened = cache.open(
+        new_id,
+        second_request,
+        11,
+        OpenBuffers::separate(&mut scratch, &mut second_out),
+    )?;
     check(opened.token() == second_token && opened.stamp() == STAMP)?;
     check(cache.material(new_id)?.proof.is_some())?;
     let second = replay.admit(opened, 11).map_err(|_| Error::Conflict)?;
     let mut third_out = [0; 12];
-    let opened = cache.open(new_id, third_request, 12, &mut scratch, &mut third_out)?;
+    let opened = cache.open(
+        new_id,
+        third_request,
+        12,
+        OpenBuffers::separate(&mut scratch, &mut third_out),
+    )?;
     check(opened.token() == third_token && opened.stamp() == STAMP)?;
     let third = replay.admit(opened, 12).map_err(|_| Error::Conflict)?;
     check(replay.counts().peers == 1 && replay.counts().nonces == 3)?;
@@ -532,15 +661,14 @@ fn rebuilding_receive_material_keeps_live_replay_history() -> Result<(), Error> 
         new_id,
         duplicate_request,
         13,
-        &mut scratch,
-        &mut duplicate_out,
+        OpenBuffers::separate(&mut scratch, &mut duplicate_out),
     )?;
     let denied = match replay.admit(opened, 13) {
         Ok(_) => return Err(Error::Conflict),
         Err(denied) => denied,
     };
     check(denied.reason == Reason::Duplicate)?;
-    check(denied.value.recycle().iter().all(|byte| *byte == 0))?;
+    erased_loan(denied.value.recycle())?;
     check(replay.counts().peers == 1 && replay.counts().nonces == 3)?;
     check(cache.material(new_id)?.until() == 30)?;
     check(
@@ -548,7 +676,8 @@ fn rebuilding_receive_material_keeps_live_replay_history() -> Result<(), Error> 
             && second.message(13)? == MESSAGE
             && third.message(13)? == MESSAGE,
     )?;
-    check(first.recycle().iter().all(|byte| *byte == 0))?;
-    check(second.recycle().iter().all(|byte| *byte == 0))?;
-    check(third.recycle().iter().all(|byte| *byte == 0))
+    erased_loan(first.recycle())?;
+    erased_loan(second.recycle())?;
+    erased_loan(third.recycle())?;
+    Ok(())
 }

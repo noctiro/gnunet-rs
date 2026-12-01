@@ -48,12 +48,12 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
 }
-fn client<'id, 's, 'b>(
+fn client<'id, 's>(
     id: &'id mut Instance,
-    slots: &'s mut [Slot<'b>],
+    slots: &'s mut [Slot],
     reservations: &'s mut [ReservationSlot],
     socket: &Socket,
-) -> Result<Client<'id, 's, 'b>, gnunet_client_host::ConnectError> {
+) -> Result<Client<'id, 's>, gnunet_client_host::ConnectError> {
     let pure = ProtocolClient::new(
         id,
         slots,
@@ -88,7 +88,7 @@ fn request() -> Request<'static> {
         value: VALUE,
     })
 }
-fn time(client: &Client<'_, '_, '_>) -> Result<TimeLimit, Error> {
+fn time(client: &Client<'_, '_>) -> Result<TimeLimit, Error> {
     let clock = client.clock();
     let target = AbsoluteTime::from_micros(clock.sample()?.now.as_micros() + 300_000_000);
     TimeLimit::new(clock, target, None)
@@ -133,8 +133,7 @@ fn cancel_before_submit_is_known_unsent_and_quiet_written_cancel_is_unknown_with
         let (socket, listener) = Socket::bind().await?;
         {
             let mut id = Instance::new();
-            let mut wire = vec![0; 65535];
-            let mut slots = [Slot::new(&mut wire)];
+            let mut slots = [Slot::new()];
             let mut reservations = [];
             let mut native = client(&mut id, &mut slots, &mut reservations, &socket)?;
             let mut time = time(&native)?;
@@ -170,8 +169,7 @@ fn cancel_before_submit_is_known_unsent_and_quiet_written_cancel_is_unknown_with
         };
         let host = async {
             let mut id = Instance::new();
-            let mut wire = vec![0; 65535];
-            let mut slots = [Slot::new(&mut wire)];
+            let mut slots = [Slot::new()];
             let mut reservations = [];
             let mut native = client(&mut id, &mut slots, &mut reservations, &socket)?;
             let mut time = time(&native)?;
@@ -217,7 +215,7 @@ fn a_real_status_after_cancellation_retains_acceptance_and_original_interruption
             stream.write_all(&expected).await?;closed(&mut stream).await
         };
         let host=async {
-            let mut id=Instance::new();let mut wire=vec![0;65535];let mut slots=[Slot::new(&mut wire)];let mut reservations=[];
+            let mut id=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];
             let mut native=client(&mut id,&mut slots,&mut reservations,&socket)?;let mut time=time(&native)?;
             let answer=execute_controlled(&mut native,&mut time,request(),None,Some(KEY),||{
                 if seen.load(Ordering::SeqCst) {cancelled.store(true,Ordering::SeqCst);false}else{true}

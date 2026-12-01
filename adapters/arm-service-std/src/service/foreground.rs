@@ -78,7 +78,8 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
         reports,
         ready,
     } = input;
-    let mut children = ChildRegistry::new(process::child_capacity(settings.native.process))?;
+    let process_limit = process::child_capacity(settings.native.process);
+    let mut children = ChildRegistry::new(process_limit)?;
     process::prepare(&mut children)?;
     // The actual original SIGCHLD port is installed before registry enumeration.
     let mut usage = if let Some(path) = &settings.resource {
@@ -130,40 +131,26 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
             pipe_control: s.pipe_control,
         })
     }
+    let inventory =
+        core::ServiceInventory::new(&specs, settings.abi).map_err(reactor::Error::from)?;
+    if inventory
+        .maximum_list_bytes()
+        .max(settings.abi.result_bytes())
+        > settings.native.frame_bytes
+    {
+        return Err("ARM configured LIST exceeds complete frame budget".into());
+    }
     let mut services = Vec::new();
     services.try_reserve_exact(specs.len())?;
     services.resize_with(specs.len(), core::ServiceSlot::new);
     let mut clients = Vec::new();
     clients.try_reserve_exact(settings.native.clients)?;
     clients.resize_with(settings.native.clients, core::ClientSlot::new);
-    let mut listeners = Vec::new();
-    listeners.try_reserve_exact(settings.listeners)?;
-    listeners.resize_with(settings.listeners, core::ListenerSlot::new);
-    let list_bytes = specs
-        .iter()
-        .try_fold(settings.abi.list_bytes(), |n, s| {
-            n.checked_add(30)
-                .and_then(|n| n.checked_add(s.name.len()))
-                .and_then(|n| n.checked_add(s.binary.len()))
-                .ok_or("ARM list size overflow")
-        })?
-        .max(settings.abi.result_bytes());
-    if list_bytes > settings.native.frame_bytes || list_bytes > 65535 {
-        return Err("ARM configured LIST exceeds complete frame budget".into());
-    }
-    let mut slabs = Vec::new();
-    slabs.try_reserve_exact(settings.frames)?;
-    for _ in 0..settings.frames {
-        let mut slab = Vec::new();
-        slab.try_reserve_exact(list_bytes)?;
-        slab.resize(list_bytes, 0);
-        slabs.push(slab)
-    }
     let mut frames = Vec::new();
     frames.try_reserve_exact(settings.frames)?;
-    for slab in &mut slabs {
-        frames.push(core::FrameSlot::new(slab))
-    }
+    frames.resize_with(settings.frames, || {
+        core::FrameSlot::owned(settings.native.frame_bytes)
+    });
     let mut rows = Vec::new();
     rows.try_reserve_exact(specs.len())?;
     rows.resize_with(specs.len(), || ServiceInfo {
@@ -175,16 +162,6 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
         last_started_at: 0,
     });
     let mut scope = core::OwnerScope::new();
-    let mut owner = core::Owner::new(
-        &mut scope,
-        &specs,
-        &mut services,
-        &mut clients,
-        &mut listeners,
-        &mut frames,
-        settings.abi,
-    )
-    .map_err(reactor::Error::from)?;
     let mut managed = ManagedListeners::new(settings.listeners);
     managed
         .bind_registry(config, &registry, &ProcessEnvironment, settings.addresses)
@@ -195,6 +172,18 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
             format_args!("ARM managed listener: {failure:?}"),
         )
     }
+    let mut listeners = Vec::new();
+    listeners.try_reserve_exact(managed.len())?;
+    listeners.resize_with(managed.len(), core::ListenerSlot::new);
+    let mut owner = core::Owner::with_inventory(
+        &mut scope,
+        inventory,
+        &mut services,
+        &mut clients,
+        &mut listeners,
+        &mut frames,
+    )
+    .map_err(reactor::Error::from)?;
     let mut state = State::new(bound, settings.native)?;
     state.set_unix_access(settings.access)?;
     #[cfg(unix)]
@@ -213,18 +202,15 @@ pub(super) async fn run(input: Inputs<'_, '_, '_>) -> Result<(), Failure> {
     let mut bounds = Bounds::new();
     let mut started = false;
     let mut announced = false;
-    // Pre-reserve original child capabilities for both TERM and KILL passes. No
-    // fallible child-list allocation occurs after an actual termination request.
+    // The inventory admits at most one child per service. Reserve its bounded
+    // cleanup storage before any launch or termination request.
+    let live_limit = process_limit.min(specs.len());
     let mut originals = Vec::new();
-    originals.try_reserve_exact(process::child_capacity(settings.native.process))?;
+    originals.try_reserve_exact(live_limit)?;
     let mut retained = Vec::new();
-    retained.try_reserve_exact(settings.native.services)?;
+    retained.try_reserve_exact(live_limit)?;
     let mut cleanup = Vec::new();
-    cleanup.try_reserve_exact(
-        process::child_capacity(settings.native.process)
-            .saturating_mul(3)
-            .saturating_add(16),
-    )?;
+    cleanup.try_reserve_exact(live_limit.saturating_mul(3).saturating_add(16))?;
     let outcome = {
         let mut driver = Driver::new(
             &mut owner,

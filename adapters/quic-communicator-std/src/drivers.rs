@@ -1,413 +1,310 @@
-//! Pinned Quinn0.11.12 backend drivers remain explicitly caller-owned/polled.
-//! Actual spawn sites are endpoint.rs144 and connection.rs61, not arbitrary
-//! user tasks. One endpoint plus C retained connection rows requires C+1 slots.
+//! Caller-owned Quinn driver futures, with a bounded constructor handoff.
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_types::Error;
-use quinn::{AsyncTimer, AsyncUdpSocket, Runtime};
-use std::{
-    future::Future,
-    io,
-    pin::Pin,
-    sync::{Arc, Mutex, MutexGuard},
-    task::Context,
-    time::Instant,
-};
+use quinn::Runtime;
+use std::{future::Future, pin::Pin, sync::Arc, task::Context};
+use tokio::time::Instant;
+
+mod ready;
+mod spawn;
+use ready::Ready;
+use spawn::OwnedRuntime;
+
 type Driver = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
 #[derive(Clone)]
 pub(crate) struct Id {
     domain: Arc<()>,
-    index: usize,
+    slot: PackedSlot,
     serial: u64,
 }
+
 impl PartialEq for Id {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.domain, &other.domain)
-            && self.index == other.index
+            && self.slot == other.slot
             && self.serial == other.serial
     }
 }
 impl Eq for Id {}
+
 impl std::fmt::Debug for Id {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("QuinnDriver").field(&self.serial).finish()
     }
 }
+
 enum State {
-    Vacant,
-    Reserved,
-    Running(Driver),
-    Polling,
-    Done { forced: bool },
+    Running {
+        future: Driver,
+        retire_at: Option<Instant>,
+    },
+    Done {
+        forced: bool,
+    },
 }
-struct Slot {
+
+impl State {
+    fn finish(&mut self, forced: bool) {
+        drop(core::mem::replace(self, Self::Done { forced }));
+    }
+}
+
+struct Entry {
     serial: u64,
     state: State,
-    retire_at: Option<tokio::time::Instant>,
 }
-struct Book {
-    slots: Vec<Slot>,
-    armed: Option<Id>,
+
+/// One endpoint driver plus the configured connection limit. A completed
+/// driver occupies its original slot until its application owner retires it.
+pub(crate) struct Drivers {
+    slots: PackedSlots<Entry>,
+    ready: Ready,
+    retire_check: Option<Instant>,
+    runtime: Arc<OwnedRuntime>,
+    domain: Arc<()>,
     next: u64,
     stopped: bool,
 }
-struct Shared {
-    domain: Arc<()>,
-    book: Mutex<Book>,
-}
-impl Shared {
-    fn lock(&self) -> MutexGuard<'_, Book> {
-        match self.book.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        }
-    }
-}
-struct OwnedRuntime {
-    shared: Arc<Shared>,
-    gate: Arc<crate::socket::Gate>,
-}
-impl std::fmt::Debug for OwnedRuntime {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OwnedQuinnRuntime").finish_non_exhaustive()
-    }
-}
-impl Runtime for OwnedRuntime {
-    fn new_timer(&self, at: Instant) -> Pin<Box<dyn AsyncTimer>> {
-        quinn::TokioRuntime.new_timer(at)
-    }
-    fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        Ok(Arc::new(crate::socket::Socket::from_std(
-            socket,
-            self.gate.clone(),
-        )?))
-    }
-    fn now(&self) -> Instant {
-        quinn::TokioRuntime.now()
-    }
-    // Capacity is NOT handled in this infallible callback. Private admissions
-    // reserve a slot before entering either of the two pinned Quinn spawn sites.
-    // Neither Endpoint nor this Runtime escapes that owner. A draining driver
-    // retains its row, so the C+1 bound includes every original live driver.
-    #[expect(
-        clippy::panic,
-        reason = "Pinned private Quinn constructors synchronously consume exactly one pre-reserved spawn ticket; impossible invariant violations must not masquerade as capacity success or silently discard a driver"
-    )]
-    fn spawn(&self, future: Driver) {
-        let mut book = self.shared.lock();
-        let Some(id) = book.armed.take() else {
-            panic!("Quinn spawn without original reserved admission")
-        };
-        let slot = &mut book.slots[id.index];
-        if slot.serial != id.serial || !matches!(slot.state, State::Reserved) {
-            panic!("Quinn spawn does not match original reserved driver")
-        }
-        slot.state = State::Running(future);
-    }
-}
-/// Actual backend progress, not a packet, TLS or application success result.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Progress {
-    Pending,
-    Completed(Id),
-    Canceled(Id),
-}
-/// One bounded owned backend pool. It creates no Tokio tasks. Pure application
-/// Cell instances live separately in the caller's current-thread application pool.
-pub(crate) struct Drivers {
-    shared: Arc<Shared>,
-    runtime: Arc<OwnedRuntime>,
-    cursor: usize,
-}
+
 impl Drivers {
     pub(crate) fn new(connections: usize, gate: Arc<crate::socket::Gate>) -> Result<Self, Error> {
-        if connections == 0 || connections > 65535 {
+        if connections == 0 || connections > usize::from(u16::MAX) {
             return Err(Error::InvalidInput);
         }
-        let capacity = connections.checked_add(1).ok_or(Error::Overflow)?;
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::Capacity)?;
-        slots.resize_with(capacity, || Slot {
-            serial: 0,
-            state: State::Vacant,
-            retire_at: None,
-        });
-        let shared = Arc::new(Shared {
-            domain: Arc::new(()),
-            book: Mutex::new(Book {
-                slots,
-                armed: None,
-                next: 0,
-                stopped: false,
-            }),
-        });
         Ok(Self {
-            runtime: Arc::new(OwnedRuntime {
-                shared: shared.clone(),
-                gate,
-            }),
-            shared,
-            cursor: 0,
+            slots: PackedSlots::new(connections + 1)?,
+            ready: Ready::new(),
+            retire_check: None,
+            runtime: Arc::new(OwnedRuntime::new(gate)),
+            domain: Arc::new(()),
+            next: 0,
+            stopped: false,
         })
     }
-    pub(crate) fn reserve(&mut self) -> Result<Id, Error> {
-        let mut book = self.shared.lock();
-        if book.stopped {
+
+    /// Prepare capacity before entering a native constructor. The borrow keeps
+    /// that capacity exclusive until the admission is used or dropped.
+    pub(crate) fn reserve(&mut self) -> Result<Admission<'_>, Error> {
+        if self.stopped {
             return Err(Error::Closed);
         }
-        let index = book
-            .slots
-            .iter()
-            .position(|s| matches!(s.state, State::Vacant))
-            .ok_or(Error::Capacity)?;
-        let serial = book.next.checked_add(1).ok_or(Error::Overflow)?;
-        book.next = serial;
-        book.slots[index] = Slot {
-            serial,
-            state: State::Reserved,
-            retire_at: None,
-        };
-        Ok(Id {
-            domain: self.shared.domain.clone(),
-            index,
+        let serial = self.next.checked_add(1).ok_or(Error::Overflow)?;
+        self.slots.reserve_slot()?;
+        self.next = serial;
+        Ok(Admission {
+            owner: self,
             serial,
         })
     }
-    /// The closure is a private concrete Endpoint/connect/accept constructor,
-    /// never a general unbounded task submission port. It must not await/reenter.
-    pub(crate) fn construct<T, E>(
+
+    /// Skip idle backend turns. A wake drives each original future at most
+    /// once, and an expired retirement needs no wake from the driver itself.
+    pub(crate) fn poll_turn<E>(
         &mut self,
-        id: &Id,
-        constructor: impl FnOnce(Arc<dyn Runtime>) -> Result<T, E>,
-    ) -> Result<T, Construct<E, T>> {
-        {
-            let mut book = self.shared.lock();
-            if !Arc::ptr_eq(&id.domain, &self.shared.domain)
-                || book.stopped
-                || book.armed.is_some()
-                || !book
-                    .slots
-                    .get(id.index)
-                    .is_some_and(|s| s.serial == id.serial && matches!(s.state, State::Reserved))
-            {
-                return Err(Construct::Protocol(Error::Stale));
+        cx: &mut Context<'_>,
+        mut guard: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let mut progress = self.expire_due(&mut guard)?;
+        let Some(waker) = self.ready.begin(cx.waker()) else {
+            // Check the original source even when there's no backend I/O.
+            if !progress {
+                guard()?;
             }
-            book.armed = Some(id.clone());
-        }
-        // Runtime.spawn may synchronously acquire the same book; never hold it.
-        let result = constructor(self.runtime.clone());
-        let mut book = self.shared.lock();
-        let no_spawn = book.armed.take().as_ref() == Some(id);
-        if no_spawn {
-            book.slots[id.index].state = State::Vacant;
-            return match result {
-                Err(e) => Err(Construct::Backend(e)),
-                Ok(value) => Err(Construct::MissingDriver(value)),
+            return Ok(progress);
+        };
+        // The shared UDP socket keeps a single write registration. All of
+        // these futures use the same stable waker for the life of the pool.
+        let mut cx = Context::from_waker(waker);
+        for entry in self.slots.values_mut() {
+            let State::Running { future, retire_at } = &mut entry.state else {
+                continue;
             };
-        }
-        match result {
-            Ok(value) => Ok(value),
-            Err(error) => Err(Construct::Spawned {
-                error,
-                id: id.clone(),
-            }),
-        }
-    }
-    /// Visit one original slot without holding a Runtime bookkeeping mutex
-    /// across future polling. A full endpoint turn visits each slot once.
-    pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Result<Progress, Error> {
-        let selected = {
-            let mut book = self.shared.lock();
-            let n = book.slots.len();
-            let index = self.cursor % n;
-            self.cursor = (index + 1) % n;
-            // Endpoint visits all C+1 slots once per turn. Vacant/done slots
-            // consume their own visit instead of searching back to a live
-            // driver and polling it repeatedly in the same endpoint turn.
-            let slot = &mut book.slots[index];
-            if matches!(slot.state, State::Running(_)) {
-                let serial = slot.serial;
-                let retire_at = slot.retire_at;
-                if let State::Running(future) = core::mem::replace(&mut slot.state, State::Polling)
-                {
-                    Some((index, serial, future, retire_at))
-                } else {
-                    return Err(Error::Conflict);
-                }
-            } else {
-                None
+            if let Err(error) = guard() {
+                self.ready.request();
+                return Err(error);
             }
-        };
-        let Some((index, serial, mut future, retire_at)) = selected else {
-            return Ok(Progress::Pending);
-        };
-        // The original connection retirement target is checked immediately
-        // before this exact future. It cannot be bypassed by earlier busy
-        // drivers or renewed by the next domain polling turn.
-        let cancel = retire_at.is_some_and(|at| tokio::time::Instant::now() >= at);
-        let completed = cancel || future.as_mut().poll(cx).is_ready();
-        let mut book = self.shared.lock();
-        let slot = &mut book.slots[index];
-        if slot.serial != serial || !matches!(slot.state, State::Polling) {
-            return Err(Error::Conflict);
+            let forced = retire_at.is_some_and(|at| Instant::now() >= at);
+            if forced || future.as_mut().poll(&mut cx).is_ready() {
+                entry.state.finish(forced);
+                progress = true;
+            }
         }
-        if completed {
-            slot.state = State::Done { forced: cancel };
-            drop(book);
-            drop(future);
-            let id = Id {
-                domain: self.shared.domain.clone(),
-                index,
-                serial,
-            };
-            Ok(if cancel {
-                Progress::Canceled(id)
-            } else {
-                Progress::Completed(id)
-            })
-        } else {
-            slot.state = State::Running(future);
-            Ok(Progress::Pending)
-        }
+        Ok(progress)
     }
+
+    fn expire_due<E>(&mut self, guard: &mut impl FnMut() -> Result<(), E>) -> Result<bool, E> {
+        let Some(check) = self.retire_check else {
+            return Ok(false);
+        };
+        let now = Instant::now();
+        if check > now {
+            return Ok(false);
+        }
+        // A driver that ends early can leave an obsolete check. Refresh it at
+        // the original time instead of scanning sleepers on every caller turn.
+        let mut next = None::<Instant>;
+        let mut progress = false;
+        for entry in self.slots.values_mut() {
+            let State::Running {
+                retire_at: Some(at),
+                ..
+            } = entry.state
+            else {
+                continue;
+            };
+            if at <= now {
+                guard()?;
+                entry.state.finish(true);
+                progress = true;
+            } else {
+                next = Some(next.map_or(at, |other| other.min(at)));
+            }
+        }
+        self.retire_check = next;
+        Ok(progress)
+    }
+
+    fn entry(&self, id: &Id) -> Result<&Entry, Error> {
+        if !Arc::ptr_eq(&id.domain, &self.domain) {
+            return Err(Error::Stale);
+        }
+        self.slots
+            .get(id.slot)
+            .filter(|entry| entry.serial == id.serial)
+            .ok_or(Error::Stale)
+    }
+
+    fn entry_mut(&mut self, id: &Id) -> Result<&mut Entry, Error> {
+        if !Arc::ptr_eq(&id.domain, &self.domain) {
+            return Err(Error::Stale);
+        }
+        self.slots
+            .get_mut(id.slot)
+            .filter(|entry| entry.serial == id.serial)
+            .ok_or(Error::Stale)
+    }
+
     pub(crate) fn done(&self, id: &Id) -> Result<bool, Error> {
-        if !Arc::ptr_eq(&id.domain, &self.shared.domain) {
-            return Err(Error::Stale);
-        }
-        let book = self.shared.lock();
-        let s = book.slots.get(id.index).ok_or(Error::Stale)?;
-        if s.serial != id.serial {
-            return Err(Error::Stale);
-        }
-        Ok(matches!(s.state, State::Done { .. }))
+        Ok(matches!(self.entry(id)?.state, State::Done { .. }))
     }
+
     pub(crate) fn retire_done(&mut self, id: &Id) -> Result<(), Error> {
-        if !Arc::ptr_eq(&id.domain, &self.shared.domain) {
-            return Err(Error::Stale);
-        }
-        let mut book = self.shared.lock();
-        let s = book.slots.get_mut(id.index).ok_or(Error::Stale)?;
-        if s.serial != id.serial {
-            return Err(Error::Stale);
-        }
-        if !matches!(s.state, State::Done { .. }) {
+        if !self.done(id)? {
             return Err(Error::NotReady);
         }
-        s.state = State::Vacant;
-        s.retire_at = None;
+        self.slots
+            .remove_retaining_initial_capacity(id.slot)
+            .ok_or(Error::Stale)?;
+        self.slots.reclaim_sparse_capacity();
         Ok(())
     }
-    pub(crate) fn retire_at(&mut self, id: &Id, at: tokio::time::Instant) -> Result<(), Error> {
-        if !Arc::ptr_eq(&id.domain, &self.shared.domain) {
-            return Err(Error::Stale);
+
+    pub(crate) fn retire_at(&mut self, id: &Id, at: Instant) -> Result<(), Error> {
+        if let State::Running { retire_at, .. } = &mut self.entry_mut(id)?.state {
+            *retire_at = Some(retire_at.map_or(at, |old| old.min(at)));
+            self.retire_check = Some(self.retire_check.map_or(at, |old| old.min(at)));
         }
-        let mut book = self.shared.lock();
-        let slot = book.slots.get_mut(id.index).ok_or(Error::Stale)?;
-        if slot.serial != id.serial
-            || matches!(slot.state, State::Vacant | State::Reserved | State::Polling)
-        {
-            return Err(Error::Stale);
-        }
-        slot.retire_at = Some(slot.retire_at.map_or(at, |old| old.min(at)));
         Ok(())
     }
+
     pub(crate) fn was_canceled(&self, id: &Id) -> Result<bool, Error> {
-        if !Arc::ptr_eq(&id.domain, &self.shared.domain) {
-            return Err(Error::Stale);
-        }
-        let book = self.shared.lock();
-        let slot = book.slots.get(id.index).ok_or(Error::Stale)?;
-        if slot.serial != id.serial {
-            return Err(Error::Stale);
-        }
-        match slot.state {
+        match self.entry(id)?.state {
             State::Done { forced } => Ok(forced),
-            _ => Err(Error::NotReady),
+            State::Running { .. } => Err(Error::NotReady),
         }
     }
+
     pub(crate) fn stop_admission(&mut self) {
-        self.shared.lock().stopped = true
+        self.stopped = true;
     }
-    /// Cancel one original closed connection driver, never the endpoint driver.
-    /// Its exact future is dropped outside the bookkeeping lock; this is force
-    /// cancellation rather than a successful backend completion.
+
+    /// Force-drop the exact connection future and retain its retirement fact.
     pub(crate) fn cancel(&mut self, id: &Id) -> Result<bool, Error> {
-        if !Arc::ptr_eq(&id.domain, &self.shared.domain) {
-            return Err(Error::Stale);
+        let entry = self.entry_mut(id)?;
+        if matches!(entry.state, State::Done { .. }) {
+            return Ok(false);
         }
-        let original = {
-            let mut book = self.shared.lock();
-            let slot = book.slots.get_mut(id.index).ok_or(Error::Stale)?;
-            if slot.serial != id.serial {
-                return Err(Error::Stale);
-            }
-            match slot.state {
-                State::Done { .. } => return Ok(false),
-                State::Running(_) => {
-                    core::mem::replace(&mut slot.state, State::Done { forced: true })
-                }
-                State::Polling => return Err(Error::WouldBlock),
-                State::Vacant | State::Reserved => return Err(Error::Stale),
-            }
-        };
-        drop(original);
+        entry.state.finish(true);
         Ok(true)
     }
-    pub(crate) fn slots(&self) -> usize {
-        self.shared.lock().slots.len()
+
+    pub(crate) fn is_quiescent(&self) -> bool {
+        self.slots
+            .values()
+            .all(|entry| matches!(entry.state, State::Done { .. }))
     }
-    pub(crate) fn pending(&self) -> usize {
-        self.shared
-            .lock()
+
+    #[cfg(test)]
+    pub(crate) fn retained(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Drop every original future after the endpoint closes. Count only futures
+    /// that still existed at teardown.
+    pub(crate) fn force_drop(&mut self) -> usize {
+        self.stop_admission();
+        let forced = self
             .slots
-            .iter()
-            .filter(|s| !matches!(s.state, State::Vacant | State::Done { .. }))
-            .count()
-    }
-    /// Use only after original Endpoint/connection handles were physically
-    /// retired and fixed drain grace elapsed. Dropping original drivers is a
-    /// force-stop observation, never successful task/packet completion.
-    pub(crate) fn force_drop(&mut self) -> Result<usize, Error> {
-        let mut book = self.shared.lock();
-        book.stopped = true;
-        if book.slots.iter().any(|s| matches!(s.state, State::Polling)) {
-            return Err(Error::WouldBlock);
-        }
-        book.armed = None;
-        drop(book);
-        Ok(self.drop_futures())
-    }
-    fn drop_futures(&self) -> usize {
-        let len = self.shared.lock().slots.len();
-        let mut count = 0;
-        for i in 0..len {
-            let original = {
-                let mut book = self.shared.lock();
-                core::mem::replace(&mut book.slots[i].state, State::Done { forced: true })
-            };
-            if let State::Running(future) = original {
-                count += 1;
-                drop(future)
-            }
-        }
-        count
+            .values()
+            .filter(|entry| matches!(entry.state, State::Running { .. }))
+            .count();
+        self.ready.close();
+        self.slots.clear();
+        forced
     }
 }
+
 impl Drop for Drivers {
     fn drop(&mut self) {
-        // Break Shared -> driver -> Quinn Runtime -> Shared cycles even if the
-        // caller drops its owner instead of awaiting explicit shutdown. During
-        // panic unwind a Polling future is already owned by the unwinding stack;
-        // clear its metadata without reporting fictitious completion.
-        self.runtime.gate.close();
-        {
-            let mut book = self.shared.lock();
-            book.stopped = true;
-            book.armed = None;
-        }
-        let _actual_stored_drivers = self.drop_futures();
+        self.runtime.close();
+        self.ready.close();
     }
 }
+
+pub(crate) struct Admission<'a> {
+    owner: &'a mut Drivers,
+    serial: u64,
+}
+
+impl Admission<'_> {
+    /// Capture the single synchronous spawn from a private Quinn constructor.
+    pub(crate) fn construct<T, E>(
+        self,
+        constructor: impl FnOnce(Arc<dyn Runtime>) -> Result<T, E>,
+    ) -> Result<(Id, T), Construct<E, T>> {
+        let capture = self.owner.runtime.capture().map_err(Construct::Protocol)?;
+        let result = constructor(self.owner.runtime.clone());
+        let Some(future) = capture.finish() else {
+            return match result {
+                Err(error) => Err(Construct::Backend(error)),
+                Ok(value) => Err(Construct::MissingDriver(value)),
+            };
+        };
+        let slot = self
+            .owner
+            .slots
+            .insert_reserved(Entry {
+                serial: self.serial,
+                state: State::Running {
+                    future,
+                    retire_at: None,
+                },
+            })
+            .map_err(|rejected| Construct::Protocol(rejected.reason))?;
+        self.owner.ready.request();
+        let id = Id {
+            domain: self.owner.domain.clone(),
+            slot,
+            serial: self.serial,
+        };
+        match result {
+            Ok(value) => Ok((id, value)),
+            Err(error) => Err(Construct::Spawned { error, id }),
+        }
+    }
+}
+
 pub(crate) enum Construct<E, T = ()> {
     Protocol(Error),
     Backend(E),
@@ -416,101 +313,4 @@ pub(crate) enum Construct<E, T = ()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::{
-        sync::atomic::{AtomicUsize, Ordering},
-        task::Waker,
-        time::Duration,
-    };
-    type Test = Result<(), Box<dyn std::error::Error>>;
-    struct Dropped(Arc<AtomicUsize>);
-    impl Drop for Dropped {
-        fn drop(&mut self) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    fn install(
-        drivers: &mut Drivers,
-        id: &Id,
-        polls: Arc<AtomicUsize>,
-        drops: Arc<AtomicUsize>,
-    ) -> Test {
-        let held = Dropped(drops);
-        drivers
-            .construct(id, |runtime| {
-                runtime.spawn(Box::pin(async move {
-                    let _held = held;
-                    polls.fetch_add(1, Ordering::Relaxed);
-                    std::future::pending::<()>().await;
-                }));
-                Ok::<(), ()>(())
-            })
-            .map_err(|_| "original reserved driver admission failed")?;
-        Ok(())
-    }
-    #[test]
-    fn sparse_pool_turn_polls_one_live_future_once_instead_of_repeating_vacant_searches() -> Test {
-        let mut drivers = Drivers::new(
-            128,
-            crate::socket::Gate::new((Instant::now() + Duration::from_secs(60)).into()),
-        )?;
-        let polls = Arc::new(AtomicUsize::new(0));
-        let drops = Arc::new(AtomicUsize::new(0));
-        let id = drivers.reserve()?;
-        install(&mut drivers, &id, polls.clone(), drops)?;
-        let mut cx = Context::from_waker(Waker::noop());
-        for _ in 0..drivers.slots() {
-            drivers.poll(&mut cx)?;
-        }
-        if polls.load(Ordering::Relaxed) != 1 {
-            return Err("one sparse endpoint turn repeatedly polled the live driver".into());
-        }
-        drivers.cancel(&id)?;
-        drivers.retire_done(&id)?;
-        Ok(())
-    }
-    #[test]
-    fn original_expired_driver_is_dropped_without_poll_and_deadline_cannot_cross_ticket_reuse()
-    -> Test {
-        let mut drivers = Drivers::new(
-            1,
-            crate::socket::Gate::new((Instant::now() + Duration::from_secs(60)).into()),
-        )?;
-        let polls = Arc::new(AtomicUsize::new(0));
-        let drops = Arc::new(AtomicUsize::new(0));
-        let old = drivers.reserve()?;
-        install(&mut drivers, &old, polls.clone(), drops.clone())?;
-        let expired = tokio::time::Instant::now() - Duration::from_micros(1);
-        drivers.retire_at(&old, expired)?;
-        drivers.retire_at(&old, tokio::time::Instant::now() + Duration::from_secs(30))?;
-        let mut cx = Context::from_waker(Waker::noop());
-        if drivers.poll(&mut cx)? != Progress::Canceled(old.clone())
-            || polls.load(Ordering::Relaxed) != 0
-            || drops.load(Ordering::Relaxed) != 1
-            || !drivers.was_canceled(&old)?
-        {
-            return Err("expired original driver was polled or not dropped".into());
-        }
-        drivers.retire_done(&old)?;
-        let fresh = drivers.reserve()?;
-        install(&mut drivers, &fresh, polls.clone(), drops.clone())?;
-        if fresh == old || drivers.retire_at(&old, expired).is_ok() {
-            return Err("old driver ticket regained authority".into());
-        }
-        for _ in 0..drivers.slots() {
-            if drivers.poll(&mut cx)? != Progress::Pending {
-                return Err("fresh original driver completed unexpectedly".into());
-            }
-        }
-        if polls.load(Ordering::Relaxed) != 1 {
-            return Err("retired deadline crossed into fresh driver".into());
-        }
-        drivers.cancel(&fresh)?;
-        drivers.retire_done(&fresh)?;
-        if drops.load(Ordering::Relaxed) != 2 {
-            return Err("original future resources survived actual cancellation".into());
-        }
-        Ok(())
-    }
-}
+mod tests;

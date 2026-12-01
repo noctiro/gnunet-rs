@@ -53,7 +53,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             self.server.engine_mut().exposed(p.effect)?;
         }
         self.output = None;
-        self.input = None;
+        self.input = TunInput::default();
         if !self.control.dead {
             if let Some(source) = self.source {
                 self.server
@@ -154,6 +154,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             }
         }
         if self.output.is_none()
+            && self.links.input_count() != 0
             && self.stopping.is_none()
             && let Some(source) = self.source
             && self.server.engine().tun_ready(source)?
@@ -161,26 +162,23 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             match self.server.engine_mut().prepare_tun(source) {
                 Ok(Some(prepared)) => {
                     let effect = prepared.effect;
-                    let (i, input_until) = self
-                        .links
-                        .iter()
-                        .enumerate()
-                        .find_map(|(i, l)| {
-                            l.as_ref()?.input.as_ref().and_then(|input| {
-                                input
-                                    .processing
-                                    .filter(|(delivery, _)| {
-                                        Some(delivery.buffer()) == effect.buffer()
-                                    })
-                                    .map(|_| (i, input.until))
-                            })
+                    let flow = prepared.flow;
+                    let buffer = effect.buffer();
+                    let Some((i, input_until)) = self.links.flow_index(flow).and_then(|i| {
+                        self.links.input(i).and_then(|input| {
+                            input
+                                .processing
+                                .filter(|(delivery, _)| Some(delivery.buffer()) == buffer)
+                                .and_then(|_| self.links.input_deadline(i).map(|until| (i, until)))
                         })
-                        .ok_or(Fault::StaleGeneration)?;
+                    }) else {
+                        self.server.engine_mut().reject_prepared(effect)?;
+                        return Err(Fault::StaleGeneration.into());
+                    };
                     let until = Self::deadline(self.limits.tun_send_timeout)?.min(input_until);
                     if Instant::now() >= until {
                         self.server.engine_mut().reject_prepared(effect)?;
                         self.fail_flow(i, Fault::Deadline)?;
-                        let flow = self.links[i].as_ref().ok_or(Fault::StaleGeneration)?.flow;
                         self.drop_input(Some(flow), Fault::Deadline, observe);
                         return Ok(true);
                     }
@@ -241,20 +239,19 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             return Ok(false);
         }
         let mut activity = false;
-        if self.input.is_none() {
+        if let TunInput::Idle(storage) = &mut self.input {
             if let Some(owner) = self.device.io.provider_mut() {
-                match owner.driver.poll_read(cx, self.limits.mtu as usize) {
+                let buffer = provider::ReadBuffer::new(storage, self.limits.mtu as usize);
+                match owner.driver.poll_read(cx, buffer) {
                     Poll::Ready(Ok(Some(packet))) => {
-                        if packet.len() > self.limits.mtu as usize || tun::version(&packet).is_err()
-                        {
-                            self.drop_input(None, Fault::Malformed, observe);
-                            return Ok(true);
-                        }
+                        let len = packet.bytes().len();
+                        let until = Self::deadline(self.limits.input_timeout)?;
                         self.report.tun_read = self.report.tun_read.saturating_add(1);
-                        self.input = Some(TunInput {
-                            packet: IncomingPacket::Provider(packet),
-                            until: Self::deadline(self.limits.input_timeout)?,
-                        });
+                        self.input = TunInput::Provider {
+                            storage: std::mem::take(storage),
+                            len,
+                            until,
+                        };
                         activity = true;
                     }
                     Poll::Ready(Ok(None)) => {
@@ -285,10 +282,10 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
                             return Err(Fault::StaleGeneration.into());
                         }
                         self.report.tun_read = self.report.tun_read.saturating_add(1);
-                        self.input = Some(TunInput {
-                            packet: IncomingPacket::Native(packet),
+                        self.input = TunInput::Native {
+                            packet,
                             until: Self::deadline(self.limits.input_timeout)?,
-                        });
+                        };
                         activity = true;
                     }
                     Poll::Ready(tun::ReadEvent::Rejected(_)) => {
@@ -312,40 +309,50 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
                 }
             }
         }
-        if let Some(input) = self.input.take() {
-            if Instant::now() >= input.until {
+        if let Some((packet, until)) = self.input.front() {
+            if Instant::now() >= until {
+                self.input.release();
                 self.drop_input(None, Fault::Deadline, observe);
                 return Ok(true);
             }
-            let (absolute, native_activity) = self.server.sample()?;
-            match self.server.engine_mut().forward_tun(
-                source,
-                input.packet.bytes(),
-                absolute,
-                native_activity,
-            ) {
+            let (absolute, native_activity) = match self.server.sample() {
+                Ok(sample) => sample,
+                Err(error) => {
+                    self.input.release();
+                    return Err(error.into());
+                }
+            };
+            match self
+                .server
+                .engine_mut()
+                .forward_tun(source, packet, absolute, native_activity)
+            {
                 Ok(ingress) => {
-                    if let Err(e) = self.insert(ingress.flow) {
-                        self.server
-                            .engine_mut()
-                            .close_flow(ingress.flow, Fault::Capacity)?;
-                        if ingress.new_flow {
-                            // This rejected metadata row has no provider/channel
-                            // work yet. Retire the canceled original packet and
-                            // flow instead of leaving an untracked pool owner.
-                            self.server.engine_mut().release_buffer(ingress.buffer)?;
-                            self.server.engine_mut().retire_flow(ingress.flow)?;
-                        }
-                        self.drop_input(Some(ingress.flow), Fault::Capacity, observe);
-                        if ingress.new_flow && matches!(e, Error::Protocol(Fault::Capacity)) {
+                    self.input.release();
+                    if ingress.new_flow
+                        && let Err(fault) = self.links.insert(ingress.flow)
+                    {
+                        // No provider or channel uses this flow yet.
+                        let engine = self.server.engine_mut();
+                        engine.close_flow(ingress.flow, fault)?;
+                        engine.release_buffer(ingress.buffer)?;
+                        engine.retire_flow(ingress.flow)?;
+                        self.drop_input(Some(ingress.flow), fault, observe);
+                        if fault == Fault::Capacity {
                             return Ok(true);
                         }
-                        return Err(e);
+                        return Err(fault.into());
                     }
+                    let i = self
+                        .links
+                        .flow_index(ingress.flow)
+                        .ok_or(Fault::StaleGeneration)?;
+                    self.links.notify(i);
                     activity = true;
                 }
-                Err(Fault::Capacity | Fault::WouldBlock) => self.input = Some(input),
+                Err(Fault::Capacity | Fault::WouldBlock) => {}
                 Err(e) => {
+                    self.input.release();
                     self.drop_input(None, e, observe);
                     activity = true;
                 }
@@ -357,12 +364,18 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         &mut self,
         observe: &mut impl FnMut(Event<'id, 'cadet>),
     ) -> Result<bool, Error> {
-        for _ in 0..self.links.len() {
-            let i = self.receive_cursor;
-            self.receive_cursor = (self.receive_cursor + 1) % self.links.len();
-            if self.links[i].as_ref().is_some_and(|l| l.input.is_some())
-                && self.advance_one(i, observe)?
-            {
+        let pending = self.links.input_count();
+        if pending == 0 {
+            return Ok(false);
+        }
+        if let Some(i) = self.links.expired_input(Instant::now())? {
+            return self.advance_one(i, observe);
+        }
+        for _ in 0..pending {
+            let Some(i) = self.links.next_input()? else {
+                break;
+            };
+            if self.advance_one(i, observe)? {
                 return Ok(true);
             }
         }
@@ -375,71 +388,61 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
     ) -> Result<bool, Error> {
         // Process one complete inner frame at a time. A blocked channel cannot
         // prevent another channel from releasing its completed delivery buffer.
-        let mut input = self.links[i]
-            .as_mut()
-            .ok_or(Fault::StaleGeneration)?
-            .input
-            .take()
-            .ok_or(Fault::StaleGeneration)?;
-        let flow = self.links[i].as_ref().ok_or(Fault::StaleGeneration)?.flow;
+        let input = self.links.input(i).ok_or(Fault::StaleGeneration)?;
+        let flow = self.links[i].flow();
         if self.stopping.is_some()
             || self.control.dead
             || self.server.engine().flow_info(flow)?.phase == core::Phase::Closing
         {
             // Local cancellation/failure wins even if Destroyed arrived later.
             // Physical channel loss retires the original processing permission.
+            self.links.clear_input(i)?;
+            self.reconsider(i)?;
             return Ok(true);
         }
-        if Instant::now() >= input.until {
+        let until = self.links.input_deadline(i).ok_or(Fault::StaleGeneration)?;
+        if Instant::now() >= until {
             self.fail_flow(i, Fault::Deadline)?;
             self.drop_input(Some(flow), Fault::Deadline, observe);
             // Native processing remains outstanding until actual channel close.
             return Ok(true);
         }
-        let peer = self.links[i].as_ref().and_then(Link::peer);
+        let peer = self.links[i].peer();
         let Some(peer) = peer else {
-            self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = Some(input);
             return Ok(false);
         };
         if let Some((delivery, length)) = input.processing {
             if self.server.engine().delivery_ready(delivery)? {
                 self.server.engine_mut().receive_done(delivery)?;
                 self.server.engine_mut().release_buffer(delivery.buffer())?;
+                let input = self.links.input_mut(i).ok_or(Fault::StaleGeneration)?;
                 input.offset = input.offset.checked_add(length).ok_or(Fault::Overflow)?;
                 input.processing = None;
-                self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = Some(input);
                 return Ok(true);
             }
-            self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = Some(input);
             return Ok(false);
         }
         if input.offset == input.frame.messages().len() {
-            if self.links[i]
-                .as_ref()
-                .ok_or(Fault::StaleGeneration)?
-                .remote_closed()
-            {
+            if self.links[i].remote_closed() {
                 // Its actual TUN writes have settled. Drop the old outer receipt
                 // locally; an ended channel cannot receive processing credit.
+                self.links.clear_input(i)?;
+                self.reconsider(i)?;
                 return Ok(true);
             }
             if self.native.is_some() {
-                self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = Some(input);
                 return Ok(false);
             }
             match self.cadet.receive_done(input.frame.delivery()) {
                 Ok(tx) => {
-                    self.pending(tx, Action::Ack(i))?;
+                    self.pending(tx, Action::Ack(flow))?;
+                    self.links.clear_input(i)?;
                     return Ok(true);
                 }
                 Err(cadet::Error::Protocol(Fault::WouldBlock | Fault::NotReady)) => {
-                    self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = Some(input);
                     return Ok(false);
                 }
-                Err(e) => {
-                    self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = Some(input);
-                    return Err(e.into());
-                }
+                Err(e) => return Err(e.into()),
             }
         }
         let body = &input.frame.messages()[input.offset..];
@@ -460,14 +463,11 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             .receive_peer(peer, &body[..size], activity)
         {
             Ok(delivery) => {
+                let input = self.links.input_mut(i).ok_or(Fault::StaleGeneration)?;
                 input.processing = Some((delivery, size));
-                self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = Some(input);
                 Ok(true)
             }
-            Err(Fault::Capacity | Fault::WouldBlock) => {
-                self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = Some(input);
-                Ok(false)
-            }
+            Err(Fault::Capacity | Fault::WouldBlock) => Ok(false),
             Err(e) => {
                 self.fail_flow(i, e)?;
                 self.drop_input(Some(flow), e, observe);

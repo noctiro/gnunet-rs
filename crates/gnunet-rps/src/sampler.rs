@@ -4,6 +4,9 @@ use core::mem::size_of;
 use gnunet_types::Error;
 use zeroize::Zeroize;
 
+mod batch;
+mod resize;
+
 /// Fresh cryptographic randomness supplied by the actual host.
 pub trait Random {
     /// Fill all bytes, or return the original entropy failure.
@@ -19,12 +22,6 @@ pub(crate) fn reserve<T>(values: &mut Vec<T>, additional: usize) -> Result<(), E
     values
         .try_reserve_exact(additional)
         .map_err(|_| Error::Capacity)
-}
-pub(crate) fn copied<T: Copy>(values: &[T]) -> Result<Vec<T>, Error> {
-    let mut out = Vec::new();
-    reserve(&mut out, values.len())?;
-    out.extend_from_slice(values);
-    Ok(out)
 }
 pub(crate) fn bytes<T>(values: &Vec<T>) -> Result<usize, Error> {
     values
@@ -56,11 +53,6 @@ pub(crate) fn uniform_u64(random: &mut impl Random, bound: u64) -> Result<u64, E
         }
     }
     Err(Error::Entropy)
-}
-pub(crate) fn shuffled(peers: &[Peer], random: &mut impl Random) -> Result<Vec<Peer>, Error> {
-    let mut out = copied(peers)?;
-    shuffle(&mut out, random)?;
-    Ok(out)
 }
 
 pub(crate) fn shuffle(peers: &mut [Peer], random: &mut impl Random) -> Result<(), Error> {
@@ -137,17 +129,6 @@ impl Sampler {
         }
         Ok(Self { slots, scratch })
     }
-    pub(crate) fn copy(&self) -> Result<Self, Error> {
-        let mut slots = Vec::new();
-        reserve(&mut slots, self.slots.len())?;
-        for slot in &self.slots {
-            slots.push(slot.copy());
-        }
-        Ok(Self {
-            slots,
-            scratch: copied(&self.scratch)?,
-        })
-    }
     /// Actual allocated bytes, excluding the inline owner.
     pub fn retained_bytes(&self) -> Result<usize, Error> {
         add(bytes(&self.slots)?, bytes(&self.scratch)?)
@@ -187,24 +168,8 @@ impl Sampler {
     }
     /// Resize while preserving existing elements; new elements get fresh keys.
     pub fn resize(&mut self, count: usize, random: &mut impl Random) -> Result<(), Error> {
-        if count == 0 || count > Self::MAX_SLOTS {
-            return Err(Error::InvalidInput);
-        }
-        if count <= self.slots.len() {
-            self.slots.truncate(count);
-            self.scratch.truncate(count);
-            return Ok(());
-        }
-        let extra = count - self.slots.len();
-        let mut added = Vec::new();
-        reserve(&mut added, extra)?;
-        for _ in 0..extra {
-            added.push(Element::new(random)?);
-        }
-        reserve(&mut self.slots, extra)?;
-        reserve(&mut self.scratch, extra)?;
-        self.slots.extend(added);
-        self.scratch.resize(count, [0; 64]);
+        self.prepare_resize(count, random, usize::MAX)?
+            .publish(self);
         Ok(())
     }
 }

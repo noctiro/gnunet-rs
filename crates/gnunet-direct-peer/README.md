@@ -12,10 +12,17 @@ application records. The `gnunet` facade exposes `direct_peer` with its
 Construct `Peer` with the local TRANSPORT signing key, the matching CORE
 identity, the expected peer, direct link limits and exclusive buffer storage.
 Set the original CORE frame limit independently of the outbound BOX limit.
-Reserve one frame buffer and coverage bitmap per inbound reassembly, plus one
-outbound fragment BOX. `Peer` defaults to four simultaneous reassemblies.
+Reserve one frame buffer and coverage bitmap per inbound reassembly.
+`Peer` defaults to four simultaneous reassemblies. Outbound fragments lend
+their header and original payload bytes directly to the TCP BOX.
 At least one receive lane must fit the maximum logical frame. Other lanes
 can be smaller. Incoming originals use the smallest available lane that fits.
+Unfragmented CORE frames open in the original TCP receive buffer. One caller
+buffer holds a CORE frame when an earlier response blocks processing. When that
+buffer is empty, it provides scratch for opening a reassembled frame and leaves
+the reassembly ciphertext intact for duplicate fragment checks. `outbound` and
+`pending_input` each need the smaller of the carrier's payload limit and
+`gnunet_core::wire::MAX_RECORD_BYTES`.
 `DiscoveryBuffers` separates the retained canonical HELLO bytes from parsing
 scratch. Configure its frame, address byte and address count limits together.
 Use it as the `Transport` port of the
@@ -53,6 +60,8 @@ delivers the original authenticated CORE application frames, including HELLO.
 validated carrier. The embedding owns DV verification, replay, and forwarding.
 `Application::reachability` reports the current TRANSPORT validation lease
 independently of CORE confirmation. `routing_offer` supplies an original DV
-frame and can request a native write receipt for its final span.
+frame and can request a native write receipt for its final span. Keep the frame
+in `gnunet_crypto::fingerprint::Original` or `Buffer` and lend a view on every
+retry until `routing_admitted` settles it.
 Backchannels and NAT burst belong to the TRANSPORT engine.
 [TRANSPORT](../gnunet-transport/README.md) · [CORE profile](../gnunet-core/README.md#version-and-profile)

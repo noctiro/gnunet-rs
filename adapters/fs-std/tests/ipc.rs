@@ -230,7 +230,7 @@ fn search_loss_reconnects_with_original_query_and_returns_actual_block() -> Test
         .build()?
         .block_on(async {
             let (socket, listener) = Socket::bind()?;
-            let block = [17; 32];
+            let block = [17; 8192];
             let request = search(gnunet_crypto::hash512(&block));
             let server = tokio::spawn(async move {
                 let (mut first, _) = listener.accept().await?;

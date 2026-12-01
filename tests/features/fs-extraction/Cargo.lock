@@ -517,6 +517,7 @@ dependencies = [
  "gnunet-statistics",
  "gnunet-tcp-communicator-core",
  "gnunet-transport",
+ "gnunet-transport-quic",
  "gnunet-types",
  "gnunet-udp-communicator-core",
  "gnunet-vpn",
@@ -604,6 +605,7 @@ dependencies = [
 name = "gnunet-datastore"
 version = "0.1.0"
 dependencies = [
+ "gnunet-resources",
  "gnunet-types",
  "gnunet-wire",
 ]
@@ -712,7 +714,10 @@ dependencies = [
  "gnunet-gnscrypto",
  "gnunet-gnsrecord",
  "gnunet-idna",
+ "gnunet-resources",
  "gnunet-types",
+ "gnunet-wire",
+ "triomphe",
  "zeroize",
 ]
 
@@ -784,6 +789,7 @@ dependencies = [
  "gnunet-types",
  "gnunet-wire",
  "subtle",
+ "triomphe",
  "zeroize",
 ]
 
@@ -821,8 +827,10 @@ dependencies = [
 name = "gnunet-peerstore"
 version = "0.1.0"
 dependencies = [
+ "gnunet-resources",
  "gnunet-types",
  "gnunet-wire",
+ "triomphe",
 ]
 
 [[package]]
@@ -920,6 +928,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gnunet-transport-quic"
+version = "0.1.0"
+dependencies = [
+ "gnunet-resources",
+ "gnunet-types",
+ "gnunet-wire",
+ "zeroize",
+]
+
+[[package]]
 name = "gnunet-types"
 version = "0.1.0"
 
@@ -949,6 +967,8 @@ version = "0.1.0"
 dependencies = [
  "gnunet-gnsrecord",
  "gnunet-types",
+ "triomphe",
+ "zeroize",
 ]
 
 [[package]]
@@ -1696,6 +1716,12 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
+name = "triomphe"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d15f4f5898bcfc5d8a8e45ed30b2f108d710c1a2e5489dbf80e078f707181bc"
 
 [[package]]
 name = "typenum"

@@ -66,18 +66,20 @@ fn logical_adjustments_preserve_original_native_idle_and_absolute_lease() -> Res
         let clock = Arc::new(Adjustable::new());
         let mut instance = Instance::new();
         let mut clients = [ClientSlot::new(); 1];
-        let mut requests = [RequestSlot::new(); 1];
+        let mut requests = [RequestSlot::new()];
         let mut leases = [LeaseSlot::new(); 1];
+        let mut leases_order = [0; 1];
         let mut flows = [FlowSlot::new(); 1];
+        let mut flows_order = [0; 1];
         let mut bytes = [0; 1284];
         let mut packets = [PacketSlot::new(&mut bytes)];
         let core = Engine::new(
             &mut instance,
             Storage {
                 clients: &mut clients,
-                requests: &mut requests,
-                leases: &mut leases,
-                flows: &mut flows,
+                requests: gnunet_vpn::RequestStorage::fixed(&mut requests)?,
+                leases: gnunet_vpn::IndexedStorage::new(&mut leases, &mut leases_order)?,
+                flows: gnunet_vpn::IndexedStorage::new(&mut flows, &mut flows_order)?,
                 packets: &mut packets,
             },
             CoreLimits {
@@ -196,18 +198,20 @@ fn drained_or_zero_sampled_owner_cannot_restart_its_native_epoch() -> Result<(),
         let clock = Arc::new(Adjustable::new());
         let mut instance = Instance::new();
         let mut clients = [ClientSlot::new(); 1];
-        let mut requests = [RequestSlot::new(); 1];
+        let mut requests = [RequestSlot::new()];
         let mut leases = [LeaseSlot::new(); 1];
+        let mut leases_order = [0; 1];
         let mut flows = [FlowSlot::new(); 1];
+        let mut flows_order = [0; 1];
         let mut bytes = [0; 1284];
         let mut packets = [PacketSlot::new(&mut bytes)];
         let mut core = Engine::new(
             &mut instance,
             Storage {
                 clients: &mut clients,
-                requests: &mut requests,
-                leases: &mut leases,
-                flows: &mut flows,
+                requests: gnunet_vpn::RequestStorage::fixed(&mut requests)?,
+                leases: gnunet_vpn::IndexedStorage::new(&mut leases, &mut leases_order)?,
+                flows: gnunet_vpn::IndexedStorage::new(&mut flows, &mut flows_order)?,
                 packets: &mut packets,
             },
             CoreLimits {

@@ -4,8 +4,9 @@
     reason = "Protocol regression assertions identify failed state transitions"
 )]
 use gnunet_core::{
+    record::{EpochRejection, ReceiveError},
     session::{Event, Identity, Phase, Session},
-    wire::WordOrder,
+    wire::{RECORD_PREFIX, WordOrder},
 };
 use gnunet_crypto::Entropy;
 use gnunet_types::Error;
@@ -74,6 +75,114 @@ fn exchange(
     })
 }
 const MESSAGE: [u8; 9] = [0, 9, 0, 1, b'h', b'e', b'l', b'l', b'o'];
+
+#[test]
+fn mixed_receive_storage_preserves_handshake_transcript_and_retransmissions() -> Result<(), Error> {
+    let a = Identity::from_seed([73; 32]);
+    let b = Identity::from_seed([74; 32]);
+    let (mut i, mut r) = pair(&a, &b)?;
+    let flights = exchange(&mut i, &mut r, &mut Random(17, 0))?;
+    let (mut i, mut r) = pair(&a, &b)?;
+    let mut random = Random(17, 0);
+    let mut out = [0; 1024];
+    let mut scratch = [0; 1024];
+    assert_eq!(
+        i.tick(0, &mut random, &mut out)?,
+        Event::Send(flights.hello.len())
+    );
+    assert_eq!(out[..flights.hello.len()], flights.hello);
+
+    let mut hello = flights.hello.clone();
+    assert_eq!(
+        r.receive_in_place(0, &mut hello, &mut random, &mut out)
+            .map_err(ReceiveError::cause)?,
+        Event::Send(flights.response.len())
+    );
+    assert_ne!(hello, flights.hello);
+    assert_eq!(out[..flights.response.len()], flights.response);
+    assert_eq!(
+        r.receive(0, &flights.hello, &mut random, &mut out, &mut scratch)?,
+        Event::Send(flights.response.len())
+    );
+    assert_eq!(out[..flights.response.len()], flights.response);
+
+    let mut response = flights.response.clone();
+    assert_eq!(
+        i.receive_in_place(0, &mut response, &mut random, &mut out)
+            .map_err(ReceiveError::cause)?,
+        Event::Send(flights.done.len())
+    );
+    assert_ne!(response, flights.response);
+    assert_eq!(out[..flights.done.len()], flights.done);
+    assert_eq!(
+        i.receive(0, &flights.response, &mut random, &mut out, &mut scratch)?,
+        Event::Send(flights.done.len())
+    );
+    assert_eq!(out[..flights.done.len()], flights.done);
+    assert_eq!(
+        r.receive(0, &flights.done, &mut random, &mut out, &mut scratch)?,
+        Event::Established(flights.ack.len())
+    );
+    assert_eq!(out[..flights.ack.len()], flights.ack);
+    assert_eq!(
+        i.receive_in_place(0, &mut out[..flights.ack.len()], &mut random, &mut scratch)
+            .map_err(ReceiveError::cause)?,
+        Event::Established(0)
+    );
+    assert!(i.established() && r.established());
+    Ok(())
+}
+
+#[test]
+fn in_place_record_borrows_the_frame_and_preserves_rejection_boundaries() -> Result<(), Error> {
+    let a = Identity::from_seed([75; 32]);
+    let b = Identity::from_seed([76; 32]);
+    let (mut i, mut r) = pair(&a, &b)?;
+    let mut random = Random(18, 0);
+    exchange(&mut i, &mut r, &mut random)?;
+    let mut wire = [0; RECORD_PREFIX + MESSAGE.len()];
+    assert_eq!(i.send(1, &MESSAGE, &mut wire)?, wire.len());
+    let mut out = [0; 64];
+    let deadline = r.next_deadline();
+
+    let mut future = wire;
+    future[4..12].copy_from_slice(&u64::MAX.to_be_bytes());
+    let future_wire = future;
+    assert_eq!(
+        r.receive_in_place(100, &mut future, &mut random, &mut out),
+        Err(ReceiveError::RejectedEpoch(EpochRejection::TooNew))
+    );
+    assert_eq!(future, future_wire);
+    let mut invalid = wire;
+    invalid[RECORD_PREFIX] ^= 1;
+    assert_eq!(
+        r.receive_in_place(100, &mut invalid, &mut random, &mut out),
+        Err(ReceiveError::Failed(Error::Authentication))
+    );
+    assert_eq!(invalid[..RECORD_PREFIX], wire[..RECORD_PREFIX]);
+    assert_eq!(invalid[RECORD_PREFIX..], [0; MESSAGE.len()]);
+    assert_eq!(r.next_deadline(), deadline);
+
+    let mut accepted = wire;
+    let original_body = accepted[RECORD_PREFIX..].as_ptr();
+    let Event::Payload(messages) = r
+        .receive_in_place(100, &mut accepted, &mut random, &mut out)
+        .map_err(ReceiveError::cause)?
+    else {
+        return Err(Error::NotReady);
+    };
+    assert_eq!(messages.bytes(), MESSAGE);
+    assert_eq!(messages.bytes().as_ptr(), original_body);
+    let deadline = r.next_deadline();
+    let mut replay = wire;
+    assert_eq!(
+        r.receive_in_place(101, &mut replay, &mut random, &mut out),
+        Err(ReceiveError::Failed(Error::Replay))
+    );
+    assert_eq!(replay, wire);
+    assert_eq!(r.next_deadline(), deadline);
+    Ok(())
+}
 
 #[test]
 fn authenticated_class_commits_with_finished_and_keeps_old_association_metadata()

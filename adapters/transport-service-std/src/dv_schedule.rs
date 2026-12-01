@@ -11,6 +11,7 @@ use crate::{
 };
 use gnunet_crypto::Entropy;
 use gnunet_pils::client::Identity;
+use gnunet_resources::{try_reserve_bounded, validate_array_capacity};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_transport::{PeerId, dv};
 use gnunet_transport_dv_runtime_host as actor;
@@ -384,6 +385,7 @@ pub struct Scheduler<'id, 'pils, 'owner> {
     clock: Arc<dyn RuntimeClock>,
     limits: Limits,
     neighbours: Vec<NeighbourRow<'id>>,
+    observed_neighbours: Option<actor::NeighbourRevision<'id>>,
     probes: Vec<ProbeRow<'id>>,
     plans: Vec<Plan<'id>>,
     plan_cursor: PlanCursor,
@@ -479,6 +481,7 @@ impl<'id, 'pils, 'owner> Scheduler<'id, 'pils, 'owner> {
         {
             return Err(Fault::Authentication.into());
         }
+        validate_array_capacity::<NeighbourRow<'id>>(limits.neighbours)?;
         Ok(Self {
             domain: Arc::new(()),
             serial: 0,
@@ -487,7 +490,8 @@ impl<'id, 'pils, 'owner> Scheduler<'id, 'pils, 'owner> {
             scope,
             clock: runtime.clock(),
             limits,
-            neighbours: reserve(limits.neighbours)?,
+            neighbours: Vec::new(),
+            observed_neighbours: None,
             probes: reserve(limits.probes)?,
             plans: reserve(limits.learns)?,
             plan_cursor: PlanCursor::default(),
@@ -795,13 +799,15 @@ impl<'id, 'pils, 'owner> Scheduler<'id, 'pils, 'owner> {
         &mut self,
         runtime: &mut actor::Runtime<'id, 'source, 'pils, 'slots, 'out, J, N>,
     ) -> Result<bool, Failure> {
+        let observation = runtime.neighbour_revision();
+        if self.observed_neighbours == Some(observation) {
+            return Ok(false);
+        }
+        self.observed_neighbours = None;
         let mut changed = false;
         let mut i = 0;
         while i < self.neighbours.len() {
-            if runtime
-                .neighbours()
-                .any(|n| n == &self.neighbours[i].neighbour)
-            {
+            if runtime.has_neighbour(&self.neighbours[i].neighbour) {
                 i += 1;
                 continue;
             }
@@ -811,13 +817,15 @@ impl<'id, 'pils, 'owner> Scheduler<'id, 'pils, 'owner> {
             self.neighbours.swap_remove(i);
             changed = true;
         }
+        let retained = self.neighbours.len();
         for n in runtime.neighbours() {
-            if self.neighbours.iter().any(|r| &r.neighbour == n) {
+            if self.neighbours[..retained]
+                .iter()
+                .any(|r| &r.neighbour == n)
+            {
                 continue;
             }
-            if self.neighbours.len() == self.limits.neighbours {
-                return Err(Fault::Capacity.into());
-            }
+            try_reserve_bounded(&mut self.neighbours, self.limits.neighbours, 1)?;
             self.neighbours.push(NeighbourRow {
                 neighbour: n.clone(),
                 due: Instant::now(),
@@ -828,14 +836,16 @@ impl<'id, 'pils, 'owner> Scheduler<'id, 'pils, 'owner> {
             changed = true;
         }
         for f in 0..self.forwards.len() {
-            if !self.forwards[f].retiring
-                && !runtime.neighbours().any(|n| n == &self.forwards[f].next)
-            {
+            if !self.forwards[f].retiring && !runtime.has_neighbour(&self.forwards[f].next) {
                 runtime.cancel(self.forwards[f].token)?;
                 self.forwards[f].retiring = true;
                 self.scan_changed();
             }
         }
+        if self.neighbours.is_empty() {
+            self.neighbours = Vec::new();
+        }
+        self.observed_neighbours = Some(observation);
         Ok(changed)
     }
     fn arm(&mut self, cx: &mut Context<'_>, earlier_only: bool) -> Result<(), Fault> {
@@ -1247,11 +1257,11 @@ impl<'id, 'pils, 'owner> Scheduler<'id, 'pils, 'owner> {
         // initiator. Other fork selection is bounded round-robin local policy.
         if count > 0
             && may_forward
-            && let Some(n) = runtime.neighbours().find(|n| n.peer() == initiator)
+            && let Some(n) = runtime.neighbour_for(initiator)
         {
             selected.push(n.clone());
         }
-        let total = runtime.neighbours().count();
+        let total = runtime.neighbours().len();
         if total > 0 && may_forward {
             let start = self.select % total;
             self.select = self.select.wrapping_add(1);
@@ -1321,7 +1331,7 @@ impl<'id, 'pils, 'owner> Scheduler<'id, 'pils, 'owner> {
             }
             let next = self.plans[i].selected[self.plans[i].next].clone();
             let input = self.plans[i].input;
-            if !runtime.neighbours().any(|n| n == &next) {
+            if !runtime.has_neighbour(&next) {
                 self.plans[i].next += 1;
                 return Ok(Some(Event::Activity));
             }

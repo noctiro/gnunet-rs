@@ -22,9 +22,10 @@ processing, results, algorithm work and listener acceptance. There is no worker
 or disk IO. One poll performs a bounded source/work action; algorithm size bounds
 remain the explicitly configured core limits, rather than a constant-time claim.
 
-Every app source has shared Framed RX/TX, immutable queued output and one bounded
-held frame. Each queued/held frame retains its original admission deadline and
-checked local tag. Partial reads have an original finite deadline started at the
+Each app source uses shared framing, an immutable output queue and one bounded
+held frame. App responses allocate their exact encoded size. Each queued or
+held frame retains its original admission deadline and checked local tag.
+Partial reads have an original finite deadline started at the
 first positive read, with no reset after subsequent bytes. Output and partial
 input deadlines close the app socket before client_closed. An impossible
 ADD element is refused at that source when it cannot fit CADET's official

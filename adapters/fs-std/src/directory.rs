@@ -80,7 +80,8 @@ impl Buffers {
         if content.size > directory_limits.max_extent {
             return Err(dir::Error::Limit.into());
         }
-        self.prepare(content, limits)?;
+        self.prepare(content.size, limits)?;
+        self.prepare_record()?;
         let mut reader = FileReader::new(content, &mut self.keys)?;
         let mut larger = Vec::new();
         let mut replacement = Some(&mut larger);
@@ -94,9 +95,9 @@ impl Buffers {
                 if control(work) == Control::Cancel {
                     return Err(Error::Cancelled);
                 }
-                let length = source.read_block(request, &mut self.encoded)?;
-                let ciphertext = self.encoded.get(..length).ok_or(Error::Corrupt)?;
-                let opened = reader.open_next(ciphertext, &mut self.plain)?;
+                let length = source.read_block(request, &mut self.block)?;
+                let ciphertext = self.block.get_mut(..length).ok_or(Error::Corrupt)?;
+                let opened = reader.open_next_in_place(ciphertext)?;
                 work.blocks += 1;
                 work.encoded_bytes += length as u128;
                 let Some(chunk) = opened else {

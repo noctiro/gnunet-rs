@@ -13,11 +13,13 @@
 //! returned original operation ID remains admitted. It never becomes a native
 //! connection loss or a fabricated callback. Error continuations return before
 //! their original retry deadline is registered from a fresh source sample.
+//! Frame storage grows on demand. A transmit allocation refusal leaves the
+//! original action queued; `drive` can retry and report exhausted capacity.
 #![doc = include_str!("handle_lifetimes.md")]
 
 use crate::IpcError;
 use gnunet_client::{
-    statistics::{Selector, Statistic, WatchValue},
+    statistics::{Selector, Set, Statistic, WatchValue},
     statistics_handle::{
         ConnectionEpoch, DestroyReport, GetCompletion, GetFlow, GetId, HeapNames, Inbound,
         Outbound, SetterAdmission, StatisticsHandle as ProtocolCore, WatchId,
@@ -25,9 +27,9 @@ use gnunet_client::{
 };
 use gnunet_client_host::{ConnectionAttempt as Connect, Endpoint, EndpointSource as Source};
 use gnunet_config::Configuration;
-use gnunet_service_runtime::connection::Connection;
+use gnunet_service_runtime::framing::{FrameReadError, FrameReader, ReadStep};
 use gnunet_types::{AbsoluteTime, Error};
-use gnunet_wire::official::MessageHeader;
+use gnunet_wire::official::{HEADER_LEN, MAX_MESSAGE_SIZE};
 use std::{
     future::{Future, poll_fn},
     io,
@@ -37,10 +39,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, ReadBuf},
-    time::{Instant, Sleep},
-};
+use tokio::time::{Instant, Sleep};
 
 /// Caller-owned allocation-free identity for one STATISTICS client owner.
 pub use gnunet_client::statistics_handle::Instance;
@@ -63,8 +62,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_frame_bytes: 65535,
-            write_chunk_bytes: 65535,
+            max_frame_bytes: MAX_MESSAGE_SIZE,
+            write_chunk_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
@@ -165,7 +164,7 @@ fn validate_size(limits: Limits, fixed: usize, selector: Selector<'_>) -> Result
         .and_then(|n| n.checked_add(selector.name.len()))
         .and_then(|n| n.checked_add(2))
         .ok_or(Error::Overflow)?;
-    if size > usize::from(u16::MAX) {
+    if size > MAX_MESSAGE_SIZE {
         return Err(Error::TooLarge);
     }
     if size > limits.max_frame_bytes {
@@ -173,22 +172,83 @@ fn validate_size(limits: Limits, fixed: usize, selector: Selector<'_>) -> Result
     }
     Ok(())
 }
-struct Envelope<'owner> {
-    bytes: Vec<u8>,
-    frame: Option<Outbound<'owner>>,
+enum PumpError {
+    Boundary(IpcError),
+    OutputAllocation,
+}
+
+impl From<IpcError> for PumpError {
+    fn from(error: IpcError) -> Self {
+        Self::Boundary(error)
+    }
+}
+
+impl From<Error> for PumpError {
+    fn from(error: Error) -> Self {
+        Self::Boundary(error.into())
+    }
+}
+
+impl From<PumpError> for IpcError {
+    fn from(error: PumpError) -> Self {
+        match error {
+            PumpError::Boundary(error) => error,
+            PumpError::OutputAllocation => Error::Capacity.into(),
+        }
+    }
+}
+
+// The native write in flight and one waiting successor.
+const TX_ENVELOPES: usize = 2;
+const TX_REUSE_BYTES: usize = 4 * 1024;
+
+struct Transmission<'owner> {
+    frame: Outbound<'owner>,
     written: usize,
     first_attempt: bool,
 }
+
+struct Envelope<'owner> {
+    bytes: Vec<u8>,
+    sending: Option<Transmission<'owner>>,
+}
+
 impl<'owner> Envelope<'owner> {
-    fn new(capacity: usize) -> Result<Self, Error> {
-        Ok(Self {
-            bytes: bytes(capacity)?,
-            frame: None,
-            written: 0,
-            first_attempt: false,
-        })
+    const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            sending: None,
+        }
+    }
+
+    fn prepare(&mut self, size: usize, limit: usize) -> Result<&mut [u8], PumpError> {
+        if size > limit {
+            return Err(Error::Capacity.into());
+        }
+        if size > self.bytes.capacity() {
+            let capacity = if size <= TX_REUSE_BYTES {
+                size.next_power_of_two().min(limit)
+            } else {
+                size
+            };
+            self.bytes
+                .try_reserve_exact(capacity - self.bytes.len())
+                .map_err(|_| PumpError::OutputAllocation)?;
+        }
+        if self.bytes.len() < size {
+            self.bytes.resize(size, 0);
+        }
+        Ok(&mut self.bytes[..size])
+    }
+
+    fn finish(&mut self) {
+        self.sending = None;
+        if self.bytes.capacity() > TX_REUSE_BYTES {
+            self.bytes = Vec::new();
+        }
     }
 }
+
 struct Scheduler<'owner> {
     source: Source,
     endpoint: Option<Endpoint>,
@@ -197,7 +257,8 @@ struct Scheduler<'owner> {
     pending_clock_error: Option<gnunet_client_host::resolution::PortError>,
     last_connect_error: Option<IpcError>,
     epoch: Option<ConnectionEpoch<'owner>>,
-    envelopes: [Envelope<'owner>; 2],
+    envelopes: [Envelope<'owner>; TX_ENVELOPES],
+    limits: Limits,
     head: usize,
     len: usize,
     socket_retry: Option<gnunet_client_host::resolution::ResolutionTimer>,
@@ -208,8 +269,8 @@ struct Scheduler<'owner> {
     socket_round: u64,
 }
 impl<'owner> Scheduler<'owner> {
-    fn new(capacity: usize, source: Source) -> Result<Self, Error> {
-        Ok(Self {
+    fn new(limits: Limits, source: Source) -> Self {
+        Self {
             source,
             endpoint: None,
             unavailable: None,
@@ -217,7 +278,8 @@ impl<'owner> Scheduler<'owner> {
             pending_clock_error: None,
             last_connect_error: None,
             epoch: None,
-            envelopes: [Envelope::new(capacity)?, Envelope::new(capacity)?],
+            envelopes: [const { Envelope::new() }; TX_ENVELOPES],
+            limits,
             head: 0,
             len: 0,
             socket_retry: None,
@@ -226,18 +288,18 @@ impl<'owner> Scheduler<'owner> {
             pending_native_error: None,
             socket_backoff: Duration::ZERO,
             socket_round: 0,
-        })
-    }
-    fn clear(&mut self) {
-        for envelope in &mut self.envelopes {
-            envelope.frame = None;
-            envelope.written = 0;
-            envelope.first_attempt = false;
         }
+    }
+    fn sync_epoch(&mut self, epoch: Option<ConnectionEpoch<'owner>>) {
+        if self.epoch == epoch {
+            return;
+        }
+        self.epoch = epoch;
+        self.envelopes = [const { Envelope::new() }; TX_ENVELOPES];
         self.head = 0;
         self.len = 0;
         self.socket_retry = None;
-        self.socket_ready = false;
+        self.socket_ready = epoch.is_some();
         self.socket_port_error = None;
         self.pending_native_error = None;
         self.socket_backoff = Duration::ZERO;
@@ -260,7 +322,8 @@ impl<'owner> Scheduler<'owner> {
         core: &mut Core<'owner, A, N, W, WW, T>,
         source: &ClockSource,
         register_allowed: bool,
-    ) -> Result<(), IpcError> {
+    ) -> Result<(), PumpError> {
+        self.sync_epoch(core.connection_epoch());
         if core.ready_destroy_pending() {
             return Ok(());
         }
@@ -288,9 +351,8 @@ impl<'owner> Scheduler<'owner> {
         };
         core.tick(now)?;
         if core.is_closed() {
-            self.clear();
+            self.sync_epoch(None);
             self.pending_clock_error = None;
-            self.epoch = None;
             self.unavailable = None;
             return Ok(());
         }
@@ -313,37 +375,62 @@ impl<'owner> Scheduler<'owner> {
                 }
             }
         }
-        if self.epoch != core.connection_epoch() {
-            self.clear();
-            self.epoch = core.connection_epoch();
-            if self.epoch.is_some() {
-                self.socket_ready = true;
-            }
-        }
+        self.sync_epoch(core.connection_epoch());
         if let Some(endpoint) = endpoint {
             self.endpoint = Some(endpoint);
         }
         if let Some(epoch) = self.epoch {
-            while self.len < 2 {
-                let index = (self.head + self.len) % 2;
+            while self.len < TX_ENVELOPES {
+                let index = (self.head + self.len) % TX_ENVELOPES;
                 let envelope = &mut self.envelopes[index];
-                let Some(frame) = core.next_request(epoch, &mut envelope.bytes)? else {
-                    break;
+                let frame = match core.next_request_with(epoch, |size| {
+                    envelope.prepare(size, self.limits.max_frame_bytes)
+                }) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    // An already admitted write may free the space that the
+                    // next envelope needs. Do not prevent it from finishing.
+                    Err(PumpError::OutputAllocation) if self.len != 0 => break,
+                    Err(error) => return Err(error),
                 };
-                envelope.frame = Some(frame);
-                envelope.written = 0;
-                envelope.first_attempt = false;
+                envelope.sending = Some(Transmission {
+                    frame,
+                    written: 0,
+                    first_attempt: false,
+                });
                 self.len += 1;
             }
         }
         Ok(())
     }
+    fn pump_admitted<
+        const A: usize,
+        const N: usize,
+        const W: usize,
+        const WW: usize,
+        const T: usize,
+    >(
+        &mut self,
+        core: &mut Core<'owner, A, N, W, WW, T>,
+        source: &ClockSource,
+        register_allowed: bool,
+    ) -> Result<(), IpcError> {
+        match self.pump(core, source, register_allowed) {
+            Err(PumpError::Boundary(IpcError::Io(error)))
+                if gnunet_client_host::resolution::PortError::from_io(&error).is_some() =>
+            {
+                self.remember_clock_error(&error);
+                Ok(())
+            }
+            // The caller already owns its operation ID. Drive retries the
+            // unsubmitted head and surfaces persistent allocation failure.
+            Ok(()) | Err(PumpError::OutputAllocation) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
     fn pop(&mut self) {
-        let envelope = &mut self.envelopes[self.head];
-        envelope.frame = None;
-        envelope.written = 0;
-        envelope.first_attempt = false;
-        self.head = (self.head + 1) % 2;
+        self.envelopes[self.head].finish();
+        self.head = (self.head + 1) % TX_ENVELOPES;
         self.len -= 1;
     }
 }
@@ -363,7 +450,6 @@ pub struct CallbackContext<
     core: &'a mut Core<'owner, A, N, W, WW, T>,
     scheduler: &'a mut Scheduler<'owner>,
     subsystem: &'a [u8],
-    limits: Limits,
     clock_source: &'a ClockSource,
     register_allowed: bool,
 }
@@ -371,18 +457,8 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
     CallbackContext<'owner, '_, A, N, W, WW, T>
 {
     fn pump(&mut self) -> Result<(), IpcError> {
-        match self
-            .scheduler
-            .pump(self.core, self.clock_source, self.register_allowed)
-        {
-            Err(IpcError::Io(error))
-                if gnunet_client_host::resolution::PortError::from_io(&error).is_some() =>
-            {
-                self.scheduler.remember_clock_error(&error);
-                Ok(())
-            }
-            result => result,
-        }
+        self.scheduler
+            .pump_admitted(self.core, self.clock_source, self.register_allowed)
     }
     /// Queue/coalesce an absolute value in the creating subsystem.
     pub fn set(
@@ -392,8 +468,8 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         persistent: bool,
     ) -> Result<SetterAdmission, IpcError> {
         validate_size(
-            self.limits,
-            16,
+            self.scheduler.limits,
+            Set::FIXED_SIZE,
             Selector {
                 subsystem: self.subsystem,
                 name,
@@ -414,8 +490,8 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
             return Ok(self.core.update(name, delta, persistent)?);
         }
         validate_size(
-            self.limits,
-            16,
+            self.scheduler.limits,
+            Set::FIXED_SIZE,
             Selector {
                 subsystem: self.subsystem,
                 name,
@@ -427,7 +503,7 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
     }
     /// Queue a GET with independent empty-string wildcards.
     pub fn get(&mut self, selector: Selector<'_>) -> Result<GetId<'owner>, IpcError> {
-        validate_size(self.limits, 4, selector)?;
+        validate_size(self.scheduler.limits, HEADER_LEN, selector)?;
         let id = self.core.get(selector)?;
         self.pump()?;
         Ok(id)
@@ -439,7 +515,7 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
     }
     /// Register an exact selector and retain its logical identity across sockets.
     pub fn watch(&mut self, selector: Selector<'_>) -> Result<WatchId<'owner>, IpcError> {
-        validate_size(self.limits, 4, selector)?;
+        validate_size(self.scheduler.limits, HEADER_LEN, selector)?;
         let id = self.core.watch(selector)?;
         self.pump()?;
         Ok(id)
@@ -472,7 +548,7 @@ enum IoEvent<'owner> {
     Connected(ConnectionEpoch<'owner>),
     Retry(ConnectionEpoch<'owner>, Duration),
     Lost(ConnectionEpoch<'owner>, Error),
-    Frame(ConnectionEpoch<'owner>, usize),
+    Frame(ConnectionEpoch<'owner>),
     Activity,
     WaitDeadline,
     Idle,
@@ -497,18 +573,13 @@ pub struct StatisticsHandle<
 > {
     core: Core<'owner, A, N, W, WW, T>,
     subsystem: Vec<u8>,
-    limits: Limits,
     clock_source: ClockSource,
     clock_subscription: Option<Box<dyn gnunet_service_runtime::clock::ClockSubscription>>,
     clock_revision: u64,
-    pending_frame: Option<(ConnectionEpoch<'owner>, usize)>,
     scheduler: Scheduler<'owner>,
     io_epoch: Option<ConnectionEpoch<'owner>>,
-    stream: Option<Connection>,
+    reader: Option<FrameReader>,
     connecting: Option<Connect>,
-    input: Vec<u8>,
-    used: usize,
-    expected: usize,
     watch_names: Vec<u8>,
     timer: Option<Pin<Box<Sleep>>>,
     last_io_error: Option<io::Error>,
@@ -544,7 +615,9 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         let Some(core) = Core::new(instance, subsystem, enabled)? else {
             return Ok(None);
         };
-        if !(4..=65535).contains(&limits.max_frame_bytes) || limits.write_chunk_bytes == 0 {
+        if !(HEADER_LEN..=MAX_MESSAGE_SIZE).contains(&limits.max_frame_bytes)
+            || limits.write_chunk_bytes == 0
+        {
             return Err(Error::InvalidInput.into());
         }
         let clock_source = source.clock();
@@ -552,18 +625,13 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         Ok(Some(Self {
             core,
             subsystem: subsystem.to_vec(),
-            limits,
             clock_source,
             clock_subscription: Some(clock_subscription),
             clock_revision: 0,
-            pending_frame: None,
-            scheduler: Scheduler::new(limits.max_frame_bytes, source)?,
+            scheduler: Scheduler::new(limits, source),
             io_epoch: None,
-            stream: None,
+            reader: None,
             connecting: None,
-            input: bytes(limits.max_frame_bytes)?,
-            used: 0,
-            expected: 4,
             watch_names: bytes(N)?,
             timer: None,
             last_io_error: None,
@@ -622,7 +690,6 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
             core: &mut self.core,
             scheduler: &mut self.scheduler,
             subsystem: &self.subsystem,
-            limits: self.limits,
             clock_source: &self.clock_source,
             register_allowed: false,
         }
@@ -633,13 +700,11 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         context
     }
     fn sync_transport(&mut self) {
+        self.scheduler.sync_epoch(self.core.connection_epoch());
         if self.io_epoch != self.scheduler.epoch {
-            self.stream = None;
+            self.reader = None;
             self.connecting = None;
-            self.used = 0;
-            self.expected = 4;
             self.io_epoch = self.scheduler.epoch;
-            self.pending_frame = None;
         }
         if self.core.is_closed() {
             self.clock_subscription = None;
@@ -647,10 +712,11 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         }
     }
     fn pump(&mut self) -> Result<(), IpcError> {
-        self.scheduler
-            .pump(&mut self.core, &self.clock_source, true)?;
+        let result = self
+            .scheduler
+            .pump(&mut self.core, &self.clock_source, true);
         self.sync_transport();
-        Ok(())
+        result.map_err(Into::into)
     }
     /// Queue an absolute value, using this handle's creating subsystem.
     pub fn set(
@@ -711,17 +777,11 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
             AbsoluteTime::from_micros(0)
         };
         self.core.begin_destroy(sync_first, now)?;
-        match self.pump() {
-            Err(IpcError::Io(error))
-                if gnunet_client_host::resolution::PortError::from_io(&error).is_some() =>
-            {
-                self.scheduler.remember_clock_error(&error);
-            }
-            Err(error) => return Err(error),
-            Ok(()) => {}
-        }
+        let result = self
+            .scheduler
+            .pump_admitted(&mut self.core, &self.clock_source, true);
         self.sync_transport();
-        Ok(())
+        result
     }
     /// Select a finite processing-confirmation budget independently of retry
     /// backoff. Queue admission and real DISCONNECT/CONFIRM semantics match
@@ -813,7 +873,6 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         if self.core.connection_epoch() == Some(epoch) {
             self.core.prepare_connection_lost(epoch, cause)?;
         }
-        self.scheduler.epoch = self.core.connection_epoch();
         self.sync_transport();
         Ok(IoEvent::Lost(epoch, cause))
     }
@@ -856,9 +915,10 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         if self.scheduler.len == 0 {
             return Poll::Pending;
         }
-        let Some(stream) = self.stream.as_ref() else {
+        let Some(reader) = self.reader.as_ref() else {
             return Poll::Pending;
         };
+        let stream = reader.connection();
         match stream.poll_write_ready(context) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => {
@@ -880,15 +940,15 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Poll::Ready(Ok(IoEvent::WaitDeadline));
         }
-        let index = self.scheduler.head;
-        let envelope = &self.scheduler.envelopes[index];
-        let frame = envelope.frame.ok_or(Error::Stale)?;
+        let envelope = &mut self.scheduler.envelopes[self.scheduler.head];
+        let sending = envelope.sending.as_mut().ok_or(Error::Stale)?;
+        let frame = sending.frame;
         let end = frame.len.min(
-            envelope
+            sending
                 .written
-                .saturating_add(self.limits.write_chunk_bytes),
+                .saturating_add(self.scheduler.limits.write_chunk_bytes),
         );
-        let result = stream.try_write(&envelope.bytes[envelope.written..end]);
+        let result = stream.try_write(&envelope.bytes[sending.written..end]);
         let count = match result {
             // client.c treats an actual zero-byte send like EAGAIN: an
             // irreversible first attempt, but not a full frame or remote ACK.
@@ -905,15 +965,14 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
                 return Poll::Ready(self.lose(frame.epoch, Error::Io));
             }
         };
-        let envelope = &mut self.scheduler.envelopes[index];
         if let Some(count) = count {
-            envelope.written += count;
+            sending.written += count;
         }
-        if envelope.written == frame.len {
+        if sending.written == frame.len {
             self.core.on_frame_written(frame.epoch, frame.transmit)?;
             self.scheduler.pop();
-        } else if !envelope.first_attempt {
-            envelope.first_attempt = true;
+        } else if !sending.first_attempt {
+            sending.first_attempt = true;
             self.core
                 .on_first_send_attempt(frame.epoch, frame.transmit)?;
         }
@@ -928,7 +987,7 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Poll::Ready(Ok(IoEvent::WaitDeadline));
         }
-        let Some(stream) = self.stream.as_mut() else {
+        let Some(reader) = self.reader.as_mut() else {
             return Poll::Pending;
         };
         let epoch = self.io_epoch.ok_or(Error::Stale)?;
@@ -942,45 +1001,28 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return Poll::Ready(Ok(IoEvent::WaitDeadline));
         }
-        let mut read = ReadBuf::new(&mut self.input[self.used..self.expected]);
-        match Pin::new(stream).poll_read(context, &mut read) {
+        match reader.poll_read(context) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => {
+            Poll::Ready(Err(FrameReadError::Io(error))) => {
                 self.last_io_error = Some(error);
                 Poll::Ready(self.lose(epoch, Error::Io))
             }
-            Poll::Ready(Ok(())) => {
-                let count = read.filled().len();
-                if count == 0 {
-                    return Poll::Ready(self.lose(
-                        epoch,
-                        if self.used == 0 {
-                            Error::Io
-                        } else {
-                            Error::Truncated
-                        },
-                    ));
-                }
-                self.used += count;
-                if self.used == 4 {
-                    let header = match MessageHeader::decode(&self.input[..4]) {
-                        Ok(header) => header,
-                        Err(error) => return Poll::Ready(self.lose(epoch, error)),
-                    };
-                    if header.size() > self.input.len() {
-                        return Poll::Ready(self.lose(epoch, Error::Capacity));
-                    }
-                    self.expected = header.size();
-                }
-                if self.used == self.expected {
-                    let size = self.expected;
-                    self.used = 0;
-                    self.expected = 4;
-                    Poll::Ready(Ok(IoEvent::Frame(epoch, size)))
-                } else {
-                    Poll::Ready(Ok(IoEvent::Activity))
-                }
+            Poll::Ready(Ok(ReadStep::Eof)) => Poll::Ready(self.lose(epoch, Error::Io)),
+            Poll::Ready(Err(FrameReadError::Truncated)) => {
+                Poll::Ready(self.lose(epoch, Error::Truncated))
             }
+            Poll::Ready(Err(FrameReadError::MalformedLength)) => {
+                Poll::Ready(self.lose(epoch, Error::InvalidInput))
+            }
+            Poll::Ready(Err(FrameReadError::FrameLimit | FrameReadError::Allocation)) => {
+                Poll::Ready(self.lose(epoch, Error::Capacity))
+            }
+            Poll::Ready(Ok(ReadStep::Progress { complete: true, .. })) => {
+                Poll::Ready(Ok(IoEvent::Frame(epoch)))
+            }
+            Poll::Ready(Ok(ReadStep::Progress {
+                complete: false, ..
+            })) => Poll::Ready(Ok(IoEvent::Activity)),
         }
     }
     fn register_socket_failure(
@@ -1055,7 +1097,7 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
             }
             return self.poll_timer(context, deadline);
         };
-        if self.stream.is_none() {
+        if self.reader.is_none() {
             if let Some(error) = &self.scheduler.socket_port_error {
                 return Poll::Ready(Err(IpcError::Io(error.to_io())));
             }
@@ -1090,7 +1132,8 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
                 match Pin::new(connecting).poll(context) {
                     Poll::Ready(Ok(stream)) => {
                         self.connecting = None;
-                        self.stream = Some(stream);
+                        let limit = self.scheduler.limits.max_frame_bytes;
+                        self.reader = Some(FrameReader::new(stream, limit, limit)?);
                         self.scheduler.socket_retry = None;
                         return Poll::Ready(Ok(IoEvent::Connected(epoch)));
                     }
@@ -1142,6 +1185,11 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
         ) -> GetFlow,
     ) -> Result<Progress, IpcError> {
         let progress = self.drive_step(deadline, callback).await?;
+        if self.core.is_idle()
+            && let Some(reader) = &mut self.reader
+        {
+            reader.trim_idle();
+        }
         if progress == Progress::Activity {
             tokio::task::yield_now().await;
         }
@@ -1184,12 +1232,13 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
             self.pump()?;
             return Ok(Progress::Closed);
         }
-        let event = if let Some((epoch, size)) = self.pending_frame.take() {
-            IoEvent::Frame(epoch, size)
+        let event = if let Some(epoch) = self.io_epoch
+            && self.reader.as_ref().and_then(FrameReader::frame).is_some()
+        {
+            IoEvent::Frame(epoch)
         } else {
             poll_fn(|context| self.poll_io(context, deadline)).await?
         };
-        let mut flow_target = None;
         match event {
             IoEvent::WaitDeadline => return Ok(Progress::WaitDeadline),
             IoEvent::Idle => return Ok(Progress::Idle),
@@ -1221,44 +1270,43 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
             IoEvent::Lost(epoch, cause) => {
                 callback(Event::ConnectionLost { epoch, cause }, &mut self.context());
             }
-            IoEvent::Frame(epoch, size) => {
-                let now = match clock_now(&self.clock_source) {
-                    Ok(now) => now,
-                    Err(error) => {
-                        self.pending_frame = Some((epoch, size));
-                        return Err(error);
-                    }
-                };
-                let inbound = self.core.receive_staged(epoch, &self.input[..size], now);
-                match inbound {
+            IoEvent::Frame(epoch) => self.dispatch_frame(epoch, &mut callback)?,
+        }
+        self.pump()?;
+        Ok(Progress::Activity)
+    }
+
+    fn dispatch_frame(
+        &mut self,
+        epoch: ConnectionEpoch<'owner>,
+        callback: &mut impl FnMut(
+            Event<'owner, '_>,
+            &mut CallbackContext<'owner, '_, A, N, W, WW, T>,
+        ) -> GetFlow,
+    ) -> Result<(), IpcError> {
+        // A time-source refusal leaves the complete frame on this same reader.
+        let now = clock_now(&self.clock_source)?;
+        let reader = self.reader.as_mut().ok_or(Error::Stale)?;
+        let mut context = CallbackContext {
+            core: &mut self.core,
+            scheduler: &mut self.scheduler,
+            subsystem: &self.subsystem,
+            clock_source: &self.clock_source,
+            register_allowed: false,
+        };
+        let receive_error = reader
+            .consume_frame(|input| -> Result<_, Error> {
+                match context.core.receive_staged(epoch, input, now) {
                     Ok(Inbound::None) => {}
                     Ok(Inbound::GetValue { get, statistic }) => {
-                        let mut context = CallbackContext {
-                            core: &mut self.core,
-                            scheduler: &mut self.scheduler,
-                            subsystem: &self.subsystem,
-                            limits: self.limits,
-                            clock_source: &self.clock_source,
-                            register_allowed: false,
-                        };
-                        flow_target = Some((
-                            get,
-                            callback(Event::GetValue { get, statistic }, &mut context),
-                        ));
+                        let flow = callback(Event::GetValue { get, statistic }, &mut context);
+                        context.core.get_value_result(get, flow)?;
                     }
                     Ok(Inbound::WatchValue {
                         watch,
                         notification,
                     }) => {
-                        let selector = self.core.watch_selector(watch, &mut self.watch_names)?;
-                        let mut context = CallbackContext {
-                            core: &mut self.core,
-                            scheduler: &mut self.scheduler,
-                            subsystem: &self.subsystem,
-                            limits: self.limits,
-                            clock_source: &self.clock_source,
-                            register_allowed: false,
-                        };
+                        let selector = context.core.watch_selector(watch, &mut self.watch_names)?;
                         callback(
                             Event::WatchValue {
                                 watch,
@@ -1268,23 +1316,19 @@ impl<'owner, const A: usize, const N: usize, const W: usize, const WW: usize, co
                             &mut context,
                         );
                     }
-                    Err(cause) => {
-                        self.pump()?;
-                        // The fixed destroy deadline can expire between the
-                        // read poll and frame dispatch. The core has already
-                        // completed destruction; dispatch its original deadline
-                        // outcome on the next step, without inventing an IO loss.
-                        if cause != Error::Deadline || !self.core.is_closed() {
-                            callback(Event::ConnectionLost { epoch, cause }, &mut self.context());
-                        }
-                    }
+                    Err(error) => return Ok(Some(error)),
                 }
+                Ok(None)
+            })
+            .ok_or(Error::Stale)??;
+        if let Some(cause) = receive_error {
+            self.pump()?;
+            // A destroy deadline reached between reading and dispatch keeps its
+            // original destruction report and does not emit ConnectionLost.
+            if cause != Error::Deadline || !self.core.is_closed() {
+                callback(Event::ConnectionLost { epoch, cause }, &mut self.context());
             }
         }
-        if let Some((get, flow)) = flow_target {
-            self.core.get_value_result(get, flow)?;
-        }
-        self.pump()?;
-        Ok(Progress::Activity)
+        Ok(())
     }
 }

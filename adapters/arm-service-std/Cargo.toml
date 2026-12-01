@@ -15,10 +15,11 @@ gnunet-program-host = { workspace = true, optional = true, features = ["service-
 gnunet-service-startup.workspace = true
 
 gnunet-config.workspace = true
-gnunet-arm-service-core.workspace = true
+gnunet-arm-service-core = { workspace = true, features = ["alloc"] }
 gnunet-arm-core.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-native.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "signal"] }
 socket2.workspace = true
 

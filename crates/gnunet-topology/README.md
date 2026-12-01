@@ -1,11 +1,50 @@
-# TOPOLOGY pure policy
+# TOPOLOGY policy
 
-Default `no_std`/noalloc code exposes finite `Limits` and `VerifiedFrame`. The optional `alloc` engine uses a caller-owned `Rc` allocation domain and checked serials, with no implicit Atomic64/platform requirement. All clock samples, connection/source observations and native effect receipts are explicit inputs. No I/O, task, storage, entropy, key acquisition, or deduplication hash exists here.
+This crate selects HELLO advertisements and connection hints for the
+[TOPOLOGY host](../../adapters/topology-std/README.md). The default `no_std`
+interface exposes `Limits` and `VerifiedFrame` without allocation. Enable
+`alloc` for `Engine`, which takes explicit clock samples, connection
+observations and native send receipts.
 
-`VerifiedFrame::verify` uses the existing `gnunet-hello` parser and actual `verify_at` to tie the full original HELLO_URI bytes to a private verification receipt. It performs signature work when called in production. A structural parser result or caller boolean cannot construct this wrapper. The selected profile is explicit; Reference029 authenticates metadata only and never grants address validation or connection authority. HELLOs without addresses or already expired at admission are not propagated. Accepted original frames are copied under aggregate/per-frame quotas; forwarding preserves the complete original message, including its original reserved/count bytes.
+## HELLO admission
 
-The alloc engine keeps a bounded peer table and one suppression bit per source/recipient pair within the source's four-hour HELLO window. The default64-row table uses512 bytes for these bits; the1024-row maximum uses128KiB. It never sends a peer its own HELLO, maintains a five-minute spacing per recipient, and rotates recipients/sources fairly. Byte-identical duplicate HELLOs keep suppression. A newer-expiration or larger-address-set accepted update changes only that source's revision and clears that source's bits. A late whole write for an old revision cannot suppress the replacement. Old in-flight immutable sends retain their original revision, node allocation and connection generation. A source row cannot be evicted while another row owns an original send referencing it. Expiration removes cached bytes without moving a pending packet or inventing a native completion. Deadline selection scans peer rows rather than a timestamp matrix.
+`VerifiedFrame::verify` binds the original HELLO_URI frame to the result of
+signature verification. `SignatureProfile::Gnunet029` authenticates metadata
+only and grants no address validation or connection authority. The engine
+admits unexpired HELLOs with addresses under per-frame and aggregate byte
+limits. It preserves the complete message, including reserved and count bytes.
 
-`advertisement` and `control` prepare immutable effects without changing business state. Only native admission calls `gossip_queued`/`control_queued`. `gossip_finished` accepts the original effect plus full CORE payload status, which proves no remote delivery. `control_written` means the original cancellation/suggestion bytes were wholly locally written, never that TRANSPORT connected. At less than the target connection count, known peers receive strength1 and existing connections strength2. Strength is local policy only: official wire hints use best-effort priority1 and bandwidth0. An unchanged hint is left intact, preserving TRANSPORT's retry state. Current addresses are discovered/validated by TRANSPORT, including known disconnected neighbours with no local HELLO. Reconsideration is once per minute unless a identity/connection/HELLO event changes policy earlier.
+## Advertisement scheduling
 
-The native adapter supplies exact physical loss before `controls_retired`/`connections_lost`. Any subsequent action is a distinct fresh policy intent; old operations are not rebound or replayed.
+Recipients and sources rotate in slot order, excluding self-advertisements.
+Successful writes are spaced five minutes apart per recipient by default. A
+recipient mask records one bit per source sent in that source's four-hour HELLO
+window. Peer rows grow on admission and are indexed by identity. Each row has
+one inline mask word; higher source slots reserve more words only when preparing
+an advertisement for that recipient. Whole-write receipts do not allocate.
+
+Duplicate HELLOs preserve the current window. An accepted HELLO with a later
+expiration or more addresses begins a new revision and clears that source's
+bits. A late write for an old revision cannot suppress a replacement, including
+after removal and relearning. A reused recipient slot starts with an empty mask.
+
+`advertisement` renews due windows and prepares an immutable intent.
+`gossip_queued` records native admission, binding the intent to its original
+source, recipient, revision and connection. Source eviction waits for all
+admitted sends referencing it to finish or retire, even if its HELLO expires.
+`gossip_finished` records whole local CORE payload writes; it does not attest
+to delivery or peer authentication.
+
+## Connection hints
+
+Below the configured connection target, the engine assigns strength 1 to
+known disconnected peers and strength 2 to connected peers. On the wire these
+are best-effort TRANSPORT hints with priority 1 and bandwidth 0. TRANSPORT
+discovers and validates the addresses. An unchanged hint preserves its retry
+state. The engine reconsiders every minute by default, or earlier when identity,
+connections or HELLOs change.
+
+`control` prepares an intent, `control_queued` records native admission, and
+`control_written` records the whole local cancellation or suggestion write.
+The host supplies original source loss through `controls_retired` and
+`connections_lost`. Later work carries a fresh intent.

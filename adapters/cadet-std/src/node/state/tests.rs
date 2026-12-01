@@ -7,13 +7,15 @@
 use super::*;
 use gnunet_cadet::{
     service as app,
-    tunnel::{SkippedSlot, Storage, identity_dh},
+    tunnel::{SkippedChainSlot, SkippedSlot, Storage, identity_dh},
 };
 use gnunet_service_runtime::{
     clock::SystemClock, credentials::UnixAccess, service::ServiceOptions,
 };
 use gnunet_wire::official::cadet_peer::CONNECTION_INITIATOR_PURPOSE;
 use std::{path::PathBuf, sync::Arc};
+
+mod association;
 
 struct Draw(u8);
 impl Entropy for Draw {
@@ -94,27 +96,21 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
         let mut sources = identity_dh::Registry::new(&source_domain, &mut source_slots)?;
         let source_binding = sources.bind(local, 1)?;
         let mut skipped1 = [const { SkippedSlot::new() }; 1];
-        let mut staging1 = [const { SkippedSlot::new() }; 1];
+        let mut chains1 = [const { SkippedChainSlot::new() }; 1];
         let mut skipped2 = [const { SkippedSlot::new() }; 1];
-        let mut staging2 = [const { SkippedSlot::new() }; 1];
+        let mut chains2 = [const { SkippedChainSlot::new() }; 1];
         let mut plaintext = [0; 256];
-        let mut ciphertext = [0; 1024];
+        let mut outgoing_plaintext = [0; 256];
         let storage = super::super::Storage {
             contexts,
             channel_domain: &channel_domain,
             tunnels: vec![controller::Stores {
-                first: Storage {
-                    skipped: &mut skipped1,
-                    staging: &mut staging1,
-                },
-                second: Storage {
-                    skipped: &mut skipped2,
-                    staging: &mut staging2,
-                },
+                first: Storage::borrowed(&mut skipped1, &mut chains1)?,
+                second: Storage::borrowed(&mut skipped2, &mut chains2)?,
             }],
             channels: vec![],
             plaintext: &mut plaintext,
-            ciphertext: &mut ciphertext,
+            outgoing_plaintext: &mut outgoing_plaintext,
         };
         let mut state = State::new(
             &mut server,
@@ -136,6 +132,9 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
         let mut book_instance = connection::Instance::new();
         let mut neighbors = [connection::NeighborSlot::new(); 1];
         let mut routes = [connection::RouteSlot::<4>::new(); 4];
+        let mut cid_order = [0; 4];
+        let mut endpoint_order = [0; 4];
+        let mut route_work = [Default::default(); 4];
         let mut origins = [connection::OriginSlot::new(); 1];
         let mut frame_bytes = [[0; 512]; 8];
         let mut frames = frame_bytes
@@ -145,7 +144,12 @@ fn betty_signed_reset_uses_existing_reverse_path_without_replacing_original_rout
             &mut book_instance,
             local,
             &mut neighbors,
-            &mut routes[..route_count],
+            connection::RouteStorage::new(
+                &mut routes[..route_count],
+                &mut cid_order[..route_count],
+                &mut endpoint_order[..route_count],
+                &mut route_work[..route_count],
+            )?,
             &mut origins,
             &mut frames,
             MonoInstant(0),

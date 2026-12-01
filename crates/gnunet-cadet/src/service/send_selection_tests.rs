@@ -169,8 +169,9 @@ fn selection_case(window: u8) -> Result<(), Error> {
     )?;
     let first = service.next_send().ok_or(Error::NotReady)?;
     assert_eq!(first.payload, A1);
-    let first_send = a_owner.queue_send(first.payload, MonoInstant(0))?;
-    let first_admitted = service.send_admitted(first.effect, a_binding, &a_owner, first_send)?;
+    let effect = first.effect;
+    let first_admitted = service.admit_send(effect, a_binding, &mut a_owner, MonoInstant(0))?;
+    let first_send = first_admitted.send();
     for payload in [&A2, &A3] {
         service.receive(
             client,
@@ -211,15 +212,19 @@ fn selection_case(window: u8) -> Result<(), Error> {
             })
             .ok_or(Error::NotReady)?;
         assert_eq!(second.payload, A2);
-        let send = a_owner.queue_send(second.payload, MonoInstant(0))?;
-        let admitted = service.send_admitted(second.effect, a_binding, &a_owner, send)?;
-        pipelined = Some((send, admitted));
+        let effect = second.effect;
+        let admitted = service.admit_send(effect, a_binding, &mut a_owner, MonoInstant(0))?;
+        pipelined = Some((admitted.send(), admitted));
     }
     assert_eq!(a_owner.available_send(), 0);
     let waiting = service.next_send().ok_or(Error::NotReady)?;
     let waiting_effect = waiting.effect;
     let waiting_payload = if window == 1 { A2 } else { A3 };
     assert_eq!(waiting.payload, waiting_payload);
+    assert_eq!(
+        service.admit_send(waiting_effect, a_binding, &mut a_owner, MonoInstant(0)),
+        Err(Error::WouldBlock)
+    );
     // The older blocked A candidate does not hide B's actual free owner.
     let selected = service
         .next_send_where(|sending| {
@@ -229,8 +234,9 @@ fn selection_case(window: u8) -> Result<(), Error> {
         .ok_or(Error::NotReady)?;
     assert_eq!(selected.effect.channel(), b);
     assert_eq!(selected.payload, B1);
-    let b_send = b_owner.queue_send(selected.payload, MonoInstant(0))?;
-    let b_admitted = service.send_admitted(selected.effect, b_binding, &b_owner, b_send)?;
+    let effect = selected.effect;
+    let b_admitted = service.admit_send(effect, b_binding, &mut b_owner, MonoInstant(0))?;
+    let b_send = b_admitted.send();
     for _ in 0..16 {
         assert!(
             service
@@ -277,10 +283,11 @@ fn selection_case(window: u8) -> Result<(), Error> {
         .ok_or(Error::NotReady)?;
     assert_eq!(resumed.effect, waiting_effect);
     assert_eq!(resumed.payload, waiting_payload);
-    let resumed_send = a_owner.queue_send(resumed.payload, MonoInstant(0))?;
+    let effect = resumed.effect;
+    let resumed = service.admit_send(effect, a_binding, &mut a_owner, MonoInstant(0))?;
+    let resumed_send = resumed.send();
     assert_eq!(resumed_send.mid(), if window == 1 { 2 } else { 3 });
     assert!(resumed_send.value() > first_send.value());
-    let _resumed = service.send_admitted(resumed.effect, a_binding, &a_owner, resumed_send)?;
     data_emitted(&mut a_owner, resumed_send, &waiting_payload)?;
     assert_eq!(
         b_owner.receive(

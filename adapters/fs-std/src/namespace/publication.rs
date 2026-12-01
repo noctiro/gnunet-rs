@@ -148,7 +148,7 @@ impl Buffers {
     )]
     pub async fn store_managed_namespace<'id>(
         &mut self,
-        store: Client<'id, '_, '_>,
+        store: Client<'id, '_>,
         key: &KeyFile,
         graph: &mut Graph,
         identifier: &[u8],
@@ -180,7 +180,7 @@ impl Buffers {
     )]
     pub async fn store_identity_namespace<'id>(
         &mut self,
-        store: Client<'id, '_, '_>,
+        store: Client<'id, '_>,
         secret: &EdkeySecret,
         graph: &mut Graph,
         identifier: &[u8],
@@ -210,7 +210,7 @@ impl Buffers {
     )]
     async fn store_namespace_graph<'id>(
         &mut self,
-        mut store: Client<'id, '_, '_>,
+        mut store: Client<'id, '_>,
         key: Authority<'_>,
         graph: &mut Graph,
         identifier: &[u8],

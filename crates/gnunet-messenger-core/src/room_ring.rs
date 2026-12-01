@@ -279,7 +279,7 @@ mod tests {
         let current =
             |peers: &RoomPeers<'_>| peers.announcement(&local).map(|a| (a.hash, a.sequence));
         let mut cells = core::array::from_fn::<_, 2, _>(|_| RoomPeerCell::empty());
-        let mut queue =
+        let (_, mut queue) =
             RoomQueues::fixed(RoomQueueStorage::new(&mut [], &mut cells, &mut [], &mut []));
         let peers = &mut queue.peers;
         peers.push(PeerRow::candidate(local))?;

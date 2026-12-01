@@ -5,6 +5,8 @@
 /// Actual BOX durable-fact and live-replay gate with original bounded loans.
 pub mod box_admission;
 mod format;
+#[cfg(test)]
+mod tests;
 use gnunet_snapshot_host::{
     Namespace,
     backend::{self, Exposure, Store},
@@ -193,9 +195,6 @@ struct Record {
     peer: PeerId,
     stamp: u64,
 }
-fn key(record: &Record) -> (Kind, [u8; 32]) {
-    (record.kind, record.peer.0)
-}
 /// Actual original provider operation token; constructor/domain stay private.
 #[derive(Clone, Debug)]
 pub struct Operation<'id> {
@@ -377,9 +376,8 @@ struct Pending<'id> {
     operation: Operation<'id>,
     job: Job,
     expected: u64,
-    record: Record,
-    index: usize,
-    insert: bool,
+    stamp: u64,
+    update: format::Update,
     canceled: bool,
 }
 /// Explicit actual worker shutdown report. OS fsync/rename can block; neither
@@ -395,13 +393,12 @@ pub struct Shutdown {
 }
 /// One qualified independent DV ledger and one explicit shared disk worker.
 /// No original Request/opaque pure token crosses the worker; only one zeroizing
-/// serialized PUBLIC metadata body does. Drop synchronously joins before scope
+/// public image and its single prepared edit do. Drop joins before scope
 /// guard descriptors drop; explicit shutdown exposes the actual final report.
 #[must_use = "explicitly stop/drain/join the actual worker to retain original results and cleanup errors"]
 pub struct Provider<'id> {
     worker: Option<Worker>,
-    records: Vec<Record>,
-    limit: usize,
+    image: format::Image,
     evidence: Evidence,
     domain: Arc<()>,
     next: u64,
@@ -426,28 +423,32 @@ impl<'id> Provider<'id> {
         if loaded.namespace() != NAMESPACE {
             return Err(fault("loaded-namespace", Protocol::Stale));
         }
-        let mut generation = loaded.generation();
+        let generation = loaded.generation();
         let created = loaded.created_directory();
         let body = loaded.into_body();
-        if generation == 0 && !created {
-            return Err(fault("marked-root-missing-canonical", Protocol::Malformed));
-        }
-        let records = format::decode(&body, generation, limits.records)?;
-        if generation == 0 {
-            let committed = store.commit(0, format::empty_image()?).map_err(disk)?;
+        let (image, generation) = if generation == 0 {
+            if !created {
+                return Err(fault("marked-root-missing-canonical", Protocol::Malformed));
+            }
+            if !body.is_empty() {
+                return Err(fault("genesis-body", Protocol::Malformed));
+            }
+            let mut image = format::Image::empty(bytes)?;
+            let committed = store.commit(0, image.initial_body()?).map_err(disk)?;
             if committed.namespace() != NAMESPACE || committed.generation() != 1 {
                 return Err(fault("genesis-commit-binding", Protocol::Stale));
             }
-            generation = committed.generation();
-        }
+            (image, committed.generation())
+        } else {
+            (format::Image::load(body, bytes)?, generation)
+        };
         let worker = Worker::start(store).map_err(|e| os("worker-start", e))?;
         if worker.namespace() != NAMESPACE {
             return Err(fault("worker-namespace", Protocol::Stale));
         }
         Ok(Self {
             worker: Some(worker),
-            records,
-            limit: limits.records,
+            image,
             evidence: Evidence {
                 namespace: NAMESPACE,
                 generation,
@@ -485,10 +486,6 @@ impl<'id> Provider<'id> {
             request,
         })
     }
-    fn index(&self, request: Request<'_>) -> Result<usize, usize> {
-        self.records
-            .binary_search_by_key(&(request.kind(), request.peer.0), key)
-    }
     fn block(&mut self, error: Error) {
         if self.first.is_none() {
             self.first = Some(error)
@@ -507,7 +504,7 @@ impl<'id> Provider<'id> {
         if request.stamp.is_some() {
             return Err(fault("load-kind", Protocol::InvalidInput));
         }
-        let value = self.index(request).ok().map(|i| self.records[i].stamp);
+        let value = self.image.locate(request.kind(), request.peer).stamp();
         let operation = self.operation(request)?;
         Ok(Loaded {
             operation,
@@ -523,48 +520,41 @@ impl<'id> Provider<'id> {
         let stamp = request
             .stamp
             .ok_or_else(|| fault("store-kind", Protocol::InvalidInput))?;
-        let (index, insert) = match self.index(request) {
-            Ok(i) => {
-                if stamp < self.records[i].stamp {
-                    return Err(fault("watermark-regression", Protocol::StaleGeneration));
-                }
-                if stamp == self.records[i].stamp {
-                    let operation = self.operation(request)?;
-                    return Ok(Admission::Known(Persisted {
-                        operation,
-                        job: None,
-                        stamp,
-                        evidence: self.evidence.clone(),
-                        canceled: false,
-                    }));
-                }
-                (i, false)
+        let kind = request.kind();
+        let location = self.image.locate(kind, request.peer);
+        if let Some(previous) = location.stamp() {
+            if stamp < previous {
+                return Err(fault("watermark-regression", Protocol::StaleGeneration));
             }
-            Err(i) => {
-                if self.records.len() == self.limit {
-                    return Err(fault("record-capacity", Protocol::Capacity));
-                }
-                (i, true)
+            if stamp == previous {
+                let operation = self.operation(request)?;
+                return Ok(Admission::Known(Persisted {
+                    operation,
+                    job: None,
+                    stamp,
+                    evidence: self.evidence.clone(),
+                    canceled: false,
+                }));
             }
-        };
-        let next = self
-            .evidence
-            .generation
+        } else if !self.image.can_insert() {
+            return Err(fault("record-capacity", Protocol::Capacity));
+        }
+        let current = self.evidence.generation;
+        let expected = current
             .checked_add(1)
             .ok_or_else(|| fault("generation", Protocol::Overflow))?;
         let record = Record {
-            kind: request.kind(),
+            kind,
             peer: request.peer,
             stamp,
         };
-        let body = format::encode(&self.records, record, index, insert)?;
+        let (body, update) = self.image.prepare(record, location)?;
         let operation = self.operation(request)?;
-        let expected = self.evidence.generation;
         let worker = self
             .worker
             .as_mut()
             .ok_or_else(|| fault("worker-closed", Protocol::Closed))?;
-        let job = match worker.submit(expected, body) {
+        let job = match worker.submit(current, body) {
             Ok(job) => job,
             Err((reason, _body)) => {
                 let error = fault("worker-admission", reason);
@@ -574,34 +564,17 @@ impl<'id> Provider<'id> {
                 return Err(error);
             }
         };
-        if job.namespace() != NAMESPACE {
-            let error = Arc::new(Fault {
-                stage: "job-namespace",
-                uncertain: true,
-                cause: Cause::Protocol(Protocol::OutcomeUnknown),
-            });
-            self.pending = Some(Pending {
-                operation: operation.clone(),
-                job: job.clone(),
-                expected,
-                record,
-                index,
-                insert,
-                canceled: false,
-            });
-            self.block(error);
-            return Ok(Admission::Queued { operation, job });
-        }
-        let _checked_generation = next;
         self.pending = Some(Pending {
             operation: operation.clone(),
             job: job.clone(),
             expected,
-            record,
-            index,
-            insert,
+            stamp,
+            update,
             canceled: false,
         });
+        if job.namespace() != NAMESPACE {
+            self.block(fault("job-namespace", Protocol::OutcomeUnknown));
+        }
         Ok(Admission::Queued { operation, job })
     }
     /// Callback cancellation never revokes an admitted filesystem mutation.
@@ -637,45 +610,43 @@ impl<'id> Provider<'id> {
         }
     }
     fn completion(&mut self, completion: Completion) -> Event<'id> {
-        let Some(pending) = self.pending.as_ref() else {
+        let Some(pending) = self.pending.take() else {
             return self.failed(fault(
                 "completion-without-original",
                 Protocol::OutcomeUnknown,
             ));
         };
-        if completion.job() != &pending.job || completion.job().namespace() != NAMESPACE {
-            return self.failed(Arc::new(Fault {
-                stage: "completion-original",
-                uncertain: true,
-                cause: Cause::Protocol(Protocol::OutcomeUnknown),
-            }));
-        }
-        let (_job, result) = completion.into_parts();
-        let committed = match result {
-            Ok(c) => c,
-            Err(e) => return self.failed(disk(e)),
-        };
-        if committed.namespace() != NAMESPACE
-            || pending.expected.checked_add(1) != Some(committed.generation())
-        {
-            return self.failed(Arc::new(Fault {
-                stage: "commit-generation",
-                uncertain: true,
-                cause: Cause::Protocol(Protocol::OutcomeUnknown),
-            }));
-        }
-        let Some(pending) = self.pending.take() else {
-            return self.failed(Arc::new(Fault {
-                stage: "lost-original-after-commit",
-                uncertain: true,
-                cause: Cause::Protocol(Protocol::OutcomeUnknown),
-            }));
-        };
-        if pending.insert {
-            self.records.insert(pending.index, pending.record)
+        let (job, result) = completion.into_parts();
+        let result = if job != pending.job || job.namespace() != NAMESPACE {
+            Err(fault("completion-original", Protocol::OutcomeUnknown))
         } else {
-            self.records[pending.index] = pending.record
-        }
+            result.map_err(disk).and_then(|committed| {
+                if committed.namespace() != NAMESPACE || pending.expected != committed.generation()
+                {
+                    return Err(fault("commit-generation", Protocol::OutcomeUnknown));
+                }
+                self.image.install(pending.update).map_err(|reason| {
+                    Arc::new(Fault {
+                        stage: "install-catalog",
+                        uncertain: true,
+                        cause: Cause::Protocol(reason),
+                    })
+                })?;
+                Ok(committed)
+            })
+        };
+        let committed = match result {
+            Ok(committed) => committed,
+            Err(error) => {
+                self.block(error.clone());
+                return Event::Failed {
+                    operation: Some(pending.operation),
+                    job: Some(pending.job),
+                    canceled: pending.canceled,
+                    error,
+                };
+            }
+        };
         self.evidence = Evidence {
             namespace: committed.namespace(),
             generation: committed.generation(),
@@ -684,7 +655,7 @@ impl<'id> Provider<'id> {
         Event::Committed(Persisted {
             operation: pending.operation,
             job: Some(pending.job),
-            stamp: pending.record.stamp,
+            stamp: pending.stamp,
             evidence: self.evidence.clone(),
             canceled: pending.canceled,
         })

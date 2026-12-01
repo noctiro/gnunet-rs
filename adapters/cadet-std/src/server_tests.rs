@@ -940,7 +940,14 @@ fn independent_management_snapshots_partial_loss_and_application_origins_stay_se
                     .ok_or("fresh query report missing")?
                     .snapshot
             );
-            server.close_all(&mut |_| {})?;
+            let current: Vec<_> = server.clients().collect();
+            let mut closed = Vec::new();
+            server.close_all(&mut |event| {
+                if let Event::Closed { loss, .. } = event {
+                    closed.push(loss.client);
+                }
+            })?;
+            assert_eq!(closed, current, "close reports follow native slot order");
             assert_eq!(server.report().accepted, 4);
             assert_eq!(server.report().closed, 4);
             Ok::<(), Failure>(())
@@ -997,20 +1004,21 @@ fn original_destroy_drain_survives_sender_eof_until_destination_write() -> Resul
             channel: CLIENT_CHANNEL_BOUNDARY + 1, peer: [2; 32], port: [4; 64], options: 0,
         }).await?;
         until(&mut server, &listeners, |server| server.report().inputs == 7, &mut |_| {}).await?;
-        let original_hard = server.drains.iter().flatten().find(|drain| drain.channel == outgoing)
-            .ok_or("missing original drain bound")?.hard;
+        let original_bound = server.drains.recorded(outgoing).ok_or("missing original drain bound")?;
         drop(sender);
-        until(&mut server, &listeners, |server| server.peers.iter().flatten().any(|peer| peer.retiring.is_some()), &mut |_| {}).await?;
+        until(&mut server, &listeners, |server| server.peers.values().any(|peer| peer.retiring.is_some()), &mut |_| {}).await?;
         assert!(matches!(server.core.receive(outgoing.client(), Request::PortOpen { port: [9; 64] }), Err(ProtocolError::Closed)));
         assert!(server.next_open().is_none(), "lost source left a new remote open dispatchable");
-        assert_eq!(server.drains.iter().flatten().find(|drain| drain.channel == outgoing)
-            .ok_or("sender EOF discarded its original drain")?.hard, original_hard);
+        let after_eof = server.drains.recorded(outgoing).ok_or("sender EOF discarded its original drain")?;
+        assert_eq!(after_eof.hard(), original_bound.hard());
+        assert_eq!(after_eof.expires(), original_bound.expires());
         request(&mut receiver, Request::Ack { channel: 0 }).await?;
         until(&mut server, &listeners, |server| server.report().written_frames == 9 && server.report().closed == 1, &mut |_| {}).await?;
         let second = frame(&mut receiver).await?;
         assert_eq!(Response::decode(&second)?, Response::Data { channel: 0, priority: 2, messages: &BATCH });
         let terminal = frame(&mut receiver).await?;
         assert_eq!(Response::decode(&terminal)?, Response::ChannelDestroy { channel: 0 });
+        assert!(server.drains.recorded(outgoing).is_none());
         server.close_all(&mut |_| {})?;
         Ok(())
     })

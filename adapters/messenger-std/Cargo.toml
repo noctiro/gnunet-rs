@@ -8,7 +8,7 @@ license.workspace = true
 gnunet-cadet-host.workspace = true
 gnunet-client-host.workspace = true
 gnunet-crypto.workspace = true
-gnunet-messenger-core = { workspace = true, features = ["alloc"] }
+gnunet-messenger-core = { workspace = true, features = ["std"] }
 gnunet-native.workspace = true
 gnunet-pils = { workspace = true, features = ["alloc"] }
 gnunet-pils-host.workspace = true

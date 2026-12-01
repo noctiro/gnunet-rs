@@ -79,6 +79,22 @@ pub(super) fn check_bounds(
     })
 }
 
+/// Transfer only when the entire backing allocation fits. A narrower copy
+/// can still fit when an earlier owner reserved IPC prefix space.
+pub(super) fn retain(mut frame: FrameInput<'_>, room: usize) -> Result<FrameBuffer, Failure> {
+    if let Some(body) = frame.take_buffer(0..=usize::MAX, room) {
+        return Ok(body);
+    }
+    if frame.bytes().len() > room {
+        return Err(Failure::deferred(Protocol::Capacity));
+    }
+    let body = FrameBuffer::copy_from(frame.bytes(), 0).map_err(Failure::deferred)?;
+    if body.retained_bytes() > room {
+        return Err(Failure::deferred(Protocol::Capacity));
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 #[path = "admission/tests.rs"]
 mod tests;

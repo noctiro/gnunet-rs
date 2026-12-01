@@ -1,6 +1,7 @@
 //! Actual bounded app IPC and official CADET CLIENT scheduling; all partial
 //! bodies stay with their original native owner across cancelled waiting futures.
 use gnunet_cadet_host as cadet;
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{Deadline, RuntimeClock},
@@ -18,7 +19,6 @@ use gnunet_wire::official::{
     Frame, MessageHeader, cadet::MAX_APPLICATION_MESSAGE_SIZE, message_type as mt,
 };
 use std::{
-    collections::VecDeque,
     fmt,
     future::{Future, poll_fn},
     io,
@@ -34,11 +34,20 @@ mod apps;
 mod peers;
 struct App {
     client: CoreClient,
-    io: Framed<u64>,
-    held: Option<(OwnedFrame, u64, Instant)>,
-    writes: VecDeque<(u64, Instant)>,
+    io: Framed<Instant>,
+    held: Option<(OwnedFrame, Instant)>,
     cursor: usize,
     read_hard: Option<Instant>,
+}
+impl App {
+    fn native_deadline(&self) -> Option<Instant> {
+        self.io
+            .front_origin()
+            .into_iter()
+            .chain(self.held.as_ref().map(|(_, hard)| *hard))
+            .chain(self.read_hard)
+            .min()
+    }
 }
 struct Bound<'id> {
     client: CoreClient,
@@ -93,10 +102,10 @@ pub struct Server<'id, 'slots> {
     core: Service,
     cadet: cadet::Client<'id, 'slots>,
     codec: Zlib,
-    apps: Vec<Option<App>>,
-    ports: Vec<Option<Bound<'id>>>,
-    peers: Vec<Option<Peer<'id>>>,
-    opens: Vec<Option<Opening>>,
+    apps: PackedSlots<App>,
+    ports: PackedSlots<Bound<'id>>,
+    peers: PackedSlots<Peer<'id>>,
+    opens: PackedSlots<Opening>,
     pending: Option<Pending<'id>>,
     read_hard: Option<Instant>,
     limits: Limits,
@@ -106,7 +115,6 @@ pub struct Server<'id, 'slots> {
     clock: Arc<dyn RuntimeClock>,
     logical: Option<(u64, Deadline)>,
     timer: Pin<Box<Sleep>>,
-    next_output: u64,
     cursor: usize,
     peer_cursor: usize,
     class: usize,
@@ -114,12 +122,6 @@ pub struct Server<'id, 'slots> {
     shutdown: Option<ShutdownMode>,
     stopped: bool,
     report: Report,
-}
-fn slots<T>(n: usize) -> Result<Vec<Option<T>>, Fault> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
-    v.resize_with(n, || None);
-    Ok(v)
 }
 fn buffer(n: usize) -> Result<Vec<u8>, Fault> {
     let mut v = Vec::new();
@@ -149,10 +151,10 @@ impl<'id, 'slots> Server<'id, 'slots> {
             core,
             cadet,
             codec: Zlib::new(),
-            apps: slots(limits.clients)?,
-            ports: slots(limits.ports)?,
-            peers: slots(limits.channels)?,
-            opens: slots(limits.channels)?,
+            apps: PackedSlots::new(limits.clients)?,
+            ports: PackedSlots::new(limits.ports)?,
+            peers: PackedSlots::new(limits.channels)?,
+            opens: PackedSlots::new(limits.channels)?,
             pending: None,
             read_hard: None,
             limits,
@@ -162,7 +164,6 @@ impl<'id, 'slots> Server<'id, 'slots> {
             clock,
             logical: None,
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
-            next_output: 0,
             cursor: 0,
             peer_cursor: 0,
             class: 0,
@@ -211,20 +212,19 @@ impl<'id, 'slots> Server<'id, 'slots> {
             io_slice_bytes: self.limits.io_slice_bytes,
         }
     }
-    fn peer_index(&self, channel: cadet::Channel<'id>) -> Option<usize> {
+    fn peer_slot(&self, channel: cadet::Channel<'id>) -> Option<PackedSlot> {
         self.peers
             .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.channel == channel))
+            .find_map(|(slot, peer)| (peer.channel == channel).then_some(slot))
     }
-    fn op_index(&self, operation: &Operation) -> Option<usize> {
-        self.peers.iter().position(|p| {
-            p.as_ref()
-                .is_some_and(|p| p.operation.as_ref() == Some(operation))
-        })
+    fn op_slot(&self, operation: &Operation) -> Option<PackedSlot> {
+        self.peers
+            .iter()
+            .find_map(|(slot, peer)| (peer.operation.as_ref() == Some(operation)).then_some(slot))
     }
-    fn mark_close(&mut self, index: usize) -> Result<(), Error> {
+    fn mark_close(&mut self, slot: PackedSlot) -> Result<(), Error> {
         let hard = self.hard()?;
-        let p = self.peers[index].as_mut().ok_or(Fault::Stale)?;
+        let p = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
         p.closing = true;
         p.hard.get_or_insert(hard);
         p.send = None;
@@ -233,8 +233,12 @@ impl<'id, 'slots> Server<'id, 'slots> {
         p.input = None;
         Ok(())
     }
-    fn finish_peer(&mut self, index: usize) -> Result<(), Error> {
-        let p = self.peers[index].take().ok_or(Fault::Stale)?;
+    fn finish_peer(&mut self, slot: PackedSlot) -> Result<(), Error> {
+        let p = self
+            .peers
+            .remove_retaining_initial_capacity(slot)
+            .ok_or(Fault::Stale)?;
+        self.peers.reclaim_sparse_capacity();
         if let Some(operation) = p.operation {
             self.core.retired(&operation)?;
         }
@@ -257,9 +261,10 @@ impl<'id, 'slots> Server<'id, 'slots> {
         self.shutdown = Some(ShutdownMode::Immediate);
         self.core.shutdown();
         let mut failure = None;
-        for i in 0..self.apps.len() {
-            if self.apps[i].is_some()
-                && let Err(e) = self.stop_app(i, CloseCause::Shutdown, &mut observe)
+        let mut next = 0;
+        while let Some(slot) = self.apps.first_slot_from(next) {
+            next = slot.after();
+            if let Err(e) = self.stop_app(slot, CloseCause::Shutdown, &mut observe)
                 && failure.is_none()
             {
                 failure = Some(e)
@@ -283,25 +288,30 @@ impl<'id, 'slots> Server<'id, 'slots> {
         }
         self.pending = None;
         self.read_hard = None;
-        for i in 0..self.peers.len() {
-            if self.peers[i].is_some()
-                && let Err(e) = self.finish_peer(i)
+        let mut next = 0;
+        while let Some(slot) = self.peers.first_slot_from(next) {
+            next = slot.after();
+            if let Err(e) = self.finish_peer(slot)
                 && failure.is_none()
             {
                 failure = Some(e)
             }
         }
-        for i in 0..self.opens.len() {
-            if let Some(open) = self.opens[i].take()
+        let mut next = 0;
+        while let Some(slot) = self.opens.first_slot_from(next) {
+            next = slot.after();
+            if let Some(open) = self.opens.remove(slot)
                 && let Err(e) = self.core.retired(&open.operation)
                 && failure.is_none()
             {
                 failure = Some(e.into())
             }
         }
-        for i in 0..self.ports.len() {
-            if self.ports[i].as_ref().is_some_and(|bound| bound.closing) {
-                let Some(bound) = self.ports[i].take() else {
+        let mut next = 0;
+        while let Some(slot) = self.ports.first_slot_from(next) {
+            next = slot.after();
+            if self.ports.get(slot).is_some_and(|bound| bound.closing) {
+                let Some(bound) = self.ports.remove(slot) else {
                     continue;
                 };
                 if let Err(e) = self.core.listener_closed(&bound.client)
@@ -312,7 +322,9 @@ impl<'id, 'slots> Server<'id, 'slots> {
             }
         }
         self.consume_shutdown_effects(&mut observe, &mut failure);
-        self.ports.iter_mut().for_each(|bound| *bound = None);
+        self.apps.clear();
+        self.peers.clear();
+        self.ports.clear();
         self.logical = None;
         if !self.core.is_quiescent() && failure.is_none() {
             failure = Some(Fault::NotReady.into());
@@ -342,10 +354,8 @@ impl<'id, 'slots> Server<'id, 'slots> {
             let result = match effect {
                 Effect::Close { operation } => self.core.retired(&operation),
                 Effect::Unlisten { client, .. } => {
-                    for slot in &mut self.ports {
-                        if slot.as_ref().is_some_and(|bound| bound.client == client) {
-                            *slot = None;
-                        }
+                    if let Some(slot) = self.port_slot(&client) {
+                        drop(self.ports.remove(slot));
                     }
                     self.core.listener_closed(&client)
                 }
@@ -378,8 +388,7 @@ impl<'id, 'slots> Server<'id, 'slots> {
         listeners: &[Listener<'_>],
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        if self.shutdown.is_some() || !self.accept.ready() || self.apps.iter().all(Option::is_some)
-        {
+        if self.shutdown.is_some() || !self.accept.ready() || self.apps.is_full() {
             return Poll::Pending;
         }
         for n in 0..listeners.len() {
@@ -409,8 +418,7 @@ impl<'id, 'slots> Server<'id, 'slots> {
             .into_iter()
             .chain(
                 self.peers
-                    .iter()
-                    .flatten()
+                    .values()
                     .filter(|p| p.operation.is_none() && !p.closing)
                     .map(|p| p.expires),
             )
@@ -434,11 +442,13 @@ impl<'id, 'slots> Server<'id, 'slots> {
                     self.logical = None;
                     let now = self.now()?;
                     self.core.expire(now);
-                    for i in 0..self.peers.len() {
-                        if self.peers[i].as_ref().is_some_and(|p| {
+                    let mut next = 0;
+                    while let Some(slot) = self.peers.first_slot_from(next) {
+                        next = slot.after();
+                        if self.peers.get(slot).is_some_and(|p| {
                             p.operation.is_none() && !p.closing && now >= p.expires
                         }) {
-                            self.mark_close(i)?;
+                            self.mark_close(slot)?;
                         }
                     }
                     return Ok(true);
@@ -449,27 +459,24 @@ impl<'id, 'slots> Server<'id, 'slots> {
     }
     fn hard_limits(&mut self, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Error> {
         let now = Instant::now();
-        for i in 0..self.apps.len() {
-            if self.apps[i].as_ref().is_some_and(|a| {
-                a.writes.front().is_some_and(|(_, d)| now >= *d)
-                    || a.held.as_ref().is_some_and(|(_, _, d)| now >= *d)
-                    || a.read_hard.is_some_and(|d| now >= d)
-            }) {
-                self.stop_app(i, CloseCause::Deadline, observe)?;
-                return Ok(true);
-            }
+        let expired = self.apps.ordered_from(0).find_map(|(slot, app)| {
+            app.native_deadline()
+                .is_some_and(|due| now >= due)
+                .then_some(slot)
+        });
+        if let Some(slot) = expired {
+            self.stop_app(slot, CloseCause::Deadline, observe)?;
+            return Ok(true);
         }
         if self.read_hard.is_some_and(|d| now >= d)
             || self.pending.as_ref().is_some_and(|p| now >= p.hard)
             || self
                 .peers
-                .iter()
-                .flatten()
+                .values()
                 .any(|p| p.hard.is_some_and(|d| now >= d))
             || self
                 .ports
-                .iter()
-                .flatten()
+                .values()
                 .any(|p| p.hard.is_some_and(|d| now >= d))
         {
             // Shared native frame cannot be spliced or transferred to a new MQ.
@@ -480,11 +487,7 @@ impl<'id, 'slots> Server<'id, 'slots> {
                 return Ok(true);
             }
             // Already detached old MQ has no live channel bytes to drain.
-            for i in 0..self.peers.len() {
-                if self.peers[i].is_some() {
-                    self.finish_peer(i)?;
-                }
-            }
+            self.finish_peers()?;
             return self.retire_closed_ports();
         }
         Ok(false)
@@ -494,16 +497,9 @@ impl<'id, 'slots> Server<'id, 'slots> {
             .into_iter()
             .chain(self.read_hard)
             .chain(self.pending.iter().map(|p| p.hard))
-            .chain(self.peers.iter().flatten().filter_map(|p| p.hard))
-            .chain(self.ports.iter().flatten().filter_map(|p| p.hard))
-            .chain(self.apps.iter().flatten().flat_map(|a| {
-                a.writes
-                    .front()
-                    .map(|(_, d)| *d)
-                    .into_iter()
-                    .chain(a.held.as_ref().map(|(_, _, d)| *d))
-                    .chain(a.read_hard)
-            }))
+            .chain(self.peers.values().filter_map(|p| p.hard))
+            .chain(self.ports.values().filter_map(|p| p.hard))
+            .chain(self.apps.values().filter_map(App::native_deadline))
             .min();
         if let Some(at) = at {
             self.timer.as_mut().reset(at);
@@ -531,10 +527,10 @@ impl<'id, 'slots> Server<'id, 'slots> {
             return Poll::Ready(Ok(Progress::Activity));
         }
         if self.shutdown.is_some()
-            && self.apps.iter().all(Option::is_none)
-            && self.peers.iter().all(Option::is_none)
-            && self.opens.iter().all(Option::is_none)
-            && self.ports.iter().all(Option::is_none)
+            && self.apps.is_empty()
+            && self.peers.is_empty()
+            && self.opens.is_empty()
+            && self.ports.is_empty()
         {
             let stopped = self.shutdown(&mut *observe);
             return Poll::Ready(match stopped.failure {

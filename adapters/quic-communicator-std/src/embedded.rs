@@ -25,7 +25,7 @@ pub struct Settings {
     pub tls: Tls,
     /// Bounded runtime and per-connection resources.
     pub limits: Limits,
-    /// Maximum retained receive-slab and loan metadata bytes.
+    /// Budget for receive bodies at full capacity and their loan metadata.
     pub frame_pool_bytes: usize,
     /// Paced hints for the original native interface classification scanner.
     pub network_changes: NetworkChanges,

@@ -3,48 +3,73 @@
 use crate::{engine::Core, state::*, *};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+use core::num::NonZeroU64;
 use gnunet_types::Error as Fault;
 #[cfg(feature = "alloc")]
 use zeroize::Zeroizing;
 mod codec;
 mod detach;
+mod epochs;
 mod history;
+#[cfg(feature = "alloc")]
+mod index;
+mod input;
 mod originals;
 mod page;
 mod read;
 mod resume;
 mod rows;
+mod sessions;
+#[cfg(feature = "std")]
+mod stream;
 mod validate;
 mod write;
 use codec::*;
-pub use detach::GraphDetachment;
 use detach::Selection;
+pub use detach::{GraphDetachment, SessionArchiveKey};
+pub(crate) use epochs::ArchivedEpochs;
 pub(crate) use history::ArchivedLocalOriginal;
+pub(crate) use history::DetachedEpoch;
 pub use history::{ArchiveHistoryCell, CommittedGraphSequence, CommittedRoomHistory};
+#[cfg(feature = "alloc")]
+pub use index::{GraphIndex, GraphOriginal, GraphPageUsage, GraphRecovery};
+use input::{ArchiveBytes, Decoder, Input, InputDecoder};
 pub use originals::{ArchiveOriginalCell, ArchiveOriginalRange, ArchiveOriginals};
+#[cfg(feature = "alloc")]
+pub use page::CachedGraphPage;
 pub(crate) use page::DetachedKind;
 pub use page::{
     CommittedGraphPage, CommittedGraphPageBytes, DetachedDeletion, GraphPageIdentity,
     GraphPageMessage, PreparedGraphPageRef, maximum_graph_page_rows,
 };
 use rows::*;
+pub(crate) use sessions::ArchivedSessions;
+#[cfg(feature = "std")]
+pub use stream::StreamedArchive;
 use validate::DagWorkspace;
 pub use validate::{ArchiveGraphCell, CommittedGraphPages};
 pub use write::maximum_service_bytes;
-const MAGIC: &[u8; 8] = b"GMSHIS06";
+const MAGIC: &[u8; 8] = b"GMSHIS09";
 
 fn read_header<'archive>(
     r: &mut Decoder<'archive>,
     limits: Limits,
 ) -> Result<(Option<ShortHash>, &'archive [ShortHash]), Error> {
-    if r.raw(MAGIC.len())? != MAGIC {
+    let (historical_peer, count) = read_prefix(r, limits)?;
+    let encoded = r.raw(SignerTable::required_bytes(count)?)?;
+    Ok((historical_peer, encoded.as_chunks::<32>().0))
+}
+
+fn read_prefix(
+    r: &mut InputDecoder<impl Input>,
+    limits: Limits,
+) -> Result<(Option<ShortHash>, usize), Error> {
+    if r.array::<{ MAGIC.len() }>()? != *MAGIC {
         return Err(Fault::Authentication.into());
     }
     let _original_local = r.profile()?;
     let historical_peer = r.opt_array()?;
-    let count = r.size(limits.own_signers)?;
-    let encoded = r.raw(SignerTable::required_bytes(count)?)?;
-    Ok((historical_peer, encoded.as_chunks::<32>().0))
+    Ok((historical_peer, r.size(limits.own_signers)?))
 }
 
 enum RecoveryOriginals {
@@ -128,31 +153,116 @@ impl PreparedArchiveRef<'_> {
     }
 }
 
+struct DecodedHistory<'id, const ROOMS: usize> {
+    core: Core<'id, ROOMS>,
+    generation: NonZeroU64,
+    historical_peer: Option<[u8; 32]>,
+}
+
+impl<'id, const ROOMS: usize> DecodedHistory<'id, ROOMS> {
+    fn validate(
+        mut self,
+        graph: DagWorkspace<'_>,
+        paged_image: Option<&[u8]>,
+        pages: CommittedGraphPages<'_, '_>,
+    ) -> Result<Recovered<'id, ROOMS>, Error> {
+        self.core
+            .validate_archive_using(self.historical_peer, graph, paged_image, pages)?;
+        for (_, room) in self.core.rooms.iter_mut() {
+            room.has_detached_facts = pages.has_room(&room.key);
+        }
+        if self.historical_peer.is_none()
+            && (self.core.rooms.len() != 0 || self.core.contacts.len() != 0)
+        {
+            return Err(Fault::Malformed.into());
+        }
+        // A later PILS observation grants current authority. The recorded
+        // lineage is historical and cannot authorize new signatures.
+        self.core.local_peer = None;
+        Ok(Recovered(self))
+    }
+}
+
 /// Source-free restoration outcome. All old physical scopes/operations/keys are
 /// absent. Historical session eligibility is retained separately from current
 /// phase, and peers are unannounced. A new actual transport plus verified in-scope
 /// signature is needed to activate eligible historical Active lineage.
-pub struct Recovered<'id, const ROOMS: usize = 0> {
-    /// Actual source-free Core containing accepted historical facts.
-    core: Core<'id, ROOMS>,
-    /// Original committed owned-store generation.
-    generation: u64,
-    /// Last stored local peer, with no live authorization or master-key claim.
-    historical_peer: Option<[u8; 32]>,
-}
+pub struct Recovered<'id, const ROOMS: usize = 0>(DecodedHistory<'id, ROOMS>);
+
 impl<'id, const ROOMS: usize> Recovered<'id, ROOMS> {
     /// Consume the exact validated historical owner without creating a live source.
     pub fn into_parts(self) -> (Core<'id, ROOMS>, u64, Option<[u8; 32]>) {
-        (self.core, self.generation, self.historical_peer)
+        (self.0.core, self.0.generation.get(), self.0.historical_peer)
     }
 }
 impl<const ROOMS: usize> core::fmt::Debug for Recovered<'_, ROOMS> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RecoveredHistory(no live source)")
-            .field("generation", &self.generation)
+            .field("generation", &self.0.generation)
             .finish_non_exhaustive()
     }
 }
+
+/// Provisional decoded history awaiting confirmation by the original storage owner.
+#[cfg(feature = "alloc")]
+pub struct StagedRecovery<'id>(DecodedHistory<'id, 0>);
+
+#[cfg(feature = "alloc")]
+impl core::fmt::Debug for StagedRecovery<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StagedRecovery")
+            .field("generation", &self.0.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'id> StagedRecovery<'id> {
+    /// Validate the graph and retained signatures after the storage owner
+    /// verifies the same original checkpoint and reports its generation.
+    ///
+    /// # Errors
+    /// Drops the staged history on a generation mismatch or failed validation.
+    pub fn accept(self, verified_generation: NonZeroU64) -> Result<Recovered<'id>, Error> {
+        self.accept_with_pages(verified_generation, CommittedGraphPages::EMPTY)
+    }
+
+    /// Validate the working checkpoint and detached pages selected by the same
+    /// verified storage root. The working originals remain resident, and the
+    /// detached originals remain with their storage owner.
+    ///
+    /// # Errors
+    /// Drops the staged history on a generation mismatch, a failed page or
+    /// graph check, or insufficient validation workspace.
+    pub fn accept_with_pages(
+        self,
+        verified_generation: NonZeroU64,
+        pages: CommittedGraphPages<'_, '_>,
+    ) -> Result<Recovered<'id>, Error> {
+        if self.0.generation != verified_generation {
+            return Err(Fault::StaleGeneration.into());
+        }
+        self.0.validate(DagWorkspace::owned(), None, pages)
+    }
+
+    /// Begin validating selected pages one at a time under the original root.
+    /// The staged working graph owns the attribution checks and is published
+    /// only after all pages have passed the joint graph checks.
+    ///
+    /// # Errors
+    /// Rejects a storage receipt for a different checkpoint generation.
+    pub fn index_pages(
+        self,
+        verified_generation: NonZeroU64,
+        namespace: [u8; 16],
+    ) -> Result<GraphRecovery<'id>, Error> {
+        if self.0.generation != verified_generation {
+            return Err(Fault::StaleGeneration.into());
+        }
+        Ok(GraphRecovery::new(self.0, namespace))
+    }
+}
+
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// Explicit local codec choice. Original retained message layouts remain separate.
     pub const fn local_profile(&self) -> wire::profile::Profile {
@@ -161,13 +271,20 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
 
     /// Serialize authenticated SERVICE history and metadata; this is preparation,
     /// not commit/publication. No secret key, current IO job, live source or private
-    /// crypto capability is serialized. Capacity refusal does not mutate Core.
+    /// crypto capability is serialized. Size the immutable archive before
+    /// allocating its body, so encoding never grows or moves that allocation.
+    ///
+    /// # Errors
+    /// Refuses unavailable originals, unfinished history, non-SERVICE state,
+    /// or an archive that does not fit the supplied heap budget.
     #[cfg(feature = "alloc")]
     pub fn prepare_archive(&self, maximum: usize) -> Result<PreparedArchive, Error> {
-        let mut writer = Encoder::new(OwnedSink::new(maximum));
+        let mut sizing = Encoder::new(SizingSink::new(maximum));
+        self.encode_archive(&mut sizing)?;
+        let mut writer = Encoder::new(OwnedSink::new(sizing.finish())?);
         self.encode_archive(&mut writer)?;
         Ok(PreparedArchive {
-            body: writer.finish().into_body(),
+            body: writer.finish().into_body()?,
             peer: self.local_peer,
         })
     }
@@ -228,13 +345,13 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         })
     }
 
-    fn encode_archive(&self, w: &mut Encoder<impl ArchiveSink>) -> Result<(), Error> {
+    fn encode_archive(&self, w: &mut Encoder<impl CheckpointSink>) -> Result<(), Error> {
         self.encode_archive_projected(w, None)
     }
 
     fn encode_archive_projected(
         &self,
-        w: &mut Encoder<impl ArchiveSink>,
+        w: &mut Encoder<impl CheckpointSink>,
         selection: Option<Selection<'_>>,
     ) -> Result<(), Error> {
         if self.mode != Mode::Service {
@@ -259,11 +376,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
 
 #[cfg(feature = "alloc")]
 impl<'id> Core<'id> {
-    /// Recover only through an explicit committed owned-store provider. Production
-    /// native callers cannot manufacture this boundary from a network frame: they
-    /// privately hold the actual namespace-qualified Loaded owner. Full retained
-    /// raw frames are cryptographically rechecked; deleted payloads remain trusted
-    /// durable acceptance facts with structural checks, never new signature proof.
+    /// Recover from an already verified local checkpoint with borrowed bytes.
+    /// Retained originals are cryptographically rechecked. Deleted payloads
+    /// remain durable acceptance facts with structural checks.
     pub fn recover_archive(
         instance: &'id mut Instance,
         store: &impl CommittedArchive,
@@ -275,11 +390,43 @@ impl<'id> Core<'id> {
             store,
             limits,
             maximum,
-            DagWorkspace::owned(limits),
+            DagWorkspace::owned(),
             RecoveryOriginals::Resident,
             CommittedGraphPages::EMPTY,
             || Self::new(instance, Mode::Service, limits, local_profile),
         )
+    }
+
+    /// Stage recovery directly into resident frame and metadata storage.
+    ///
+    /// The reader must select one original local checkpoint. The staged core
+    /// can only be accepted after the storage owner confirms that checkpoint.
+    /// [`StagedRecovery::accept`] then applies the same graph and signature
+    /// validation as [`Self::recover_archive`].
+    ///
+    /// # Errors
+    /// Refuses oversized, malformed or over-budget history and propagates
+    /// original reader errors.
+    pub fn stage_archive_recovery(
+        instance: &'id mut Instance,
+        source: &mut impl ArchiveRead,
+        limits: Limits,
+        local_profile: wire::profile::Profile,
+        maximum: usize,
+    ) -> Result<StagedRecovery<'id>, Error> {
+        let generation = source.generation();
+        let length = source.remaining();
+        if length > maximum {
+            return Err(Fault::InvalidInput.into());
+        }
+        Self::decode_archive(
+            InputDecoder::sequential(source, length),
+            generation,
+            limits,
+            None,
+            || Self::new(instance, Mode::Service, limits, local_profile),
+        )
+        .map(StagedRecovery)
     }
 
     /// Recover through the same committed owned-store boundary, retaining
@@ -304,7 +451,7 @@ impl<'id> Core<'id> {
             store,
             limits,
             maximum,
-            DagWorkspace::owned(limits),
+            DagWorkspace::owned(),
             RecoveryOriginals::Resident,
             CommittedGraphPages::EMPTY,
             || Self::with_frame_pool(instance, limits, local_profile, pool, workspace),
@@ -338,7 +485,7 @@ impl<'id> Core<'id> {
             store,
             limits,
             maximum,
-            DagWorkspace::owned(limits),
+            DagWorkspace::owned(),
             RecoveryOriginals::Resident,
             CommittedGraphPages::EMPTY,
             || Self::with_fixed_history(instance, limits, local_profile, pool, workspace, storage),
@@ -450,27 +597,40 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         pages: CommittedGraphPages<'_, '_>,
         new_core: impl FnOnce() -> Result<Self, Error>,
     ) -> Result<Recovered<'id, ROOMS>, Error> {
-        let generation = store.generation();
+        let generation = NonZeroU64::new(store.generation()).ok_or(Fault::InvalidInput)?;
         let archive = store.expose_committed();
-        if generation == 0 || archive.len() > maximum {
+        if archive.len() > maximum {
             return Err(Fault::InvalidInput.into());
         }
-        let mut r = Decoder::new(archive);
-        let (historical_peer, signers) = read_header(&mut r, limits)?;
+        let paged_image = match originals {
+            RecoveryOriginals::Resident => None,
+            RecoveryOriginals::Paged => Some(archive),
+        };
+        Self::decode_archive(
+            Decoder::new(archive),
+            generation,
+            limits,
+            paged_image,
+            new_core,
+        )?
+        .validate(graph, paged_image, pages)
+    }
+
+    fn decode_archive(
+        mut r: InputDecoder<impl Input>,
+        generation: NonZeroU64,
+        limits: Limits,
+        paged_image: Option<&[u8]>,
+        new_core: impl FnOnce() -> Result<Self, Error>,
+    ) -> Result<DecodedHistory<'id, ROOMS>, Error> {
+        let (historical_peer, signers) = read_prefix(&mut r, limits)?;
+        r.check_len(SignerTable::required_bytes(signers)?)?;
         let mut core = new_core()?;
         let budget = core.remaining_bytes();
-        core.used += core.own_signers.restore(signers, budget)?;
-        core.read_archive(&mut r, generation, originals)?;
+        core.used += core.own_signers.restore(signers, budget, || r.array())?;
+        core.read_archive(&mut r, generation.get(), paged_image)?;
         r.end()?;
-        core.validate_archive_using(historical_peer, graph, archive, pages)?;
-        if historical_peer.is_none() && (core.rooms.len() != 0 || core.contacts.len() != 0) {
-            return Err(Fault::Malformed.into());
-        }
-        // Own signer lineage is historical provenance, never a restored write
-        // capability. The actual current PILS observation is configured later
-        // and need not claim any cryptographic relation to historical peers.
-        core.local_peer = None;
-        Ok(Recovered {
+        Ok(DecodedHistory {
             core,
             generation,
             historical_peer,
@@ -486,7 +646,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let r = self.check_room(room)?;
         let room = self.rooms.get(r)?;
         Ok(room
-            .nodes
+            .history
             .iter()
             .map(|(_, row)| MessageRef::new(row, room, &self.frames, self.instance)))
     }

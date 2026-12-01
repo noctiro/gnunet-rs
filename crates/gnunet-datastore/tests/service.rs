@@ -6,8 +6,8 @@
 use gnunet_datastore::{backend::*, *};
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    AbsoluteTime,
-    datastore::{Data, Request, Response},
+    AbsoluteTime, HEADER_LEN,
+    datastore::{DATA_LEN, Data, Request, Response},
 };
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -35,6 +35,7 @@ struct Memory {
     fail: Option<Failure>,
     puts: usize,
     selections: usize,
+    last_read: Option<*const u8>,
     maintenance: usize,
     drops: usize,
 }
@@ -81,7 +82,39 @@ impl Lifecycle for Memory {
     }
 }
 
+struct MemorySelection<'a> {
+    row: &'a mut Stored,
+    last_read: &'a mut Option<*const u8>,
+    replication: bool,
+}
+
+impl SelectedValue for MemorySelection<'_> {
+    type Error = TestError;
+
+    fn metadata(&self) -> Meta {
+        self.row.meta
+    }
+
+    fn value_bytes(&self) -> usize {
+        self.row.value.len()
+    }
+
+    fn read(self, output: &mut [u8]) -> Result<(), TestError> {
+        if output.len() != self.row.value.len() {
+            return Err(TestError(Failure::BeforeCommit));
+        }
+        *self.last_read = Some(output.as_ptr());
+        output.copy_from_slice(&self.row.value);
+        if self.replication {
+            self.row.meta.replication = self.row.meta.replication.saturating_sub(1);
+        }
+        Ok(())
+    }
+}
+
 impl Backend for Memory {
+    type Selected<'a> = MemorySelection<'a>;
+
     fn put(&mut self, value: Put<'_>, policy: PutPolicy) -> Result<PutReport, TestError> {
         self.puts += 1;
         self.error()?;
@@ -129,7 +162,7 @@ impl Backend for Memory {
         &mut self,
         selection: Selection<'_>,
         random: u64,
-    ) -> Result<Option<Record<'_>>, TestError> {
+    ) -> Result<Option<Self::Selected<'_>>, TestError> {
         self.selections += 1;
         self.error()?;
         let mut candidates: Vec<usize> = self
@@ -174,13 +207,10 @@ impl Backend for Memory {
         } else {
             0
         }];
-        let old = self.values[index].meta;
-        if matches!(selection, Selection::Replication) {
-            self.values[index].meta.replication = old.replication.saturating_sub(1);
-        }
-        Ok(Some(Record {
-            meta: old,
-            value: &self.values[index].value,
+        Ok(Some(MemorySelection {
+            row: &mut self.values[index],
+            last_read: &mut self.last_read,
+            replication: matches!(selection, Selection::Replication),
         }))
     }
     fn remove(&mut self, key: &[u8; 64], value: &[u8]) -> Result<bool, TestError> {
@@ -235,6 +265,85 @@ fn code(action: ReplyAction<TestError>, output: &[u8]) -> Result<i32, Box<dyn st
         Response::Status(s) => Ok(s.code),
         _ => Err("expected status".into()),
     }
+}
+
+#[test]
+fn replication_reserves_the_exact_reply_before_reading_or_decrementing() -> TestResult {
+    let mut instance = Instance::new();
+    let mut clients = [ClientSlot::default()];
+    let mut service = Service::new(&mut instance, &mut clients, &mut [], Config::default())?;
+    let client = service.connect()?;
+    let mut backend = Memory::default();
+    let mut random = Random(0);
+    let key = [5; 64];
+    let value = b"short record";
+    let mut header = [0; HEADER_LEN];
+    assert_eq!(
+        response(
+            service.handle(
+                client,
+                Request::Replication,
+                &mut backend,
+                &mut header,
+                now(),
+                &mut random
+            )?,
+            &header,
+        )?,
+        Response::End
+    );
+    service.handle(
+        client,
+        Request::Put(data(&key, value, 0)),
+        &mut backend,
+        &mut [0; STATUS_BUFFER_BYTES],
+        now(),
+        &mut random,
+    )?;
+    header.fill(0xa5);
+    let Dispatch::Run { id, command } = service.begin::<TestError>(
+        client,
+        Request::Replication,
+        || backend.usage(),
+        &mut header,
+        now(),
+        &mut random,
+    )?
+    else {
+        return Err("expected original read work".into());
+    };
+    let selected = command.execute(&mut backend);
+    assert_eq!(selected.output_bytes()?, DATA_LEN + value.len());
+    assert!(matches!(
+        service.finish(&id, selected, &mut header),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(header, [0xa5; HEADER_LEN]);
+    assert_eq!(backend.last_read, None);
+    assert_eq!(backend.values[0].meta.replication, 2);
+    assert_eq!(service.cancel(&id), Err(Error::Stale));
+    let mut output = [0; DATA_LEN + b"short record".len()];
+    let Response::Data(data) = response(
+        service.handle(
+            client,
+            Request::Replication,
+            &mut backend,
+            &mut output,
+            now(),
+            &mut random,
+        )?,
+        &output,
+    )?
+    else {
+        return Err("expected actual DATA".into());
+    };
+    assert_eq!(
+        (data.uid, data.value, data.replication),
+        (1, value.as_slice(), 2)
+    );
+    assert_eq!(backend.last_read, Some(output[DATA_LEN..].as_ptr()));
+    assert_eq!(backend.values[0].meta.replication, 1);
+    Ok(())
 }
 
 #[test]
@@ -509,7 +618,7 @@ fn every_selection_remove_and_deferred_drop_return_actual_official_frames() -> T
         Response::End
     );
     let calls = backend.selections;
-    let mut too_short = vec![0xa7; QUERY_BUFFER_BYTES - 1];
+    let mut too_short = [0xa7; HEADER_LEN - 1];
     assert!(matches!(
         service.handle(
             client,
@@ -1065,10 +1174,14 @@ fn yielding_command_charges_once_and_only_its_original_can_settle() -> TestResul
         Err(WorkError::Protocol(Error::WouldBlock))
     ));
     assert!(matches!(
-        service.finish(&id, Completion::<TestError>::Remove(Ok(false)), &mut output),
+        service.finish(
+            &id,
+            Completion::<MemorySelection<'_>, TestError>::Remove(Ok(false)),
+            &mut output,
+        ),
         Err(Error::Conflict)
     ));
-    let completion = Completion::Put(backend.put(put, policy));
+    let completion: Completion<MemorySelection<'_>, _> = Completion::Put(backend.put(put, policy));
     assert_eq!(
         code(service.finish(&id, completion, &mut output)?, &output)?,
         1

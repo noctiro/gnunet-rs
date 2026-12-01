@@ -344,4 +344,6 @@ pub struct Stored<'id> {
     pub operation: Operation<'id>,
     /// Exact complete prefix in this frame; caller handles remainder.
     pub sets_sent: u16,
+    /// Complete original wire frame length, including the header and zone key.
+    pub frame_bytes: usize,
 }

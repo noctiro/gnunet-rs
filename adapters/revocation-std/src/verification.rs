@@ -1,6 +1,5 @@
-//! One explicit verifier worker with exactly one reusable1MiB scratch allocation.
-//! Certificates are public; no signing key, self-reference or per-job scratch.
-use gnunet_revocation::{Certificate, Check, CheckedCertificate, RevocationConfig, pow};
+//! One explicit verifier worker with a reusable 1 MiB scratch allocation on demand.
+use gnunet_revocation::{Certificate, CheckedCertificate, OwnedCheck, RevocationConfig, pow};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::{Error, Rejected};
 use std::{
@@ -83,7 +82,7 @@ pub struct Stopped {
     /// Actual completed commands, including canceled/invalid checks.
     pub completed: u64,
 }
-/// One fixed native worker; constructor performs the explicit allocation/spawn.
+/// One fixed native worker with a bounded command and result channel.
 pub struct Worker {
     domain: Arc<()>,
     sender: Option<SyncSender<Command>>,
@@ -94,54 +93,56 @@ pub struct Worker {
     ended: bool,
     join_alarm: Option<Pin<Box<Sleep>>>,
 }
-fn guard(command: &Command, clock: &dyn RuntimeClock) -> Result<u64, Outcome> {
-    if command.job.cancel.load(Ordering::Acquire) {
+fn guard(job: &Job, until: u64, hard: Instant, clock: &dyn RuntimeClock) -> Result<u64, Outcome> {
+    if job.cancel.load(Ordering::Acquire) {
         return Err(Outcome::Cancelled);
     }
-    if Instant::now() >= command.hard {
+    if Instant::now() >= hard {
         return Err(Outcome::Deadline);
     }
     let now = clock.sample().map_err(Outcome::Clock)?.now.as_micros();
-    if now >= command.until {
+    if now >= until {
         return Err(Outcome::Deadline);
     }
     Ok(now)
 }
-fn run(
-    command: &Command,
-    clock: &dyn RuntimeClock,
-    policy: RevocationConfig,
-    memory: &mut [pow::Block],
-) -> Outcome {
-    if let Err(outcome) = guard(command, clock) {
-        return outcome;
-    }
-    let mut check = match Check::new(&command.certificate, policy) {
-        Ok(Some(check)) => check,
-        Ok(None) => return Outcome::Invalid,
-        Err(e) => return Outcome::Fault(e),
-    };
-    while check.completed_hashes() < 32 {
-        if let Err(outcome) = guard(command, clock) {
-            return outcome;
+#[derive(Default)]
+struct Scratch(Vec<pow::Block>);
+
+impl Scratch {
+    fn blocks(&mut self) -> Result<&mut [pow::Block], Error> {
+        if self.0.is_empty() {
+            self.0
+                .try_reserve_exact(pow::MEMORY_BLOCKS)
+                .map_err(|_| Error::Capacity)?;
+            self.0.resize_with(pow::MEMORY_BLOCKS, pow::Block::default);
         }
-        if let Err(e) = check.step(memory) {
-            return Outcome::Fault(e);
-        }
-    }
-    let now = match guard(command, clock) {
-        Ok(now) => now,
-        Err(outcome) => return outcome,
-    };
-    match check.finish_at(now) {
-        Ok(Some(receipt)) => Outcome::Checked(Box::new(receipt)),
-        Ok(None) => Outcome::Invalid,
-        Err(e) => Outcome::Fault(e),
+        Ok(&mut self.0)
     }
 }
+fn verify(
+    certificate: Certificate,
+    policy: RevocationConfig,
+    scratch: &mut Scratch,
+    active: impl Fn() -> Result<u64, Outcome>,
+) -> Result<Option<CheckedCertificate>, Outcome> {
+    active()?;
+    let Some(mut check) = OwnedCheck::new(certificate, policy).map_err(Outcome::Fault)? else {
+        return Ok(None);
+    };
+    active()?;
+    let memory = scratch.blocks().map_err(Outcome::Fault)?;
+    loop {
+        active()?;
+        if check.step(memory).map_err(Outcome::Fault)? {
+            break;
+        }
+    }
+    check.finish_at(active()?).map_err(Outcome::Fault)
+}
 impl Worker {
-    /// Explicit spawn, after privileges and shared-clock construction. One scratch
-    /// is allocated before spawn; no native operation is performed by Limits.
+    /// Spawn after privileges and shared-clock construction. Scratch is
+    /// allocated when the first authenticated proof reaches its first hash.
     pub fn start(
         clock: Arc<dyn RuntimeClock>,
         policy: RevocationConfig,
@@ -149,28 +150,30 @@ impl Worker {
         if policy.matching_bits >= 512 || policy.epoch_duration == 0 {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        let mut memory = Vec::new();
-        memory
-            .try_reserve_exact(pow::MEMORY_BLOCKS)
-            .map_err(std::io::Error::other)?;
-        memory.resize_with(pow::MEMORY_BLOCKS, pow::Block::default);
         let (sender, commands) = mpsc::sync_channel::<Command>(1);
         let (results, receiver) = async_mpsc::channel(1);
         let domain = Arc::new(());
         let thread = thread::Builder::new()
             .name("gnunet-revocation-verify".into())
             .spawn(move || {
+                let mut scratch = Scratch::default();
                 let mut completed = 0u64;
-                while let Ok(command) = commands.recv() {
-                    let outcome = run(&command, clock.as_ref(), policy, &mut memory);
+                while let Ok(Command {
+                    job,
+                    certificate,
+                    until,
+                    hard,
+                }) = commands.recv()
+                {
+                    let outcome = match verify(certificate, policy, &mut scratch, || {
+                        guard(&job, until, hard, clock.as_ref())
+                    }) {
+                        Ok(Some(receipt)) => Outcome::Checked(Box::new(receipt)),
+                        Ok(None) => Outcome::Invalid,
+                        Err(outcome) => outcome,
+                    };
                     completed = completed.saturating_add(1);
-                    if results
-                        .blocking_send(Completion {
-                            job: command.job,
-                            outcome,
-                        })
-                        .is_err()
-                    {
+                    if results.blocking_send(Completion { job, outcome }).is_err() {
                         break;
                     }
                 }
@@ -324,5 +327,57 @@ impl Drop for Worker {
         if let Some(thread) = self.thread.take() {
             let _joined = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Certificate, Outcome, RevocationConfig, Scratch, verify};
+    use crate::test_support::TestResult;
+    use gnunet_crypto::EddsaPrivateKey;
+    use gnunet_gnsrecord::{ZoneKey, ZoneKeyType};
+    use gnunet_revocation::NONCES;
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert live proof outcomes and allocation reuse"
+    )]
+    fn scratch_stays_empty_until_authenticated_work_and_is_reused() -> TestResult {
+        let policy = RevocationConfig {
+            matching_bits: 0,
+            epoch_duration: 100,
+        };
+        let signer = EddsaPrivateKey::from_seed([9; 32]);
+        let key = ZoneKey::new(ZoneKeyType::Edkey, *signer.public_key().as_bytes());
+        let nonces: [u64; NONCES] = std::array::from_fn(|i| i as u64);
+        let unsigned = Certificate::from_parts(key, 10, 0, &nonces, &[0; 64]);
+        let signature = signer.sign(3, &unsigned.proof()?.signing_message())?;
+        let signed = Certificate::from_parts(key, 10, 0, &nonces, signature.as_bytes());
+        let mut scratch = Scratch::default();
+
+        assert!(matches!(
+            verify(signed.clone(), policy, &mut scratch, || Err(
+                Outcome::Cancelled
+            )),
+            Err(Outcome::Cancelled)
+        ));
+        assert!(matches!(
+            verify(unsigned, policy, &mut scratch, || Ok(11)),
+            Ok(None)
+        ));
+        assert_eq!(scratch.0.capacity(), 0);
+
+        assert!(matches!(
+            verify(signed.clone(), policy, &mut scratch, || Ok(11)),
+            Ok(Some(_))
+        ));
+        let allocation = scratch.0.as_ptr();
+        assert!(matches!(
+            verify(signed, policy, &mut scratch, || Ok(12)),
+            Ok(Some(_))
+        ));
+        assert_eq!(scratch.0.as_ptr(), allocation);
+        Ok(())
     }
 }

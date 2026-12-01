@@ -436,10 +436,39 @@ impl<'a> Response<'a> {
     pub fn encode(self, profile: profile::Profile, output: &mut [u8]) -> Result<usize, Error> {
         profile.validate()?;
         let n = self.encoded_len()?;
-        if output.len() < n {
-            return Err(Error::Capacity);
+        let output = output.get_mut(..n).ok_or(Error::Capacity)?;
+        self.write_prefix(profile, n, output)?;
+        if let Self::Receive { message, .. } = self {
+            output[RECV_PREFIX..].copy_from_slice(message.expose());
         }
-        MessageHeader::from_total_size(self.message_type(), n)?.encode(output)?;
+        Ok(n)
+    }
+
+    /// Write the response fields without copying the signed Receive payload.
+    /// The encoded header still declares the full wire length. Other responses
+    /// have no separate payload, so their prefix is the entire response.
+    pub fn encode_prefix(
+        self,
+        profile: profile::Profile,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        profile.validate()?;
+        self.write_prefix(profile, self.encoded_len()?, output)
+    }
+
+    fn write_prefix(
+        self,
+        profile: profile::Profile,
+        total: usize,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        let prefix = if matches!(self, Self::Receive { .. }) {
+            RECV_PREFIX
+        } else {
+            total
+        };
+        let output = output.get_mut(..prefix).ok_or(Error::Capacity)?;
+        MessageHeader::from_total_size(self.message_type(), total)?.encode(output)?;
         match self {
             Self::MemberId { key, id, reset } => {
                 output[4..68].copy_from_slice(key);
@@ -458,17 +487,16 @@ impl<'a> Response<'a> {
                 hash,
                 epoch,
                 flags,
-                message,
+                ..
             } => {
                 output[4..68].copy_from_slice(key);
                 output[68..132].copy_from_slice(sender);
                 output[132..196].copy_from_slice(context);
                 output[196..260].copy_from_slice(hash);
                 output[260..324].copy_from_slice(epoch);
-                output[324..328].copy_from_slice(&flags.to_be_bytes());
-                output[RECV_PREFIX..n].copy_from_slice(message.expose());
+                output[324..RECV_PREFIX].copy_from_slice(&flags.to_be_bytes());
             }
         }
-        Ok(n)
+        Ok(prefix)
     }
 }

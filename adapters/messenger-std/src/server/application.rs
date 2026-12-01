@@ -55,8 +55,9 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             output: None,
             until: Instant::now() + self.limits.input_lifetime,
             input_until: None,
-            entry_input: None,
-            open_input: None,
+            room_input: None,
+            admitted_send: None,
+            history_reply: None,
             entry_cursor: 0,
             read_first: true,
         });
@@ -95,20 +96,6 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 .core
                 .room_profiled(key, None, self.layouts.room(&key))?,
         };
-        let count = self
-            .core
-            .retained_messages(room)?
-            .try_fold(0, |count, message| message.map(|_| count + 1))?;
-        if count > self.messages.iter().filter(|m| m.is_none()).count() {
-            return Err(Fault::Capacity.into());
-        }
-        let mut historical = Vec::new();
-        historical
-            .try_reserve_exact(count)
-            .map_err(|_| Fault::Capacity)?;
-        for message in self.core.retained_messages(room)? {
-            historical.push(*message?.hash());
-        }
         let signer = match self.core.attach_source(
             room,
             SourceRole::ServiceSigner(local),
@@ -125,20 +112,6 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 return Err(e.into());
             }
         };
-        for hash in historical {
-            let i = self
-                .messages
-                .iter()
-                .position(Option::is_none)
-                .ok_or(Fault::Capacity)?;
-            self.messages[i] = Some(MessageWork {
-                room,
-                hash,
-                exclude: None,
-                recent: false,
-                fanned: true,
-            });
-        }
         self.rooms[row] = Some(RoomEntry {
             room,
             key,
@@ -155,7 +128,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         &mut self,
         row: usize,
         input: AdmissionInput,
-        public: Option<wire::PublicKey<'_>>,
+        public: Option<&PublicKey>,
     ) -> Result<(), Error> {
         let (key, until, route) = match input {
             AdmissionInput::Open(input) => (input.key, input.until, AdmissionRoute::Open(None)),
@@ -190,9 +163,9 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             }
         }
         let public = match (prior_public, public) {
-            (Some(p), Some(other)) if p != *other.as_bytes() => return Err(Fault::Conflict.into()),
+            (Some(p), Some(other)) if p != *other => return Err(Fault::Conflict.into()),
             (Some(p), _) => p,
-            (None, Some(p)) => *p.as_bytes(),
+            (None, Some(p)) => *p,
             (None, None) => *self.core.service_anonymous_public()?,
         };
         let room_index = self.ensure_room(key)?;
@@ -256,7 +229,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 pending_entry: None,
                 pending_open: None,
                 counted: false,
-                bootstrap: 0,
+                bootstrap: None,
                 proposed_id: None,
                 proposal_until: None,
                 sync_until: None,
@@ -294,6 +267,19 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         let door = self.current_peer().ok_or(Fault::NotReady)?;
         self.room_reply_at(row, source, room, door, kind, None)
     }
+
+    pub(super) fn begin_room_close(&mut self, row: usize, index: usize) -> Result<(), Error> {
+        let lease = &self.apps[row].as_ref().ok_or(Fault::Stale)?.rooms[index];
+        if lease.phase.is_closing() {
+            return Err(Fault::Replay.into());
+        }
+        let source = lease.source;
+        self.room_reply(row, index, RoomReply::Close)?;
+        self.apps[row].as_mut().ok_or(Fault::Stale)?.rooms[index].phase = LeasePhase::Closing;
+        self.cancel_get(row, source);
+        Ok(())
+    }
+
     pub(super) fn room_reply_at(
         &mut self,
         row: usize,
@@ -328,223 +314,228 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         )?;
         Ok(())
     }
-    pub(super) fn app_room(&self, row: usize, key: &Hash) -> Result<usize, Fault> {
-        self.apps[row]
-            .as_ref()
-            .ok_or(Fault::Stale)?
-            .rooms
+    fn app_room(
+        rooms: &[Option<RoomEntry<'c>>],
+        app: &App<'c>,
+        key: &Hash,
+    ) -> Result<usize, Fault> {
+        app.rooms
             .iter()
             .position(|l| {
-                self.rooms
+                rooms
                     .iter()
                     .flatten()
                     .any(|r| r.room == l.room && r.key == *key)
             })
             .ok_or(Fault::NotFound)
     }
-    pub(super) fn get(&mut self, row: usize, lease: usize, hash: Hash) -> Result<(), Error> {
-        let l = &self.apps[row].as_ref().ok_or(Fault::Stale)?.rooms[lease];
-        let (room, source, client) = (
-            l.room,
-            l.source,
-            self.apps[row].as_ref().ok_or(Fault::Stale)?.client.serial,
-        );
-        let (public, id) = self.core.service_client(source)?;
-        let member = self.core.members(room)?.any(|(member, _, other, phase)| {
-            other == id
-                && phase != core::SessionPhase::Completed
-                && self.core.member_public(member).is_ok_and(|p| *p == public)
-        });
-        if !member {
-            return Ok(());
-        }
-        if self.core.message(room, &hash).is_err() {
-            let key = *self.core.room_key(room)?;
-            return self.notice(
-                row,
-                Response::Missing {
-                    key: &key,
-                    hash: &hash,
-                },
-                WrittenAction::None,
-            );
-        }
-        let mut stack = Vec::new();
-        let mut seen = Vec::new();
-        let mut hashes = Vec::new();
-        for v in [&mut stack, &mut seen, &mut hashes] {
-            v.try_reserve(self.limits.deliveries.min(16))
-                .map_err(|_| Fault::Capacity)?;
-        }
-        stack.push(hash);
-        while let Some(hash) = stack.pop() {
-            if seen.contains(&hash) {
-                continue;
-            }
-            if seen.len() == self.limits.deliveries {
-                return Err(Fault::Capacity.into());
-            }
-            seen.try_reserve(1).map_err(|_| Fault::Capacity)?;
-            seen.push(hash);
-            let msg = self.core.message(room, &hash)?;
-            if msg.phase() == core::MessagePhase::Deleted {
-                for parent in msg.parents() {
-                    if *parent != [0; 64] && !seen.contains(parent) && !stack.contains(parent) {
-                        if stack.len() == self.limits.deliveries {
-                            return Err(Fault::Capacity.into());
-                        }
-                        stack.try_reserve(1).map_err(|_| Fault::Capacity)?;
-                        stack.push(*parent)
-                    }
-                }
-                continue;
-            }
-            self.core.service_attribution(room, &hash)?;
-            if !self.core.service_may_read(source, &hash)? {
-                continue;
-            }
-            if msg.original().is_some() {
-                hashes.try_reserve(1).map_err(|_| Fault::Capacity)?;
-                hashes.push(hash);
-            }
-        }
-        let mut recipients = Vec::new();
-        recipients
-            .try_reserve_exact(self.limits.clients)
-            .map_err(|_| Fault::Capacity)?;
-        if self.limits.local_request {
-            for app in self.apps.iter().flatten() {
-                for lease in &app.rooms {
-                    if lease.room == room && !lease.phase.is_closing() {
-                        recipients.push(Destination::App {
-                            client: app.client.serial,
-                            source: lease.source,
-                        })
-                    }
-                }
-            }
-        } else {
-            recipients.push(Destination::App { client, source })
-        }
-        let maximum = hashes
-            .len()
-            .checked_mul(recipients.len())
-            .ok_or(Fault::Overflow)?;
-        if maximum > self.tasks.iter().filter(|t| t.is_none()).count() {
-            return Err(Fault::Capacity.into());
-        }
-        for hash in hashes {
-            for destination in &recipients {
-                self.add_task(room, hash, *destination, false, true)?;
-            }
-        }
-        Ok(())
-    }
     pub(super) fn process_app(
         &mut self,
         row: usize,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
-        // Copy a complete immutable input before mutating ownership. It is bounded
-        // to one original app frame; cancellation never loses its native read cursor.
-        let input = OwnedBytes::copy_from(
-            self.apps[row]
-                .as_ref()
-                .ok_or(Fault::Stale)?
-                .io
-                .frame()
-                .ok_or(Fault::NotReady)?,
-        )?;
-        let request = core::LocalRequest::decode(input.expose())?;
+        if let Some(admitted) = self.apps[row].as_ref().ok_or(Fault::Stale)?.admitted_send {
+            if self.core.retained_needs_turn(admitted.original)? {
+                return Ok(false);
+            }
+            if let Some(source) = admitted.session_source {
+                if self
+                    .core
+                    .read_retained(admitted.original)?
+                    .is_some_and(|message| {
+                        !message.semantic_applied()
+                            && !matches!(
+                                message.phase(),
+                                core::MessagePhase::Rejected | core::MessagePhase::Deleted
+                            )
+                    })
+                {
+                    // A session change can wait on an ancestor without being
+                    // rejected. Keep later IPC requests ordered behind it.
+                    return Ok(false);
+                }
+                // Only the actual Core binding can authorize this connection
+                // after the original change settles, including after a cut.
+                let (public, _) = self.core.service_client(source)?;
+                self.apps[row].as_mut().ok_or(Fault::Stale)?.public = Some(public);
+            }
+            self.apps[row].as_mut().ok_or(Fault::Stale)?.release_input();
+            return Ok(true);
+        }
+        if !self.apply_app_input(row, observe)? {
+            return Ok(false);
+        }
+        if let Some(app) = self.apps[row].as_mut()
+            && app.admitted_send.is_none()
+        {
+            app.release_input();
+        }
+        Ok(true)
+    }
+
+    fn apply_app_input(
+        &mut self,
+        row: usize,
+        observe: &mut impl FnMut(Event),
+    ) -> Result<bool, Error> {
+        let app = self.apps[row].as_mut().ok_or(Fault::Stale)?;
+        // Keep the read cursor parked on this frame until dispatch succeeds.
+        let request = core::LocalRequest::decode(app.io.frame().ok_or(Fault::NotReady)?)?;
         // The socket already passed SERVICE admission. Official reconnects
         // may start directly with OPEN/ENTRY; CREATE is only an idempotent
         // control message. All request-specific checks below still apply.
-        self.apps[row].as_mut().ok_or(Fault::Stale)?.has_request = true;
+        app.has_request = true;
         match request {
             core::LocalRequest::Create => {}
             core::LocalRequest::Destroy => {
                 self.close_app(row, CloseCause::Shutdown, observe);
-                return Ok(true);
             }
             core::LocalRequest::AdmitRoom(request) => {
-                if !self.process_app_join(row, request, observe)? {
-                    return Ok(false);
-                }
+                let (key, door, public) = match request {
+                    core::LocalRoomAdmission::Open { room, public_key } => {
+                        (*room.key, None, public_key)
+                    }
+                    core::LocalRoomAdmission::Entry(entry) => {
+                        let room = entry.room();
+                        (*room.key, Some(*room.door), entry.public_key())
+                    }
+                };
+                let public = public.map(|key| *key.as_bytes());
+                return self.process_app_join(row, key, door, public.as_ref(), observe);
             }
             core::LocalRequest::Room(request) => {
-                let (index, command) = request.scope(|key| self.app_room(row, key))?.into_parts();
-                self.process_room_command(row, index, command, observe)?;
+                let (index, command) = request
+                    .scope(|key| Self::app_room(&self.rooms, app, key))?
+                    .into_parts();
+                let lease = &app.rooms[index];
+                match command {
+                    core::LocalRoomCommand::Close { .. } => {
+                        self.begin_room_close(row, index)?;
+                    }
+                    core::LocalRoomCommand::Sync { .. } => {
+                        let until = self.until()?;
+                        let lease = &mut self.apps[row].as_mut().ok_or(Fault::Stale)?.rooms[index];
+                        if lease.sync_until.is_some() {
+                            return Err(Fault::WouldBlock.into());
+                        }
+                        lease.sync_until = Some(until);
+                    }
+                    core::LocalRoomCommand::Get { hash, .. } => {
+                        let hash = *hash;
+                        self.get(row, index, hash)?;
+                    }
+                    core::LocalRoomCommand::Send(send) => {
+                        if !lease.phase.is_active() {
+                            return Err(Fault::NotReady.into());
+                        }
+                        let (room, source) = (lease.room, lease.source);
+                        let bytes = send.encoded().expose();
+                        let key = self.core.room_key(room)?;
+                        let archive = self.history.as_ref().and_then(|history| history.room(key));
+                        let layout = self
+                            .layouts
+                            .application(&self.core, source, bytes, archive)?;
+                        let send = send.decode(layout)?;
+                        let kind = send.kind();
+                        if kind == Kind::GROUP && !self.limits.group_keys {
+                            return Ok(true);
+                        }
+                        let parsed = send.for_carrier(core::carrier::MAX_FRAME_BYTES)?;
+                        let until = app.input_until.ok_or(Fault::Conflict)?;
+                        let hash = core::crypto::signature::message_hash(parsed);
+                        let archived = archive
+                            .map(|view| view.detached_layout(&hash))
+                            .transpose()?
+                            .flatten()
+                            .is_some();
+                        let pending = if archived
+                            || self.core.service_attribution(room, &hash, archive).is_ok()
+                        {
+                            None
+                        } else {
+                            self.live_messages.reserve(
+                                self.core.retained_id(room, &hash)?,
+                                LiveRoute {
+                                    exclude: None,
+                                    recent: true,
+                                },
+                            )?
+                        };
+                        let meta = ReceiveMeta {
+                            epoch: self.core.service_state(room)?.epoch,
+                            flags: 0,
+                            requested: false,
+                            sender_hash: None,
+                            context: None,
+                        };
+                        match archive {
+                            Some(archive) => self.core.receive_borrowed_with_history(
+                                source, meta, layout, bytes, archive,
+                            )?,
+                            None => self.core.receive_borrowed(source, meta, layout, bytes)?,
+                        };
+                        if let Some(original) = self.core.retained_id(room, &hash)? {
+                            if let Some(pending) = pending {
+                                pending.commit(original);
+                            }
+                            // Core now owns the admitted bytes. Keep this IPC
+                            // position and its deadline without another payload copy.
+                            app.release_input();
+                            app.admitted_send = Some(AdmittedSend {
+                                original,
+                                session_source: matches!(kind, Kind::KEY | Kind::ID)
+                                    .then_some(source),
+                                until,
+                            });
+                        }
+                        self.report.received = self.report.received.saturating_add(1);
+                        observe(Event::Received {
+                            peer: false,
+                            authenticated: archived
+                                || self
+                                    .core
+                                    .message(room, &hash)
+                                    .is_ok_and(|message| message.original_signer().is_some()),
+                        });
+                    }
+                }
             }
-        }
-        if let Some(app) = self.apps[row].as_mut() {
-            app.io.release_frame();
-            app.input_until = None;
-            app.entry_input = None;
-            app.open_input = None;
         }
         Ok(true)
     }
     fn process_app_join(
         &mut self,
         row: usize,
-        request: core::LocalRoomAdmission<'_>,
+        key: Hash,
+        door: Option<core::ShortHash>,
+        public_key: Option<&PublicKey>,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
-        let (room, public_key, entry) = match request {
-            core::LocalRoomAdmission::Open { room, public_key } => (room, public_key, None),
-            core::LocalRoomAdmission::Entry(entry) => {
-                (entry.room(), entry.public_key(), Some(entry))
-            }
-        };
-        let enter = entry.is_some();
-        if enter
-            && self.apps[row]
-                .as_ref()
-                .ok_or(Fault::Stale)?
-                .entry_input
-                .is_none()
-        {
-            let until = self.apps[row]
-                .as_ref()
-                .and_then(|app| app.input_until)
-                .ok_or(Fault::Conflict)?;
-            let target = entry
-                .zip(self.current_peer())
-                .map(|(entry, local)| entry.target(local));
-            self.apps[row].as_mut().ok_or(Fault::Stale)?.entry_input = Some(EntryInput {
-                key: *room.key,
-                door: *room.door,
-                target,
-                until,
-            });
-        }
-        if !enter
-            && self.apps[row]
-                .as_ref()
-                .ok_or(Fault::Stale)?
-                .open_input
-                .is_none()
-        {
-            let until = self.apps[row]
-                .as_ref()
-                .and_then(|app| app.input_until)
-                .ok_or(Fault::Conflict)?;
-            self.apps[row].as_mut().ok_or(Fault::Stale)?.open_input = Some(OpenInput {
-                key: *room.key,
-                until,
+        let local_peer = self.current_peer();
+        let identity_ready = self.identity_ready();
+        let app = self.apps[row].as_mut().ok_or(Fault::Stale)?;
+        if app.room_input.is_none() {
+            let until = app.input_until.ok_or(Fault::Conflict)?;
+            app.room_input = Some(match door {
+                Some(door) => RoomInput::Entry(EntryInput {
+                    key,
+                    door,
+                    target: local_peer.map(|local| EntryTarget::resolve(door, local)),
+                    until,
+                }),
+                None => RoomInput::Open(OpenInput { key, until }),
             });
         }
         if self.shutdown.is_some() {
             return Err(Fault::Closed.into());
         }
-        if !self.identity_ready() {
+        if !identity_ready {
             return Ok(false);
         }
-        let active = self.app_room(row, room.key).ok().filter(|index| {
-            self.apps[row]
-                .as_ref()
-                .is_some_and(|app| app.rooms[*index].phase.is_active())
-        });
+        let active = Self::app_room(&self.rooms, app, &key)
+            .ok()
+            .filter(|index| app.rooms[*index].phase.is_active());
+        let enter = door.is_some();
         if let Some(index) = active {
             let admitted = if enter {
                 self.admit_entry(row, index, public_key, observe)?
@@ -566,96 +557,13 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 AdmissionInput::Open(
                     self.apps[row]
                         .as_ref()
-                        .and_then(|app| app.open_input)
+                        .and_then(App::open_input)
                         .ok_or(Fault::Conflict)?,
                 )
             };
             self.bind_app(row, input, public_key)?;
         }
         Ok(true)
-    }
-    fn process_room_command(
-        &mut self,
-        row: usize,
-        index: usize,
-        command: core::LocalRoomCommand<'_>,
-        observe: &mut impl FnMut(Event),
-    ) -> Result<(), Error> {
-        match command {
-            core::LocalRoomCommand::Close { .. } => {
-                if self.apps[row].as_ref().ok_or(Fault::Stale)?.rooms[index]
-                    .phase
-                    .is_closing()
-                {
-                    return Err(Fault::Replay.into());
-                }
-                self.room_reply(row, index, RoomReply::Close)?;
-                self.apps[row].as_mut().ok_or(Fault::Stale)?.rooms[index].phase =
-                    LeasePhase::Closing;
-            }
-            core::LocalRoomCommand::Sync { .. } => {
-                let until = self.until()?;
-                let l = &mut self.apps[row].as_mut().ok_or(Fault::Stale)?.rooms[index];
-                if l.sync_until.is_some() {
-                    return Err(Fault::WouldBlock.into());
-                }
-                l.sync_until = Some(until);
-            }
-            core::LocalRoomCommand::Get { hash, .. } => {
-                self.get(row, index, *hash)?;
-            }
-            core::LocalRoomCommand::Send(send) => {
-                let app = self.apps[row].as_ref().ok_or(Fault::Stale)?;
-                let l = &app.rooms[index];
-                if !l.phase.is_active() {
-                    return Err(Fault::NotReady.into());
-                }
-                let (room, source) = (l.room, l.source);
-                let message = send.encoded();
-                let layout = self
-                    .layouts
-                    .application(&self.core, source, message.expose())?;
-                let send = send.decode(layout)?;
-                if send.kind() == Kind::GROUP && !self.limits.group_keys {
-                    return Ok(());
-                }
-                let parsed = send.for_carrier(core::carrier::MAX_FRAME_BYTES)?;
-                let hash = core::crypto::signature::message_hash(parsed);
-                let known = self.core.service_attribution(room, &hash).is_ok();
-                if !known && self.messages.iter().all(Option::is_some) {
-                    return Err(Fault::Capacity.into());
-                }
-                let data = OwnedBytes::copy_from(message.expose())?;
-                self.core
-                    .receive_profiled(
-                        source,
-                        ReceiveMeta {
-                            epoch: self.core.service_state(room)?.epoch,
-                            flags: 0,
-                            requested: false,
-                            sender_hash: None,
-                            context: None,
-                        },
-                        layout,
-                        data,
-                    )
-                    .map_err(|r| Error::Core(r.error))?;
-                self.core.advance(room, self.last_now)?;
-                if matches!(parsed.body(), Body::Key { .. }) {
-                    let (updated, _) = self.core.service_client(source)?;
-                    self.apps[row].as_mut().ok_or(Fault::Stale)?.public = Some(updated);
-                }
-                if !known {
-                    self.track(room, hash, None, true)?;
-                }
-                self.report.received = self.report.received.saturating_add(1);
-                observe(Event::Received {
-                    peer: false,
-                    authenticated: self.core.service_attribution(room, &hash).is_ok(),
-                });
-            }
-        }
-        Ok(())
     }
     pub(super) fn app_output(
         &mut self,
@@ -704,7 +612,10 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             });
             return Ok(true);
         }
-        self.queue_app_task(row, observe)
+        if self.queue_app_task(row, observe)? {
+            return Ok(true);
+        }
+        self.advance_get(row)
     }
     pub(super) fn app_write(
         &mut self,
@@ -741,7 +652,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         if p.complete {
             let out = app.output.take().ok_or(Fault::Conflict)?;
             if let Some(task) = out.task {
-                self.finish_task(task)
+                self.tasks.discard(task)
             }
             if let WrittenAction::Detach(source) = out.action {
                 self.core.release_service_client(source)?;
@@ -778,10 +689,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             if self.apps[row].as_ref().is_some_and(|a| a.output.is_some()) {
                 return self.app_write(cx, row, observe);
             }
-            if self.apps[row]
-                .as_ref()
-                .is_some_and(|a| a.io.frame().is_some())
-            {
+            if self.apps[row].as_ref().is_some_and(App::has_complete_input) {
                 return Poll::Pending;
             }
             return match self.apps[row]
@@ -834,9 +742,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             if self.apps[row]
                 .as_ref()
                 .ok_or(Fault::Stale)?
-                .io
-                .frame()
-                .is_some()
+                .has_complete_input()
             {
                 match self.process_app(row, observe) {
                     Ok(true) => return Poll::Ready(Ok(Progress::Activity)),
@@ -887,6 +793,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
 mod tests {
     use super::*;
     use gnunet_service_runtime::{clock::SystemClock, connection::Connection};
+    use tokio::io::AsyncWriteExt;
 
     // Public member IDs only. No key, signature or authenticated peer fixture.
     struct MemberIds(u8);
@@ -979,8 +886,7 @@ mod tests {
                     return Err("missing verified identity".into());
                 };
                 server.observe_identity(identity)?;
-                assert!(server.identity_step()?);
-                let peer = server.current_peer().ok_or(Fault::NotReady)?;
+                let peer = *identity.peer().as_bytes();
                 let until = Instant::now() + Duration::from_secs(5);
                 let mut peers = Vec::new();
                 for row in 0..3 {
@@ -997,15 +903,16 @@ mod tests {
                             serial: row as u64 + 1,
                         },
                         io: Framed::new(Connection::from_tcp(stream), limits.framing())?,
-                        has_request: true,
+                        has_request: false,
                         public: None,
                         rooms: Vec::new(),
                         controls: VecDeque::new(),
                         output: None,
                         until,
                         input_until: Some(until),
-                        entry_input: None,
-                        open_input: None,
+                        room_input: None,
+                        admitted_send: None,
+                        history_reply: None,
                         entry_cursor: 0,
                         read_first: true,
                     });
@@ -1014,21 +921,41 @@ mod tests {
                 let mut key = [0; 64];
                 key[0] = 4;
                 for (row, door) in [[0; 32], peer].into_iter().enumerate() {
-                    server.apps[row].as_mut().ok_or(Fault::Stale)?.entry_input = Some(EntryInput {
-                        key,
-                        door,
-                        target: Some(EntryTarget::Local),
-                        until,
-                    });
-                    server.bind_app(
-                        row,
-                        AdmissionInput::Entry {
-                            key,
-                            target: EntryTarget::resolve(door, peer),
-                            until,
+                    let mut request = [0; wire::ROOM_LEN + 1];
+                    let len = wire::Request::Entry {
+                        room: wire::Room {
+                            key: &key,
+                            door: &door,
+                            previous: &[0; 64],
+                            epoch: &[0; 64],
                         },
-                        None,
-                    )?;
+                        public_key: None,
+                    }
+                    .encode(&mut request)?;
+                    let request = &request[..len];
+                    peers[row].write_all(request).await?;
+                    let app = server.apps[row].as_mut().ok_or(Fault::Stale)?;
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while app.io.frame().is_none() {
+                            if matches!(poll_fn(|cx| app.io.poll_read(cx)).await?, ReadStep::Eof) {
+                                return Err(io::ErrorKind::UnexpectedEof.into());
+                            }
+                        }
+                        Ok::<(), io::Error>(())
+                    })
+                    .await??;
+                    if row == 0 {
+                        assert!(!server.process_app(row, &mut |_| {})?);
+                        let app = server.apps[row].as_ref().ok_or(Fault::Stale)?;
+                        assert_eq!(app.io.frame(), Some(request));
+                        assert_eq!(app.input_until, Some(until));
+                        assert!(app.rooms.is_empty());
+                        assert!(server.identity_step()?);
+                    }
+                    assert!(server.process_app(row, &mut |_| {})?);
+                    let app = server.apps[row].as_ref().ok_or(Fault::Stale)?;
+                    assert!(app.io.frame().is_none());
+                    assert!(app.input_until.is_none());
                     let source = server.apps[row].as_ref().ok_or(Fault::Stale)?.rooms[0].source;
                     assert_eq!(
                         server.core.service_client(source)?.0,
@@ -1052,8 +979,76 @@ mod tests {
                 assert!(server.tunnels.iter().all(Option::is_none));
                 assert!(server.cadet.pending_transmit().is_none());
 
-                server.apps[2].as_mut().ok_or(Fault::Stale)?.open_input =
-                    Some(OpenInput { key, until });
+                let extra_room = wire::Room {
+                    key: &key,
+                    door: &peer,
+                    previous: &[0; 64],
+                    epoch: &[0; 64],
+                };
+                let requests = [
+                    wire::Request::Open {
+                        room: extra_room,
+                        public_key: None,
+                    },
+                    wire::Request::Entry {
+                        room: extra_room,
+                        public_key: None,
+                    },
+                ];
+                for (row, request) in requests.into_iter().enumerate() {
+                    let mut bytes = [0; wire::ROOM_LEN + 1];
+                    let len = request.encode(&mut bytes)?;
+                    peers[row].write_all(&bytes[..len]).await?;
+                    let app = server.apps[row].as_mut().ok_or(Fault::Stale)?;
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while app.io.frame().is_none() {
+                            if matches!(poll_fn(|cx| app.io.poll_read(cx)).await?, ReadStep::Eof) {
+                                return Err(io::ErrorKind::UnexpectedEof.into());
+                            }
+                        }
+                        Ok::<(), io::Error>(())
+                    })
+                    .await??;
+                    app.input_until = Some(Instant::now());
+                    let mut refused = None;
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    if server.yield_due {
+                        assert!(server.poll(&mut cx, &[], None, &mut |_| {}).is_pending());
+                    }
+                    assert!(matches!(
+                        server.poll(&mut cx, &[], None, &mut |event| refused = Some(event)),
+                        Poll::Ready(Ok(Progress::Activity))
+                    ));
+                    match (row, refused) {
+                        (
+                            0,
+                            Some(Event::OpenFailed {
+                                key: actual,
+                                reason,
+                                ..
+                            }),
+                        ) => {
+                            assert_eq!(actual, key);
+                            assert!(matches!(reason, Error::Protocol(Fault::Deadline)));
+                        }
+                        (
+                            1,
+                            Some(Event::EntryFailed {
+                                key: actual,
+                                door,
+                                reason,
+                                ..
+                            }),
+                        ) => {
+                            assert_eq!((actual, door), (key, peer));
+                            assert!(matches!(reason, Error::Protocol(Fault::Deadline)));
+                        }
+                        _ => return Err("wrong expired room request event".into()),
+                    }
+                    let app = server.apps[row].as_ref().ok_or(Fault::Stale)?;
+                    assert!(app.rooms[0].phase.is_active());
+                    assert!(app.io.frame().is_none() && app.room_input.is_none());
+                }
                 assert!(matches!(
                     server.bind_app(2, AdmissionInput::Open(OpenInput { key, until }), None),
                     Err(Error::Protocol(Fault::Unsupported))
@@ -1061,8 +1056,8 @@ mod tests {
                 assert!(server.apps[2].as_ref().is_some_and(|a| a.rooms.is_empty()));
 
                 let mut failed = false;
-                server.apps[0].as_mut().ok_or(Fault::Stale)?.open_input =
-                    Some(OpenInput { key, until });
+                server.apps[0].as_mut().ok_or(Fault::Stale)?.room_input =
+                    Some(RoomInput::Open(OpenInput { key, until }));
                 assert!(server.admit_open(0, 0, None, &mut |event| {
                     if matches!(
                         event,
@@ -1080,7 +1075,7 @@ mod tests {
                 assert!(
                     server.apps[0]
                         .as_ref()
-                        .is_some_and(|a| a.open_input.is_none())
+                        .is_some_and(|a| a.room_input.is_none())
                 );
                 // Even an internal hosting attempt must never allocate a Port.
                 server.rooms[room_index]

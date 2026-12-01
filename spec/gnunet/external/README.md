@@ -12,6 +12,7 @@ function parity. [Release criteria](RELEASE.md) define the conformance gate;
 | [operation-entrypoints.json](operation-entrypoints.json) | Finite production entry-point map |
 | [release-requirements.json](release-requirements.json) | Required release obligations |
 | [release-source-index.json](release-source-index.json) | Source bindings |
+| [release-review-catalog.json](release-review-catalog.json) | Reviewed cases, profiles, adapters and dispositions |
 | [release-evidence.json](release-evidence.json) | Evidence assignments |
 | [proposals/](proposals/) | Unadopted or partial capability proposals |
 

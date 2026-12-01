@@ -817,6 +817,7 @@ struct OfferedFacts {
     closed: bool,
     closes: usize,
     start_failure: Option<ProviderFailure>,
+    poll_failure: Option<ProviderFailure>,
     close_failure: Option<ProviderFailure>,
     polls: usize,
     serial: u64,
@@ -870,6 +871,9 @@ impl PeerRouter for OfferedPeer {
     ) -> Poll<Result<PeerProgress, ProviderFailure>> {
         let mut facts = self.facts.borrow_mut();
         facts.polls += 1;
+        if let Some(error) = facts.poll_failure.take() {
+            return Poll::Ready(Err(error));
+        }
         if matches!(self.offer, Offered::Ended) && !facts.end_sent {
             facts.end_sent = true;
             return Poll::Ready(Ok(PeerProgress::Ended(facts.serial)));
@@ -1113,6 +1117,57 @@ fn discovery_retains_both_originals_after_one_child_delivery_ends() -> Result<()
     assert!(first.borrow().polls > before.0 && second.borrow().polls > before.1);
     assert_eq!(first.borrow().starts, 1);
     assert_eq!(second.borrow().starts, 1);
+    router.close()?;
+    Ok(())
+}
+
+#[test]
+fn retiring_one_backend_notifies_only_its_uncanceled_routes() -> Result<(), Failure> {
+    let direct = Rc::new(RefCell::new(OfferedFacts::default()));
+    let dht = Rc::new(RefCell::new(OfferedFacts::default()));
+    let mut router = Pair::non_anonymous(
+        Some(OfferedPeer {
+            offer: Offered::Queued,
+            facts: direct.clone(),
+        }),
+        Some(OfferedPeer {
+            offer: Offered::Queued,
+            facts: dht.clone(),
+        }),
+        3,
+    )?;
+    let block = Search {
+        options: 0,
+        block_type: BlockType::DBLOCK,
+        anonymity: 0,
+        target: [7; 32],
+        query: [8; 64],
+        seen: &[],
+    };
+    assert_eq!(router.start(1, block, &[])?, RouteAdmission::Queued);
+    assert_eq!(router.start(2, block, &[])?, RouteAdmission::Queued);
+    let keyword = Search {
+        block_type: BlockType::UBLOCK,
+        target: [0; 32],
+        ..block
+    };
+    assert_eq!(router.start(3, keyword, &[])?, RouteAdmission::Queued);
+    direct.borrow_mut().poll_failure = Some(ProviderFailure::operation(Error::NotReady));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        router.poll(&mut cx, true),
+        Poll::Ready(Ok(PeerProgress::Activity))
+    ));
+    assert!(direct.borrow().closed);
+    assert!(!dht.borrow().closed);
+    router.cancel(1)?;
+    assert!(matches!(
+        router.poll(&mut cx, true),
+        Poll::Ready(Ok(PeerProgress::Ended(2)))
+    ));
+    assert!(router.poll(&mut cx, true).is_pending());
+    router.cancel(3)?;
+    assert_eq!(dht.borrow().cancels, 1);
     router.close()?;
     Ok(())
 }

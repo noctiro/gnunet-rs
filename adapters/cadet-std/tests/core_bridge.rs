@@ -5,8 +5,14 @@
     clippy::panic_in_result_fn,
     reason = "Fallible socket models assert exact original physical and Book effects"
 )]
+#[path = "core_bridge/deadlines.rs"]
+mod deadlines;
+#[path = "core_bridge/readiness.rs"]
+mod readiness;
+
 use gnunet_cadet::connection::{
     self, Authentication, Book, FrameSlot, Neighbor, NeighborSlot, OriginSlot, RouteSlot,
+    RouteStorage,
 };
 use gnunet_cadet_host::connection::{
     self as bridge, Binding, Bridge, Observer, PeerSlot, SendSlot, Source, Step,
@@ -319,6 +325,9 @@ fn bounded_multihop_replacement_uses_another_actual_first_hop() -> Result<(), Fa
         let mut instance = connection::Instance::new();
         let mut neighbors = [NeighborSlot::new(); 3];
         let mut routes = [RouteSlot::<4>::new(); 3];
+        let mut cid_order = [0; 3];
+        let mut endpoint_order = [0; 3];
+        let mut route_work = [Default::default(); 3];
         let mut origins = [OriginSlot::new()];
         let mut buffers = [[0; 512]; 4];
         let mut frames = buffers.each_mut().map(|bytes| FrameSlot::new(bytes));
@@ -326,14 +335,19 @@ fn bounded_multihop_replacement_uses_another_actual_first_hop() -> Result<(), Fa
             &mut instance,
             LOCAL.0,
             &mut neighbors,
-            &mut routes,
+            RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
             &mut origins,
             &mut frames,
             time.elapsed()?,
             connection::Limits::default(),
         )?;
         let mut core = native::Instance::new();
-        let mut peers = [PeerSlot::new(); CORE_PEERS + CORE_SENDS];
+        let mut peers = [PeerSlot::new(); CORE_PEERS];
         let mut sends = [SendSlot::new(); CORE_SENDS];
         let mut host = Bridge::<CORE_PEERS, CORE_SENDS>::new(
             &mut core,
@@ -457,10 +471,24 @@ fn actual_create_exposure_precedes_ack_and_partial_old_peer_retires_before_same_
         });
         let source=native::EndpointSource::unix(socket.0.clone());
         let timebase=Timebase::new(source.clock())?;let now=timebase.sample()?.monotonic;
-        let mut book_instance=connection::Instance::new();let mut neighbors=[NeighborSlot::new();2];let mut routes=[RouteSlot::<4>::new();4];
+        let mut book_instance = connection::Instance::new();
+        let mut neighbors = [NeighborSlot::new(); 2];
+        let mut routes = [RouteSlot::<4>::new(); 4];
+        let mut cid_order = [0; 4];
+        let mut endpoint_order = [0; 4];
+        let mut route_work = [Default::default(); 4];
         let mut origins=[OriginSlot::new();2];let mut bytes=[[0;512];4];let mut frames=bytes.each_mut().map(|b|FrameSlot::new(b));
-        let mut book=Book::new(&mut book_instance,LOCAL.0,&mut neighbors,&mut routes,&mut origins,&mut frames,now,connection::Limits::default())?;
-        let mut core_instance=native::Instance::new();let mut peers=[PeerSlot::new();8];let mut sends=[SendSlot::new();4];
+        let mut book = Book::new(
+            &mut book_instance,
+            LOCAL.0,
+            &mut neighbors,
+            RouteStorage::new(&mut routes, &mut cid_order, &mut endpoint_order, &mut route_work)?,
+            &mut origins,
+            &mut frames,
+            now,
+            connection::Limits::default(),
+        )?;
+        let mut core_instance=native::Instance::new();let mut peers=[PeerSlot::new();4];let mut sends=[SendSlot::new();4];
         let mut host=Bridge::<4,4>::new(&mut core_instance,source,&book,&mut peers,&mut sends,bridge::Limits{core:native::Limits{sends:4,io_slice_bytes:1,..native::Limits::default()},..bridge::Limits::default()},timebase)?;
         let mut observed=Observe::default();let deadline=Instant::now()+Duration::from_secs(6);
         let old=loop{match host.drive(&mut book,&mut observed,Some(deadline)).await?{Step::Neighbor(source)=>break source,Step::Core(native::Progress::WaitDeadline)=>return Err("CORE neighbor timeout".into()),_=>{}}};
@@ -474,11 +502,19 @@ fn actual_create_exposure_precedes_ack_and_partial_old_peer_retires_before_same_
             // A ready drive future does not yield to the fixture task. Pause after
             // the actual first payload byte until both real notifications are queued.
             Step::Writing{receipt,..} if receipt.previous()==0=>{if let Some(wait)=controls_seen.take(){wait.await.map_err(|_| "partial controls were not sent")?;}},
-            Step::Waiting{peer,reason:Some(Error::WouldBlock),..} if peer!=old.peer()=>{assert!(host.neighbor(peer).is_none());replacement=Some(peer);},
+            Step::Waiting{peer,reason:Some(Error::WouldBlock),..} if peer!=old.peer()=>{
+                assert_eq!(peer.slot(),old.peer().slot());
+                assert_eq!(peer.epoch(),old.epoch());
+                assert!(host.neighbor(peer).is_none());
+                assert!(host.neighbor(old.peer()).is_none());
+                assert_eq!(book.current_neighbor(REMOTE.0),Some(old.neighbor()));
+                replacement=Some(peer);
+            },
             Step::Finished{binding:Some(binding),state,completion} if completion.outcome==SendOutcome::PeerDisconnected=>{
                 assert_eq!(binding.source(),old);assert!(state.complete());assert!(replacement.is_some());break;},
             Step::Core(native::Progress::WaitDeadline)=>return Err("old partial send failed to drain".into()),_=>{}}}
         let new_peer=replacement.ok_or("missing actual replacement peer")?;let new_neighbor=host.neighbor(new_peer).ok_or("new neighbor was not admitted after old physical retirement")?;
+        assert!(host.neighbor(old.peer()).is_none());
         assert_ne!(new_neighbor,old.neighbor());assert_eq!(book.current_neighbor(REMOTE.0),Some(new_neighbor));
         assert_eq!(book.route_info(route)?.phase,connection::Phase::Retired);assert_eq!(observed.exposed,2);assert_eq!(observed.neighbors,2);assert_eq!(observed.retired,1);assert!(!observed.bad);
         let retired=host.close(&mut book,&mut observed)?;assert!(matches!(retired,Some(Step::Lost{..})));
@@ -567,6 +603,9 @@ fn transactional_capacity_drop_keeps_original_bytes_and_fresh_reset_effect_commi
         let mut book_instance = connection::Instance::new();
         let mut neighbors = [NeighborSlot::new(); 2];
         let mut routes = [RouteSlot::<4>::new(); 4];
+        let mut cid_order = [0; 4];
+        let mut endpoint_order = [0; 4];
+        let mut route_work = [Default::default(); 4];
         let mut origins = [OriginSlot::new(); 1];
         let mut bytes = [[0; 512]; 1];
         let mut frames = bytes.each_mut().map(|b| FrameSlot::new(b));
@@ -574,14 +613,19 @@ fn transactional_capacity_drop_keeps_original_bytes_and_fresh_reset_effect_commi
             &mut book_instance,
             LOCAL.0,
             &mut neighbors,
-            &mut routes,
+            RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
             &mut origins,
             &mut frames,
             now,
             connection::Limits::default(),
         )?;
         let mut core_instance = native::Instance::new();
-        let mut peers = [PeerSlot::new(); 8];
+        let mut peers = [PeerSlot::new(); 4];
         let mut sends = [SendSlot::new(); 4];
         let mut host = Bridge::<4, 4>::new(
             &mut core_instance,
@@ -824,6 +868,9 @@ fn a_failed_clock_cannot_block_original_partial_send_retirement() -> Result<(), 
         let mut instance = connection::Instance::new();
         let mut neighbors = [NeighborSlot::new(); 2];
         let mut routes = [RouteSlot::<4>::new(); 2];
+        let mut cid_order = [0; 2];
+        let mut endpoint_order = [0; 2];
+        let mut route_work = [Default::default(); 2];
         let mut origins = [OriginSlot::new(); 1];
         let mut buffers = [[0; 512]; 1];
         let mut frames = buffers.each_mut().map(|bytes| FrameSlot::new(bytes));
@@ -831,14 +878,14 @@ fn a_failed_clock_cannot_block_original_partial_send_retirement() -> Result<(), 
             &mut instance,
             LOCAL.0,
             &mut neighbors,
-            &mut routes,
+            RouteStorage::new(&mut routes, &mut cid_order, &mut endpoint_order, &mut route_work)?,
             &mut origins,
             &mut frames,
             timebase.sample()?.monotonic,
             connection::Limits::default(),
         )?;
         let mut native_instance = native::Instance::new();
-        let mut peers = [PeerSlot::new(); 8];
+        let mut peers = [PeerSlot::new(); 4];
         let mut sends = [SendSlot::new(); 4];
         let mut host = Bridge::<4, 4>::new(
             &mut native_instance,
@@ -964,16 +1011,27 @@ fn native_send_budgets_survive_logical_adjustments_and_retire_original_partial_m
         });
         let mut instance = connection::Instance::new();
         let mut neighbors = [NeighborSlot::new(); 2];
-        let mut routes = [RouteSlot::<4>::new(); 4];
+        let mut routes = [RouteSlot::<5>::new(); 4];
+        let mut cid_order = [0; 4];
+        let mut endpoint_order = [0; 4];
+        let mut route_work = [Default::default(); 4];
         let mut origins = [OriginSlot::new(); 1];
-        let mut buffers = [[0; 512]; 2];
-        let mut frames = buffers.each_mut().map(|bytes| FrameSlot::new(bytes));
+        let mut frames = [FrameSlot::lazy(512), FrameSlot::lazy(512)];
         let mut native_instance = native::Instance::new();
-        let mut peers = [PeerSlot::new(); 8];
+        let mut peers = [PeerSlot::new(); 4];
         let mut sends = [SendSlot::new(); 4];
         let source = native::EndpointSource::unix_with_clock(socket.0.clone(), Arc::new(logical.clone()));
         let timebase = Timebase::new(source.clock())?;
-        let mut book = Book::new(&mut instance, LOCAL.0, &mut neighbors, &mut routes, &mut origins, &mut frames, timebase.sample()?.monotonic, connection::Limits::default())?;
+        let mut book = Book::new(
+            &mut instance,
+            LOCAL.0,
+            &mut neighbors,
+            RouteStorage::new(&mut routes, &mut cid_order, &mut endpoint_order, &mut route_work)?,
+            &mut origins,
+            &mut frames,
+            timebase.sample()?.monotonic,
+            connection::Limits::default(),
+        )?;
         let mut host = Bridge::<4,4>::new(&mut native_instance, source, &book, &mut peers, &mut sends,
             bridge::Limits {
                 core: native::Limits { sends: 4, io_slice_bytes: 1, ..native::Limits::default() },
@@ -988,11 +1046,12 @@ fn native_send_budgets_survive_logical_adjustments_and_retire_original_partial_m
         let old = loop {
             if let Step::Neighbor(source) = host.drive(&mut book, &mut observed, None).await? { break source; }
         };
-        let path = [LOCAL.0, REMOTE.0];
+        let path = [LOCAL.0, REMOTE.0, [3; 32], [4; 32], [5; 32]];
         book.open(PathPeers::new(&path), [31;32], Authentication::Unsigned, timebase.sample()?.monotonic)?;
         let first = loop {
             if let Step::Started(binding) = host.drive(&mut book, &mut observed, None).await? { break binding; }
         };
+        let first_bytes = book.frame_bytes(first.attempt().frame())?.as_ptr();
         let first_expires = host.next_deadline().ok_or("missing first native expiry")?;
         let first_hard_stop = first_expires.after(gnunet_types::Duration(GRACE))?;
         let first_native = timebase.native_bound(first_expires)?;
@@ -1003,6 +1062,7 @@ fn native_send_budgets_survive_logical_adjustments_and_retire_original_partial_m
                     assert_eq!(expires, first_expires); assert_eq!(hard_stop, first_hard_stop);
                     assert!(Instant::now() >= first_native);
                     assert_eq!(done.outcome, SendOutcome::CancelledBeforePayload);
+                    assert_eq!(done.source.as_ref().as_ptr(), first_bytes);
                     break;
                 }
                 Step::Writing { .. } => return Err("no READY was granted for original unwritten request".into()),
@@ -1021,6 +1081,7 @@ fn native_send_budgets_survive_logical_adjustments_and_retire_original_partial_m
             if let Step::Started(binding) = host.drive(&mut book, &mut observed, None).await? { break binding; }
         };
         assert_ne!(second.send(), first.send());
+        let second_bytes = book.frame_bytes(second.attempt().frame())?.as_ptr();
         let second_expires = host.next_deadline().ok_or("missing second native expiry")?;
         let second_hard_stop = second_expires.after(gnunet_types::Duration(GRACE))?;
         let second_native = timebase.native_bound(second_expires)?;
@@ -1053,6 +1114,7 @@ fn native_send_budgets_survive_logical_adjustments_and_retire_original_partial_m
                 Step::Finished { binding: Some(binding), state, completion } if binding == second => {
                     assert_eq!(state.written(), 1); assert!(!state.complete());
                     assert_eq!(completion.outcome, SendOutcome::ConnectionLost);
+                    assert_eq!(completion.source.as_ref().as_ptr(), second_bytes);
                     assert_eq!(observed.last_outcome, Some(connection::Outcome::Unknown)); old_finished = true;
                 }
                 Step::Retired { peer, .. } if peer == old.peer() => { assert!(old_finished); old_retired = true; }

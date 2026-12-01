@@ -1,4 +1,8 @@
-use core::{cell::Cell, ptr};
+use crate::{
+    membership::{Membership, ReportIndex},
+    payload::Payload,
+};
+use core::{cell::Cell, num::NonZeroUsize, ptr};
 pub use gnunet_block::bloom::NativeEndian;
 use gnunet_types::Error;
 /// Explicit stable node domain; unique local allocation ids never enter the wire.
@@ -302,30 +306,6 @@ impl Default for ClientSlot {
     }
 }
 #[derive(Clone, Copy)]
-pub(crate) struct SetState {
-    pub serial: u64,
-    pub client: Reference,
-    pub generation: u64,
-    pub count: u32,
-}
-/// Caller-owned logical-set metadata row.
-#[derive(Clone, Copy)]
-pub struct SetSlot {
-    pub(crate) state: Option<SetState>,
-}
-impl SetSlot {
-    /// Empty row.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { state: None }
-    }
-}
-impl Default for SetSlot {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-#[derive(Clone, Copy)]
 pub(crate) struct ListenerState {
     pub serial: u64,
     pub client: Reference,
@@ -349,29 +329,6 @@ impl Default for ListenerSlot {
         Self::new()
     }
 }
-#[derive(Clone, Copy)]
-pub(crate) struct ElementState {
-    pub set: Reference,
-    pub active: bool,
-    pub references: u32,
-    pub element_type: u16,
-    pub len: usize,
-    pub hash: [u8; 64],
-    pub added: u64,
-}
-/// Shared element storage. Variable-sized caller slabs avoid reserving a maximum
-/// payload buffer separately for every operation or cloning element bodies.
-pub struct ElementSlot<'a> {
-    pub(crate) bytes: &'a mut [u8],
-    pub(crate) state: Option<ElementState>,
-}
-impl<'a> ElementSlot<'a> {
-    /// One unused payload slab.
-    #[must_use]
-    pub fn new(bytes: &'a mut [u8]) -> Self {
-        Self { bytes, state: None }
-    }
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
     Request,
@@ -379,7 +336,7 @@ pub(crate) enum Action {
     Bloom { length: usize, last: bool },
     Done,
     Suggestion,
-    Element { index: usize },
+    Element(ReportIndex),
     Terminal { status: u16 },
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -407,19 +364,15 @@ pub(crate) struct InputState {
 pub(crate) struct OperationState {
     pub serial: u64,
     pub client: Option<Reference>,
-    pub set: Option<Reference>,
     pub listener: Option<Reference>,
     pub peer: [u8; 32],
     pub app: [u8; 64],
     pub request_id: u32,
     pub accept_id: u32,
     pub phase: Phase,
-    pub mode: ResultMode,
-    pub generation: u64,
     pub source: Option<u64>,
     pub peer_dead: bool,
     pub close: bool,
-    pub context: usize,
     pub suggestion_sent: bool,
     pub deadline: u64,
     pub count: u32,
@@ -429,10 +382,8 @@ pub(crate) struct OperationState {
     pub remote_xor: [u8; 64],
     pub salt: u32,
     pub k: u32,
-    pub bloom: usize,
     pub tx: usize,
-    pub rx: usize,
-    pub rx_total: usize,
+    pub incoming_bloom: Option<NonZeroUsize>,
     pub build: bool,
     pub rounds: u32,
     pub next: NextPeer,
@@ -447,19 +398,15 @@ impl OperationState {
         Self {
             serial,
             client: None,
-            set: None,
             listener: None,
             peer,
             app,
             request_id: 0,
             accept_id: 0,
             phase: Phase::Opening,
-            mode: ResultMode::Removed,
-            generation: 0,
             source: None,
             peer_dead: true,
             close: false,
-            context: 0,
             suggestion_sent: false,
             deadline,
             count: 0,
@@ -469,10 +416,8 @@ impl OperationState {
             remote_xor: [0; 64],
             salt: 0,
             k: 0,
-            bloom: 0,
             tx: 0,
-            rx: 0,
-            rx_total: 0,
+            incoming_bloom: None,
             build: false,
             rounds: 0,
             next: NextPeer::None,
@@ -484,45 +429,95 @@ impl OperationState {
         }
     }
 }
-/// Fixed operation backing. Three compact bitmaps reference shared element rows;
-/// Bloom storage is reused between send/receive, context storage is independent.
+pub(crate) enum Abort {
+    Cancel,
+    Fail(Error),
+}
+
+/// Storage for an operation snapshot and its in-flight exchange bytes.
 pub struct OperationSlot<'a> {
-    pub(crate) members: &'a mut [u8],
-    pub(crate) active: &'a mut [u8],
-    pub(crate) reported: &'a mut [u8],
-    pub(crate) bloom: &'a mut [u8],
-    pub(crate) context: &'a mut [u8],
+    pub(crate) membership: Membership<'a>,
+    pub(crate) bloom: Payload<'a>,
+    context: Payload<'a>,
     pub(crate) state: Option<OperationState>,
 }
 impl<'a> OperationSlot<'a> {
-    /// Empty original operation storage; Service checks bitmap bounds.
+    /// Number of membership bytes required for a fixed element table.
     #[must_use]
-    pub fn new(
-        members: &'a mut [u8],
-        active: &'a mut [u8],
-        reported: &'a mut [u8],
-        bloom: &'a mut [u8],
-        context: &'a mut [u8],
-    ) -> Self {
+    pub const fn membership_bytes(element_slots: usize) -> usize {
+        Membership::storage_bytes(element_slots)
+    }
+
+    /// Borrow fixed storage. [`crate::Service::new`] checks the membership
+    /// buffer against the size of the caller's element table.
+    #[must_use]
+    pub const fn new(membership: &'a mut [u8], bloom: &'a mut [u8], context: &'a mut [u8]) -> Self {
         Self {
-            members,
-            active,
-            reported,
-            bloom,
-            context,
+            membership: Membership::borrowed(membership),
+            bloom: Payload::borrowed(bloom),
+            context: Payload::borrowed(context),
             state: None,
         }
     }
-}
-pub(crate) fn bit(bytes: &[u8], index: usize) -> bool {
-    bytes[index / 8] & (1 << (index % 8)) != 0
-}
-pub(crate) fn set_bit(bytes: &mut [u8], index: usize, yes: bool) {
-    let mask = 1 << (index % 8);
-    if yes {
-        bytes[index / 8] |= mask
-    } else {
-        bytes[index / 8] &= !mask
+
+    /// Allocate membership only when a set is selected, bounded by the service's
+    /// element table. Allocate Bloom and context bytes only when needed.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub const fn with_limits(bloom_bytes: usize, context_bytes: usize) -> Self {
+        Self {
+            membership: Membership::owned(),
+            bloom: Payload::limited(bloom_bytes),
+            context: Payload::limited(context_bytes),
+            state: None,
+        }
+    }
+
+    pub(crate) fn context_limit(&self) -> usize {
+        self.context.limit()
+    }
+
+    pub(crate) fn store_context(&mut self, context: Option<&[u8]>) -> Result<(), Error> {
+        if let Some(bytes) = context {
+            self.context.append(bytes, bytes.len())?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn context(&self) -> Option<&[u8]> {
+        let bytes = self.context.as_slice();
+        (!bytes.is_empty()).then_some(bytes)
+    }
+
+    pub(crate) fn clear_context(&mut self) {
+        self.context.clear();
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.membership.clear();
+        self.bloom.clear();
+        self.context.clear();
+        self.state = None;
+    }
+
+    pub(crate) fn abort(&mut self, reason: Abort) {
+        let Some(operation) = self.state.as_mut() else {
+            return;
+        };
+        match reason {
+            Abort::Cancel => operation.phase = Phase::Canceled,
+            Abort::Fail(error) => {
+                operation.phase = Phase::Failed;
+                operation.failure = Some(error);
+            }
+        }
+        operation.close = !operation.peer_dead;
+        operation.next = NextPeer::None;
+        operation.build = false;
+        operation.incoming_bloom = None;
+        operation.tx = 0;
+        self.bloom.clear();
+        self.context.clear();
     }
 }
 pub(crate) fn xor(to: &mut [u8; 64], value: &[u8; 64]) {

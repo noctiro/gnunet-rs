@@ -1,4 +1,6 @@
 //! One physical peer owner; process services and routing live in Communicator.
+pub(crate) mod input;
+
 use crate::manager::{Connect, HandshakeBounds, PendingSend, Send};
 use crate::{Activity, HostError};
 use gnunet_crypto::Entropy;
@@ -7,24 +9,10 @@ use gnunet_tcp_communicator_core::session::{Phase, Session, Time, WriteResult};
 use gnunet_types::Error;
 use std::{
     collections::VecDeque,
-    future::Future,
     io,
-    pin::Pin,
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, ReadBuf};
-pub(crate) struct ProtoGuard {
-    bounds: HandshakeBounds,
-    alarm: Pin<Box<tokio::time::Sleep>>,
-}
-impl ProtoGuard {
-    pub(crate) fn new(bounds: HandshakeBounds) -> Self {
-        Self {
-            bounds,
-            alarm: Box::pin(tokio::time::sleep_until(bounds.hard())),
-        }
-    }
-}
+
 pub(crate) struct Peer<'a> {
     pub core: Box<Session<'a>>,
     pub peer: Option<Connection>,
@@ -34,64 +22,38 @@ pub(crate) struct Peer<'a> {
     pub qid: u32,
     pub queue: bool,
     pub reannounce: bool,
-    pub rx: Vec<u8>,
-    pub rx_position: usize,
-    pub rx_size: usize,
-    pub initial: Option<ProtoGuard>,
+    pub input: Option<input::Pending>,
+    pub initial: Option<HandshakeBounds>,
     pub pending_send: Option<Send>,
     pub sends: VecDeque<PendingSend>,
 }
 impl Peer<'_> {
-    fn initial_live(&mut self) -> bool {
-        if self.core.phase() == Phase::Closed {
-            self.initial = None;
+    pub(crate) fn trim_idle_storage(&mut self, scratch: &mut input::Scratch) {
+        self.core.trim_idle_record_storage();
+        if let Some(input) = &mut self.input {
+            input.trim_idle(scratch);
         }
-        self.initial.is_some()
     }
+
     pub(crate) fn settle_proto(&mut self, now: u64) {
         // Capture successful establishment in the SAME original progress turn,
         // before the caller can suspend. Crossing either original bound leaves
         // the guard live so the next pre-IO check really closes this socket.
         if self.core.phase() == Phase::Established
-            && self.initial.as_ref().is_some_and(|guard| {
-                now < guard.bounds.until() && tokio::time::Instant::now() < guard.bounds.hard()
-            })
+            && self.initial.is_some_and(|bounds| bounds.check(now).is_ok())
         {
             self.initial = None;
         }
     }
-    fn expire_proto(&mut self) -> HostError {
+    pub(crate) fn expire_proto(&mut self) -> HostError {
         // Actual original socket/future drops before reporting failure. Core
         // native_lost still leaves its ordinary service/credit cleanup to drive.
         self.peer = None;
         self.connecting = None;
+        self.input = None;
         self.initial = None;
         self.core.native_lost();
         Error::Deadline.into()
-    }
-    pub(crate) fn poll_native_guard(&mut self, cx: &mut Context<'_>) -> Option<HostError> {
-        if !self.initial_live() {
-            return None;
-        }
-        let guard = self.initial.as_mut()?;
-        if tokio::time::Instant::now() >= guard.bounds.hard()
-            || guard.alarm.as_mut().poll(cx).is_ready()
-        {
-            return Some(self.expire_proto());
-        }
-        None
-    }
-    pub(crate) fn check_proto_time(&mut self, now: u64) -> Option<HostError> {
-        if !self.initial_live() {
-            return None;
-        }
-        if self.initial.as_ref().is_some_and(|guard| {
-            now >= guard.bounds.until() || tokio::time::Instant::now() >= guard.bounds.hard()
-        }) {
-            Some(self.expire_proto())
-        } else {
-            None
-        }
     }
     pub(crate) fn poll_connect(
         &mut self,
@@ -121,6 +83,7 @@ impl Peer<'_> {
     pub(crate) fn poll_read(
         &mut self,
         cx: &mut Context<'_>,
+        scratch: &mut input::Scratch,
         time: Time,
         entropy: &mut impl Entropy,
     ) -> Poll<Result<Activity, HostError>> {
@@ -130,13 +93,12 @@ impl Peer<'_> {
         ) {
             return Poll::Pending;
         }
-        if self.rx_position < self.rx_size {
-            match self
-                .core
-                .ingest(&self.rx[self.rx_position..self.rx_size], time, entropy)
-            {
+        if let Some(input) = &mut self.input {
+            match self.core.ingest(input.bytes(), time, entropy) {
                 Ok(n) if n > 0 => {
-                    self.rx_position += n;
+                    if input.consume(n, scratch) {
+                        self.input = None;
+                    }
                     return Poll::Ready(Ok(Activity::Parsed));
                 }
                 Ok(_) => {}
@@ -149,28 +111,24 @@ impl Peer<'_> {
             self.core.tick(time.now);
         }
         if self.core.read_interest()
-            && self.rx_position == self.rx_size
+            && self.input.is_none()
             && let Some(peer) = self.peer.as_mut()
         {
-            let mut buf = ReadBuf::new(&mut self.rx);
-            match Pin::new(peer).poll_read(cx, &mut buf) {
-                Poll::Ready(Ok(())) => {
-                    let n = buf.filled().len();
-                    if n == 0 {
-                        self.core.native_lost();
-                    } else {
-                        self.rx_position = 0;
-                        self.rx_size = n;
+            match scratch.poll_read(cx, peer) {
+                Poll::Ready(Ok(input)) => {
+                    if input.is_some() {
+                        self.input = input;
                         self.core.native_read_progress(time.now);
+                    } else {
+                        self.core.native_lost();
                     }
                     return Poll::Ready(Ok(Activity::Io));
                 }
-                Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-                    cx.waker().wake_by_ref();
-                }
-                Poll::Ready(Err(e)) => {
-                    self.core.native_lost();
-                    return Poll::Ready(Err(HostError::Peer(e)));
+                Poll::Ready(Err(error)) => {
+                    if matches!(error, HostError::Peer(_)) {
+                        self.core.native_lost();
+                    }
+                    return Poll::Ready(Err(error));
                 }
                 Poll::Pending => {}
             }

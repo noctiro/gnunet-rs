@@ -8,6 +8,10 @@ use std::{
 };
 use tokio::time::Instant;
 
+mod receive;
+pub(super) use receive::packet_bytes;
+pub use receive::{ReadBuffer, ReadPacket};
+
 /// Original provider-scope and operation revision. A replacement provider cannot
 /// acknowledge an earlier request, even when it receives a late platform callback.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -144,13 +148,14 @@ pub trait Provider {
     /// Retire the same write without replay. Report uncertainty if cancellation
     /// cannot exclude exposure. Do not return `Unsent` merely for a timeout.
     fn cancel_write(&mut self, id: RequestId) -> PacketOutcome;
-    /// Poll one complete raw IP packet, with None reporting actual source EOF.
-    /// The size limit applies before copying or exposing a frame to the caller.
-    fn poll_read(
+    /// Poll one complete raw IP packet into the supplied reusable buffer.
+    /// `None` reports actual source EOF. `Pending` admits no packet and must
+    /// register the caller's waker. The buffer is borrowed only for this poll.
+    fn poll_read<'packet>(
         &mut self,
         cx: &mut Context<'_>,
-        max_bytes: usize,
-    ) -> Poll<io::Result<Option<Vec<u8>>>>;
+        buffer: ReadBuffer<'packet>,
+    ) -> Poll<io::Result<Option<ReadPacket<'packet>>>>;
     /// Physically retire the original packet source and report any route evidence.
     fn close(&mut self) -> CloseOutcome;
 }

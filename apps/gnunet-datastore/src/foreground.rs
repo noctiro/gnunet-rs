@@ -89,8 +89,7 @@ pub(super) async fn command(inputs: Inputs) -> Result<Report, Failure> {
         }
         let signals = Signals::new(parent)?;
         let mut instance = host::Instance::new();
-        let mut storage = buffer(65535)?;
-        let mut slots = [host::Slot::new(&mut storage)];
+        let mut slots = [host::Slot::new()];
         let mut reservations = [host::ReservationSlot::default()];
         let protocol = host::ProtocolClient::new(
             &mut instance,

@@ -1,5 +1,5 @@
 //! One bounded MQ admission per queue, independent of HTTP stream availability.
-use super::{Fault, Instant, MonoInstant, Protocol, Response, Runtime, ipc::Ipc, raw};
+use super::{Fault, Instant, MonoInstant, PackedSlot, Protocol, Response, Runtime, ipc::Ipc, raw};
 use zeroize::Zeroizing;
 
 pub(super) enum Submission {
@@ -16,15 +16,24 @@ pub(super) enum AdmissionCredit {
 }
 
 impl Runtime<'_, '_, '_, '_, '_> {
-    pub(super) fn submit_queued(&mut self, i: usize, now: MonoInstant) -> Result<bool, Fault> {
-        let row = self.rows[i].as_mut().ok_or(Protocol::Stale)?;
+    pub(super) fn submit_queued(
+        &mut self,
+        slot: PackedSlot,
+        now: MonoInstant,
+    ) -> Result<bool, Fault> {
+        let change = self.rows.get_mut(slot).ok_or(Protocol::Stale)?;
+        let row = &mut *change.row;
+        let link = row.link();
         let Some(send) = &mut row.send else {
             return Ok(false);
         };
         if !send.queued() || send.orphaned {
             return Ok(false);
         }
-        let link = row.link.as_mut().ok_or(Protocol::NotReady)?;
+        let link = self
+            .links
+            .get_mut(link.ok_or(Protocol::NotReady)?)
+            .ok_or(Protocol::Stale)?;
         if !link.send_capacity(now)? {
             return Ok(false);
         }
@@ -37,6 +46,7 @@ impl Runtime<'_, '_, '_, '_, '_> {
         // admission is retired by this row's caller, never resubmitted.
         link.queue(send.id, bytes, send.hard, now)?;
         send.submission = Submission::Native;
+        row.request_application();
         Ok(true)
     }
 }

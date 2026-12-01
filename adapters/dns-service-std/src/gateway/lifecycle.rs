@@ -1,6 +1,5 @@
 //! Gateway reporting, hard deadlines and original native-owner shutdown.
 use super::{Error, Event, Gateway, GatewayReport};
-use tokio::time::Instant;
 
 impl<'id> Gateway<'id> {
     #[cfg(any(windows, target_os = "linux"))]
@@ -8,19 +7,17 @@ impl<'id> Gateway<'id> {
         self.source_suspended = true;
         self.held_input = None;
         let mut first = None;
-        for slot in &mut self.maps {
-            if let Some(map) = slot.take() {
-                if let Err(error) = self.stub.resolve_cancel(map.native) {
-                    first.get_or_insert(Error::from(error));
-                }
-                if let Err(error) = self.server.engine_mut().resolve_stopped(map.job) {
-                    first.get_or_insert(Error::from(error));
-                }
+        for job in self.jobs.drain() {
+            if let Err(error) = self.stub.resolve_cancel(job.native) {
+                first.get_or_insert(Error::from(error));
+            }
+            if let Err(error) = self.server.engine_mut().resolve_stopped(job.logical) {
+                first.get_or_insert(Error::from(error));
             }
         }
-        for span in self.spans.iter_mut().flatten() {
-            span.permit = None;
-            if let Err(error) = self.server.engine_mut().abort(span.request) {
+        for span in self.requests.values_mut() {
+            let _permit = span.take_permit();
+            if let Err(error) = self.server.engine_mut().abort(span.request()) {
                 first.get_or_insert(Error::from(error));
             }
         }
@@ -50,12 +47,6 @@ impl<'id> Gateway<'id> {
             self.report.packets,
         ]
     }
-    pub(super) fn cleanup(&mut self, error: Error) {
-        self.report.cleanup_count = self.report.cleanup_count.saturating_add(1);
-        if self.report.cleanup.is_none() {
-            self.report.cleanup = Some(error)
-        }
-    }
     /// Stop physical admission and retain native owners before logical settlement.
     /// Canonical clock is not sampled, and child wait/firewall cleanup stays owned.
     pub fn close(&mut self, cause: Option<Error>, observe: &mut impl FnMut(Event<'id>)) {
@@ -67,7 +58,7 @@ impl<'id> Gateway<'id> {
         }
         self.closing = true;
         if let Some(error) = self.server.close_all(observe) {
-            self.cleanup(error)
+            self.report.record_cleanup(error);
         }
         self.held_input = None;
         for index in 0..self.packets.pending_capacity() {
@@ -91,18 +82,14 @@ impl<'id> Gateway<'id> {
             self.report.upstream_retirement = Some(retirement);
             self.upstream_done = true;
         }
-        for i in 0..self.maps.len() {
-            if let Some(map) = self.maps[i].take()
-                && let Err(e) = self.server.engine_mut().resolve_stopped(map.job)
-            {
-                self.cleanup(e.into())
+        for job in self.jobs.drain() {
+            if let Err(e) = self.server.engine_mut().resolve_stopped(job.logical) {
+                self.report.record_cleanup(e.into());
             }
         }
-        for i in 0..self.spans.len() {
-            if let Some(request) = self.spans[i].as_ref().map(|span| span.request)
-                && let Err(error) = self.server.engine_mut().abort(request)
-            {
-                self.cleanup(error.into());
+        for span in self.requests.values() {
+            if let Err(error) = self.server.engine_mut().abort(span.request()) {
+                self.report.record_cleanup(error.into());
             }
         }
         if self.upstream_done && (self.source_done || !self.packets.defers_settlement()) {
@@ -117,29 +104,25 @@ impl<'id> Gateway<'id> {
         self.source_settled = true;
         if self.source_attached {
             if let Err(e) = self.server.engine_mut().source_lost(self.source) {
-                self.cleanup(e.into())
+                self.report.record_cleanup(e.into());
             }
             self.source_attached = false;
         }
-        for i in 0..self.spans.len() {
-            if let Some(span) = self.spans[i].take() {
-                if let Err(e) = self.server.engine_mut().abort(span.request) {
-                    self.cleanup(e.into());
-                }
-                if let Err(e) = self.server.engine_mut().retire(span.request) {
-                    self.cleanup(e.into())
-                }
+        for span in self.requests.values() {
+            if let Err(e) = self.server.engine_mut().abort(span.request()) {
+                self.report.record_cleanup(e.into());
+            }
+            if let Err(e) = self.server.engine_mut().retire(span.request()) {
+                self.report.record_cleanup(e.into());
             }
         }
+        self.requests.clear();
     }
-    pub(super) fn hard_expire(&mut self) -> Result<(), Error> {
-        let now = Instant::now();
-        for span in self.spans.iter().flatten() {
-            if now >= span.hard {
-                self.server.engine_mut().abort(span.request)?;
-            }
-        }
-        Ok(())
+}
+impl GatewayReport {
+    fn record_cleanup(&mut self, error: Error) {
+        self.cleanup_count = self.cleanup_count.saturating_add(1);
+        self.cleanup.get_or_insert(error);
     }
 }
 impl Drop for Gateway<'_> {

@@ -1,14 +1,11 @@
 //! Samsung Type 2 camera fields and Pentax-compatible MakerNote dispatch.
 
-use super::{
-    ByteOrder, FOCAL_LENGTH_35MM, Field, Fields, ISO_SPEED, Kind, NoteLayout, Row, Selection, Tiff,
-    emit_selection, pentax,
-};
-use crate::extraction::formats::{
-    camera,
-    tiff::{Representation, emit_entry},
-};
-use std::ops::RangeInclusive;
+use super::{ByteOrder, CaptureFields, Kind, NoteLayout, Row, Selection, Tiff, pentax};
+use crate::extraction::formats::camera;
+use profile::{FocalLengthScale, RawProfile, RawVersion};
+
+mod profile;
+pub(super) use profile::Model;
 
 #[cfg(test)]
 mod tests;
@@ -18,163 +15,10 @@ const MODEL_ID: u16 = 0x0003;
 const RAW_VERSION: u16 = 0xa000;
 const FIRMWARE_NAME: u16 = 0xa001;
 const EXPOSURE_BIAS: u16 = 0xa013;
+const ISO: u16 = 0xa014;
 const EXPOSURE_TIME: u16 = 0xa018;
 const F_NUMBER: u16 = 0xa019;
 const FOCAL_LENGTH_35MM_TAG: u16 = 0xa01a;
-
-#[derive(Clone, Copy)]
-pub(in crate::extraction::formats::tiff) enum Model {
-    Unknown,
-    Nx5,
-    Nx10,
-    Nx11,
-    Nx100,
-    Nx200Platform,
-    Nx300Platform,
-    Nx500,
-    Wb2000,
-    Ex2f,
-}
-
-impl Model {
-    pub(super) fn from_ascii(bytes: Option<&[u8]>) -> Self {
-        let Some(model) = bytes
-            .and_then(|bytes| bytes.split(|&byte| byte == 0).next())
-            .map(<[u8]>::trim_ascii)
-        else {
-            return Self::Unknown;
-        };
-        for (name, known) in [
-            (b"NX5".as_slice(), Self::Nx5),
-            (b"NX10", Self::Nx10),
-            (b"NX11", Self::Nx11),
-            (b"NX100", Self::Nx100),
-            (b"NX20", Self::Nx200Platform),
-            (b"NX200", Self::Nx200Platform),
-            (b"NX210", Self::Nx200Platform),
-            (b"NX1000", Self::Nx200Platform),
-            (b"NX1100", Self::Nx200Platform),
-            (b"NX300", Self::Nx300Platform),
-            (b"NX300M", Self::Nx300Platform),
-            (b"NX500", Self::Nx500),
-            (b"WB2000", Self::Wb2000),
-            (b"EX2F", Self::Ex2f),
-        ] {
-            if model.eq_ignore_ascii_case(name) {
-                return known;
-            }
-        }
-        Self::Unknown
-    }
-
-    fn raw_profile(self) -> Option<RawProfile> {
-        use FocalLengthScale::{Decimillimetre, Millimetre};
-        let (device, ids, firmware, focal): (_, &'static [u64], _, _) = match self {
-            Self::Unknown => return None,
-            Self::Nx5 => (
-                0x2000,
-                &[0x0100_101d],
-                Firmware::Dated(b"NX5_FW_X_F"),
-                Some(Decimillimetre),
-            ),
-            Self::Nx10 => (
-                0x2000,
-                &[0x0100_101c, 0x0100_101d],
-                Firmware::Dated(b"NX10_FW_X_F"),
-                Some(Decimillimetre),
-            ),
-            Self::Nx11 => (
-                0x2000,
-                &[0x0100_1327],
-                Firmware::Dated(b"NX11_FW_X_F"),
-                Some(Decimillimetre),
-            ),
-            Self::Nx100 => (
-                0x2000,
-                &[0x0100_130c],
-                Firmware::Dated(b"NX100_FW_X_F"),
-                Some(Decimillimetre),
-            ),
-            Self::Nx200Platform => (0x2000, &[0x0500_0000], Firmware::Nx200Version, None),
-            Self::Nx300Platform => (
-                0x2000,
-                &[0x0500_1038],
-                Firmware::NxVersion,
-                Some(Millimetre),
-            ),
-            Self::Nx500 => (
-                0x2000,
-                &[0x0500_1038],
-                Firmware::NxVersion,
-                Some(Decimillimetre),
-            ),
-            Self::Wb2000 => (
-                0x1000,
-                &[0x0500_1038],
-                Firmware::CompactVersion,
-                Some(Millimetre),
-            ),
-            Self::Ex2f => (
-                0x1000,
-                &[0x0500_0000],
-                Firmware::CompactVersion,
-                Some(Millimetre),
-            ),
-        };
-        Some(RawProfile {
-            device,
-            ids,
-            firmware,
-            focal,
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum FocalLengthScale {
-    Millimetre,
-    Decimillimetre,
-}
-
-#[derive(Clone, Copy)]
-enum Firmware {
-    Dated(&'static [u8]),
-    Nx200Version,
-    NxVersion,
-    CompactVersion,
-}
-
-impl Firmware {
-    fn accepts(self, bytes: &[u8]) -> bool {
-        let digit = |value: &u8| value.is_ascii_digit();
-        let Some(end) = bytes.iter().position(|&byte| byte == 0) else {
-            return false;
-        };
-        let (name, terminator_and_padding) = bytes.split_at(end);
-        let padding = &terminator_and_padding[1..];
-        match self {
-            Self::Dated(prefix) => name.strip_prefix(prefix).is_some_and(|date| {
-                date.len() == 7 && date.iter().all(digit) && padding.iter().all(|&byte| byte == 0)
-            }),
-            Self::Nx200Version => name.strip_prefix(b"NX200_").is_some_and(|version| {
-                matches!(version, [a,b,b'.',c,d] if [a,b,c,d].into_iter().all(digit))
-                    && padding.iter().all(|&byte| byte == 0xee)
-            }),
-            Self::NxVersion => matches!(name, [a,b'.',b,c] if [a,b,c].into_iter().all(digit)),
-            Self::CompactVersion => name
-                .strip_prefix(b"FM1_")
-                .is_some_and(|version| version.len() == 6 && version.iter().all(digit)),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct RawProfile {
-    device: u64,
-    ids: &'static [u64],
-    firmware: Firmware,
-    focal: Option<FocalLengthScale>,
-}
 
 pub(super) struct Note {
     order: ByteOrder,
@@ -231,9 +75,19 @@ impl Note {
         self,
         tiff: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
         row: Row,
+        observed: CaptureFields,
         limit: usize,
         emit: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
+        let candidate = self.model.raw_profile();
+        let needs_focal =
+            !observed.focal_length_35mm && candidate.is_some_and(|profile| profile.focal.is_some());
+        let needs_external = candidate.is_some()
+            && !(observed.exposure && observed.aperture && observed.exposure_bias);
+        let candidate = candidate.filter(|_| needs_focal || needs_external);
+        if observed.iso && candidate.is_none() {
+            return Ok(());
+        }
         // Supported SRW profiles use MakerNote-relative external offsets.
         let Some(input) = tiff.section_for_field(row) else {
             return Ok(());
@@ -245,133 +99,198 @@ impl Note {
             return Ok(());
         };
         let values_start = directory.encoded_end();
-        let candidate = self.model.raw_profile();
-        let Some(selection) = Selection::read_directory(&mut maker, directory, |tag| {
-            matches!(tag, 0xa014 | FOCAL_LENGTH_35MM_TAG)
-                || candidate.is_some()
-                    && matches!(
-                        tag,
-                        DEVICE_TYPE
-                            | MODEL_ID
-                            | RAW_VERSION
-                            | FIRMWARE_NAME
-                            | EXPOSURE_BIAS
-                            | EXPOSURE_TIME
-                            | F_NUMBER
-                    )
+        let Some(selection) = Selection::read_directory(&mut maker, directory, |tag| match tag {
+            ISO => !observed.iso,
+            FOCAL_LENGTH_35MM_TAG => needs_focal,
+            DEVICE_TYPE | MODEL_ID | RAW_VERSION | FIRMWARE_NAME => candidate.is_some(),
+            EXPOSURE_BIAS => needs_external && !observed.exposure_bias,
+            EXPOSURE_TIME => needs_external && !observed.exposure,
+            F_NUMBER => needs_external && !observed.aperture,
+            _ => false,
         })?
         else {
             return Ok(());
         };
-        let external = ExternalFields {
-            selection: &selection,
+        let mut note = NoteFields {
+            maker,
+            selection,
             values_start,
         };
-        let profile = match candidate {
-            Some(candidate) if external.qualifies(&mut maker, candidate)? => Some(candidate),
-            _ => None,
-        };
-        let focal = profile.map_or(Some(FocalLengthScale::Decimillimetre), |profile| {
-            profile.focal
-        });
-        emit_selection(&mut maker, &selection, Fields::Samsung(focal), limit, emit)?;
-        if let Some(profile) = profile {
-            if let Some(row) = external.at(EXPOSURE_BIAS, Kind::SRational, 1..=1)
-                && let Some(entry) = maker.read_field(&row)?
-                && !(matches!(profile.firmware, Firmware::Nx200Version)
-                    && entry
-                        .rational(0)
-                        .is_some_and(|value| value.numerator == 0 && value.denominator.get() == 1))
-            {
-                emit_entry(entry, 99, Representation::ExposureBias, limit, emit)?;
-            }
-            // Some SRW variants store two rationals. The first is the camera's
-            // published scalar and the whole row must fit within the note.
-            for (tag, kind, format) in [
-                (
-                    EXPOSURE_TIME,
-                    camera::EXPOSURE,
-                    camera::Rational::exposure as fn(camera::Rational) -> Option<String>,
-                ),
-                (F_NUMBER, camera::APERTURE, camera::Rational::aperture),
-            ] {
-                if let Some(row) = external.at(tag, Kind::Rational, 1..=2)
-                    && let Some(value) = maker
-                        .read_field(&row)?
-                        .and_then(|entry| entry.rational(0))
-                        .and_then(format)
-                    && value.len() <= limit
-                {
-                    emit(kind, value.as_bytes())?;
-                }
-            }
+        if let Some(iso) = note.inline_long(ISO)?.filter(|&iso| iso != 0) {
+            emit_text(camera::ISO_SPEED, &iso.to_string(), limit, emit)?;
+        }
+        if let Some(candidate) = candidate
+            && let Some(qualified) = note.admit(candidate)?
+        {
+            qualified.emit_capture(limit, emit)?;
         }
         Ok(())
     }
 }
 
-struct ExternalFields<'a> {
-    selection: &'a Selection,
+struct NoteFields<'input, Read> {
+    maker: Tiff<'input, Read>,
+    selection: Selection,
     values_start: u64,
 }
 
-impl ExternalFields<'_> {
-    fn at(&self, tag: u16, kind: Kind, counts: RangeInclusive<u64>) -> Option<Row> {
-        let field = self.selection.find(tag)?;
-        (!field.duplicate
-            && field.row.kind() == kind
-            && counts.contains(&field.row.count())
-            && field.row.external_at_or_after(self.values_start))
-        .then_some(field.row)
+impl<'input, E, Read> NoteFields<'input, Read>
+where
+    Read: FnMut(u64, &mut [u8]) -> Result<(), E>,
+{
+    fn at(&self, tag: u16, kind: Kind) -> Option<Row> {
+        self.selection
+            .unique_complete(tag)
+            .filter(|row| row.kind() == kind)
     }
 
-    fn qualifies<E>(
-        &self,
-        maker: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
-        profile: RawProfile,
-    ) -> Result<bool, E> {
-        for (tag, accepted) in [
-            (DEVICE_TYPE, std::slice::from_ref(&profile.device)),
-            (MODEL_ID, profile.ids),
-        ] {
-            let Some(field) = self.selection.find(tag).filter(|field| {
-                !field.duplicate && field.row.kind() == Kind::Long && field.row.count() == 1
-            }) else {
-                return Ok(false);
-            };
-            if !maker
-                .read_field(&field.row)?
-                .and_then(|entry| entry.unsigned(0))
-                .is_some_and(|value| accepted.contains(&value))
-            {
-                return Ok(false);
-            }
-        }
-        if !matches!(profile.firmware, Firmware::Dated(_)) {
-            let Some(row) = self.at(RAW_VERSION, Kind::Rational, 1..=1) else {
-                return Ok(false);
-            };
-            if !maker
-                .read_field(&row)?
-                .and_then(|entry| entry.rational(0))
-                .is_some_and(|value| value.numerator == 100 && value.denominator.get() == 100)
-            {
-                return Ok(false);
-            }
-        }
-        let Some(firmware) = self.at(FIRMWARE_NAME, Kind::Ascii, 30..=30) else {
-            return Ok(false);
+    fn external(&self, tag: u16, kind: Kind) -> Option<Row> {
+        self.at(tag, kind)
+            .filter(|row| row.external_at_or_after(self.values_start))
+    }
+
+    fn inline_long(&mut self, tag: u16) -> Result<Option<u64>, E> {
+        let Some(row) = self.at(tag, Kind::Long).filter(|row| row.count() == 1) else {
+            return Ok(None);
         };
-        Ok(maker
+        Ok(self
+            .maker
+            .read_field(&row)?
+            .and_then(|entry| entry.unsigned(0)))
+    }
+
+    fn emit_focal(
+        &mut self,
+        scale: FocalLengthScale,
+        limit: usize,
+        emit: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(value) = self.inline_long(FOCAL_LENGTH_35MM_TAG)? {
+            emit_text(camera::FOCAL_LENGTH_35MM, &scale.format(value), limit, emit)?;
+        }
+        Ok(())
+    }
+
+    fn admit(&mut self, profile: RawProfile) -> Result<Option<QualifiedRaw<'_, 'input, Read>>, E> {
+        if self.inline_long(DEVICE_TYPE)? != Some(profile.device)
+            || !self
+                .inline_long(MODEL_ID)?
+                .is_some_and(|id| profile.ids.contains(&id))
+            || !self.matches_version(profile.version)?
+        {
+            return Ok(None);
+        }
+        let Some(firmware) = self
+            .external(FIRMWARE_NAME, Kind::Ascii)
+            .filter(|row| row.count() == 30)
+        else {
+            return Ok(None);
+        };
+        let accepted = self
+            .maker
             .read_field(&firmware)?
-            .is_some_and(|entry| profile.firmware.accepts(entry.bytes())))
+            .is_some_and(|entry| profile.firmware.accepts(entry.bytes()));
+        Ok(accepted.then_some(QualifiedRaw {
+            note: self,
+            profile,
+        }))
+    }
+
+    fn matches_version(&mut self, version: RawVersion) -> Result<bool, E> {
+        match version {
+            RawVersion::NotRequired => Ok(true),
+            RawVersion::Inline0100 => {
+                let Some(row) = self
+                    .at(RAW_VERSION, Kind::Undefined)
+                    .filter(|row| row.count() == 4)
+                else {
+                    return Ok(false);
+                };
+                Ok(self
+                    .maker
+                    .read_field(&row)?
+                    .is_some_and(|entry| entry.bytes() == b"0100"))
+            }
+            RawVersion::Rational100 => {
+                let Some(row) = self
+                    .external(RAW_VERSION, Kind::Rational)
+                    .filter(|row| row.count() == 1)
+                else {
+                    return Ok(false);
+                };
+                Ok(self
+                    .maker
+                    .read_field(&row)?
+                    .and_then(|entry| entry.rational(0))
+                    .is_some_and(|value| value.numerator == 100 && value.denominator.get() == 100))
+            }
+        }
     }
 }
 
-pub(super) fn field(tag: u16, scale: Option<FocalLengthScale>) -> Option<(u32, Field)> {
-    Some(match tag {
-        0xa014 => (ISO_SPEED, Field::IntegerIso(Kind::Long)),
-        FOCAL_LENGTH_35MM_TAG => (FOCAL_LENGTH_35MM, Field::LongFocalLength35mm(scale?)),
-        _ => return None,
-    })
+struct QualifiedRaw<'note, 'input, Read> {
+    note: &'note mut NoteFields<'input, Read>,
+    profile: RawProfile,
+}
+
+impl<E, Read> QualifiedRaw<'_, '_, Read>
+where
+    Read: FnMut(u64, &mut [u8]) -> Result<(), E>,
+{
+    fn emit_capture(
+        mut self,
+        limit: usize,
+        emit: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(scale) = self.profile.focal {
+            self.note.emit_focal(scale, limit, emit)?;
+        }
+        if let Some(bias) = self.rational(EXPOSURE_BIAS, Kind::SRational)?
+            && self.profile.accepts_bias(bias)
+        {
+            emit_text(camera::EXPOSURE_BIAS, &bias.exposure_bias(), limit, emit)?;
+        }
+        if let Some(value) = self
+            .rational(EXPOSURE_TIME, Kind::Rational)?
+            .and_then(camera::Rational::exposure)
+        {
+            emit_text(camera::EXPOSURE, &value, limit, emit)?;
+        }
+        if let Some(value) = self
+            .rational(F_NUMBER, Kind::Rational)?
+            .and_then(camera::Rational::aperture)
+        {
+            emit_text(camera::APERTURE, &value, limit, emit)?;
+        }
+        Ok(())
+    }
+
+    fn rational(&mut self, tag: u16, kind: Kind) -> Result<Option<camera::Rational>, E> {
+        // Some SRW variants store paired fields. The first rational belongs
+        // to this tag; the second can overlap the following tag's first value.
+        let Some(row) = self
+            .note
+            .external(tag, kind)
+            .filter(|row| matches!(row.count(), 1 | 2))
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .note
+            .maker
+            .read_field(&row)?
+            .and_then(|entry| entry.rational(0)))
+    }
+}
+
+fn emit_text<E>(
+    kind: u32,
+    value: &str,
+    limit: usize,
+    emit: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
+) -> Result<(), E> {
+    if value.len() <= limit {
+        emit(kind, value.as_bytes())?;
+    }
+    Ok(())
 }

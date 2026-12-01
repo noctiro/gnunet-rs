@@ -1,13 +1,23 @@
 //! Official SERVICE first-write epoch hints. Missing hash lookup returns that
 //! original hash, keeping real IPC/REQUEST history recovery live.
 use crate::{
-    archive::CommittedRoomHistory,
+    archive::{CommittedRoomHistory, DetachedEpoch},
     engine::Core,
-    state::{AliasBuckets, EpochAlias, RoomRow},
+    state::{Authentication, RoomRow},
     *,
 };
+use core::num::NonZeroU64;
 use gnunet_types::Error as Fault;
 use wire::envelope::Kind;
+
+/// The working admission can require the original's alias and one per distinct
+/// signed parent. Their first-write values are chosen later by the scheduler.
+pub(crate) fn service_alias_claim(hash: &Hash, parents: &[Hash; 2]) -> usize {
+    let [first, second] = parents;
+    usize::from(*hash != [0; 64])
+        + usize::from(*first != [0; 64] && first != hash)
+        + usize::from(*second != [0; 64] && second != hash && second != first)
+}
 /// Actual frontier facts; these metadata values are not epoch membership proof.
 #[derive(Clone, Copy)]
 pub struct ServiceMerge {
@@ -23,32 +33,11 @@ impl core::fmt::Debug for ServiceMerge {
         f.write_str("ServiceMerge([REDACTED])")
     }
 }
-fn start(key: &Hash, len: usize) -> usize {
-    let mut bytes = [0; 8];
-    bytes.copy_from_slice(&key[..8]);
-    // Internal hash bucket only. Every candidate still compares all64 key bytes;
-    // neither an index nor a prefix is a protocol/authentication identifier.
-    (u64::from_le_bytes(bytes) as usize) % len
-}
-
-/// A first-write slot in a room's unchanged alias table.
-pub(crate) struct VacantAlias(usize);
-
 impl RoomRow<'_> {
     pub(crate) fn alias(&self, key: &Hash) -> Option<Hash> {
-        if self.epoch_aliases.is_empty() {
-            return None;
-        }
-        let at = start(key, self.epoch_aliases.len());
-        for n in 0..self.epoch_aliases.len() {
-            match &self.epoch_aliases[(at + n) % self.epoch_aliases.len()] {
-                None => return None,
-                Some(a) if a.key == *key => return Some(a.epoch),
-                Some(_) => {}
-            }
-        }
-        None
+        self.epoch_aliases.get(key)
     }
+
     fn epoch_for(
         &self,
         key: &Hash,
@@ -58,7 +47,8 @@ impl RoomRow<'_> {
         // A retired discourse has no retained own epoch. Follow its single
         // original previous link to an actual non-transient association; this
         // is a bounded metadata lookup, never membership/authentication proof.
-        for _ in 0..=self.nodes.len() {
+        let detached_len = history.map_or(0, |view| view.detached_len());
+        for _ in 0..=self.history.len().saturating_add(detached_len) {
             let alias = self.alias(&cursor);
             if history.is_none()
                 && let Some(epoch) = alias
@@ -70,7 +60,13 @@ impl RoomRow<'_> {
                 && let Some(history) = history
                 && let Some(parent) = history.detached_parent(&cursor)?
             {
-                return Ok(parent.epoch);
+                match parent.epoch {
+                    DetachedEpoch::Recorded(epoch) => return Ok(epoch),
+                    DetachedEpoch::Inherit(previous) => {
+                        cursor = previous;
+                        continue;
+                    }
+                }
             }
             if let Some(epoch) = alias {
                 return Ok(epoch);
@@ -78,7 +74,7 @@ impl RoomRow<'_> {
             let Some(slot) = at else {
                 return Ok(cursor);
             };
-            let node = self.nodes.get(slot)?;
+            let node = self.history.get(slot)?;
             if !crate::graph::discourse_kind(node.kind) || node.phase != MessagePhase::Deleted {
                 return Ok(cursor);
             }
@@ -93,94 +89,20 @@ impl RoomRow<'_> {
     fn alias_allowed(&self, key: &Hash) -> bool {
         !self
             .find_node(key)
-            .and_then(|s| self.nodes.get(s).ok())
+            .and_then(|s| self.history.get(s).ok())
             .is_some_and(|n| {
                 crate::graph::discourse_kind(n.kind) && n.phase == MessagePhase::Deleted
             })
     }
-    /// Remove one exact key and repair its original linear-probe cluster.
-    /// All arithmetic/refusal preflights precede the first table mutation.
     pub(crate) fn remove_alias(&mut self, key: &Hash) -> Result<bool, Error> {
-        let len = self.epoch_aliases.len();
-        if len == 0 {
-            return Ok(false);
-        }
-        let at = start(key, len);
-        let mut found = None;
-        for n in 0..len {
-            let i = (at + n) % len;
-            match &self.epoch_aliases[i] {
-                Some(a) if a.key == *key => {
-                    found = Some(i);
-                    break;
-                }
-                Some(_) => {}
-                None => return Ok(false),
-            }
-        }
-        let Some(mut hole) = found else {
-            return Ok(false);
-        };
-        let count = self
-            .epoch_alias_count
-            .checked_sub(1)
-            .ok_or(Fault::Conflict)?;
-        // A formerly full table can wrap once after the moving hole. A second
-        // pass reaches that hole; already shifted entries cannot move again.
-        let work = len.checked_mul(2).ok_or(Fault::Overflow)?;
-        self.epoch_aliases[hole] = None;
-        self.epoch_alias_count = count;
-        let mut scan = (hole + 1) % len;
-        let distance = |from: usize, to: usize| {
-            if to >= from {
-                to - from
-            } else {
-                len - (from - to)
-            }
-        };
-        for _ in 0..work {
-            let Some(entry) = &self.epoch_aliases[scan] else {
-                break;
-            };
-            let home = start(&entry.key, len);
-            if distance(home, hole) < distance(home, scan) {
-                self.epoch_aliases[hole] = self.epoch_aliases[scan].take();
-                hole = scan;
-            }
-            scan = (scan + 1) % len;
-        }
-        Ok(true)
+        self.epoch_aliases.remove(key)
     }
+
     pub(crate) fn put_alias(&mut self, key: Hash, epoch: Hash) -> Result<(), Error> {
-        if let Some(at) = self.vacant_alias(&key)? {
-            self.insert_alias(at, key, epoch);
+        if self.alias_allowed(&key) {
+            self.epoch_aliases.insert(key, epoch)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn vacant_alias(&self, key: &Hash) -> Result<Option<VacantAlias>, Error> {
-        if *key == [0; 64] || !self.alias_allowed(key) {
-            return Ok(None);
-        }
-        let len = self.epoch_aliases.len();
-        if len == 0 {
-            return Err(Fault::Capacity.into());
-        }
-        let at = start(key, len);
-        for n in 0..len {
-            let i = (at + n) % len;
-            match &self.epoch_aliases[i] {
-                Some(a) if &a.key == key => return Ok(None),
-                Some(_) => {}
-                None => return Ok(Some(VacantAlias(i))),
-            }
-        }
-        Err(Fault::Capacity.into())
-    }
-
-    pub(crate) fn insert_alias(&mut self, at: VacantAlias, key: Hash, epoch: Hash) {
-        self.epoch_aliases[at.0] = Some(EpochAlias { key, epoch });
-        self.epoch_alias_count += 1;
     }
 }
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
@@ -222,7 +144,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             return Err(Error::Permission);
         }
         let room = self.check_room(room)?;
-        history.check_working_room(self.rooms.get(room)?, room, self.local_peer)?;
+        self.check_working_history(room, &history)?;
         self.register_room_archive_ingress(room, Some(&history))
     }
 
@@ -232,10 +154,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         history: Option<&CommittedRoomHistory<'_, '_>>,
     ) -> Result<(), Error> {
         let mut offset = 0;
-        while let Some(slot) = self.rooms.get(room)?.ready.get(offset) {
-            let node = self.rooms.get(room)?.nodes.get(slot)?;
-            if node.auth.is_some() && !node.epoch_indexed {
-                self.register_service_ingress(room, slot, history)?;
+        while let Some(slot) = self.rooms.get(room)?.history.ready_at(offset) {
+            let node = self.rooms.get(room)?.history.get(slot)?;
+            if !node.epoch_indexed
+                && let Some(auth) = node.auth
+            {
+                self.register_service_ingress(room, slot, auth, history)?;
             }
             offset += 1;
         }
@@ -249,29 +173,19 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         &mut self,
         r: Slot,
         node: Slot,
+        auth: Authentication,
         history: Option<&CommittedRoomHistory<'_, '_>>,
     ) -> Result<(), Error> {
         let row = self.rooms.get(r)?;
-        let n = row.nodes.get(node)?;
-        if n.auth.is_none() {
-            return Err(Fault::NotReady.into());
-        }
+        let n = row.history.get(node)?;
         if n.epoch_indexed {
             return Ok(());
         }
-        let sequence = row.sequence.checked_add(1).ok_or(Fault::Overflow)?;
-        if row.epoch_aliases.is_empty() {
-            let count = AliasBuckets::bucket_count(self.limits.messages_per_room)?;
-            let budget = self.remaining_bytes();
-            let actual = self
-                .rooms
-                .get_mut(r)?
-                .epoch_aliases
-                .initialize(count, budget)?;
-            self.charge(actual)?;
-        }
-        let row = self.rooms.get(r)?;
-        let n = row.nodes.get(node)?;
+        let sequence = row
+            .sequence
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Fault::Overflow)?;
         let hash = n.hash;
         let [previous, other] = n.parents;
         let [first_epoch, second_epoch, _] = n.references;
@@ -321,23 +235,22 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 needed += 1
             }
         }
-        if row
+        let budget = self.remaining_bytes();
+        let claim = n.auth.map_or(0, |_| service_alias_claim(&hash, &n.parents));
+        let bytes = self
+            .rooms
+            .get_mut(r)?
             .epoch_aliases
-            .len()
-            .saturating_sub(row.epoch_alias_count)
-            < needed
-        {
-            return Err(Fault::Capacity.into());
-        }
+            .prepare_registration(claim, needed, budget)?
+            .commit();
+        self.charge(bytes)?;
         let row = self.rooms.get_mut(r)?;
         for (key, value) in hints.into_iter().flatten() {
             row.put_alias(key, value)?
         }
-        row.sequence = sequence;
-        let n = row.nodes.get_mut(node)?;
-        n.sequence = sequence;
-        n.epoch = epoch;
-        n.epoch_indexed = true;
+        row.history
+            .record_service_acceptance(node, sequence, epoch, auth)?;
+        row.sequence = sequence.get();
         Ok(())
     }
     /// First known original alias, or a bounded original previous-link lookup
@@ -359,8 +272,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         let row = self.rooms.get(self.check_room(room)?)?;
         let Some(previous) = row
-            .queues
-            .frontier
+            .history
+            .frontier()
             .iter()
             .copied()
             .find(|h| *h != row.last_message)
@@ -395,8 +308,8 @@ mod tests {
             ..Limits::default()
         };
         let mut room = RoomRow::new([1; 64], None, limits, wire::profile::Profile::LITTLE_255)?;
-        assert!(room.epoch_aliases.is_empty());
-        room.epoch_aliases.initialize(4, usize::MAX)?;
+        assert_eq!(room.epoch_aliases.len(), 0);
+        room.epoch_aliases.reserve(4, usize::MAX)?;
         // Explicit public bucket keys, not computed digests or crypto fixtures.
         let first = [2; 64];
         let mut collision = first;
@@ -410,7 +323,7 @@ mod tests {
         assert_eq!(room.epoch_for(&[9; 64], None)?, [9; 64]);
         room.put_alias([0; 64], [8; 64])?;
         assert_eq!(room.epoch_for(&[0; 64], None)?, [0; 64]);
-        assert_eq!(room.epoch_alias_count, 2);
+        assert_eq!(room.epoch_aliases.len(), 2);
         room.put_alias([7; 64], [8; 64])?;
         room.put_alias([8; 64], [9; 64])?;
         assert!(matches!(

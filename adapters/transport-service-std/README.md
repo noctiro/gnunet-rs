@@ -52,7 +52,15 @@ The exact current FEED uses the original address publication. The PILS getter co
 
 ## Candidate discovery and bounds
 
-One shared URL-query MQ and a fixed number of dedicated HELLO-monitor MQs retain original observations, source epochs, scan credit, END/SYNC, cancellation suffixes and independent native deadlines. URL records use `transport/transport-communicator-url`; ordinary binary HELLO records use `peerstore/peerstore-peer-hello-uri`. Discovery supplies only untrusted candidates. It never grants communicator/peer authenticity. Capacity retains the original observation without granting NEXT or declaring a complete pass. Whole NEXT credit is owned by the admitted native client. Opaque valid C strings retain their bytes; UTF-8 is not an added Unix-path requirement.
+One shared URL-query MQ and bounded dedicated HELLO-monitor MQs retain original observations, source epochs, scan credit, END/SYNC, cancellation suffixes and independent native deadlines. A monitor is activated when its peer is driven and releases its channel after the original work drains. Its dormant scope preserves receipt identity across reuse. Ready sources and elapsed timers drive polling without scanning unused monitor capacity.
+
+URL records use `transport/transport-communicator-url`; ordinary binary HELLO records use `peerstore/peerstore-peer-hello-uri`. Discovery supplies only untrusted candidates. It never grants communicator or peer authenticity. Capacity retains the original observation and pauses reads without granting NEXT or declaring a complete pass. Cache expiry or peer removal wakes blocked records; allocation failures retry on a delay. An original source that ends releases its held record. Original writes, including iterator STOP, can still drain. Whole NEXT credit is owned by the admitted native client. Opaque valid C strings retain their bytes.
+
+The candidate table grows within shared record and address byte limits.
+Enumeration resumes within one peer's records in admission order. A monitor
+validates each HELLO once and advances a byte cursor across ingestion batches.
+Canonical addresses borrow the held record; an unordered set is normalized once
+and kept only while that record is pending.
 
 The Clock emits `Times(MonoInstant(native_elapsed), AbsoluteTime(actual_canonical_sample))`. Each node's cloned providers share that native anchor and exact RuntimeClock Arc. It rejects only port errors, non-finite samples or impossible native rollback; ordinary absolute rollback/forward/revision is not a legacy profile error. Absolute correction can reach a previously captured logical operation target earlier, but cannot extend its original native hard deadline. Record expiration and a relative operation timeout remain separate values. The obsolete CLOCK_PROFILE_TOLERANCE setting was removed instead of retaining an inert advertised constraint.
 
@@ -67,7 +75,21 @@ clock supplies absolute UTC for expiry and publication. Validated PEERSTORE
 writes retain their original absolute expiration and native deadline. FLOW
 sender-monotime uses a separate durable reservation.
 
-The standard session drives the DV Runtime, Bridge and Scheduler. One independent PILS client and the independently marked `DV_STORE` provider belong to each DV source. The caller owns branded instances, fixed metadata and a small shared zeroizing plaintext pool; storage is lent once rather than placed in a self-referential owner. Bootstrap retains its original source/partial-input bounds and checks the same public peer and clock as Owner without equating their independent PILS MQ epochs.
+The standard session drives the DV Runtime, Bridge and Scheduler. Each DV
+source owns its PILS client and its `DV_STORE` provider. The caller supplies
+branded instances and lends fixed metadata once. Bootstrap checks the same
+public peer and clock as Owner while retaining its own PILS connection and
+source and partial input deadlines.
+
+The `DV_ROUTES` directory preallocates slot metadata and the destination
+index, then allocates paths by hop count as routes arrive. The pool budget
+also includes every slot's maximum path and one staged replacement.
+
+`DV_PLAINTEXT_LOANS` limits concurrent final-hop BOX opens and retained
+receipts across all peers. `DV_FRAME_BYTES` caps the visible wire frame
+length. `DV_BYTES` accounts for each backing allocation, including headroom
+and frames held for durable admission or delivery. Decryption uses the
+original ingress allocation, and no separate plaintext pool is allocated.
 
 Confirmed Actor routes enter the existing Engine transmit path. CORE payloads retain the original Job, Flow, UUID/span coverage, remote ACK state and enqueue deadline. A genuine new virtual retransmission gets a new BOX nonce; a retained native queue/partial-write retry keeps its exact immutable encoded bytes. Synchronous native observers record queue admission and positive writes before later cancellation can intervene. Actual1204 results settle local physical spans; they do not claim remote processing. Completed outer DV fragments go through the bounded Actor inbox, retain the first assembly Source and expiry, and never bypass decapsulation into CORE. Original canceled parents stop new Actor/native admission while already queued work retains its physical outcome.
 

@@ -1,32 +1,36 @@
 //! Official local DATASTORE semantics over Rust backend ports.
-//! The allocation-free owner starts no service, socket or task.
+//! The owner starts no service, socket or task and supports caller-owned storage.
 #![no_std]
 #![forbid(unsafe_code)]
+#[cfg(feature = "alloc")]
+extern crate alloc;
 pub mod backend;
+mod storage;
 mod work;
 use backend::{
-    Backend, BackendError, ENTRY_OVERHEAD, Failure, Lifecycle, Maintenance, MaintenancePolicy,
-    Usage,
+    BackendError, ENTRY_OVERHEAD, Failure, Lifecycle, Maintenance, MaintenancePolicy, Usage,
 };
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime, MAX_MESSAGE_SIZE,
     datastore::{MAX_VALUE_BYTES, Request, Response, Status},
 };
-pub use work::{Command, Completion, Dispatch, WorkId};
+pub use storage::{ClientSlot, ReservationSlot};
+use storage::{Clients, Reservations, ReserveError};
+pub use work::{Command, Completion, Dispatch, ReplyBuffer, WorkId};
 
 /// Minimum caller buffer for any status request, including all bounded diagnostics.
 pub const STATUS_BUFFER_BYTES: usize = 128;
-/// Caller query buffer, preflighted before selection/replication side effects.
+/// Caller buffer large enough for any query result.
 pub const QUERY_BUFFER_BYTES: usize = MAX_MESSAGE_SIZE;
-/// Native-worker reply storage needed before any backend/reservation effect.
-/// A previously decoded request remains borrowed; no payload copy or fill occurs.
+/// Initial reply space needed at admission. An actual DATA requires its full
+/// encoded size before the backend reads its value or decrements its score.
 #[must_use]
 pub const fn required_output(request: Request<'_>) -> usize {
     match request {
         Request::Drop => 0,
         Request::Get { .. } | Request::ZeroAnonymity { .. } | Request::Replication => {
-            QUERY_BUFFER_BYTES
+            gnunet_wire::official::HEADER_LEN
         }
         _ => STATUS_BUFFER_BYTES,
     }
@@ -48,6 +52,7 @@ impl Instance {
 pub struct ClientId<'a> {
     owner: &'a Instance,
     serial: u64,
+    slot: usize,
 }
 impl PartialEq for ClientId<'_> {
     fn eq(&self, other: &Self) -> bool {
@@ -55,36 +60,6 @@ impl PartialEq for ClientId<'_> {
     }
 }
 impl Eq for ClientId<'_> {}
-/// Caller-owned active-connection slot; stale IDs cannot alias a replacement.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ClientSlot {
-    serial: u64,
-    active: bool,
-}
-impl ClientSlot {
-    /// Unused storage for one original local connection.
-    pub const EMPTY: Self = Self {
-        serial: 0,
-        active: false,
-    };
-}
-/// Caller-owned connection-scoped storage reservation.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ReservationSlot {
-    client: u64,
-    rid: u32,
-    // One quota guarantee covers content and per-entry storage overhead.
-    // Entry counts are sizing inputs, not a separate PUT permission counter.
-    remaining: u64,
-}
-impl ReservationSlot {
-    /// Unused storage for one connection-scoped reservation.
-    pub const EMPTY: Self = Self {
-        client: 0,
-        rid: 0,
-        remaining: 0,
-    };
-}
 /// Service policy. Cache space follows the official quota/8 policy.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -167,25 +142,45 @@ pub struct Accounting {
     /// An actual uncertain backend commit forbids further ordinary replies.
     pub fenced: bool,
 }
-/// Allocation-free complete service owner. The host must serialize this owner
+/// Complete service owner, with an allocation-free caller-owned storage option.
+/// The host must serialize this owner
 /// with one matching backend in a dedicated worker, and physically close each
 /// actual connection before disconnect. Backend recovery must retire all old
 /// connections and reconstruct the owner; no unsafe fence-clear API exists.
 pub struct Service<'id, 'slots> {
     owner: &'id Instance,
-    clients: &'slots mut [ClientSlot],
-    reservations: &'slots mut [ReservationSlot],
+    clients: Clients<'slots>,
+    reservations: Reservations<'slots>,
     config: Config,
     client_serial: u64,
-    reservation_serial: u32,
     work_serial: u64,
     work: Option<work::Pending>,
-    reserved: u64,
     min_expiration: AbsoluteTime,
     drop_on_shutdown: bool,
     fenced: bool,
     closed: bool,
 }
+
+#[cfg(feature = "alloc")]
+impl<'id> Service<'id, 'static> {
+    /// Bind bounded storage that grows as clients connect and reserve quota.
+    /// The configured limits are checked without allocating rows up front.
+    pub fn new_growing(
+        instance: &'id mut Instance,
+        client_limit: usize,
+        reservation_limit: usize,
+        config: Config,
+    ) -> Result<Self, Error> {
+        Self::validate(client_limit, config)?;
+        Ok(Self::from_storage(
+            instance,
+            Clients::growing(client_limit)?,
+            Reservations::growing(reservation_limit)?,
+            config,
+        ))
+    }
+}
+
 impl<'id, 'slots> Service<'id, 'slots> {
     /// Bind initialized caller slots. The caller supplies a ready/recovered backend
     /// for all later calls; changing datasets under an active owner is invalid.
@@ -195,35 +190,48 @@ impl<'id, 'slots> Service<'id, 'slots> {
         reservations: &'slots mut [ReservationSlot],
         config: Config,
     ) -> Result<Self, Error> {
-        if clients.is_empty() || config.max_value_bytes > MAX_VALUE_BYTES {
+        Self::validate(clients.len(), config)?;
+        Ok(Self::from_storage(
+            instance,
+            Clients::fixed(clients),
+            Reservations::fixed(reservations),
+            config,
+        ))
+    }
+    fn validate(client_limit: usize, config: Config) -> Result<(), Error> {
+        if client_limit == 0 || config.max_value_bytes > MAX_VALUE_BYTES {
             return Err(Error::InvalidInput);
         }
-        clients.fill(ClientSlot::default());
-        reservations.fill(ReservationSlot::default());
-        Ok(Self {
+        Ok(())
+    }
+    fn from_storage(
+        instance: &'id mut Instance,
+        clients: Clients<'slots>,
+        reservations: Reservations<'slots>,
+        config: Config,
+    ) -> Self {
+        Self {
             owner: instance,
             clients,
             reservations,
             config,
             client_serial: 0,
-            reservation_serial: 0,
             work_serial: 0,
             work: None,
-            reserved: 0,
             min_expiration: AbsoluteTime::from_micros(0),
             drop_on_shutdown: false,
             fenced: false,
             closed: false,
-        })
-    }
-    fn index(&self, client: ClientId<'id>) -> Result<usize, Error> {
-        if !core::ptr::eq(client.owner, self.owner) {
-            return Err(Error::Stale);
         }
-        self.clients
-            .iter()
-            .position(|slot| slot.active && slot.serial == client.serial)
-            .ok_or(Error::Stale)
+    }
+    fn validate_client(&self, client: ClientId<'id>) -> Result<(), Error> {
+        if core::ptr::eq(client.owner, self.owner)
+            && self.clients.matches(client.slot, client.serial)
+        {
+            Ok(())
+        } else {
+            Err(Error::Stale)
+        }
     }
     /// Attach one actually accepted local connection, without a START handshake.
     pub fn connect(&mut self) -> Result<ClientId<'id>, Error> {
@@ -233,26 +241,19 @@ impl<'id, 'slots> Service<'id, 'slots> {
         if self.fenced {
             return Err(Error::OutcomeUnknown);
         }
-        let index = self
-            .clients
-            .iter()
-            .position(|slot| !slot.active)
-            .ok_or(Error::Capacity)?;
         let serial = self.client_serial.checked_add(1).ok_or(Error::Overflow)?;
-        self.clients[index] = ClientSlot {
-            serial,
-            active: true,
-        };
+        let slot = self.clients.attach(serial)?;
         self.client_serial = serial;
         Ok(ClientId {
             owner: self.owner,
             serial,
+            slot,
         })
     }
     /// Release all remaining quota of this actual retired connection.
     /// This remains available while fenced; it sends no fabricated service ACK.
     pub fn disconnect(&mut self, client: ClientId<'id>) -> Result<u64, Error> {
-        let index = self.index(client)?;
+        self.validate_client(client)?;
         if self
             .work
             .as_ref()
@@ -260,25 +261,8 @@ impl<'id, 'slots> Service<'id, 'slots> {
         {
             return Err(Error::WouldBlock);
         }
-        let mut released = 0_u64;
-        for slot in &*self.reservations {
-            if slot.rid != 0 && slot.client == client.serial {
-                released = released
-                    .checked_add(slot.remaining)
-                    .ok_or(Error::Overflow)?;
-            }
-        }
-        let remaining = self
-            .reserved
-            .checked_sub(released)
-            .ok_or(Error::InvalidInput)?;
-        for slot in &mut *self.reservations {
-            if slot.rid != 0 && slot.client == client.serial {
-                *slot = ReservationSlot::default();
-            }
-        }
-        self.reserved = remaining;
-        self.clients[index].active = false;
+        let released = self.reservations.disconnect(client.serial)?;
+        self.clients.detach(client.slot);
         Ok(released)
     }
     /// Current accounting. When fenced, backend usage is only its last known
@@ -287,7 +271,7 @@ impl<'id, 'slots> Service<'id, 'slots> {
         Ok(Accounting {
             quota_bytes: self.config.quota_bytes,
             cache_bytes: self.config.quota_bytes / 8,
-            reserved_bytes: self.reserved,
+            reserved_bytes: self.reservations.total(),
             used_bytes: backend.usage().charged()?,
             min_expiration: self.min_expiration,
             drop_on_shutdown: self.drop_on_shutdown,
@@ -378,7 +362,7 @@ impl<'id, 'slots> Service<'id, 'slots> {
         let cost = amount.checked_add(u64::from(entries) * ENTRY_OVERHEAD);
         let used = usage.charged()?;
         let fits = cost.is_some_and(|cost| {
-            u128::from(used) + u128::from(self.reserved) + u128::from(cost)
+            u128::from(used) + u128::from(self.reservations.total()) + u128::from(cost)
                 <= u128::from(self.config.quota_bytes)
         });
         if !fits {
@@ -390,59 +374,24 @@ impl<'id, 'slots> Service<'id, 'slots> {
                 None,
             );
         }
-        let Some(index) = self.reservations.iter().position(|slot| slot.rid == 0) else {
-            return self.status(
+        let cost = cost.ok_or(Error::Overflow)?;
+        match self.reservations.reserve(client.serial, cost) {
+            Ok(rid) => self.status(output, rid, None, self.min_expiration, None),
+            Err(ReserveError::Capacity) => self.status(
                 output,
                 -1,
                 Some(b"Reservation capacity exhausted\0"),
                 self.min_expiration,
                 None,
-            );
-        };
-        let Some(rid) = self
-            .reservation_serial
-            .checked_add(1)
-            .filter(|rid| *rid <= i32::MAX as u32)
-        else {
-            return self.status(
+            ),
+            Err(ReserveError::Identifiers) => self.status(
                 output,
                 -1,
                 Some(b"Reservation identifiers exhausted\0"),
                 self.min_expiration,
                 None,
-            );
-        };
-        let cost = cost.ok_or(Error::Overflow)?;
-        let total = self.reserved.checked_add(cost).ok_or(Error::Overflow)?;
-        self.reservations[index] = ReservationSlot {
-            client: client.serial,
-            rid,
-            remaining: cost,
-        };
-        self.reserved = total;
-        self.reservation_serial = rid;
-        self.status(output, rid as i32, None, self.min_expiration, None)
-    }
-    fn reservation(&self, client: ClientId<'id>, rid: u32) -> Option<usize> {
-        self.reservations
-            .iter()
-            .position(|slot| slot.rid == rid && rid != 0 && slot.client == client.serial)
-    }
-    /// Process one complete typed official request. Capacity and framing refusal
-    /// occur before reservation/backend side effects. Query buffers cover the
-    /// largest legal DATA before a replication decrement can commit.
-    pub fn handle<B: Backend>(
-        &mut self,
-        client: ClientId<'id>,
-        request: Request<'_>,
-        backend: &mut B,
-        output: &mut [u8],
-        now: AbsoluteTime,
-        entropy: &mut impl Entropy,
-    ) -> Result<ReplyAction<B::Error>, Error> {
-        match self.begin(client, request, || backend.usage(), output, now, entropy)? {
-            Dispatch::Reply(reply) => Ok(reply),
-            Dispatch::Run { id, command } => self.finish(&id, command.execute(backend), output),
+            ),
+            Err(ReserveError::Accounting(error)) => Err(error),
         }
     }
     /// Run one explicit bounded expiry/cache slice on the dedicated backend
@@ -462,7 +411,11 @@ impl<'id, 'slots> Service<'id, 'slots> {
             return Err(WorkError::Protocol(Error::WouldBlock));
         }
         let policy = self
-            .policy(now, self.reserved, self.config.max_maintenance_evictions)
+            .policy(
+                now,
+                self.reservations.total(),
+                self.config.max_maintenance_evictions,
+            )
             .map_err(WorkError::Protocol)?;
         let result = backend.maintain(policy);
         match result {
@@ -486,9 +439,8 @@ impl<'id, 'slots> Service<'id, 'slots> {
             return Err(WorkError::Protocol(Error::WouldBlock));
         }
         self.closed = true;
-        self.clients.fill(ClientSlot::default());
-        self.reservations.fill(ReservationSlot::default());
-        self.reserved = 0;
+        self.clients.clear();
+        self.reservations.clear();
         if !self.drop_on_shutdown {
             return Ok(false);
         }

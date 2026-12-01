@@ -348,7 +348,7 @@ impl Io {
             .frame_bytes
             .checked_mul(8)
             .ok_or(Fault::Overflow)?;
-        if self.io.retained_storage_bytes()? > maximum {
+        if self.io.storage_commitment_bytes()? > maximum {
             return Err(Fault::Capacity.into());
         }
         Ok(())

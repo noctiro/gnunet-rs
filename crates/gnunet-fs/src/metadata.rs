@@ -9,12 +9,12 @@ mod semantics;
 mod serialize;
 
 pub use decode::{
-    Decoded, Metadata, Mode, Recovery, decode, decode_length_prefixed, decode_uncompressed,
+    Decoded, Metadata, Mode, Recovery, Wire, decode, decode_length_prefixed, decode_uncompressed,
 };
 pub use records::{Format, Item, Items, c_prefix};
 pub use semantics::{Insert, Set, normalize_filename};
 pub use serialize::{
-    Compression, Inclusion, Options, Plan, Report, plan, plan_uncompressed, write_absent,
+    Compression, Encoding, Inclusion, Options, Plan, Report, plan, plan_uncompressed, write_absent,
 };
 
 /// Serialized v2 envelope bytes, excluding its body.

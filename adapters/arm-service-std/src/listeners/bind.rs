@@ -1,12 +1,19 @@
 //! Native socket preparation kept outside listener leases and service state.
-use super::{ActivatedSocket, Address, CreatedPath, LocalListenerAccess, RegisteredListener};
+use super::{ActivatedSocket, Address, LocalListenerAccess, ManagedListener, RegisteredListener};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::io;
 
 pub(super) struct Bound {
-    pub port: RegisteredListener,
-    pub path: Option<CreatedPath>,
+    pub port: ManagedListener,
     pub address: Address,
+}
+
+impl Bound {
+    fn new(port: RegisteredListener, address: Address) -> Self {
+        #[cfg(windows)]
+        let port = std::sync::Arc::new(port);
+        Self { port, address }
+    }
 }
 
 pub(super) enum Access {
@@ -28,19 +35,9 @@ pub(super) async fn prepare(
                 #[cfg(windows)]
                 Access::Account(bind) => bind.listen(5)?,
             };
-            #[cfg(unix)]
-            let (port, path, diagnostics) = {
-                let (socket, path, diagnostics) = prepared.into_parts();
-                (RegisteredListener::new(socket)?, path, diagnostics)
-            };
-            #[cfg(windows)]
-            let (port, path, diagnostics) = RegisteredListener::from_prepared_local(prepared)?;
+            let (port, diagnostics) = RegisteredListener::from_prepared_local(prepared)?;
             warnings.extend(diagnostics);
-            Ok(Bound {
-                port,
-                path: Some(path),
-                address: address.clone(),
-            })
+            Ok(Bound::new(port, address.clone()))
         }
         Address::Tcp(address) => {
             let socket = Socket::new(
@@ -68,11 +65,10 @@ pub(super) async fn prepare(
                 .local_addr()?
                 .as_socket()
                 .ok_or(io::ErrorKind::InvalidData)?;
-            Ok(Bound {
-                port: RegisteredListener::new(socket)?,
-                path: None,
-                address: Address::Tcp(actual),
-            })
+            Ok(Bound::new(
+                RegisteredListener::new(socket)?,
+                Address::Tcp(actual),
+            ))
         }
         Address::Abstract(bytes) => {
             #[cfg(target_os = "linux")]
@@ -85,11 +81,10 @@ pub(super) async fn prepare(
                 socket.set_nonblocking(true)?;
                 socket.bind(&SockAddr::unix(std::ffi::OsStr::from_bytes(bytes))?)?;
                 socket.listen(5)?;
-                Ok(Bound {
-                    port: RegisteredListener::new(socket)?,
-                    path: None,
-                    address: address.clone(),
-                })
+                Ok(Bound::new(
+                    RegisteredListener::new(socket)?,
+                    address.clone(),
+                ))
             }
             #[cfg(not(target_os = "linux"))]
             {
@@ -142,9 +137,5 @@ pub(super) fn adopt(socket: ActivatedSocket) -> io::Result<Bound> {
             )
         }
     };
-    Ok(Bound {
-        port,
-        path: None,
-        address,
-    })
+    Ok(Bound::new(port, address))
 }

@@ -3,7 +3,15 @@
 use crate::{ClaimedPeer, Epoch, Instance, Role, Scope, Stream, request_stream};
 use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::Frame;
-use zeroize::Zeroize;
+
+mod body;
+mod slots;
+use body::Body;
+pub use slots::SlotLoan;
+#[cfg(feature = "alloc")]
+pub use slots::SlotReservation;
+use slots::Slots;
+
 /// Exact HTTP/3 ALPN; raw quic ALPNs are intentionally not accepted here.
 pub const ALPN: &[u8] = b"h3";
 /// Original communicator address prefix.
@@ -14,6 +22,10 @@ pub const ADVERTISED_MTU: usize = 1080;
 pub const LONG_POLLS: usize = 16;
 /// Bounded decoded field count, including zero-length/unknown headers.
 pub const MAX_HEADERS: usize = 64;
+/// Product token in locally emitted User-Agent and Server fields.
+pub const PRODUCT: &str = "gnunet-rs";
+/// Media type of the binary identity and GNUnet frame bodies.
+pub const FRAME_MEDIA_TYPE: &str = "application/octet-stream";
 /// One decoded HTTP/3 header; values are borrowed and never reformatted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Header<'a> {
@@ -101,14 +113,14 @@ pub fn request_headers<'a>(
     };
     fields[4] = Header {
         name: b"user-agent",
-        value: b"gnunet-rs",
+        value: PRODUCT.as_bytes(),
     };
     let len = if kind == Kind::Get {
         5
     } else {
         fields[5] = Header {
             name: b"content-type",
-            value: b"application/octet-stream",
+            value: FRAME_MEDIA_TYPE.as_bytes(),
         };
         fields[6] = Header {
             name: b"content-length",
@@ -138,7 +150,7 @@ pub fn response_headers<'a>(
     };
     fields[1] = Header {
         name: b"server",
-        value: b"gnunet-rs",
+        value: PRODUCT.as_bytes(),
     };
     let len = if let Some(n) = body_len {
         if status == 204 {
@@ -146,7 +158,7 @@ pub fn response_headers<'a>(
         } else {
             fields[2] = Header {
                 name: b"content-type",
-                value: b"application/octet-stream",
+                value: FRAME_MEDIA_TYPE.as_bytes(),
             };
             fields[3] = Header {
                 name: b"content-length",
@@ -227,7 +239,7 @@ pub fn parse_request<'a>(headers: &[Header<'a>], budget: usize) -> Result<Reques
         return Err(Error::Malformed);
     }
     if let Some(kind) = single(headers, b"content-type")?
-        && kind != b"application/octet-stream"
+        && kind != FRAME_MEDIA_TYPE.as_bytes()
     {
         return Err(Error::Unsupported);
     }
@@ -261,7 +273,7 @@ pub fn parse_response(headers: &[Header<'_>], budget: usize) -> Result<ResponseH
         _ => return Err(Error::Unsupported),
     };
     if let Some(kind) = single(headers, b"content-type")?
-        && kind != b"application/octet-stream"
+        && kind != FRAME_MEDIA_TYPE.as_bytes()
     {
         return Err(Error::Unsupported);
     }
@@ -280,12 +292,10 @@ enum Mode {
     Frame,
     OptionalFrame,
 }
-/// One caller-owned stream body slab. Construct fresh before Session::new;
-/// a slot is reusable only after its original token is explicitly released.
+/// Storage for one receive body, held until its original stream token is released.
 pub struct Slot<'id, 'buf> {
     token: Option<Stream<'id>>,
-    buffer: &'buf mut [u8],
-    used: usize,
+    body: Body<'buf>,
     kind: Kind,
     mode: Mode,
     declared: Option<usize>,
@@ -298,10 +308,20 @@ pub struct Slot<'id, 'buf> {
 impl<'buf> Slot<'_, 'buf> {
     /// Fresh empty caller-owned stream storage.
     pub fn new(buffer: &'buf mut [u8]) -> Self {
+        Self::with_body(Body::borrowed(buffer))
+    }
+    /// Stream storage that allocates up to `capacity` on the first nonempty DATA.
+    ///
+    /// The allocation is reused by later streams and freed by [`Session::recycle`]
+    /// or when the slot is dropped. The capacity must cover the session body limit.
+    #[cfg(feature = "alloc")]
+    pub fn lazy(capacity: u16) -> Self {
+        Self::with_body(Body::deferred(capacity))
+    }
+    fn with_body(body: Body<'buf>) -> Self {
         Self {
             token: None,
-            buffer,
-            used: 0,
+            body,
             kind: Kind::Get,
             mode: Mode::Empty,
             declared: None,
@@ -313,18 +333,12 @@ impl<'buf> Slot<'_, 'buf> {
         }
     }
     fn clear(&mut self) {
-        self.buffer[..self.used].zeroize();
-        self.used = 0;
+        self.body.clear();
         self.token = None;
         self.headers = false;
         self.ended = false;
         self.consumed = false;
         self.response_started = false;
-    }
-}
-impl Drop for Slot<'_, '_> {
-    fn drop(&mut self) {
-        self.buffer.zeroize()
     }
 }
 /// Explicit caller quotas. Slabs need only max_body bytes, not64KiB per stream.
@@ -371,7 +385,7 @@ pub struct Session<'id, 'slots, 'buf> {
     scope: Scope<'id>,
     role: Role,
     peer: Option<ClaimedPeer>,
-    slots: &'slots mut [Slot<'id, 'buf>],
+    slots: Slots<'id, 'slots, 'buf>,
     limits: Limits,
     cursor: usize,
     identity_opened: bool,
@@ -386,16 +400,24 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         slots: &'slots mut [Slot<'id, 'buf>],
         options: Options,
     ) -> Result<Self, Error> {
-        Self::new_in(instance, now, alpn, &mut Some(slots), options)
+        Self::new_in(
+            instance,
+            now,
+            alpn,
+            &mut Some(SlotLoan::Borrowed(slots)),
+            options,
+        )
     }
-    /// Validate the original source and slot slabs before taking their loan.
-    /// Every failed admission leaves the caller's exact slot slice available;
-    /// no parsing, clock allocation failure or capacity refusal loses a pool row.
+    /// Validate the source and receive storage before taking the original loan.
+    ///
+    /// # Errors
+    /// Rejects a missing or incompatible loan, invalid limits or deadlines, or
+    /// an ALPN other than `h3`. Failure leaves the loan unchanged.
     pub fn new_in(
         instance: &'id Instance,
         now: MonoInstant,
         alpn: &[u8],
-        loan: &mut Option<&'slots mut [Slot<'id, 'buf>]>,
+        loan: &mut Option<SlotLoan<'id, 'slots, 'buf>>,
         options: Options,
     ) -> Result<Self, Error> {
         let Options {
@@ -406,24 +428,17 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         if alpn != ALPN {
             return Err(Error::Unsupported);
         }
-        let slots = loan.as_ref().ok_or(Error::InvalidInput)?;
         if !(32..=65535).contains(&limits.max_body)
             || limits.header_bytes == 0
             || !(1..=LONG_POLLS).contains(&limits.polls)
-            || slots.is_empty()
         {
             return Err(Error::InvalidInput);
         }
-        if slots.iter().any(|s| s.token.is_some()) {
-            return Err(Error::Conflict);
-        }
-        if slots.iter().any(|s| s.buffer.len() < limits.max_body) {
-            return Err(Error::Capacity);
-        }
+        loan.as_ref()
+            .ok_or(Error::InvalidInput)?
+            .validate(limits.max_body)?;
         let scope = Scope::new(instance, until, now)?;
-        // All fallible validation and checked source allocation is complete.
-        // The remaining construction cannot fail after consuming this loan.
-        let slots = loan.take().ok_or(Error::InvalidInput)?;
+        let slots = Slots::new(loan.take().ok_or(Error::InvalidInput)?);
         let peer = match role {
             Role::Initiator { expected } => Some(ClaimedPeer(expected)),
             Role::Acceptor => None,
@@ -443,6 +458,7 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
             return Err(Error::Stale);
         }
         self.slots
+            .as_slice()
             .iter()
             .position(|s| s.token == Some(stream))
             .ok_or(Error::Stale)
@@ -450,7 +466,7 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
     fn live_index(&self, stream: Stream<'id>, now: MonoInstant) -> Result<usize, Error> {
         self.scope.live(now)?;
         let i = self.index(stream)?;
-        if now.0 >= self.slots[i].until.0 {
+        if now.0 >= self.slots.as_slice()[i].until.0 {
             return Err(Error::Deadline);
         }
         Ok(i)
@@ -461,7 +477,7 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         kind: Kind,
         until: MonoInstant,
         now: MonoInstant,
-    ) -> Result<Stream<'id>, Error> {
+    ) -> Result<(Stream<'id>, &mut Slot<'id, 'buf>), Error> {
         self.scope.live(now)?;
         request_stream(id)?;
         let until = MonoInstant(until.0.min(self.scope.until.0));
@@ -470,6 +486,7 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         }
         if self
             .slots
+            .as_slice()
             .iter()
             .any(|s| s.token.is_some_and(|t| t.id == id))
         {
@@ -484,6 +501,7 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         if kind == Kind::Get
             && self
                 .slots
+                .as_slice()
                 .iter()
                 .filter(|s| s.token.is_some() && s.kind == Kind::Get)
                 .count()
@@ -491,24 +509,19 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         {
             return Err(Error::Capacity);
         }
-        let i = self
-            .slots
-            .iter()
-            .position(|s| s.token.is_none())
-            .ok_or(Error::Capacity)?;
+        let slot = self.slots.reserve()?;
         let token = Stream {
             epoch: self.scope.epoch,
             serial: self.scope.epoch.instance.allocate()?,
             id,
         };
-        let slot = &mut self.slots[i];
         slot.token = Some(token);
         slot.kind = kind;
         slot.until = until;
         if kind == Kind::IdentityPost {
             self.identity_opened = true
         }
-        Ok(token)
+        Ok((token, slot))
     }
     /// Original initiator request was assigned this actual bidi stream id.
     /// Header submission/QUIC plaintext acceptance remain separate runtime facts.
@@ -525,7 +538,7 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         if kind != Kind::IdentityPost && !self.identity_opened {
             return Err(Error::NotReady);
         }
-        self.open(id, kind, until, now)
+        self.open(id, kind, until, now).map(|(token, _)| token)
     }
     /// Acceptor admits actual decoded original request headers. Stream0 is the
     /// canonical first identity POST; following requests may arrive out of order
@@ -559,9 +572,7 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         if mode == Mode::Identity && head.length.is_some_and(|n| n != 32) {
             return Err(Error::Malformed);
         }
-        let token = self.open(id, kind, until, now)?;
-        let i = self.index(token)?;
-        let slot = &mut self.slots[i];
+        let (token, slot) = self.open(id, kind, until, now)?;
         slot.mode = mode;
         slot.declared = head.length;
         slot.headers = true;
@@ -579,17 +590,17 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
             return Err(Error::Unsupported);
         }
         let i = self.live_index(token, now)?;
-        if self.slots[i].headers {
+        let slot = &mut self.slots.as_mut_slice()[i];
+        if slot.headers {
             return Err(Error::Conflict);
         }
         let head = parse_response(headers, self.limits.header_bytes)?;
-        if head.status == 204 && self.slots[i].kind != Kind::Get {
+        if head.status == 204 && slot.kind != Kind::Get {
             return Err(Error::Malformed);
         }
         if head.length.is_some_and(|n| n > self.limits.max_body) {
             return Err(Error::TooLarge);
         }
-        let slot = &mut self.slots[i];
         slot.mode = if head.status == 204 {
             Mode::Empty
         } else if slot.kind == Kind::Get {
@@ -610,52 +621,47 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         now: MonoInstant,
     ) -> Result<usize, Error> {
         let i = self.live_index(token, now)?;
-        let slot = &mut self.slots[i];
+        let slot = &mut self.slots.as_mut_slice()[i];
         if !slot.headers || slot.ended {
             return Err(Error::NotReady);
         }
-        let next = slot.used.checked_add(bytes.len()).ok_or(Error::Overflow)?;
         let max = match slot.mode {
             Mode::Empty => 0,
             Mode::Identity => 32,
             _ => self.limits.max_body,
         };
-        if next > max || slot.declared.is_some_and(|n| next > n) {
-            return Err(Error::TooLarge);
-        }
-        slot.buffer[slot.used..next].copy_from_slice(bytes);
-        slot.used = next;
+        slot.body
+            .append(bytes, max.min(slot.declared.unwrap_or(max)))?;
         Ok(bytes.len())
     }
     /// Actual end-of-body callback; validate the entire original canonical body.
     /// No dropped suffix, callback-sized frame assumption, or read past DATA.
     pub fn finish_body(&mut self, token: Stream<'id>, now: MonoInstant) -> Result<(), Error> {
         let i = self.live_index(token, now)?;
-        let slot = &mut self.slots[i];
+        let slot = &mut self.slots.as_mut_slice()[i];
         if !slot.headers || slot.ended {
             return Err(Error::Conflict);
         }
-        if slot.declared.is_some_and(|n| n != slot.used) {
+        let body = slot.body.bytes();
+        if slot.declared.is_some_and(|n| n != body.len()) {
             return Err(Error::Truncated);
         }
         match slot.mode {
             Mode::Empty => {
-                if slot.used != 0 {
+                if !body.is_empty() {
                     return Err(Error::Malformed);
                 }
             }
             Mode::Identity => {
-                let bytes: [u8; 32] = slot.buffer[..slot.used]
-                    .try_into()
-                    .map_err(|_| Error::Truncated)?;
+                let bytes: [u8; 32] = body.try_into().map_err(|_| Error::Truncated)?;
                 self.peer = Some(ClaimedPeer(bytes));
             }
             Mode::Frame => {
-                Frame::decode(&slot.buffer[..slot.used])?;
+                Frame::decode(body)?;
             }
             Mode::OptionalFrame => {
-                if slot.used != 0 {
-                    Frame::decode(&slot.buffer[..slot.used])?;
+                if !body.is_empty() {
+                    Frame::decode(body)?;
                 }
             }
         }
@@ -670,17 +676,18 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         now: MonoInstant,
     ) -> Result<Option<Delivery<'_, 'id>>, Error> {
         let i = self.live_index(token, now)?;
-        let slot = &self.slots[i];
+        let slot = &self.slots.as_slice()[i];
         if !slot.ended || slot.consumed {
             return Err(Error::NotReady);
         }
-        if slot.mode == Mode::Identity || slot.used == 0 {
+        let body = slot.body.bytes();
+        if slot.mode == Mode::Identity || body.is_empty() {
             return Ok(None);
         }
         Ok(Some(Delivery {
             stream: token,
             peer: self.peer.ok_or(Error::NotReady)?,
-            frame: &slot.buffer[..slot.used],
+            frame: body,
         }))
     }
     /// Actual original body was handled/copied by caller; reclaim its local
@@ -688,13 +695,11 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
     /// Returned bytes may inform actual QUIC credit, but are not wire ACK.
     pub fn consume(&mut self, token: Stream<'id>) -> Result<usize, Error> {
         let i = self.index(token)?;
-        let slot = &mut self.slots[i];
+        let slot = &mut self.slots.as_mut_slice()[i];
         if !slot.ended || slot.consumed {
             return Err(Error::NotReady);
         }
-        let bytes = slot.used;
-        slot.buffer[..bytes].zeroize();
-        slot.used = 0;
+        let bytes = slot.body.clear();
         slot.consumed = true;
         Ok(bytes)
     }
@@ -705,11 +710,13 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         if self.peer.is_none() {
             return Ok(None);
         }
-        let n = self.slots.len();
-        for _ in 0..n {
-            let i = self.cursor % n;
-            self.cursor = self.cursor.wrapping_add(1);
-            let s = &self.slots[i];
+        let slots = self.slots.as_slice();
+        for _ in 0..slots.len() {
+            let s = &slots[self.cursor];
+            self.cursor += 1;
+            if self.cursor == slots.len() {
+                self.cursor = 0;
+            }
             if s.token.is_some()
                 && s.kind == Kind::Get
                 && s.ended
@@ -734,7 +741,7 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         }
         self.scope.live(now)?;
         let i = self.index(token)?;
-        let s = &self.slots[i];
+        let s = &mut self.slots.as_mut_slice()[i];
         if !s.ended || !s.consumed || s.response_started {
             return Err(Error::NotReady);
         }
@@ -761,14 +768,14 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
             }
             200
         };
-        self.slots[i].response_started = true;
+        s.response_started = true;
         Ok(status)
     }
     /// Original actual stream completion/reset/connection-loss cleanup. Clears
     /// only that original token; cancellation never implies unsent bytes.
     pub fn release(&mut self, token: Stream<'id>) -> Result<(), Error> {
         let i = self.index(token)?;
-        self.slots[i].clear();
+        self.slots.as_mut_slice()[i].clear();
         Ok(())
     }
     /// One original finite stream timeout; caller must enact actual stream
@@ -780,6 +787,7 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
         let observed = self.scope.last.get().max(now.0);
         self.scope.last.set(observed);
         self.slots
+            .as_slice()
             .iter()
             .find(|s| s.token.is_some() && observed >= s.until.0)
             .and_then(|s| s.token)
@@ -797,21 +805,17 @@ impl<'id, 'slots, 'buf> Session<'id, 'slots, 'buf> {
     pub fn check_live(&self, now: MonoInstant) -> Result<(), Error> {
         self.scope.live(now)
     }
-    /// Consume this local application owner, wipe every whole caller body slab
-    /// and return its original slot slice. This grants no stream reset, socket
-    /// close, IPC-FC or peer-processing receipt; those remain native obligations.
-    pub fn recycle(mut self) -> &'slots mut [Slot<'id, 'buf>] {
+    /// Wipe bodies, free deferred rows and return the original storage loan.
+    /// Stream reset, socket close and IPC retirement remain native obligations.
+    pub fn recycle(mut self) -> SlotLoan<'id, 'slots, 'buf> {
         self.retire();
-        for slot in self.slots.iter_mut() {
-            slot.buffer.zeroize();
-        }
-        core::mem::take(&mut self.slots)
+        self.slots.recycle()
     }
     /// Clock-free retirement; actual stream reset/connection teardown must still
     /// be performed by the runtime before it reports physical source closed.
     pub fn retire(&mut self) {
         self.scope.closed = true;
-        for slot in self.slots.iter_mut() {
+        for slot in self.slots.as_mut_slice() {
             slot.clear()
         }
         self.peer = None;

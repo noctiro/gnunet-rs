@@ -8,6 +8,7 @@ use gnunet_transport::{
     ClientId, Engine, Limits, Output, PeerId, Signer, application::ValidateAddress,
 };
 use gnunet_types::Error;
+use gnunet_wire::official::FrameStorage;
 struct Key(EddsaPrivateKey);
 impl Signer for Key {
     fn identity(&self) -> PeerId {
@@ -48,7 +49,7 @@ fn result(id: [u8; 4], success: bool) -> Vec<u8> {
     v[4..8].copy_from_slice(&id);
     v
 }
-fn create(engine: &mut Engine, owner: &ClientId) -> Result<Vec<u8>, Error> {
+fn create(engine: &mut Engine, owner: &ClientId) -> Result<FrameStorage, Error> {
     match engine.output() {
         Some(Output::Frame { client, bytes })
             if client == *owner && bytes[2..4] == 1206_u16.to_be_bytes() =>
@@ -363,6 +364,120 @@ fn due_retries_preserve_cursor_fairness_and_no_scalar_foreign_authority() -> Res
     e.discovery_complete(&two, 1_000_010, 99, true)?;
     let three = e.discovery(2_000_010)?.ok_or(Error::NotFound)?;
     assert_eq!(three.cursor(), 0);
+    Ok(())
+}
+
+#[test]
+fn virtual_path_suspends_new_leases_and_restarts_after_the_original_settles() -> Result<(), Error> {
+    use gnunet_transport::{Times, application::Preference, dv::BoxMtu};
+    use gnunet_types::Duration;
+
+    let mut key = Key(EddsaPrivateKey::from_seed([1; 32]));
+    let mut rng = Random;
+    let mut engine = Engine::new(key.identity(), Limits::default())?;
+    let source = engine.dv_attach_source(key.identity())?;
+    let first = engine.accept()?;
+    let second = engine.accept()?;
+    let peer = PeerId([9; 32]);
+    let other = PeerId([8; 32]);
+    let preference = Preference {
+        priority: 0,
+        peer,
+        bandwidth: 0,
+    };
+    let mut frame = [0; 44];
+    preference.encode(false, &mut frame)?;
+    engine.receive(&first, &frame, 100, &mut key, &mut rng)?;
+    let initial = engine.discovery(100)?.ok_or(Error::NotFound)?;
+    engine.discovery_complete(&initial, 100, 23, false)?;
+    let now = 1_000_100;
+    let active = engine.discovery(now)?.ok_or(Error::NotFound)?;
+    assert_eq!(active.cursor(), 23);
+
+    let mtu = BoxMtu::new(512, 1)?;
+    let path = engine.dv_install_path(
+        &source,
+        peer,
+        mtu,
+        Duration(1_000),
+        Times::shared_coordinate(now),
+    )?;
+    engine.receive(&second, &frame, now, &mut key, &mut rng)?;
+    Preference {
+        peer: other,
+        ..preference
+    }
+    .encode(false, &mut frame)?;
+    engine.receive(&first, &frame, now, &mut key, &mut rng)?;
+    let unrelated = engine.discovery(now)?.ok_or(Error::NotFound)?;
+    assert_eq!(unrelated.peer(), other);
+    assert!(engine.discovery(now)?.is_none());
+
+    engine.dv_withdraw_path(&path)?;
+    let resumed_second = engine.discovery(now)?.ok_or(Error::NotFound)?;
+    assert_eq!(resumed_second.peer(), peer);
+    assert_eq!(resumed_second.cursor(), 0);
+    assert!(engine.discovery(now)?.is_none());
+    engine.close(&second)?;
+    assert!(!engine.discovery_live(&resumed_second));
+    assert!(engine.discovery_live(&active));
+    assert!(engine.discovery_live(&unrelated));
+
+    engine.discovery_complete(&active, now, 37, false)?;
+    let restarted = engine.discovery(now)?.ok_or(Error::NotFound)?;
+    assert_eq!(restarted.peer(), peer);
+    assert_eq!(restarted.cursor(), 0);
+    let path = engine.dv_install_path(
+        &source,
+        peer,
+        mtu,
+        Duration(1_000),
+        Times::shared_coordinate(now),
+    )?;
+    engine.discovery_complete(&restarted, now, 45, false)?;
+    assert!(engine.discovery(now)?.is_none());
+    engine.dv_withdraw_path(&path)?;
+    assert_eq!(engine.discovery(now)?.ok_or(Error::NotFound)?.cursor(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_replacement_does_not_jump_a_waiting_suggestion_with_the_same_deadline() -> Result<(), Error> {
+    use gnunet_transport::application::Preference;
+
+    let mut key = Key(EddsaPrivateKey::from_seed([1; 32]));
+    let mut rng = Random;
+    let mut engine = Engine::new(key.identity(), Limits::default())?;
+    let app = engine.accept()?;
+    let a = Preference {
+        priority: 0,
+        peer: PeerId([9; 32]),
+        bandwidth: 0,
+    };
+    let b = Preference {
+        peer: PeerId([8; 32]),
+        ..a
+    };
+    let mut frame = [0; 44];
+    a.encode(false, &mut frame)?;
+    engine.receive(&app, &frame, 100, &mut key, &mut rng)?;
+    b.encode(false, &mut frame)?;
+    engine.receive(&app, &frame, 100, &mut key, &mut rng)?;
+    let original = engine.discovery(100)?.ok_or(Error::NotFound)?;
+    assert_eq!(original.peer(), a.peer);
+    a.encode(true, &mut frame)?;
+    engine.receive(&app, &frame, 100, &mut key, &mut rng)?;
+    a.encode(false, &mut frame)?;
+    engine.receive(&app, &frame, 100, &mut key, &mut rng)?;
+    assert_eq!(
+        engine.discovery(100)?.ok_or(Error::NotFound)?.peer(),
+        b.peer
+    );
+    assert_eq!(
+        engine.discovery(100)?.ok_or(Error::NotFound)?.peer(),
+        a.peer
+    );
+    assert!(!engine.discovery_live(&original));
     Ok(())
 }
 

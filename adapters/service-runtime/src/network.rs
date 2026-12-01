@@ -18,6 +18,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod datagram;
+pub use datagram::{
+    DatagramLease, DatagramRead, DatagramReceiveError, DatagramScratch, ReceivedDatagram,
+};
 mod socket_policy;
 pub use socket_policy::{SocketOpenError, SocketPolicy};
 

@@ -179,16 +179,18 @@ abstract class GnunetVpnService : VpnService() {
         if (node != null) {
             try {
                 node.revokeVpn()
-            } catch (error: IOException) {
+            } catch (error: Exception) {
                 Log.e("GnunetVpnService", "Stopping the original GNUnet VPN node failed", error)
+            } finally {
+                // The original grant gets no second retirement callback.
+                Thread({
+                    try {
+                        node.close()
+                    } catch (error: Exception) {
+                        Log.e("GnunetVpnService", "Joining the original GNUnet VPN node failed", error)
+                    }
+                }, "gnunet-vpn-retire").start()
             }
-            Thread({
-                try {
-                    node.close()
-                } catch (error: Exception) {
-                    Log.e("GnunetVpnService", "Joining the original GNUnet VPN node failed", error)
-                }
-            }, "gnunet-vpn-retire").start()
         }
         return true
     }

@@ -2,8 +2,12 @@
 //! sessions and the real TRANSPORT360..366 boundary. No C backend is launched.
 #![forbid(unsafe_code)]
 mod application;
+mod client_io;
+mod control;
 mod ingress;
 mod io;
+mod peer_events;
+mod peers;
 /// Real PILS identity feed and foreground configuration assembly.
 pub mod startup;
 #[cfg(test)]
@@ -11,12 +15,13 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 
-use application::{Applications, PeerState};
+use application::Applications;
+use client_io::ClientLink;
 use gnunet_client::transport::{self as tr, Request as TransportRequest};
 use gnunet_client_host::{ConnectionAttempt, Endpoint};
 use gnunet_core::{
-    session::{Event as CryptoEvent, Identity, Phase, Session},
-    wire::WordOrder,
+    session::{Event as CryptoEvent, HeapSession, Identity, Phase},
+    wire::{RECORD_PREFIX, WordOrder},
 };
 use gnunet_crypto::Entropy;
 /// Actual native accept diagnostics from the shared Unix/TCP listener adapter.
@@ -24,12 +29,21 @@ pub use gnunet_service_runtime::accepted::SocketEvent;
 use gnunet_service_runtime::clock::{ClockSubscription, RuntimeClock, SystemClock};
 use gnunet_service_runtime::credentials::UnixAccess;
 use gnunet_service_runtime::service::{Listener, PeerAddress, ServiceOptions};
-use gnunet_service_runtime::{accepted::AcceptState, connection::Connection};
+use gnunet_service_runtime::{
+    accepted::AcceptState,
+    connection::Connection,
+    framing::{Class, OwnedFrame},
+};
 use gnunet_types::Error;
-use gnunet_wire::official::core::{ClassOrder, Direction, PeerClass, PeerId};
-use io::Link;
+use gnunet_wire::official::{
+    HEADER_LEN,
+    core::{ClassOrder, Direction, PeerClass, PeerId},
+};
+use io::{Link, TransportLink};
+use peer_events::PeerEvents;
+use peers::{Pass, Peer, Peers};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     fmt,
     future::{Future, poll_fn},
     io as stdio,
@@ -41,6 +55,10 @@ use std::{
 use tokio::time::{Instant, Sleep};
 use zeroize::Zeroizing;
 
+const CONTROL_FRAME_BYTES: usize = 1024;
+const SEND_OVERHEAD: usize = tr::SEND_PREFIX_LEN + RECORD_PREFIX;
+type PeerSession<'a> = HeapSession<'a, CONTROL_FRAME_BYTES>;
+
 /// Explicit finite host capacities, separate from official protocol fields.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -48,11 +66,13 @@ pub struct Limits {
     pub max_clients: usize,
     /// Simultaneous actual TRANSPORT peers and requests per application.
     pub max_peers: usize,
-    /// Retained FIFO bytes per physical link and per peer ciphertext queue.
+    /// Queued wire bytes per physical link and queued record bytes per peer.
+    /// Each peer frame may also retain its fixed TRANSPORT IPC prefix.
     pub max_pending_bytes: usize,
     /// Retained frame metadata per FIFO and pending application submission queue.
     pub max_pending_frames: usize,
     /// Total solicited application body reservations plus queued plaintext.
+    /// A transferred native frame can also retain one fixed CORE SEND prefix.
     pub max_reserved_bytes: usize,
     /// Maximum bytes offered in one actual socket syscall, at least one.
     pub io_slice_bytes: usize,
@@ -112,48 +132,6 @@ impl Entropy for Random {
         getrandom::fill(out).map_err(|_| Error::Entropy)
     }
 }
-struct Ciphertext {
-    priority: u32,
-    bytes: Vec<u8>,
-}
-struct Peer<'a> {
-    session: Session<'a, 1024>,
-    credits: u32,
-    ciphertexts: VecDeque<Ciphertext>,
-    bytes: usize,
-    state: u32,
-    timeout: u64,
-}
-impl Peer<'_> {
-    fn control_capacity(&self, limits: Limits) -> bool {
-        self.ciphertexts.len() < limits.max_pending_frames.saturating_add(4)
-            && 1024
-                <= limits
-                    .max_pending_bytes
-                    .saturating_add(4096)
-                    .saturating_sub(self.bytes)
-    }
-    fn loss(&self, peer: PeerId, origin: PeerLossOrigin, now: u64) -> PeerLoss {
-        PeerLoss {
-            origin,
-            peer,
-            phase: self.session.phase(),
-            established: self.session.established(),
-            next_deadline: self.session.next_deadline(),
-            observed_at: now,
-            send_credits: self.credits,
-            queued_ciphertexts: self.ciphertexts.len(),
-            queued_ciphertext_bytes: self.bytes,
-        }
-    }
-    fn enqueue(&mut self, frame: Vec<u8>, priority: u32) {
-        self.bytes += frame.len();
-        self.ciphertexts.push_back(Ciphertext {
-            priority,
-            bytes: frame,
-        });
-    }
-}
 /// Actual original boundary that retired one confirmed peer association.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerLossOrigin {
@@ -184,7 +162,7 @@ pub struct PeerLoss {
     pub send_credits: u32,
     /// Actual original locally queued ciphertext count before retirement.
     pub queued_ciphertexts: usize,
-    /// Actual original queued ciphertext byte charge before retirement.
+    /// Actual original queued record bytes before retirement, excluding IPC prefixes.
     pub queued_ciphertext_bytes: usize,
 }
 /// Public counters describe actual owner transitions, never remote delivery.
@@ -257,20 +235,19 @@ pub struct Host<'a> {
     clock_subscription: Option<Box<dyn ClockSubscription>>,
     clock_revision: u64,
     applications: Applications,
-    clients: BTreeMap<u64, Link>,
+    clients: BTreeMap<u64, ClientLink>,
     next_client: u64,
     accept: AcceptState,
     endpoint: Endpoint,
     connecting: Option<ConnectionAttempt>,
-    transport: Option<Link>,
+    transport: Option<TransportLink>,
     retry_at: u64,
     connect_now: bool,
     round: u64,
-    peers: BTreeMap<PeerId, Peer<'a>>,
+    peers: Peers<'a>,
     retired_credits: BTreeMap<PeerId, u32>,
     timer: Option<Pin<Box<Sleep>>>,
-    output: Vec<u8>,
-    plain: Zeroizing<Vec<u8>>,
+    output: [u8; CONTROL_FRAME_BYTES],
     stopped: bool,
     report: Report,
 }
@@ -321,7 +298,7 @@ impl<'a> Host<'a> {
             || limits.max_pending_frames == 0
             || limits.max_reserved_bytes < 65535
             || limits.io_slice_bytes == 0
-            || info.len() > 830
+            || info.len() > PeerSession::MAX_LOCAL_INFO_BYTES
             || class.0 > u32::from(u16::MAX)
         {
             return Err(Error::Capacity.into());
@@ -364,11 +341,10 @@ impl<'a> Host<'a> {
             retry_at: sample.now.as_micros(),
             connect_now: true,
             round: 0,
-            peers: BTreeMap::new(),
+            peers: Peers::new(limits),
             retired_credits: BTreeMap::new(),
             timer: None,
-            output: vec![0; 65535],
-            plain: Zeroizing::new(vec![0; 65535]),
+            output: [0; CONTROL_FRAME_BYTES],
             stopped: false,
             report: Report::default(),
         })
@@ -418,14 +394,9 @@ impl<'a> Host<'a> {
     // canonical listener's address policy reaches the application router.
     fn attach_admitted_client(&mut self, connection: Connection) -> Result<u64, HostError> {
         let id = self.next_client.checked_add(1).ok_or(Error::Capacity)?;
-        let link = Link::new(
-            connection,
-            self.limits.max_pending_bytes,
-            self.limits.max_pending_frames,
-            self.limits.io_slice_bytes,
-        )?;
-        self.applications.attach(id)?;
-        self.clients.insert(id, link);
+        let link = Link::new_application(connection, self.limits)?;
+        let registration = self.applications.attach(id)?;
+        self.clients.insert(id, ClientLink::new(link, registration));
         self.next_client = id;
         inc(&mut self.report.accepted);
         Ok(id)
@@ -440,23 +411,11 @@ impl<'a> Host<'a> {
         if self.transport.is_some() || self.connecting.is_some() {
             return Err(Error::Conflict.into());
         }
-        let mut link = Link::new(
+        self.transport = Some(TransportLink::new(
             connection,
-            self.limits.max_pending_bytes,
-            self.limits.max_pending_frames,
-            self.limits.io_slice_bytes,
-        )?;
-        link.control_reserve(
-            self.limits
-                .max_peers
-                .checked_mul(tr::RECEIVE_WINDOW)
-                .and_then(|n| n.checked_add(2))
-                .ok_or(Error::Capacity)?,
-        )?;
-        let n = TransportRequest::Start(tr::Start::new(Some(tr::PeerId(self.identity().0)), true))
-            .encode(&mut self.output)?;
-        link.enqueue(self.output[..n].to_vec())?;
-        self.transport = Some(link);
+            self.limits,
+            tr::PeerId(self.identity().0),
+        )?);
         Ok(())
     }
     /// Immediately close all original streams, discard pending work and drop all
@@ -472,7 +431,6 @@ impl<'a> Host<'a> {
         self.clock_subscription = None;
         self.peers.clear();
         self.retired_credits.clear();
-        self.plain.fill(0);
         self.output.fill(0);
         self.report.closed = self.report.closed.saturating_add(self.clients.len() as u64);
         self.clients.clear();
@@ -484,189 +442,97 @@ impl<'a> Host<'a> {
         self.retry_at = now.saturating_add(1_000_000);
         self.connect_now = false;
         inc(&mut self.report.transport_losses);
-        for peer in self.peers.keys().copied().collect::<Vec<_>>() {
-            self.applications.remove_peer(peer);
-        }
-        self.peers.clear();
+        self.peers.disconnect_all(&mut self.applications);
         self.retired_credits.clear();
     }
-    fn peer_loss(&mut self, loss: PeerLoss) {
-        match loss.origin {
-            PeerLossOrigin::TransportDisconnected => inc(&mut self.report.transport_disconnections),
-            PeerLossOrigin::AssociationExpired => inc(&mut self.report.association_expirations),
-        }
-        if self.report.first_peer_loss.is_none() {
-            self.report.first_peer_loss = Some(loss);
-        }
-    }
-    fn peer_state(&mut self, id: PeerId) {
-        let p = &self.peers[&id];
-        let state = match p.session.phase() {
-            Phase::Ready => 0,
-            Phase::AwaitInitiator => 2,
-            Phase::InitiatorHelloSent => 1,
-            Phase::ResponderHelloSent => 4,
-            Phase::InitiatorDoneSent => 6,
-            Phase::Established => {
-                if gnunet_core::wire::is_initiator(
-                    self.identity.public_key().as_bytes(),
-                    &id.0,
-                    self.order,
-                ) {
-                    7
-                } else {
-                    8
-                }
-            }
-        };
-        let deadline = p.session.next_deadline();
-        let class = p
-            .session
-            .peer_class()
-            .map_or(PeerClass::UNKNOWN, |c| PeerClass(u32::from(c)));
-        let established = p.session.established();
-        let changed = p.state != state || p.timeout != deadline;
-        let timeout = deadline;
-        if changed {
-            if let Some(p) = self.peers.get_mut(&id) {
-                p.state = state;
-                p.timeout = deadline;
-            }
-            self.applications.set_peer(
-                id,
-                PeerState {
-                    class,
-                    state,
-                    timeout,
-                    established,
-                },
-            );
-        }
-    }
-    fn crypto_event(&mut self, id: PeerId, event: CryptoEvent) -> Result<(), HostError> {
-        let outgoing = match event {
-            CryptoEvent::Send(n) | CryptoEvent::Established(n) => n,
-            _ => 0,
-        };
-        if outgoing != 0 {
-            self.peers
-                .get_mut(&id)
-                .ok_or(Error::Stale)?
-                .enqueue(self.output[..outgoing].to_vec(), 0);
-        }
-        match event {
-            CryptoEvent::Established(_) => inc(&mut self.report.authenticated),
-            CryptoEvent::Payload(n) => {
-                self.applications
-                    .traffic(Direction::Inbound, id, &self.plain[..n])?;
-                inc(&mut self.report.payloads);
-            }
-            CryptoEvent::Lost => {
-                let peer = self.peers.get_mut(&id).ok_or(Error::Stale)?;
-                peer.ciphertexts.clear();
-                peer.bytes = 0;
-            }
-            _ => {}
-        }
-        self.peer_state(id);
-        Ok(())
-    }
     fn maintenance(&mut self, now: u64) -> Result<bool, HostError> {
-        let mut work = false;
-        self.applications.solicit()?;
-        for id in self.peers.keys().copied().collect::<Vec<_>>() {
-            let p = self.peers.get_mut(&id).ok_or(Error::Stale)?;
-            if (p.session.phase() == Phase::Ready
-                || (p.session.next_deadline() != u64::MAX && now >= p.session.next_deadline()))
-                && p.control_capacity(self.limits)
-            {
+        self.applications.solicit();
+        let mut work = self.peers.run::<HostError>(
+            Pass::Due(now),
+            &mut self.applications,
+            |id, p, applications| {
+                let mut events = PeerEvents {
+                    applications,
+                    report: &mut self.report,
+                };
                 let loss = p.loss(id, PeerLossOrigin::AssociationExpired, now);
                 let event = p.session.tick(now, &mut Random, &mut self.output)?;
                 if event == CryptoEvent::Lost {
-                    self.peer_loss(loss);
+                    events.loss(loss);
                 }
-                self.crypto_event(id, event)?;
-                work = true;
-            }
-        }
-        let peers = &self.peers;
-        let transport = &self.transport;
-        let index = self.applications.find_submission(|s| {
-            peers.get(&s.peer).is_some_and(|p| {
-                p.session.established() && p.ciphertexts.is_empty() && p.credits > 0
-            }) && transport
-                .as_ref()
-                .is_some_and(|t| t.capacity(s.messages.len() + 76))
-        });
-        if let Some(index) = index
-            && let Some(s) = self.applications.submission(index)
+                events.crypto_event(
+                    id,
+                    p,
+                    event.map_payload(|never| match never {}),
+                    &self.output,
+                )?;
+                Ok(true)
+            },
+        )?;
+        work |= self.send_submission(now)?;
+        if let Some(transport) = self.transport.as_mut()
+            && transport.capacity(tr::SEND_PREFIX_LEN + HEADER_LEN)
         {
-            let id = s.peer;
-            let size = s.messages.len() + 76;
-            // Reserve both immutable frame storage and the actual FIFO metadata
-            // before consuming any sender nonce. Plaintext stays queued while a
-            // peer lacks real TRANSPORT credit; no old-key ciphertext backlog.
-            let mut frame = Vec::new();
-            frame.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
-            frame.resize(size, 0);
-            self.transport
-                .as_mut()
-                .ok_or(Error::Closed)?
-                .reserve(size, false)?;
-            let p = self.peers.get_mut(&id).ok_or(Error::Stale)?;
-            let n = p.session.send(now, &s.messages, &mut self.output)?;
-            let n = TransportRequest::Send {
-                peer: tr::PeerId(id.0),
-                priority: s.priority,
-                message: &self.output[..n],
-            }
-            .encode(&mut frame)?;
-            frame.truncate(n);
-            self.transport
-                .as_mut()
-                .ok_or(Error::Closed)?
-                .enqueue(frame)?;
-            p.credits -= 1;
-            inc(&mut self.report.transport_sends);
-            let accepted = self
-                .applications
-                .take_submission(index)
-                .ok_or(Error::Stale)?;
-            self.applications
-                .traffic(Direction::Outbound, id, &accepted.messages)?;
-            self.applications.solicit()?;
-            work = true;
-        }
-        for id in self.peers.keys().copied().collect::<Vec<_>>() {
-            let p = self.peers.get_mut(&id).ok_or(Error::Stale)?;
-            let Some(cipher) = p.ciphertexts.front() else {
-                continue;
-            };
-            if p.credits == 0
-                || !self
-                    .transport
-                    .as_ref()
-                    .is_some_and(|t| t.capacity(cipher.bytes.len() + 40))
-            {
-                continue;
-            }
-            let n = TransportRequest::Send {
-                peer: tr::PeerId(id.0),
-                priority: cipher.priority,
-                message: &cipher.bytes,
-            }
-            .encode(&mut self.output)?;
-            self.transport
-                .as_mut()
-                .ok_or(Error::Closed)?
-                .enqueue(self.output[..n].to_vec())?;
-            let sent = p.ciphertexts.pop_front().ok_or(Error::Stale)?;
-            p.bytes -= sent.bytes.len();
-            p.credits -= 1;
-            inc(&mut self.report.transport_sends);
-            work = true;
+            let mut send = transport.send_queue();
+            work |= self
+                .peers
+                .run::<Error>(Pass::Control, &mut self.applications, |_, p, _| {
+                    if p.controls.send_one(&mut send)? {
+                        p.credits -= 1;
+                        inc(&mut self.report.transport_sends);
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
         }
         Ok(work)
+    }
+
+    fn send_submission(&mut self, now: u64) -> Result<bool, HostError> {
+        let Some(transport) = &mut self.transport else {
+            return Ok(false);
+        };
+        // Skip selection when even a minimal payload cannot fit.
+        if !transport.capacity(HEADER_LEN + SEND_OVERHEAD) {
+            return Ok(false);
+        }
+        let Some(submission) = self
+            .applications
+            .find_submission(|bytes| transport.capacity(bytes + SEND_OVERHEAD))
+        else {
+            return Ok(false);
+        };
+        let id = submission.peer;
+        let size = submission.bytes + SEND_OVERHEAD;
+        let mut edit = self
+            .peers
+            .edit(&id, &mut self.applications)
+            .ok_or(Error::Stale)?;
+        let (peer, applications) = edit.parts();
+        let plaintext = applications.submission(submission).ok_or(Error::Stale)?;
+        // Reserve the final frame and FIFO metadata before using a nonce.
+        let mut frame = Zeroizing::new(Vec::new());
+        frame.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
+        frame.resize(size, 0);
+        let mut send = transport.send_queue();
+        send.reserve(size, Class::Ordinary)?;
+        let n = peer.session.send_messages(
+            now,
+            plaintext.messages.sequence(),
+            &mut frame[tr::SEND_PREFIX_LEN..],
+        )?;
+        frame.truncate(tr::SEND_PREFIX_LEN + n);
+        TransportRequest::encode_send_in_place(tr::PeerId(id.0), plaintext.priority, &mut frame)?;
+        send.enqueue_owned(OwnedFrame::from_zeroizing(frame), (), Class::Ordinary)
+            .map_err(|rejected| rejected.reason)?;
+        peer.credits -= 1;
+        inc(&mut self.report.transport_sends);
+        let accepted = applications
+            .take_submission(submission)
+            .ok_or(Error::Stale)?;
+        applications.traffic(Direction::Outbound, id, accepted.messages().sequence());
+        applications.solicit();
+        Ok(true)
     }
     fn poll(
         &mut self,
@@ -696,6 +562,7 @@ impl<'a> Host<'a> {
             Poll::Pending => {}
         }
         let now = sample.now.as_micros();
+        self.applications.ready().begin();
         let mut work = false;
         if self.transport.is_none()
             && self.connecting.is_none()
@@ -763,17 +630,9 @@ impl<'a> Host<'a> {
                 work |= tx.is_ready() || rx.is_ready();
             }
         }
-        if let Some(bytes) = self
-            .transport
-            .as_ref()
-            .and_then(Link::frame)
-            .map(<[u8]>::to_vec)
-        {
-            match self.transport_frame(&bytes, now) {
+        if let Some(result) = self.retained_transport_frame(now) {
+            match result {
                 Ok(ingress::Outcome::Consumed | ingress::Outcome::PeerRefused) => {
-                    if let Some(transport) = &mut self.transport {
-                        transport.release();
-                    }
                     work = true;
                 }
                 Err(ingress::Failure::Source(error)) => {
@@ -788,66 +647,10 @@ impl<'a> Host<'a> {
             Ok(w) => work |= w,
             Err(e) => return Poll::Ready(Err(e)),
         };
-        for id in self.clients.keys().copied().collect::<Vec<_>>() {
-            if !self.applications.alive(id) {
-                self.close_client(id);
-                work = true;
-                continue;
-            }
-            let mut failed = false;
-            if let Some(link) = self.clients.get_mut(&id) {
-                if let Some(bytes) = self.applications.output(id)
-                    && link.capacity(bytes.len())
-                {
-                    if let Some(bytes) = self.applications.take_output(id)
-                        && link.enqueue(bytes).is_err()
-                    {
-                        failed = true;
-                    }
-                    work = true;
-                }
-                let tx = link.poll_tx(cx);
-                let rx = link.poll_rx(cx);
-                failed |= matches!(tx, Poll::Ready(Err(_))) || matches!(rx, Poll::Ready(Err(_)));
-                work |= tx.is_ready() || rx.is_ready();
-            }
-            if failed {
-                self.close_client(id);
-                continue;
-            }
-            // Applications borrow the original complete frame from the disjoint
-            // client link. Backpressure retains that frame without another copy.
-            if let Some(bytes) = self.clients.get(&id).and_then(Link::frame) {
-                match self.applications.request(id, bytes) {
-                    Ok(()) => {
-                        if let Some(link) = self.clients.get_mut(&id) {
-                            link.release();
-                        }
-                        inc(&mut self.report.requests);
-                        work = true;
-                    }
-                    Err(Error::WouldBlock) => {}
-                    Err(Error::Unsupported) if self.options.tolerant && unknown_request(bytes) => {
-                        if let Some(link) = self.clients.get_mut(&id) {
-                            link.release();
-                        }
-                        work = true;
-                    }
-                    Err(_) => {
-                        self.close_client(id);
-                        work = true;
-                    }
-                }
-            }
-        }
-        let mut target = u64::MAX;
+        work |= self.poll_clients(cx);
+        let mut target = self.peers.next_wake().unwrap_or(u64::MAX);
         if self.transport.is_none() && self.connecting.is_none() {
             target = target.min(self.retry_at);
-        }
-        for p in self.peers.values() {
-            if p.control_capacity(self.limits) {
-                target = target.min(p.session.next_deadline());
-            }
         }
         let wait = if target == u64::MAX {
             Duration::from_secs(60)
@@ -866,13 +669,6 @@ impl<'a> Host<'a> {
             cx.waker().wake_by_ref();
         }
         Poll::Pending
-    }
-    fn close_client(&mut self, id: u64) {
-        if self.clients.remove(&id).is_some() {
-            self.applications.remove(id);
-            self.accept.client_closed();
-            inc(&mut self.report.closed);
-        }
     }
     /// Drive the original owner until explicit shutdown or a terminal local
     /// failure. Dropping this future cancels only the wait, preserving all I/O.

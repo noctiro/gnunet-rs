@@ -217,38 +217,14 @@ pub(super) async fn prepend(
         for existing in records.records().iter() {
             rows.push(existing?);
         }
-        let size = gnunet_gnsrecord::serialized_len(&rows)?;
-        if size > 65535 {
-            return Err("the complete replacement record set cannot fit one official STORE".into());
-        }
-        let label = ns::ipc::CString::new(actual.bytes())?;
-        let frame = ns::ipc::STORE_PREFIX
-            .checked_add(secret.expose_serialized().len())
-            .and_then(|n| n.checked_add(ns::ipc::SET_PREFIX))
-            .and_then(|n| n.checked_add(label.encoded_len()))
-            .and_then(|n| n.checked_add(size))
-            .ok_or(gnunet_types::Error::Overflow)?;
-        if frame > control.settings.namestore.frame_bytes {
-            return Err(
-                "the full authority/label/record set exceeds one official STORE frame".into(),
-            );
-        }
-        let mut encoded = bytes(size)?;
-        gnunet_gnsrecord::serialize(&rows, &mut encoded)?;
-        let set = ns::ipc::StoreSet {
-            label,
-            records: ns::ipc::Records::new(&encoded, u16::try_from(count)?)?,
-            reserved: 0,
-        };
-        let mut batch = bytes(set.encoded_len()?)?;
-        set.encode(&mut batch)?;
         control.gate().await?;
         if kind == RecordType::DELEGATE && !expiration.relative {
             control.time()?.valid_until(expiration.value)?;
         }
-        let store = native.client.store(
+        let store = native.client.store_records(
             &secret,
-            ns::ipc::RecordSets::new(&batch, 1)?,
+            actual.bytes(),
+            &rows,
             true,
             control.original.expires(),
         )?;

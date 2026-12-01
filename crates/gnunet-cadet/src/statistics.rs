@@ -83,6 +83,21 @@ pub(crate) enum Metric {
     DecryptedBytes,
     EncryptedBytes,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct Gauge(Metric);
+
+impl Gauge {
+    pub(crate) const RELAY_FRAMES: Self = Self(Metric::BufferUse);
+    pub(crate) const RELAY_ROUTES: Self = Self(Metric::Routes);
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GaugeChange {
+    Added,
+    Removed,
+}
+
 /// Diagnostic-only aggregate. Checked overflow fences publication; it does
 /// not change protocol or manufacture a successful operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -206,8 +221,17 @@ impl OwnedStore {
         }
     }
     pub(crate) fn add(&mut self, metric: Metric, amount: u64) {
+        self.update(metric, |value| value.checked_add(amount));
+    }
+    pub(crate) fn change(&mut self, gauge: Gauge, change: GaugeChange) {
+        self.update(gauge.0, |value| match change {
+            GaugeChange::Added => value.checked_add(1),
+            GaugeChange::Removed => value.checked_sub(1),
+        });
+    }
+    fn update(&mut self, metric: Metric, change: impl FnOnce(u64) -> Option<u64>) {
         let slot = &mut self.values[metric as usize];
-        if let Some(next) = slot.checked_add(amount) {
+        if let Some(next) = change(*slot) {
             *slot = next
         } else {
             self.overflowed = true

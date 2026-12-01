@@ -2,9 +2,9 @@
 
 use super::{
     super::{
-        maker::{MAKE, MODEL},
+        maker::MAKE,
         primary,
-        reader::{Entry, Kind, Row},
+        reader::{Entry, Kind},
     },
     Compression, Selection, Tiff,
 };
@@ -15,39 +15,17 @@ const STRIP_BYTE_COUNTS: u16 = 0x0117;
 const CFA_DIMENSIONS: u16 = 0x828d;
 const CFA_PATTERN: u16 = 0x828e;
 
-pub(in crate::extraction::formats::tiff) enum Camera {
-    Standard,
-    ByteAlignedChildren,
-}
-
-impl Camera {
-    pub(in crate::extraction::formats::tiff) fn read<E>(
-        tiff: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
-        root: &Selection,
-    ) -> Result<Option<Self>, E> {
-        let Some(make) = ascii_field(root, MAKE, MAKE_BYTES) else {
-            return Ok(None);
-        };
-        if tiff.read_field(make)?.and_then(make_token).is_none() {
-            return Ok(None);
-        }
-        let special = if let Some(model) = ascii_field(root, MODEL, 32) {
-            tiff.read_field(model)?
-                .and_then(|entry| terminated_ascii(entry.bytes()))
-                .is_some_and(|model| {
-                    ["NX1100", "NX300", "NX500"]
-                        .iter()
-                        .any(|name| model.eq_ignore_ascii_case(name))
-                })
-        } else {
-            false
-        };
-        Ok(Some(if special {
-            Self::ByteAlignedChildren
-        } else {
-            Self::Standard
-        }))
-    }
+pub(in crate::extraction::formats::tiff) fn is_camera<E>(
+    tiff: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
+    root: &Selection,
+) -> Result<bool, E> {
+    let Some(make) = root
+        .unique_complete(MAKE)
+        .filter(|row| row.kind() == Kind::Ascii && row.len() <= MAKE_BYTES)
+    else {
+        return Ok(false);
+    };
+    Ok(tiff.read_field(&make)?.and_then(make_token).is_some())
 }
 
 // Some SRW files declare a Make field that extends past the terminated string.
@@ -68,15 +46,6 @@ fn terminated_ascii(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(text).ok()
 }
 
-fn ascii_field(image: &Selection, tag: u16, max: usize) -> Option<&Row> {
-    image
-        .find(tag)
-        .filter(|field| {
-            !field.duplicate && field.row.kind() == Kind::Ascii && field.row.len() <= max
-        })
-        .map(|field| &field.row)
-}
-
 pub(in crate::extraction::formats::tiff) const fn is_sensor_tag(tag: u16) -> bool {
     matches!(
         tag,
@@ -88,7 +57,8 @@ pub(in crate::extraction::formats::tiff) fn is_sensor<E>(
     tiff: &mut Tiff<'_, impl FnMut(u64, &mut [u8]) -> Result<(), E>>,
     image: &Selection,
 ) -> Result<bool, E> {
-    if !Compression::is_samsung(tiff, image)?
+    if !image.complete
+        || !Compression::is_samsung(tiff, image)?
         || !matches!(primary::bits_per_sample(tiff, image)?, Some(12 | 14))
     {
         return Ok(false);

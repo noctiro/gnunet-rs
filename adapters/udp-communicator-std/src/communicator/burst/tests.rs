@@ -175,7 +175,7 @@ async fn supersession_running_and_report_blocked_expiry_keep_the_original_socket
         owner.enable_burst(&instance, clock.clone(), policy(Duration::from_millis(100)))?;
         let mut journal = Journal::open(&directory.0, local.peer(), 2)?;
         register(&mut owner, &mut service).await?;
-        let original_socket = owner.sockets[0].local_address();
+        let original_socket = owner.sockets.defaults()[0].local_address();
         let generation = owner.transport_generation();
         load(
             &mut owner,
@@ -269,7 +269,7 @@ async fn supersession_running_and_report_blocked_expiry_keep_the_original_socket
         }
         .to_bytes(local_order());
         unsolicited.send_to(&probe, original_socket).await?;
-        let receipt = owner.sockets[0].receive().await?;
+        let receipt = owner.sockets.defaults_mut()[0].receive().await?;
         check(matches!(
             owner.incoming(0, &local, &mut journal, receipt, 100, &mut |_| Ok(1))?,
             Some(Activity::Discarded(Error::InvalidInput))
@@ -297,7 +297,7 @@ async fn supersession_running_and_report_blocked_expiry_keep_the_original_socket
         check(
             owner.transport_generation() == generation
                 && owner.transport_attached()
-                && owner.sockets[0].local_address() == original_socket,
+                && owner.sockets.defaults()[0].local_address() == original_socket,
         )?;
         owner.close();
         Ok::<_, Box<dyn std::error::Error>>(())
@@ -396,7 +396,7 @@ async fn candidate(scan: bool, decision: Decision) -> Test {
     })
     .await?;
     if !scan {
-        let receipt = poll_fn(|cx| owner.sockets[0].poll_receive(cx)).await?;
+        let receipt = poll_fn(|cx| owner.sockets.defaults_mut()[0].poll_receive(cx)).await?;
         check(matches!(owner.burst_probe(0, receipt)?, Probe::Selected))?;
     }
     let selected = owner
@@ -411,7 +411,7 @@ async fn candidate(scan: bool, decision: Decision) -> Test {
         .ok_or(Error::NotReady)?;
     check(selected.id.is_default() != scan)?;
     let selected_address = selected.socket.socket().local_addr()?;
-    let next_queue = owner.next_queue;
+    let next_queue = owner.endpoints.next_qid();
     let classified = Cell::new(false);
     poll_fn(|cx| {
         Poll::Ready(owner.burst_step(cx, 100, &mut |_| {
@@ -431,7 +431,9 @@ async fn candidate(scan: bool, decision: Decision) -> Test {
     })
     .await?;
     let report = owner.take_burst_report().ok_or(Error::NotReady)?;
-    check(classified.get() && owner.transport_attached() && !owner.sockets[0].is_closed())?;
+    check(
+        classified.get() && owner.transport_attached() && !owner.sockets.defaults()[0].is_closed(),
+    )?;
     if matches!(decision, Decision::Install) {
         let completion = report.completion().ok_or(Error::NotReady)?;
         check(
@@ -452,10 +454,7 @@ async fn candidate(scan: bool, decision: Decision) -> Test {
         ))?;
         check(owner.publication(completion)? == PublicationState::Written)?;
         if scan {
-            check(
-                owner.sockets.len() == owner.defaults + 1
-                    && !owner.sockets[owner.defaults].is_closed(),
-            )?;
+            check(owner.sockets.get(owner.sockets.defaults().len()).is_some())?;
         }
     } else {
         check(match (&decision, &report.outcome) {
@@ -479,11 +478,11 @@ async fn candidate(scan: bool, decision: Decision) -> Test {
             !report.candidate_installed()
                 && report.completion().is_none()
                 && owner.endpoints() == 0
-                && owner.next_queue == next_queue
+                && owner.endpoints.next_qid() == next_queue
                 && owner.effects.is_empty(),
         )?;
         if scan {
-            check(owner.sockets.len() == owner.defaults)?;
+            check(owner.sockets.get(owner.sockets.defaults().len()).is_none())?;
             let replacement = UdpSocket::bind(selected_address).await?;
             drop(replacement);
         }

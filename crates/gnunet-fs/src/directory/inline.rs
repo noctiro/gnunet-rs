@@ -26,9 +26,7 @@ pub fn hints<'a>(
 pub struct InlineBuffers<'a> {
     /// Layout-required key slots; zero for a leaf-only file.
     pub keys: &'a mut [BlockKey],
-    /// Index plaintext scratch, at most32768bytes per index.
-    pub index: &'a mut [u8],
-    /// Ciphertext and tag output, at most32784bytes per block.
+    /// Reusable block and tag buffer, at most 32784 bytes.
     pub encoded: &'a mut [u8],
 }
 /// A bounded hint whose actual full encoding matched contextual Content.
@@ -130,7 +128,7 @@ pub fn verify_inline<'a>(
                 .map_err(Error::Content)?;
         } else {
             encoder
-                .emit_index(buffers.index, buffers.encoded)
+                .emit_index(buffers.encoded)
                 .map_err(Error::Content)?;
         }
     }

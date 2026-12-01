@@ -1,5 +1,5 @@
 use super::{
-    COMPRESSED, CodecError, Deflater, ENTRY_BYTES, Error, HEADER_BYTES, Item, Limits, NoCodec,
+    COMPRESSED, CodecError, Deflater, ENTRY_BYTES, Error, HEADER_BYTES, Item, Limits, NoCodec, Wire,
 };
 
 /// Whether every source item must be included.
@@ -112,6 +112,48 @@ impl Plan<'_> {
         self.write(&mut output[4..total])?;
         output[..4].copy_from_slice(&length.to_be_bytes());
         Ok(total)
+    }
+}
+
+/// A complete encoding to embed, from local selection or validated wire bytes.
+#[derive(Clone, Copy)]
+pub enum Encoding<'a> {
+    /// Materialized local selection with its original report.
+    Planned(&'a Plan<'a>),
+    /// Reuse exact validated bytes without selecting or normalizing records.
+    Wire(Wire<'a>),
+}
+impl Encoding<'_> {
+    /// Exact encoded size including the metadata header.
+    #[must_use]
+    pub const fn wire_bytes(self) -> usize {
+        match self {
+            Self::Planned(plan) => plan.report().wire_bytes,
+            Self::Wire(wire) => wire.bytes().len(),
+        }
+    }
+
+    pub(crate) const fn selection(self) -> Option<Report> {
+        match self {
+            Self::Planned(plan) => Some(plan.report()),
+            Self::Wire(_) => None,
+        }
+    }
+
+    /// Write the artifact, preserving the output tail and leaving it untouched
+    /// if capacity is insufficient.
+    pub fn write(self, output: &mut [u8]) -> Result<usize, Error> {
+        match self {
+            Self::Planned(plan) => plan.write(output),
+            Self::Wire(wire) => {
+                let bytes = wire.bytes();
+                output
+                    .get_mut(..bytes.len())
+                    .ok_or(Error::Capacity)?
+                    .copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
     }
 }
 

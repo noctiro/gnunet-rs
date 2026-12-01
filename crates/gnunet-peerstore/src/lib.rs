@@ -1,11 +1,30 @@
-//! Fixed caller-storage official PEERSTORE service state and explicit storage port.
+//! Bounded official PEERSTORE service state and explicit storage port.
 #![no_std]
 #![forbid(unsafe_code)]
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+mod buffer;
+#[cfg(feature = "alloc")]
+mod frames;
+mod schedule;
+mod selector;
+mod slots;
+
+use buffer::{ControlFrame, RecordBytes, RecordNotice};
 use core::{cell::Cell, ptr};
+#[cfg(feature = "alloc")]
+pub use frames::{OutputFrame, PreparedFrame, ScanRow, StoreFrame};
 use gnunet_types::Error;
 pub use gnunet_wire::official::peerstore::{
     Envelope, Filter, Iteration, MAX_ROUND, Monitor, Record, Request, Response,
 };
+use gnunet_wire::official::{FrameParts, MAX_MESSAGE_SIZE, peerstore::RECORD_PREFIX};
+use schedule::{Index, Lane, Links, Schedule, Source};
+#[cfg(feature = "alloc")]
+pub use selector::ScanQuery;
+use selector::{SelectorInput, SelectorSlot};
+use slots::{Row as SlotRow, Slots};
 /// Stable one-service allocation domain. Tokens contain no wire authority.
 #[derive(Debug, Default)]
 pub struct Instance {
@@ -37,12 +56,18 @@ impl Client<'_> {
     pub const fn value(self) -> u64 {
         self.generation
     }
+
+    /// Local slot offset for parallel connection tables. Compare the full token
+    /// before using a slot, since a retired offset can be reused.
+    #[must_use]
+    pub const fn slot_offset(self) -> usize {
+        self.index
+    }
 }
 /// Original immutable output, inseparable from its accepted MQ allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Output<'id> {
     client: Client<'id>,
-    slot: usize,
     serial: u64,
 }
 impl<'id> Output<'id> {
@@ -56,7 +81,6 @@ impl<'id> Output<'id> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Store<'id> {
     client: Client<'id>,
-    slot: usize,
     serial: u64,
     rid: u32,
 }
@@ -72,11 +96,11 @@ impl<'id> Store<'id> {
         self.rid
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct StoreState {
-    slot: usize,
     serial: u64,
     rid: u32,
+    outcome_unknown: bool,
 }
 /// Original immutable storage-scan cursor, tied to one operation allocation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -98,7 +122,7 @@ impl<'id> Scan<'id> {
         self.after
     }
 }
-/// Explicit borrowed scan request; copying filters can fail before admission.
+/// Borrowed scan request for an eligible operation before storage admission.
 pub struct ScanRequest<'a, 'id> {
     /// Original operation/cursor token.
     pub scan: Scan<'id>,
@@ -121,91 +145,183 @@ pub struct Loss<'id> {
     /// Original admitted storage effect still owned independently of this MQ.
     pub pending_store: Option<Store<'id>>,
 }
-/// One caller-owned actual client metadata row.
-#[derive(Clone, Copy)]
-pub struct ClientSlot {
+/// One client row with room for at most one retained STORE or outgoing response.
+#[derive(Debug)]
+pub struct ClientSlot<'a> {
     generation: u64,
     live: bool,
-    pending: Option<usize>,
+    pending: Pending,
     fault: Option<Error>,
-    unknown_store: Option<u32>,
-    store: Option<StoreState>,
+    bytes: RecordBytes<'a>,
+    schedule: Source,
 }
-impl ClientSlot {
-    /// Initially unused row.
+impl<'a> ClientSlot<'a> {
+    /// Empty client row with a caller-supplied record buffer.
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(bytes: &'a mut [u8]) -> Self {
+        Self::empty(RecordBytes::borrowed(bytes))
+    }
+
+    /// Empty client row that allocates record bytes on demand up to `record_bytes`.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub const fn lazy(record_bytes: usize) -> Self {
+        Self::empty(RecordBytes::lazy(record_bytes))
+    }
+
+    const fn empty(bytes: RecordBytes<'a>) -> Self {
         Self {
             generation: 0,
             live: false,
-            pending: None,
+            pending: Pending::Idle,
             fault: None,
-            unknown_store: None,
-            store: None,
+            bytes,
+            schedule: Source::new(),
         }
     }
-}
-impl Default for ClientSlot {
-    fn default() -> Self {
-        Self::new()
+
+    fn finish_pending(&mut self) {
+        self.bytes.clear();
+        self.pending = Pending::Idle;
     }
 }
-#[derive(Clone, Copy)]
+impl SlotRow for ClientSlot<'_> {
+    #[cfg(feature = "alloc")]
+    fn lazy(bytes: usize) -> Self {
+        ClientSlot::lazy(bytes)
+    }
+
+    fn reset(&mut self) {
+        self.finish_pending();
+        self.live = false;
+        self.fault = None;
+        self.schedule = Source::new();
+    }
+}
+#[derive(Clone, Copy, Debug)]
 struct Operation {
     client: usize,
     generation: u64,
     rid: u32,
     monitor: bool,
     serial: u64,
-    scanning: bool,
-    peer: Option<[u8; 32]>,
-    ss: Option<usize>,
-    key: Option<usize>,
     seq: u64,
     credit: u64,
-    initial: bool,
-    sync: bool,
+    phase: OperationPhase,
 }
-/// Caller-owned filter bytes and one iterator/monitor row; no per-record copy.
+
+impl Operation {
+    const fn record_id(self) -> u32 {
+        if self.monitor { 0 } else { self.rid }
+    }
+
+    const fn wants_scan(self) -> bool {
+        matches!(self.phase, OperationPhase::Snapshot) && self.credit != 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OperationPhase {
+    Snapshot,
+    Scanning,
+    Sync,
+    Live,
+}
+/// One iterator or monitor row and its bounded filter bytes.
+#[derive(Debug)]
 pub struct OperationSlot<'a> {
-    bytes: &'a mut [u8],
+    selector: SelectorSlot<'a>,
     state: Option<Operation>,
+    owner_link: Links,
+    scan_link: Links,
 }
 impl<'a> OperationSlot<'a> {
-    /// Empty row with explicit combined filter-byte capacity.
+    /// Empty row with a caller-supplied buffer for the combined filter bytes.
     #[must_use]
-    pub fn new(bytes: &'a mut [u8]) -> Self {
-        Self { bytes, state: None }
-    }
-    fn filter(&self, state: Operation) -> Filter<'_> {
-        let ss = state.ss.unwrap_or(0);
-        Filter {
-            peer: state.peer,
-            subsystem: state.ss.map(|n| &self.bytes[..n]),
-            key: state.key.map(|n| &self.bytes[ss..ss + n]),
+    pub const fn new(bytes: &'a mut [u8]) -> Self {
+        Self {
+            selector: SelectorSlot::borrowed(bytes),
+            state: None,
+            owner_link: Links::new(),
+            scan_link: Links::new(),
         }
     }
-}
-#[derive(Clone, Copy)]
-struct Message {
-    client: usize,
-    generation: u64,
-    serial: u64,
-    len: usize,
-    queued: bool,
-    exposed: bool,
-    store: bool,
-}
-/// Shared caller-owned immutable response slab. At most one per actual MQ.
-pub struct MessageSlot<'a> {
-    bytes: &'a mut [u8],
-    state: Option<Message>,
-}
-impl<'a> MessageSlot<'a> {
-    /// Empty response slab. Service validates every slab's bound.
+
+    /// Empty row that allocates filter bytes on demand up to `filter_bytes`.
+    #[cfg(feature = "alloc")]
     #[must_use]
-    pub fn new(bytes: &'a mut [u8]) -> Self {
-        Self { bytes, state: None }
+    pub const fn lazy(filter_bytes: usize) -> Self {
+        Self {
+            selector: SelectorSlot::lazy(filter_bytes),
+            state: None,
+            owner_link: Links::new(),
+            scan_link: Links::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.selector.clear();
+        self.state = None;
+        self.owner_link = Links::new();
+        self.scan_link = Links::new();
+    }
+}
+impl SlotRow for OperationSlot<'_> {
+    #[cfg(feature = "alloc")]
+    fn lazy(bytes: usize) -> Self {
+        OperationSlot::lazy(bytes)
+    }
+
+    fn reset(&mut self) {
+        self.clear();
+    }
+}
+
+#[derive(Debug)]
+enum Pending {
+    Idle,
+    Store(StoreState),
+    Output(Reply),
+}
+impl Pending {
+    const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+}
+
+#[derive(Debug)]
+struct Reply {
+    serial: u64,
+    body: ReplyBody,
+    phase: WritePhase,
+}
+#[derive(Debug)]
+enum ReplyBody {
+    Record,
+    Control(ControlFrame),
+    #[cfg(feature = "alloc")]
+    SharedRecord(frames::SharedRecordFrame),
+}
+
+fn record_envelope(rid: u32, record: Record<'_>) -> Envelope<'_> {
+    Envelope {
+        rid,
+        options: 0,
+        reserved: 0,
+        record,
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WritePhase {
+    Prepared,
+    Scheduled,
+    Queued,
+    Exposed,
+}
+
+impl WritePhase {
+    const fn admitted(self) -> bool {
+        matches!(self, Self::Queued | Self::Exposed)
     }
 }
 /// Explicit native-independent storage facts; serials are positive and never
@@ -229,7 +345,7 @@ pub trait Storage {
     /// Atomically expire only records with expiry strictly below now.
     fn expire(&mut self, now: u64) -> Result<u64, Error>;
 }
-/// Complete frame bound and no hidden dynamic storage.
+/// Complete frame bound shared by all client rows.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Maximum encoded RECORD/STORE frame including header.
@@ -238,79 +354,121 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            record_bytes: 65535,
+            record_bytes: MAX_MESSAGE_SIZE,
         }
     }
 }
-/// One actual original pending output view. Native copy is fallible before queued.
+/// The original pending output, which can be borrowed in wire order.
 pub struct Prepared<'a, 'id> {
     /// Private original effect token.
     pub output: Output<'id>,
-    /// Original immutable response bytes.
-    pub bytes: &'a [u8],
+    /// Immutable response slices; a record may split after its fixed prefix.
+    pub frame: FrameParts<'a>,
 }
-/// Fixed service owner. Store/scan/expiry are explicit port calls; no scheduler,
-/// thread, allocator, peer authentication or implied delivery is created here.
+/// Bounded service owner. Store, scan and expiry are explicit port calls.
 pub struct Service<'id, 'slots, 'bytes> {
     domain: &'id Instance,
-    clients: &'slots mut [ClientSlot],
-    operations: &'slots mut [OperationSlot<'bytes>],
-    messages: &'slots mut [MessageSlot<'bytes>],
+    clients: Slots<'slots, ClientSlot<'bytes>>,
+    operations: Slots<'slots, OperationSlot<'bytes>>,
     limits: Limits,
     next_output: u64,
-    op_cursor: usize,
+    schedule: Schedule,
 }
-impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
-    /// Borrow all finite metadata/filter/response storage. Baseline one shared
-    /// slab per potential actual MQ guarantees another source's reply capacity.
-    pub fn new(
+#[cfg(feature = "alloc")]
+impl<'id> Service<'id, 'static, 'static> {
+    /// Construct finite connection and operation tables that allocate only on
+    /// admission. A live operation may hold up to `filter_bytes` selector bytes.
+    pub fn new_growing(
         domain: &'id mut Instance,
-        clients: &'slots mut [ClientSlot],
-        operations: &'slots mut [OperationSlot<'bytes>],
-        messages: &'slots mut [MessageSlot<'bytes>],
+        clients: usize,
+        operations: usize,
+        filter_bytes: usize,
         limits: Limits,
     ) -> Result<Self, Error> {
-        if clients.is_empty()
-            || operations.is_empty()
-            || messages.len() < clients.len()
-            || !(60..=65535).contains(&limits.record_bytes)
-            || clients.iter().any(|s| s.live)
+        Self::validate_limits(clients, operations, limits)?;
+        Ok(Self::with_slots(
+            domain,
+            Slots::growing(clients, limits.record_bytes)?,
+            Slots::growing(operations, filter_bytes)?,
+            limits,
+        ))
+    }
+}
+impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
+    /// Borrow bounded client and operation rows. Each client row must accept at
+    /// least `limits.record_bytes` so one client cannot occupy another's slot.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] for empty tables, in-use rows or invalid
+    /// frame limits.
+    pub fn new(
+        domain: &'id mut Instance,
+        clients: &'slots mut [ClientSlot<'bytes>],
+        operations: &'slots mut [OperationSlot<'bytes>],
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        Self::validate_limits(clients.len(), operations.len(), limits)?;
+        if clients
+            .iter()
+            .any(|s| s.live || s.bytes.limit() < limits.record_bytes)
             || operations.iter().any(|s| s.state.is_some())
-            || messages
-                .iter()
-                .any(|s| s.state.is_some() || s.bytes.len() < limits.record_bytes)
         {
             return Err(Error::InvalidInput);
         }
-        Ok(Self {
+        Ok(Self::with_slots(
+            domain,
+            Slots::Fixed(clients),
+            Slots::Fixed(operations),
+            limits,
+        ))
+    }
+    fn validate_limits(clients: usize, operations: usize, limits: Limits) -> Result<(), Error> {
+        if clients == 0
+            || operations == 0
+            || !(RECORD_PREFIX..=MAX_MESSAGE_SIZE).contains(&limits.record_bytes)
+        {
+            return Err(Error::InvalidInput);
+        }
+        Index::new(clients - 1)?;
+        Index::new(operations - 1)?;
+        Ok(())
+    }
+    fn with_slots(
+        domain: &'id mut Instance,
+        clients: Slots<'slots, ClientSlot<'bytes>>,
+        operations: Slots<'slots, OperationSlot<'bytes>>,
+        limits: Limits,
+    ) -> Self {
+        Self {
             domain,
             clients,
             operations,
-            messages,
             limits,
             next_output: 0,
-            op_cursor: 0,
-        })
+            schedule: Schedule::default(),
+        }
     }
-    /// Fixed potential actual MQ count reserved by the caller.
+    /// Maximum actual MQ count allowed by this owner.
     #[must_use]
     pub fn client_capacity(&self) -> usize {
-        self.clients.len()
+        self.clients.capacity()
     }
-    /// Complete immutable response slab/frame limit.
+    /// Whether this service already owns any attached clients.
+    #[must_use]
+    pub fn has_clients(&self) -> bool {
+        match &self.clients {
+            Slots::Fixed(rows) => rows.iter().any(|row| row.live),
+            #[cfg(feature = "alloc")]
+            Slots::Growing { rows, .. } => !rows.is_empty(),
+        }
+    }
+    /// Complete immutable record frame limit.
     #[must_use]
     pub const fn record_capacity(&self) -> usize {
         self.limits.record_bytes
     }
-    fn serial(&self) -> Result<u64, Error> {
-        let next = self
-            .domain
-            .next
-            .get()
-            .checked_add(1)
-            .ok_or(Error::Overflow)?;
-        self.domain.next.set(next);
-        Ok(next)
+    fn next_serial(&self) -> Result<u64, Error> {
+        self.domain.next.get().checked_add(1).ok_or(Error::Overflow)
     }
     fn index(&self, c: Client<'id>) -> Result<usize, Error> {
         if !ptr::eq(c.domain, self.domain) {
@@ -322,122 +480,129 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         }
         Ok(c.index)
     }
-    fn client(&self, index: usize) -> Client<'id> {
+    fn client(&self, index: usize, generation: u64) -> Client<'id> {
         Client {
             domain: self.domain,
             index,
-            generation: self.clients[index].generation,
+            generation,
         }
     }
     /// Admit only after an actual accepted MQ exists.
     pub fn attach(&mut self) -> Result<Client<'id>, Error> {
-        let index = self
-            .clients
-            .iter()
-            .position(|s| !s.live)
-            .ok_or(Error::Capacity)?;
-        let generation = self
-            .domain
-            .next
-            .get()
-            .checked_add(1)
-            .ok_or(Error::Overflow)?;
-        self.domain.next.set(generation);
-        self.clients[index] = ClientSlot {
-            generation,
-            live: true,
-            pending: None,
-            fault: None,
-            unknown_store: None,
-            store: None,
-        };
-        Ok(self.client(index))
+        self.attach_reserved(None)
     }
-    fn enqueue(&mut self, index: usize, response: Response<'_>) -> Result<Output<'id>, Error> {
-        if self.clients[index].pending.is_some() || self.clients[index].store.is_some() {
+
+    /// Attach at the next vacant slot, checked against an external reservation.
+    /// This lets a caller use the same slot in a parallel connection table.
+    ///
+    /// # Errors
+    /// Returns a conflict if `offset` is not the next vacant slot, or a capacity
+    /// or overflow error if no new client can be admitted.
+    pub fn attach_at(&mut self, offset: usize) -> Result<Client<'id>, Error> {
+        self.attach_reserved(Some(offset))
+    }
+
+    fn attach_reserved(&mut self, offset: Option<usize>) -> Result<Client<'id>, Error> {
+        let generation = self.next_serial()?;
+        let index = self.clients.admit(
+            |row| !row.live,
+            |slot, row| {
+                if offset.is_some_and(|expected| slot != expected) {
+                    return Err(Error::Conflict);
+                }
+                row.generation = generation;
+                row.live = true;
+                row.fault = None;
+                Ok(())
+            },
+        )?;
+        self.domain.next.set(generation);
+        Ok(self.client(index, generation))
+    }
+    fn enqueue(&mut self, index: usize, response: Response<'_>) -> Result<(), Error> {
+        let len = response.encoded_len()?;
+        match response {
+            Response::Record(_) => self.enqueue_record(index, len, |body| {
+                body.retain(len, |bytes| response.encode(bytes).map(|_| ()))
+            }),
+            Response::StoreResult { .. } | Response::IterateEnd { .. } | Response::MonitorSync => {
+                let serial = self.output_serial(index, len)?;
+                self.publish_reply(
+                    index,
+                    serial,
+                    ReplyBody::Control(ControlFrame::encode(response)?),
+                )
+            }
+        }
+    }
+
+    fn output_serial(&self, index: usize, length: usize) -> Result<u64, Error> {
+        if !self.clients.row(index)?.pending.is_idle() {
             return Err(Error::WouldBlock);
         }
-        let len = response.encoded_len()?;
-        if len > self.limits.record_bytes {
+        if length > self.limits.record_bytes {
             return Err(Error::TooLarge);
         }
-        let slot = self
-            .messages
-            .iter()
-            .position(|m| m.state.is_none())
-            .ok_or(Error::Capacity)?;
-        let serial = self.next_output.checked_add(1).ok_or(Error::Overflow)?;
-        response.encode(&mut self.messages[slot].bytes[..len])?;
-        self.next_output = serial;
-        self.messages[slot].state = Some(Message {
-            client: index,
-            generation: self.clients[index].generation,
+        self.next_output.checked_add(1).ok_or(Error::Overflow)
+    }
+
+    fn enqueue_record(
+        &mut self,
+        index: usize,
+        length: usize,
+        stage: impl FnOnce(&mut RecordBytes<'bytes>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let serial = self.output_serial(index, length)?;
+        stage(&mut self.clients.row_mut(index)?.bytes)?;
+        self.publish_reply(index, serial, ReplyBody::Record)
+    }
+
+    fn publish_reply(&mut self, index: usize, serial: u64, body: ReplyBody) -> Result<(), Error> {
+        self.clients.row_mut(index)?.pending = Pending::Output(Reply {
             serial,
-            len,
-            queued: false,
-            exposed: false,
-            store: false,
+            body,
+            phase: WritePhase::Prepared,
         });
-        self.clients[index].pending = Some(slot);
-        Ok(Output {
-            client: self.client(index),
-            slot,
-            serial,
-        })
+        self.next_output = serial;
+        self.update_source(index)
     }
     fn start(
         &mut self,
-        index: usize,
+        client: Client<'id>,
         rid: u32,
         filter: Filter<'_>,
         monitor: bool,
-        initial: bool,
+        phase: OperationPhase,
     ) -> Result<(), Error> {
-        if filter.subsystem.is_none() {
-            return Err(Error::InvalidInput);
-        }
-        if self.operations.iter().filter_map(|s| s.state).any(|o| {
-            o.client == index
-                && o.generation == self.clients[index].generation
-                && ((o.monitor && monitor) || (!o.monitor && !monitor && o.rid == rid))
-        }) {
+        let selector = SelectorInput::new(filter)?;
+        let duplicate = if monitor {
+            self.clients.row(client.index)?.schedule.monitor.is_some()
+        } else {
+            self.iterator(client, rid).is_some()
+        };
+        if duplicate {
             return Err(Error::Conflict);
         }
-        let ss = filter.subsystem.map(<[u8]>::len);
-        let key = filter.key.map(<[u8]>::len);
-        let length = ss
-            .unwrap_or(0)
-            .checked_add(key.unwrap_or(0))
-            .ok_or(Error::Overflow)?;
-        let slot = self
-            .operations
-            .iter()
-            .position(|s| s.state.is_none() && s.bytes.len() >= length)
-            .ok_or(Error::Capacity)?;
-        let serial = self.serial()?;
-        if let Some(b) = filter.subsystem {
-            self.operations[slot].bytes[..b.len()].copy_from_slice(b)
-        }
-        if let Some(b) = filter.key {
-            let at = ss.unwrap_or(0);
-            self.operations[slot].bytes[at..at + b.len()].copy_from_slice(b)
-        }
-        self.operations[slot].state = Some(Operation {
-            client: index,
-            generation: self.clients[index].generation,
-            rid,
-            monitor,
-            serial,
-            scanning: false,
-            peer: filter.peer,
-            ss,
-            key,
-            seq: 0,
-            credit: 1,
-            initial,
-            sync: monitor && !initial,
-        });
-        Ok(())
+        let serial = self.next_serial()?;
+        let slot = self.operations.admit(
+            |row| row.state.is_none() && row.selector.limit() >= selector.len(),
+            |_, row| {
+                row.selector.retain(selector)?;
+                row.state = Some(Operation {
+                    client: client.index,
+                    generation: client.generation,
+                    rid,
+                    monitor,
+                    serial,
+                    seq: 0,
+                    credit: 1,
+                    phase,
+                });
+                Ok(())
+            },
+        )?;
+        self.domain.next.set(serial);
+        self.register_operation(slot)
     }
     /// Accept one complete original official request. STORE success follows only
     /// actual committed storage, then preserves independent live-monitor credit.
@@ -462,110 +627,121 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         request: Request<'_>,
     ) -> Result<(), Error> {
         let index = self.index(client)?;
-        if self.clients[index].fault.is_some() {
+        if self.clients.row(index)?.fault.is_some() {
             return Err(Error::Cancelled);
         }
         request.encoded_len()?;
         match request {
             Request::Store(_) => return Err(Error::InvalidInput),
-            Request::IterateStart(i) => self.start(index, i.rid, i.filter, false, true)?,
+            Request::IterateStart(i) => {
+                self.start(client, i.rid, i.filter, false, OperationPhase::Snapshot)?;
+            }
             Request::MonitorStart(m) => {
-                self.start(index, m.rid, m.filter, true, m.iterate_first)?
+                let phase = if m.iterate_first {
+                    OperationPhase::Snapshot
+                } else {
+                    OperationPhase::Sync
+                };
+                self.start(client, m.rid, m.filter, true, phase)?;
             }
             Request::IterateStop { rid } => {
-                if let Some(s) = self.operations.iter_mut().find(|s| {
-                    s.state.is_some_and(|o| {
-                        o.client == index
-                            && o.generation == client.generation
-                            && !o.monitor
-                            && o.rid == rid
-                    })
-                }) {
-                    s.state = None
+                if let Some(slot) = self.iterator(client, rid) {
+                    self.retire_operation(slot)?;
                 }
             }
             Request::IterateNext { rid, limit } => {
                 if limit == 0 {
                     return Err(Error::InvalidInput);
                 }
-                let s = self
+                let slot = self.iterator(client, rid).ok_or(Error::StaleGeneration)?;
+                let o = self
                     .operations
-                    .iter_mut()
-                    .find(|s| {
-                        s.state.is_some_and(|o| {
-                            o.client == index
-                                && o.generation == client.generation
-                                && !o.monitor
-                                && o.rid == rid
-                        })
-                    })
+                    .row_mut(slot.offset())?
+                    .state
+                    .as_mut()
                     .ok_or(Error::StaleGeneration)?;
-                let o = s.state.as_mut().ok_or(Error::StaleGeneration)?;
                 // An ordered NEXT replaces a finished round, never overwrites
                 // still-unemitted credit from a pipelined overlapping round.
                 if o.credit != 0 {
                     return Err(Error::WouldBlock);
                 }
                 o.credit = limit.min(MAX_ROUND);
+                self.update_scan(slot.offset())?;
             }
             Request::MonitorNext { limit } => {
-                let s = self
-                    .operations
-                    .iter_mut()
-                    .find(|s| {
-                        s.state.is_some_and(|o| {
-                            o.client == index && o.generation == client.generation && o.monitor
-                        })
-                    })
+                let slot = self
+                    .clients
+                    .row(index)?
+                    .schedule
+                    .monitor
                     .ok_or(Error::StaleGeneration)?;
-                let o = s.state.as_mut().ok_or(Error::StaleGeneration)?;
+                let o = self
+                    .operations
+                    .row_mut(slot.offset())?
+                    .state
+                    .as_mut()
+                    .ok_or(Error::StaleGeneration)?;
                 let credit = o
                     .credit
                     .checked_add(limit.min(MAX_ROUND))
                     .ok_or(Error::Overflow)?;
                 credit
-                    .checked_add(if o.scanning { 1 } else { 0 })
+                    .checked_add(u64::from(o.phase == OperationPhase::Scanning))
                     .ok_or(Error::Overflow)?;
                 o.credit = credit;
+                self.update_scan(slot.offset())?;
             }
         }
         Ok(())
     }
     fn notify(&mut self, record: Record<'_>) -> Result<(), Error> {
-        for slot in 0..self.operations.len() {
-            let Some(o) = self.operations[slot].state else {
-                continue;
+        let mut notice = None;
+        self.notify_with(record, |service, index| {
+            let notice = match &mut notice {
+                Some(notice) => notice,
+                None => notice.insert(RecordNotice::new(record)?),
             };
-            if !o.monitor || o.credit == 0 || !self.operations[slot].filter(o).matches(record) {
+            service.enqueue_record(index, notice.length, |body| notice.retain_in(body))
+        })
+    }
+
+    fn notify_with(
+        &mut self,
+        record: Record<'_>,
+        mut enqueue: impl FnMut(&mut Self, usize) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let mut next = self.schedule.first_monitor();
+        while let Some(slot) = next {
+            let row = self.operations.row(slot.offset())?;
+            next = row.owner_link.next;
+            let o = row.state.ok_or(Error::StaleGeneration)?;
+            if o.credit == 0 {
+                continue;
+            }
+            let filter = row.selector.filter().ok_or(Error::StaleGeneration)?;
+            if !filter.matches(record) {
                 continue;
             }
             // A no-iteration monitor has not entered its live phase until
             // its original SYNC is queued. If that barrier still needs this
             // source's bounded response slot, report the same explicit slow
             // monitor failure instead of mislabelling a live record as initial.
-            if o.sync
-                || self.clients[o.client].pending.is_some()
-                || self.clients[o.client].store.is_some()
-            {
-                self.clients[o.client].fault = Some(Error::Capacity);
+            if o.phase == OperationPhase::Sync || !self.clients.row(o.client)?.pending.is_idle() {
+                self.fault_source(o.client, Error::Capacity)?;
                 continue;
             }
-            match self.enqueue(
-                o.client,
-                Response::Record(Envelope {
-                    rid: 0,
-                    options: 0,
-                    reserved: 0,
-                    record,
-                }),
-            ) {
-                Ok(_) => {
-                    if let Some(o) = self.operations[slot].state.as_mut() {
-                        o.credit -= 1
-                    }
+            match enqueue(self, o.client) {
+                Ok(()) => {
+                    self.operations
+                        .row_mut(slot.offset())?
+                        .state
+                        .as_mut()
+                        .ok_or(Error::StaleGeneration)?
+                        .credit -= 1;
+                    self.update_scan(slot.offset())?;
                 }
                 Err(Error::Capacity | Error::WouldBlock) => {
-                    self.clients[o.client].fault = Some(Error::Capacity)
+                    self.fault_source(o.client, Error::Capacity)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -579,11 +755,24 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         client: Client<'id>,
         e: Envelope<'_>,
     ) -> Result<Store<'id>, Error> {
+        let (effect, len) = self.validate_store(client, e)?;
+        self.retain_store(effect, |body| {
+            body.retain(len, |bytes| Request::Store(e).encode(bytes).map(|_| ()))
+        })?;
+        Ok(effect)
+    }
+
+    fn validate_store(
+        &self,
+        client: Client<'id>,
+        e: Envelope<'_>,
+    ) -> Result<(Store<'id>, usize), Error> {
         let i = self.index(client)?;
-        if self.clients[i].fault.is_some() {
+        let row = self.clients.row(i)?;
+        if row.fault.is_some() {
             return Err(Error::Cancelled);
         }
-        if self.clients[i].pending.is_some() || self.clients[i].store.is_some() {
+        if !row.pending.is_idle() {
             return Err(Error::WouldBlock);
         }
         if e.record.subsystem.is_none() || e.record.key.is_none() {
@@ -593,63 +782,58 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         if len > self.limits.record_bytes {
             return Err(Error::TooLarge);
         }
-        let effects = u64::try_from(self.operations.len())
+        let effects = u64::try_from(self.operations.capacity())
             .map_err(|_| Error::Overflow)?
             .checked_add(1)
             .ok_or(Error::Overflow)?;
         self.next_output
             .checked_add(effects)
             .ok_or(Error::Overflow)?;
-        let slot = self
-            .messages
-            .iter()
-            .position(|m| m.state.is_none())
-            .ok_or(Error::Capacity)?;
-        let serial = self.serial()?;
-        Request::Store(e).encode(&mut self.messages[slot].bytes[..len])?;
-        self.messages[slot].state = Some(Message {
-            client: i,
-            generation: client.generation,
-            serial,
+        let serial = self.next_serial()?;
+        Ok((
+            Store {
+                client,
+                serial,
+                rid: e.rid,
+            },
             len,
-            queued: false,
-            exposed: false,
-            store: true,
-        });
-        self.clients[i].store = Some(StoreState {
-            slot,
-            serial,
-            rid: e.rid,
-        });
-        Ok(Store {
-            client,
-            slot,
-            serial,
-            rid: e.rid,
-        })
+        ))
     }
-    fn store_index(&self, effect: Store<'id>) -> Result<usize, Error> {
+
+    fn retain_store<T>(
+        &mut self,
+        effect: Store<'id>,
+        stage: impl FnOnce(&mut RecordBytes<'bytes>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let row = self.clients.row_mut(effect.client.index)?;
+        let retained = stage(&mut row.bytes)?;
+        row.pending = Pending::Store(StoreState {
+            serial: effect.serial,
+            rid: effect.rid,
+            outcome_unknown: false,
+        });
+        self.domain.next.set(effect.serial);
+        self.update_source(effect.client.index)?;
+        Ok(retained)
+    }
+    fn pending_store(&self, effect: Store<'id>) -> Result<(usize, StoreState), Error> {
         let i = self.index(effect.client)?;
-        let state = self.clients[i].store.ok_or(Error::StaleGeneration)?;
-        if state.slot != effect.slot || state.serial != effect.serial || state.rid != effect.rid {
+        let Pending::Store(state) = self.clients.row(i)?.pending else {
+            return Err(Error::StaleGeneration);
+        };
+        if state.serial != effect.serial || state.rid != effect.rid {
             return Err(Error::StaleGeneration);
         }
-        let m = self
-            .messages
-            .get(effect.slot)
-            .and_then(|m| m.state)
-            .ok_or(Error::StaleGeneration)?;
-        if !m.store || m.serial != effect.serial || m.generation != effect.client.generation {
-            return Err(Error::StaleGeneration);
-        }
-        Ok(i)
+        Ok((i, state))
     }
     /// Only the actual port's never-admitted refusal permits this rollback.
     pub fn store_unsubmitted(&mut self, effect: Store<'id>) -> Result<(), Error> {
-        let i = self.store_index(effect)?;
-        self.clients[i].store = None;
-        self.messages[effect.slot].state = None;
-        Ok(())
+        let (i, state) = self.pending_store(effect)?;
+        if state.outcome_unknown {
+            return Err(Error::OutcomeUnknown);
+        }
+        self.clients.row_mut(i)?.finish_pending();
+        self.update_source(i)
     }
     /// Apply the actual external storage outcome to the exact retained original
     /// record. A foreign result/record cannot change the current generation.
@@ -659,36 +843,43 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         record: Record<'_>,
         result: Result<u64, Error>,
     ) -> Result<(), Error> {
-        let i = self.store_index(effect)?;
-        let message = self.messages[effect.slot]
-            .state
-            .ok_or(Error::StaleGeneration)?;
-        let Request::Store(original) =
-            Request::decode(&self.messages[effect.slot].bytes[..message.len])?
-        else {
+        let (i, state) = self.pending_store(effect)?;
+        let row = self.clients.row(i)?;
+        let Request::Store(original) = Request::decode(row.bytes.as_slice())? else {
             return Err(Error::StaleGeneration);
         };
         if original.record != record {
             return Err(Error::Conflict);
         }
+        self.apply_store(i, state, result, |service| service.notify(record))
+    }
+
+    fn apply_store(
+        &mut self,
+        index: usize,
+        state: StoreState,
+        result: Result<u64, Error>,
+        notify: impl FnOnce(&mut Self) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         if result == Ok(0) {
             return Err(Error::Replay);
         }
         if result == Err(Error::OutcomeUnknown) {
-            self.clients[i].unknown_store = Some(effect.rid);
+            self.clients.row_mut(index)?.pending = Pending::Store(StoreState {
+                outcome_unknown: true,
+                ..state
+            });
             return Err(Error::OutcomeUnknown);
         }
-        self.clients[i].store = None;
-        self.messages[effect.slot].state = None;
-        self.enqueue(
-            i,
-            Response::StoreResult {
-                rid: effect.rid,
-                result: if result.is_ok() { 1 } else { -1 },
-            },
-        )?;
+        let serial = self.next_output.checked_add(1).ok_or(Error::Overflow)?;
+        let reply = ControlFrame::encode(Response::StoreResult {
+            rid: state.rid,
+            result: if result.is_ok() { 1 } else { -1 },
+        })?;
+        self.clients.row_mut(index)?.bytes.clear();
+        self.publish_reply(index, serial, ReplyBody::Control(reply))?;
         if result.is_ok() {
-            self.notify(record)?
+            notify(self)?
         }
         Ok(())
     }
@@ -700,58 +891,49 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// Produce at most one local monitor SYNC whose no-iteration start was
     /// actually accepted. Existing-record scans use the separate external port.
     pub fn progress(&mut self) -> Result<bool, Error> {
-        for n in 0..self.operations.len() {
-            let slot = (self.op_cursor + n) % self.operations.len();
-            let Some(o) = self.operations[slot].state else {
-                continue;
-            };
-            if !o.sync
-                || self.clients[o.client].pending.is_some()
-                || self.clients[o.client].store.is_some()
-                || self.clients[o.client].fault.is_some()
-            {
-                continue;
-            }
-            self.enqueue(o.client, Response::MonitorSync)?;
-            if let Some(op) = self.operations[slot].state.as_mut() {
-                op.sync = false;
-                op.initial = false
-            }
-            self.op_cursor = (slot + 1) % self.operations.len();
-            return Ok(true);
-        }
-        Ok(false)
+        let Some(client) = self.schedule.first(Lane::Sync) else {
+            return Ok(false);
+        };
+        let client = client.offset();
+        let slot = self
+            .clients
+            .row(client)?
+            .schedule
+            .monitor
+            .ok_or(Error::StaleGeneration)?;
+        self.enqueue(client, Response::MonitorSync)?;
+        let op = self
+            .operations
+            .row_mut(slot.offset())?
+            .state
+            .as_mut()
+            .ok_or(Error::StaleGeneration)?;
+        op.phase = OperationPhase::Live;
+        Ok(true)
     }
-    /// One actual eligible cursor. Native may copy and submit it to an explicit
-    /// bounded worker, then report original admission through scan_started.
+    /// Select one eligible cursor and its filter before reserving storage credit.
     pub fn scan_request(&mut self) -> Option<ScanRequest<'_, 'id>> {
-        for n in 0..self.operations.len() {
-            let slot = (self.op_cursor + n) % self.operations.len();
-            let Some(o) = self.operations[slot].state else {
-                continue;
-            };
-            if !o.initial
-                || o.scanning
-                || o.credit == 0
-                || o.sync
-                || self.clients[o.client].pending.is_some()
-                || self.clients[o.client].store.is_some()
-                || self.clients[o.client].fault.is_some()
-            {
-                continue;
-            }
-            self.op_cursor = (slot + 1) % self.operations.len();
-            return Some(ScanRequest {
-                scan: Scan {
-                    client: self.client(o.client),
-                    slot,
-                    serial: o.serial,
-                    after: o.seq,
-                },
-                filter: self.operations[slot].filter(o),
-            });
-        }
-        None
+        self.scan_request_where(|_| true)
+    }
+
+    /// Select an eligible cursor from sources whose external scan port can admit it.
+    /// Declining a source leaves its original cursor and credit pending.
+    pub fn scan_request_where(
+        &mut self,
+        available: impl FnMut(Client<'id>) -> bool,
+    ) -> Option<ScanRequest<'_, 'id>> {
+        let (slot, op) = self.choose_scan(available)?;
+        let slot = slot.offset();
+        let filter = self.operations.get(slot)?.selector.filter()?;
+        Some(ScanRequest {
+            scan: Scan {
+                client: self.client(op.client, op.generation),
+                slot,
+                serial: op.serial,
+                after: op.seq,
+            },
+            filter,
+        })
     }
     fn scan_state(&self, scan: Scan<'id>) -> Result<Operation, Error> {
         let i = self.index(scan.client)?;
@@ -772,28 +954,53 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// Reserve exactly one original record credit for an actual admitted scan;
     /// concurrent live notifications cannot spend that same reserved credit.
     pub fn scan_started(&mut self, scan: Scan<'id>) -> Result<(), Error> {
-        let o = self.scan_state(scan)?;
-        if o.scanning || o.credit == 0 {
+        self.start_scan(scan, |_| Ok(()))
+    }
+
+    /// Reserve one record credit and obtain an independent query for a worker.
+    /// A growing row shares its selector; a fixed row copies its caller-owned bytes.
+    ///
+    /// # Errors
+    ///
+    /// A stale cursor, unavailable credit or failed allocation leaves credit unchanged.
+    #[cfg(feature = "alloc")]
+    pub fn start_scan_query(&mut self, scan: Scan<'id>) -> Result<ScanQuery, Error> {
+        self.start_scan(scan, |selector| selector.query(scan.after))
+    }
+
+    fn start_scan<T>(
+        &mut self,
+        scan: Scan<'id>,
+        prepare: impl FnOnce(&SelectorSlot<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.scan_state(scan)?;
+        let row = self.operations.row_mut(scan.slot)?;
+        let state = row.state.as_mut().ok_or(Error::StaleGeneration)?;
+        if !state.wants_scan() {
             return Err(Error::WouldBlock);
         }
-        if let Some(o) = self.operations[scan.slot].state.as_mut() {
-            o.scanning = true;
-            o.credit -= 1
-        }
-        Ok(())
+        let query = prepare(&row.selector)?;
+        state.phase = OperationPhase::Scanning;
+        state.credit -= 1;
+        self.update_scan(scan.slot)?;
+        Ok(query)
     }
     /// Port refused this original scan without admission; refund its reservation.
     pub fn scan_unsubmitted(&mut self, scan: Scan<'id>) -> Result<(), Error> {
         let o = self.scan_state(scan)?;
-        if !o.scanning {
+        if o.phase != OperationPhase::Scanning {
             return Err(Error::InvalidInput);
         }
         let credit = o.credit.checked_add(1).ok_or(Error::Overflow)?;
-        if let Some(o) = self.operations[scan.slot].state.as_mut() {
-            o.scanning = false;
-            o.credit = credit
-        }
-        Ok(())
+        let op = self
+            .operations
+            .row_mut(scan.slot)?
+            .state
+            .as_mut()
+            .ok_or(Error::StaleGeneration)?;
+        op.phase = OperationPhase::Snapshot;
+        op.credit = credit;
+        self.update_scan(scan.slot)
     }
     /// Finish the exact actual scan, retaining a refused original result until
     /// output capacity exists. STOP/reuse makes this old receipt stale.
@@ -802,11 +1009,42 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         scan: Scan<'id>,
         result: Result<Option<Row<'_>>, Error>,
     ) -> Result<(), Error> {
+        self.apply_scan(scan, result, |service, o, row| {
+            service.validate_scan_row(scan, row)?;
+            service.enqueue(
+                o.client,
+                Response::Record(record_envelope(o.record_id(), row.record)),
+            )?;
+            Ok(row.sequence)
+        })
+    }
+
+    fn validate_scan_row(&self, scan: Scan<'id>, row: Row<'_>) -> Result<(), Error> {
+        let selector = &self.operations.row(scan.slot)?.selector;
+        if !selector
+            .filter()
+            .ok_or(Error::StaleGeneration)?
+            .matches(row.record)
+        {
+            return Err(Error::Conflict);
+        }
+        if row.sequence <= scan.after {
+            return Err(Error::Replay);
+        }
+        Ok(())
+    }
+
+    fn apply_scan<T>(
+        &mut self,
+        scan: Scan<'id>,
+        result: Result<Option<T>, Error>,
+        stage_record: impl FnOnce(&mut Self, Operation, T) -> Result<u64, Error>,
+    ) -> Result<(), Error> {
         let o = self.scan_state(scan)?;
-        if !o.scanning {
+        if o.phase != OperationPhase::Scanning {
             return Err(Error::InvalidInput);
         }
-        if self.clients[o.client].pending.is_some() || self.clients[o.client].store.is_some() {
+        if !self.clients.row(o.client)?.pending.is_idle() {
             return Err(Error::WouldBlock);
         }
         let row = match result {
@@ -814,8 +1052,8 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             Err(Error::OutcomeUnknown) => return Err(Error::OutcomeUnknown),
             Err(reason) => {
                 if o.monitor {
-                    self.clients[o.client].fault = Some(reason);
-                    self.operations[scan.slot].state = None;
+                    self.fault_source(o.client, reason)?;
+                    self.retire_operation(Index::new(scan.slot)?)?;
                     return Ok(());
                 }
                 self.enqueue(
@@ -825,34 +1063,25 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                         result: -1,
                     },
                 )?;
-                self.operations[scan.slot].state = None;
+                self.retire_operation(Index::new(scan.slot)?)?;
                 return Ok(());
             }
         };
         if let Some(row) = row {
-            if !self.operations[scan.slot].filter(o).matches(row.record) {
-                return Err(Error::Conflict);
-            }
-            if row.sequence <= scan.after {
-                return Err(Error::Replay);
-            }
-            match self.enqueue(
-                o.client,
-                Response::Record(Envelope {
-                    rid: if o.monitor { 0 } else { o.rid },
-                    options: 0,
-                    reserved: 0,
-                    record: row.record,
-                }),
-            ) {
-                Ok(_) => {
-                    if let Some(op) = self.operations[scan.slot].state.as_mut() {
-                        op.seq = row.sequence;
-                        op.scanning = false
-                    }
+            match stage_record(self, o, row) {
+                Ok(sequence) => {
+                    let op = self
+                        .operations
+                        .row_mut(scan.slot)?
+                        .state
+                        .as_mut()
+                        .ok_or(Error::StaleGeneration)?;
+                    op.seq = sequence;
+                    op.phase = OperationPhase::Snapshot;
+                    self.update_scan(scan.slot)?;
                 }
                 Err(reason @ (Error::TooLarge | Error::Capacity)) => {
-                    self.clients[o.client].fault = Some(reason)
+                    self.fault_source(o.client, reason)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -870,13 +1099,17 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             )?;
             if o.monitor {
                 let credit = o.credit.checked_add(1).ok_or(Error::Overflow)?;
-                if let Some(op) = self.operations[scan.slot].state.as_mut() {
-                    op.scanning = false;
-                    op.initial = false;
-                    op.credit = credit
-                }
+                let op = self
+                    .operations
+                    .row_mut(scan.slot)?
+                    .state
+                    .as_mut()
+                    .ok_or(Error::StaleGeneration)?;
+                op.phase = OperationPhase::Live;
+                op.credit = credit;
+                self.update_scan(scan.slot)?;
             } else {
-                self.operations[scan.slot].state = None
+                self.retire_operation(Index::new(scan.slot)?)?;
             }
         }
         Ok(())
@@ -899,12 +1132,8 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// Actual monitor classification used by official soft shutdown: a monitor
     /// MQ does not extend the service's lifetime. No peer identity is implied.
     pub fn is_monitor(&self, client: Client<'id>) -> Result<bool, Error> {
-        let i = self.index(client)?;
-        Ok(self
-            .operations
-            .iter()
-            .filter_map(|s| s.state)
-            .any(|o| o.client == i && o.generation == client.generation && o.monitor))
+        let index = self.index(client)?;
+        Ok(self.clients.row(index)?.schedule.monitor.is_some())
     }
     /// Actual bounded maintenance, independent of any application MQ credit.
     pub fn expire(&mut self, storage: &mut impl Storage, now: u64) -> Result<u64, Error> {
@@ -913,114 +1142,117 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// A slow monitor's explicit finite-buffer refusal. Caller closes only this
     /// actual MQ after callbacks; no success/credit or silent loss is fabricated.
     pub fn fault(&self) -> Option<(Client<'id>, Error)> {
-        self.clients.iter().enumerate().find_map(|(i, s)| {
-            s.live
-                .then_some(s.fault)
-                .flatten()
-                .map(|e| (self.client(i), e))
-        })
+        let index = self.schedule.first(Lane::Fault)?.offset();
+        let source = self.clients.get(index)?;
+        Some((self.client(index, source.generation), source.fault?))
+    }
+    /// Take one readiness notice for a newly prepared output. Its original frame
+    /// stays retained until the caller reports its write or detaches the source.
+    ///
+    /// # Errors
+    /// Returns a stale-generation error if the scheduled source is absent.
+    pub fn take_ready_output(&mut self) -> Result<Option<Client<'id>>, Error> {
+        let Some(index) = self.schedule.first(Lane::Output) else {
+            return Ok(None);
+        };
+        let index = index.offset();
+        let source = self.clients.row_mut(index)?;
+        let Pending::Output(reply) = &mut source.pending else {
+            return Err(Error::StaleGeneration);
+        };
+        reply.phase = WritePhase::Scheduled;
+        let generation = source.generation;
+        self.set_lane(index, None)?;
+        Ok(Some(self.client(index, generation)))
     }
     /// View one original immutable output without claiming MQ admission.
     pub fn output(&self, client: Client<'id>) -> Result<Option<Prepared<'_, 'id>>, Error> {
-        let i = self.index(client)?;
-        let Some(slot) = self.clients[i].pending else {
+        let source = self.clients.row(self.index(client)?)?;
+        let Pending::Output(reply) = &source.pending else {
             return Ok(None);
         };
-        let m = self.messages[slot].state.ok_or(Error::StaleGeneration)?;
         Ok(Some(Prepared {
             output: Output {
                 client,
-                slot,
-                serial: m.serial,
+                serial: reply.serial,
             },
-            bytes: &self.messages[slot].bytes[..m.len],
+            frame: match &reply.body {
+                ReplyBody::Record => FrameParts::new(source.bytes.as_slice(), &[]),
+                ReplyBody::Control(frame) => FrameParts::new(frame.as_slice(), &[]),
+                #[cfg(feature = "alloc")]
+                ReplyBody::SharedRecord(frame) => frame.parts(),
+            }?,
         }))
     }
-    fn message(&mut self, output: Output<'id>) -> Result<&mut Message, Error> {
+    fn reply(&mut self, output: Output<'id>) -> Result<&mut Reply, Error> {
         let i = self.index(output.client)?;
-        if self.clients[i].pending != Some(output.slot) {
-            return Err(Error::StaleGeneration);
-        }
-        let m = self
-            .messages
-            .get_mut(output.slot)
-            .and_then(|s| s.state.as_mut())
-            .ok_or(Error::StaleGeneration)?;
-        if m.store
-            || m.client != i
-            || m.generation != output.client.generation
-            || m.serial != output.serial
+        if let Pending::Output(reply) = &mut self.clients.row_mut(i)?.pending
+            && reply.serial == output.serial
         {
-            return Err(Error::StaleGeneration);
+            return Ok(reply);
         }
-        Ok(m)
+        Err(Error::StaleGeneration)
     }
     /// Actual immutable frame was admitted by its original physical MQ.
     pub fn queued(&mut self, output: Output<'id>) -> Result<(), Error> {
-        let m = self.message(output)?;
-        if m.queued {
+        let reply = self.reply(output)?;
+        if reply.phase.admitted() {
             return Err(Error::Conflict);
         }
-        m.queued = true;
-        Ok(())
+        reply.phase = WritePhase::Queued;
+        self.update_source(output.client.index)
     }
     /// Actual positive write on the original immutable frame.
     pub fn exposed(&mut self, output: Output<'id>) -> Result<(), Error> {
-        let m = self.message(output)?;
-        if !m.queued {
+        let reply = self.reply(output)?;
+        if !reply.phase.admitted() {
             return Err(Error::InvalidInput);
         }
-        m.exposed = true;
+        reply.phase = WritePhase::Exposed;
         Ok(())
     }
-    /// Full original frame actually wrote; release only this original slab.
+    /// Full original frame was written; release the original response.
     pub fn written(&mut self, output: Output<'id>) -> Result<(), Error> {
-        let m = self.message(output)?;
-        if !m.exposed {
+        if self.reply(output)?.phase != WritePhase::Exposed {
             return Err(Error::InvalidInput);
         }
-        self.clients[output.client.index].pending = None;
-        self.messages[output.slot].state = None;
-        Ok(())
+        self.clients.row_mut(output.client.index)?.finish_pending();
+        self.update_source(output.client.index)
     }
     /// Detach only after the original physical source stopped. Iterators/monitor
     /// are canceled; an already committed STORE is never rolled back/replayed.
     pub fn detach(&mut self, client: Client<'id>) -> Result<Loss<'id>, Error> {
         let i = self.index(client)?;
-        let pending = self.clients[i].pending;
-        let state = pending.and_then(|s| self.messages[s].state);
-        let loss = Loss {
+        let source = self.clients.row(i)?;
+        let mut loss = Loss {
             client,
-            pending: state.map(|m| Output {
-                client,
-                slot: pending.unwrap_or(0),
-                serial: m.serial,
-            }),
-            queued: state.is_some_and(|m| m.queued),
-            exposed: state.is_some_and(|m| m.exposed),
-            unknown_store: self.clients[i].unknown_store,
-            pending_store: self.clients[i].store.map(|m| Store {
-                client,
-                slot: m.slot,
-                serial: m.serial,
-                rid: m.rid,
-            }),
+            pending: None,
+            queued: false,
+            exposed: false,
+            unknown_store: None,
+            pending_store: None,
         };
-        if let Some(slot) = pending {
-            self.messages[slot].state = None
-        }
-        if let Some(store) = self.clients[i].store.take() {
-            self.messages[store.slot].state = None
-        }
-        for s in &mut *self.operations {
-            if s.state
-                .is_some_and(|o| o.client == i && o.generation == client.generation)
-            {
-                s.state = None
+        match &source.pending {
+            Pending::Idle => {}
+            Pending::Store(store) => {
+                loss.unknown_store = store.outcome_unknown.then_some(store.rid);
+                loss.pending_store = Some(Store {
+                    client,
+                    serial: store.serial,
+                    rid: store.rid,
+                });
+            }
+            Pending::Output(reply) => {
+                loss.pending = Some(Output {
+                    client,
+                    serial: reply.serial,
+                });
+                loss.queued = reply.phase.admitted();
+                loss.exposed = reply.phase == WritePhase::Exposed;
             }
         }
-        self.clients[i].live = false;
-        self.clients[i].pending = None;
+        self.retire_operations(i)?;
+        self.clients.retire(i)?;
         Ok(loss)
     }
 }

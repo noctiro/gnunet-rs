@@ -417,19 +417,23 @@ fn uri_bytes(uri: Uri<'_>, limits: Limits) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 fn selected_metadata(
-    plan: Option<&metadata::Plan<'_>>,
+    encoding: Option<metadata::Encoding<'_>>,
     limits: Limits,
 ) -> Result<Option<Vec<u8>>, Error> {
-    plan.map(|plan| {
-        let n = plan.report().wire_bytes;
-        if n > limits.ublock.metadata.max_coded_bytes || n > limits.max_plan_bytes {
-            return Err(Error::Limit);
-        }
-        let mut out = Vec::new();
-        out.try_reserve_exact(n).map_err(|_| Error::Limit)?;
-        out.resize(n, 0);
-        plan.write(&mut out)?;
-        Ok(out)
-    })
-    .transpose()
+    encoding
+        .map(|encoding| {
+            let n = encoding.wire_bytes();
+            if n > limits.ublock.metadata.max_coded_bytes || n > limits.max_plan_bytes {
+                return Err(Error::Limit);
+            }
+            if let metadata::Encoding::Wire(wire) = encoding {
+                return owned(wire.bytes());
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(n).map_err(|_| Error::Limit)?;
+            out.resize(n, 0);
+            encoding.write(&mut out)?;
+            Ok(out)
+        })
+        .transpose()
 }

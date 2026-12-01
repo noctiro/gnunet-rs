@@ -1,16 +1,18 @@
+use super::receive::ReceivePool;
 use super::*;
 use gnunet_service_runtime::network::{SocketOpenError, SocketPolicy};
-use gnunet_wire::official::Frame;
+use gnunet_wire::official::{Frame, FrameParts, HEADER_LEN};
 use std::{
     collections::VecDeque,
     future::Future,
     net::UdpSocket as StdSocket,
+    num::NonZeroUsize,
     pin::Pin,
+    rc::Rc,
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::ReadBuf,
     net::UdpSocket,
     time::{Sleep, sleep_until},
 };
@@ -39,7 +41,7 @@ struct Binding {
 pub struct Client<'id> {
     instance: &'id Instance,
     config: Config,
-    stamp: Rc<Stamp>,
+    receive_pool: Rc<ReceivePool>,
     identity: Option<[u8; 32]>,
     changing: bool,
     sockets: Vec<Binding>,
@@ -146,12 +148,13 @@ impl<'id> Client<'id> {
         config: Config,
         socket_policy: &SocketPolicy,
     ) -> Result<Self, Error> {
+        let packets = NonZeroUsize::new(config.packets)
+            .filter(|count| count.get() <= 1024)
+            .ok_or(Fault::InvalidInput)?;
         if config.targets == 0
             || config.targets > 65_536
             || config.sends == 0
             || config.sends > 65_536
-            || config.packets == 0
-            || config.packets > 1024
             || config.send_bytes < 36
             || config.interfaces.addresses > 65_536
         {
@@ -202,12 +205,6 @@ impl<'id> Client<'id> {
         let mut bound = vector(sockets.len())?;
         bound.extend(sockets.iter().map(|socket| socket.local));
         let addresses = addresses::snapshot(config, &bound)?;
-        let mut buffers = vector(config.packets)?;
-        for _ in 0..config.packets {
-            let mut buffer = vector(65_536)?;
-            buffer.resize(65_536, 0);
-            buffers.push(buffer);
-        }
         let mut sends = VecDeque::new();
         sends
             .try_reserve_exact(config.sends)
@@ -217,10 +214,7 @@ impl<'id> Client<'id> {
         Ok(Self {
             instance,
             config,
-            stamp: Rc::new(Stamp {
-                buffers: RefCell::new(buffers),
-                waker: RefCell::new(None),
-            }),
+            receive_pool: Rc::new(ReceivePool::new(packets)),
             identity: None,
             changing: false,
             sockets,
@@ -276,7 +270,7 @@ impl<'id> Client<'id> {
     pub fn frame_limit(&self) -> usize {
         self.sockets
             .iter()
-            .map(|socket| datagram_limit(socket.local) - 32)
+            .map(|socket| datagram_limit(socket.local) - DATAGRAM_PREFIX_LEN)
             .max()
             .unwrap_or(0)
     }
@@ -304,9 +298,7 @@ impl<'id> Client<'id> {
         self.config.network_size
     }
     fn wake(&self) {
-        if let Some(waker) = self.stamp.waker.borrow().as_ref() {
-            waker.wake_by_ref();
-        }
+        self.receive_pool.wake();
     }
     fn live(&self) -> Result<(), Error> {
         if self.closing {
@@ -428,7 +420,7 @@ impl<'id> Client<'id> {
         if self.targets[index].retiring.is_some() {
             return Err(Fault::Closed.into());
         }
-        if frame_bytes < 4 {
+        if frame_bytes < HEADER_LEN {
             return Err(Fault::InvalidInput.into());
         }
         if frame_bytes > peer.frame_limit() {
@@ -437,7 +429,7 @@ impl<'id> Client<'id> {
         Ok(self.sends.len() < self.config.sends
             && self
                 .send_bytes
-                .checked_add(32 + frame_bytes)
+                .checked_add(DATAGRAM_PREFIX_LEN + frame_bytes)
                 .is_some_and(|bytes| bytes <= self.config.send_bytes))
     }
     /// Copy one complete official DHT frame once into its original bounded
@@ -448,6 +440,15 @@ impl<'id> Client<'id> {
         frame: &[u8],
         hard: Instant,
     ) -> Result<SendId<'id>, Error> {
+        self.send_parts(peer, FrameParts::new(frame, &[])?, hard)
+    }
+
+    pub(crate) fn send_parts(
+        &mut self,
+        peer: Peer<'id>,
+        frame: FrameParts<'_>,
+        hard: Instant,
+    ) -> Result<SendId<'id>, Error> {
         self.live()?;
         let index = self.target(peer)?;
         if self.targets[index].retiring.is_some() {
@@ -456,14 +457,13 @@ impl<'id> Client<'id> {
         if Instant::now() >= hard {
             return Err(Fault::Deadline.into());
         }
-        if frame.len() > peer.frame_limit() {
+        if frame.encoded_len() > peer.frame_limit() {
             return Err(Fault::TooLarge.into());
         }
-        Frame::decode(frame)?;
         if self.sends.len() == self.config.sends {
             return Err(Fault::WouldBlock.into());
         }
-        let length = 32 + frame.len();
+        let length = DATAGRAM_PREFIX_LEN + frame.encoded_len();
         if self
             .send_bytes
             .checked_add(length)
@@ -480,7 +480,9 @@ impl<'id> Client<'id> {
             return Err(Fault::WouldBlock.into());
         }
         bytes.extend_from_slice(&self.identity.ok_or(Fault::NotReady)?);
-        bytes.extend_from_slice(frame);
+        let [prefix, payload] = frame.slices();
+        bytes.extend_from_slice(prefix);
+        bytes.extend_from_slice(payload);
         let id = SendId {
             instance: self.instance,
             serial: self.instance.next()?,
@@ -508,10 +510,10 @@ impl<'id> Client<'id> {
         self.wake();
         Ok(())
     }
-    /// Return an original packet credit. Drop also returns its exact buffer;
-    /// another owner's packet can never replenish this owner's buffer pool.
+    /// Return an original packet credit. A foreign packet can never replenish
+    /// this owner's receive pool.
     pub fn release(&mut self, packet: Packet<'id>) -> Result<(), Error> {
-        if !Rc::ptr_eq(&self.stamp, &packet.owner) {
+        if !packet.lease.belongs_to(&self.receive_pool) {
             return Err(Fault::StaleGeneration.into());
         }
         drop(packet);
@@ -525,6 +527,7 @@ impl<'id> Client<'id> {
         }
         self.closing = true;
         self.sockets.clear();
+        self.receive_pool.stop();
         self.packet = None;
         self.addresses.clear();
         self.addresses_current = false;
@@ -549,7 +552,7 @@ impl<'id> Client<'id> {
             peer: send.peer,
             outcome,
             written,
-            frame_bytes: send.bytes.len() - 32,
+            frame_bytes: send.bytes.len() - DATAGRAM_PREFIX_LEN,
         })
     }
     fn sends(&mut self, cx: &mut Context<'_>, write: bool) -> Result<Option<Event<'id>>, Error> {
@@ -618,66 +621,77 @@ impl<'id> Client<'id> {
     /// new IO or a logical-clock sample. A host may call this before canonical
     /// clock stabilization so existing native bounds cannot be postponed.
     pub fn poll_native_guard(&mut self, cx: &mut Context<'_>) -> Result<Option<Event<'id>>, Error> {
-        *self.stamp.waker.borrow_mut() = Some(cx.waker().clone());
+        if self.closed {
+            return Ok(None);
+        }
+        self.receive_pool.register(cx.waker());
         self.sends(cx, false)
     }
     fn receive(&mut self, cx: &mut Context<'_>) -> Result<Option<Event<'id>>, Error> {
-        let Some(mut bytes) = self.stamp.buffers.borrow_mut().pop() else {
+        if !self.receive_pool.ready() {
             return Ok(None);
-        };
+        }
         for offset in 0..self.sockets.len() {
             let index = (self.next_read + offset) % self.sockets.len();
-            let mut buffer = ReadBuf::new(&mut bytes);
-            if let Poll::Ready(result) = self.sockets[index].socket.poll_recv_from(cx, &mut buffer)
-            {
-                let received = result.map(|endpoint| (buffer.filled().len(), endpoint));
-                return self.recv_result(index, bytes, received);
+            let socket = &self.sockets[index].socket;
+            loop {
+                match socket.poll_recv_ready(cx) {
+                    Poll::Pending => break,
+                    Poll::Ready(Err(error)) => return self.recv_error(index, error),
+                    Poll::Ready(Ok(())) => {}
+                }
+                let mut lease = self.receive_pool.lease()?;
+                match socket.try_recv_from(lease.buffer()) {
+                    Ok((length, endpoint)) => {
+                        return self.recv_result(index, lease, length, endpoint);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return self.recv_error(index, error),
+                }
             }
         }
-        self.stamp.buffers.borrow_mut().push(bytes);
         Ok(None)
+    }
+    fn recv_error(&mut self, index: usize, error: io::Error) -> Result<Option<Event<'id>>, Error> {
+        // A native receive error consumes its family's turn just as a packet does.
+        self.next_read = (index + 1) % self.sockets.len();
+        if isolated_receive_error(&error) {
+            Ok(Some(Event::ReceiveError {
+                local: self.sockets[index].local,
+                error,
+            }))
+        } else {
+            Err(error.into())
+        }
     }
     fn recv_result(
         &mut self,
         index: usize,
-        bytes: Vec<u8>,
-        received: io::Result<(usize, SocketAddr)>,
+        lease: ReceiveLease,
+        length: usize,
+        endpoint: SocketAddr,
     ) -> Result<Option<Event<'id>>, Error> {
-        // Errors consume this turn just as a datagram does. The next call starts
-        // with the other bound family, with no immediate retry or self-wake.
         self.next_read = (index + 1) % self.sockets.len();
-        let (length, endpoint) = match received {
-            Ok(received) => received,
-            Err(error) => {
-                self.stamp.buffers.borrow_mut().push(bytes);
-                return if isolated_receive_error(&error) {
-                    Ok(Some(Event::ReceiveError {
-                        local: self.sockets[index].local,
-                        error,
-                    }))
-                } else {
-                    Err(error.into())
-                };
-            }
-        };
         let endpoint = addresses::normalize(endpoint);
+        let bytes = lease.bytes();
         let parsed = (|| -> Result<[u8; 32], Error> {
             if length > datagram_limit(endpoint) || length > bytes.len() {
                 return Err(Fault::TooLarge.into());
             }
-            if length < 36 {
+            if length < DATAGRAM_PREFIX_LEN + HEADER_LEN {
                 return Err(Fault::Truncated.into());
             }
-            Frame::decode(&bytes[32..length])?;
-            bytes[..32].try_into().map_err(|_| Fault::Truncated.into())
+            Frame::decode(&bytes[DATAGRAM_PREFIX_LEN..length])?;
+            bytes[..DATAGRAM_PREFIX_LEN]
+                .try_into()
+                .map_err(|_| Fault::Truncated.into())
         })();
         let peer = parsed.and_then(|identity| self.admit(identity, endpoint));
         match peer {
             Ok(peer) => {
                 self.packet = Some(Packet {
-                    owner: self.stamp.clone(),
                     peer,
-                    bytes,
+                    lease,
                     length,
                 });
                 if let Some(target) = self
@@ -691,7 +705,6 @@ impl<'id> Client<'id> {
                 Ok(self.packet.take().map(Event::Message))
             }
             Err(error) => {
-                self.stamp.buffers.borrow_mut().push(bytes);
                 let Error::Protocol(reason) = error else {
                     return Err(error);
                 };
@@ -704,18 +717,15 @@ impl<'id> Client<'id> {
         &mut self,
         error: io::Error,
     ) -> Result<Option<Event<'id>>, Error> {
-        let bytes = self
-            .stamp
-            .buffers
-            .borrow_mut()
-            .pop()
-            .ok_or(Fault::NotReady)?;
-        self.recv_result(self.next_read, bytes, Err(error))
+        self.recv_error(self.next_read, error)
     }
     /// Drive finite original work and real socket/deadline/refresh wakes. Each
     /// call performs at most one terminal send or one received datagram.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event<'id>, Error>> {
-        *self.stamp.waker.borrow_mut() = Some(cx.waker().clone());
+        if self.closed {
+            return Poll::Pending;
+        }
+        self.receive_pool.register(cx.waker());
         if !self.closing && self.refresh.as_mut().poll(cx).is_ready() {
             self.refresh.as_mut().reset(Instant::now() + SCAN_INTERVAL);
             match addresses::snapshot(self.config, &self.bound) {
@@ -773,11 +783,9 @@ impl<'id> Client<'id> {
             self.changing = false;
         }
         if self.closing {
-            if !self.closed {
-                self.closed = true;
-                return Poll::Ready(Ok(Event::Closed));
-            }
-            return Poll::Pending;
+            self.closed = true;
+            self.receive_pool.forget_waker();
+            return Poll::Ready(Ok(Event::Closed));
         }
         if let Some(packet) = self.packet.take() {
             return Poll::Ready(Ok(Event::Message(packet)));
@@ -803,5 +811,12 @@ impl<'id> Client<'id> {
             }
         }
         Poll::Pending
+    }
+}
+
+impl Drop for Client<'_> {
+    fn drop(&mut self) {
+        self.receive_pool.stop();
+        self.receive_pool.forget_waker();
     }
 }

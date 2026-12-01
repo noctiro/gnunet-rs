@@ -78,12 +78,12 @@ impl Drop for Socket {
         let _cleanup = fs::remove_file(&self.0);
     }
 }
-fn client<'id, 's, 'b>(
+fn client<'id, 's>(
     identity: &'id mut Instance,
-    slots: &'s mut [Slot<'b>],
+    slots: &'s mut [Slot],
     reservations: &'s mut [ReservationSlot],
     socket: &Socket,
-) -> Result<Client<'id, 's, 'b>, gnunet_datastore_host::Error> {
+) -> Result<Client<'id, 's>, gnunet_datastore_host::Error> {
     let core = ProtocolClient::new(
         identity,
         slots,
@@ -104,7 +104,7 @@ fn client<'id, 's, 'b>(
         },
     )
 }
-fn policy(client: &Client<'_, '_, '_>) -> Result<UblockOptions, gnunet_types::Error> {
+fn policy(client: &Client<'_, '_>) -> Result<UblockOptions, gnunet_types::Error> {
     Ok(UblockOptions::new(
         AbsoluteTime::from_micros(client.clock().sample()?.now.as_micros() + 3_000_000),
         BlockOptions {
@@ -219,7 +219,7 @@ fn accepted_native_publications_persist_selected_metadata_and_optional_update_di
         let publish=async {
             let mut receipts=Vec::new();let mut buffers=Buffers::new();
             for (index,label) in [b"\xffroot".as_slice(),b"empty".as_slice(),b"untracked".as_slice()].iter().enumerate() {
-                let mut identity=Instance::new();let mut wire=vec![0;65535];let mut slots=[Slot::new(&mut wire)];let mut reservations=[];
+                let mut identity=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];
                 let native=client(&mut identity,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;
                 let update=match index {0=>Some(b"next".as_slice()),1=>Some(b"".as_slice()),_=>None};
                 let metadata=match index {0=>None,1=>Some(&empty),_=>Some(&selected)};
@@ -264,7 +264,7 @@ fn refused_and_lost_native_puts_never_add_graph_records_or_replay_weighted_write
         };
         let publish=async {
             for (index,label) in [b"refused".as_slice(),b"lost".as_slice()].iter().enumerate() {
-                let mut identity=Instance::new();let mut wire=vec![0;65535];let mut slots=[Slot::new(&mut wire)];let mut reservations=[];
+                let mut identity=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];
                 let native=client(&mut identity,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;
                 let failure=Buffers::new().store_managed_namespace(native,&key,&mut graph,label,Some(b"next"),content().uri(),None,options,|_|Control::Continue)
                     .await.err().ok_or("refused or lost PUT became managed success")?;
@@ -350,8 +350,7 @@ fn actual_ack_survives_graph_authority_failure_and_explicit_graph_only_recovery_
             };
             let publish = async {
                 let mut identity = Instance::new();
-                let mut wire = vec![0; 65535];
-                let mut slots = [Slot::new(&mut wire)];
+                let mut slots = [Slot::new()];
                 let mut reservations = [];
                 let native = client(&mut identity, &mut slots, &mut reservations, &socket)?;
                 let options = policy(&native)?;

@@ -75,7 +75,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     pub(super) fn reserve_group_proposal(&mut self, room: Slot) -> Result<(), Error> {
         let row = self.rooms.get(room)?;
         let old = row.group_proposals.capacity();
-        if row.group_proposals.len() >= row.nodes.limit() {
+        if row.group_proposals.len() >= row.history.logical_limit() {
             return Err(Fault::Capacity.into());
         }
         if row.group_proposals.len() < old {
@@ -86,7 +86,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let next = old
             .saturating_mul(2)
             .max(4)
-            .min(row.nodes.limit())
+            .min(row.history.logical_limit())
             .min(affordable);
         if next <= old {
             return Err(Fault::Capacity.into());
@@ -115,7 +115,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let row = self.rooms.get(room)?;
         let epoch = row.epochs.get(epoch_slot)?;
         let node = row.find_node(&event).ok_or(Fault::NotReady)?;
-        let proposal = row.nodes.get(node)?;
+        let proposal = row.history.get(node)?;
         if proposal.epoch != epoch.hash
             || matches!(
                 proposal.phase,
@@ -171,7 +171,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         epoch: Slot,
         level: u32,
         parents: [Slot; 2],
-        sender: Slot,
+        sender: ContactKey,
     ) -> Result<(), Error> {
         let row = self.rooms.get(room)?;
         let epoch = row.epochs.get(epoch)?;
@@ -183,7 +183,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             return Err(Error::Permission);
         }
         let announcement = |slot| {
-            let node = row.nodes.get(slot)?;
+            let node = row.history.get(slot)?;
             if node.epoch != epoch.hash
                 || matches!(node.phase, MessagePhase::Deleted | MessagePhase::Rejected)
             {

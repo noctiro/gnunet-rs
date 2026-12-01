@@ -76,16 +76,18 @@ impl Policy {
         let probe_slots = count(c, b"DV_PROBES", 8, 1, 64)?;
         let route_slots = count(c, b"DV_ROUTES", 192, 1, 4096)?;
         let materials = count(c, b"DV_MATERIALS", 16, 1, 256)?;
-        let plaintext = count(c, b"DV_PLAINTEXT_LOANS", 4, 1, 64)?;
+        let plaintext = count(
+            c,
+            b"DV_PLAINTEXT_LOANS",
+            4,
+            1,
+            crate::dv_resources::MAX_PLAINTEXT_BUFFERS,
+        )?;
         let replay_peers = count(c, b"DV_REPLAY_PEERS", 128, 1, 4096)?;
         let replay_nonces = count(c, b"DV_REPLAY_NONCES", 4096, 1, 262144)?;
         let source_slots = count(c, b"DV_SOURCE_SLOTS", 64, 1, 4096)?;
         let records = count(c, b"DV_STORE_RECORDS", 8192, 1, 1_000_000)?;
         let bytes = count(c, b"DV_BYTES", 1024 * 1024, frame_bytes, 64 * 1024 * 1024)?;
-        plaintext
-            .checked_mul(frame_bytes)
-            .filter(|n| *n <= 16 * 1024 * 1024)
-            .ok_or(Error::Capacity)?;
         let micros = u64::try_from(operation.as_micros()).map_err(|_| Error::Overflow)?;
         let limits = actor::Limits {
             inputs,

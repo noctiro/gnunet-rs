@@ -1,4 +1,5 @@
 //! Original directories, native access checks and explicit naming barriers.
+mod bound;
 mod close;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
@@ -19,6 +20,7 @@ mod reader;
 mod special;
 #[cfg(windows)]
 pub use crate::paths::relative::DirectoryClaim;
+pub use bound::{BoundDirectory, WriterNamespace};
 pub use links::file_links;
 pub use lock::ExclusiveFile;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -77,23 +79,23 @@ pub fn private_single_file_identity(file: &std::fs::File) -> std::io::Result<Fil
     {
         use std::os::unix::fs::MetadataExt;
         let meta = unix::private_metadata(file)?;
-        if meta.nlink() != 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "single-link private file required",
-            ));
-        }
+        require_single_link(meta.nlink())?;
         Ok(FileIdentity::from_metadata(&meta))
     }
     #[cfg(windows)]
     {
         validate_private_file(file)?;
-        if file_links(file)? != 1 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "single-link private file required",
-            ));
-        }
+        require_single_link(file_links(file)?)?;
         FileIdentity::of(file)
     }
+}
+
+fn require_single_link(links: impl Into<u64>) -> std::io::Result<()> {
+    if links.into() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "single-link private file required",
+        ));
+    }
+    Ok(())
 }

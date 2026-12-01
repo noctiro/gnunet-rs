@@ -1,12 +1,15 @@
 //! One original PILS signature and its actual copied-frame retirement debt.
+use crate::own_hello::SignRequest;
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
 use gnunet_dht::network::Job;
 use gnunet_pils::{
     HelloLimits, Profile,
-    client::{Completion, Failure, Identity, Inbound, Instance, KeyTarget, OperationId},
+    client::{
+        Announcement, Completion, Failure, Identity, Inbound, Instance, KeyTarget, OperationId,
+    },
 };
 use gnunet_pils_host::client::{Client, EndpointSource, Error, Limits, Progress};
-use gnunet_types::{AbsoluteTime, Error as Fault};
+use gnunet_types::Error as Fault;
 use std::{
     future::Future,
     pin::Pin,
@@ -40,6 +43,7 @@ pub(crate) enum Event<'id> {
     Held,
     Source(Progress<'id, 1>),
 }
+
 struct Input {
     until: u64,
     hard: Instant,
@@ -86,11 +90,17 @@ impl<'id> Signer<'id> {
     pub fn identity(&self) -> Option<Identity<'id>> {
         self.client.identity()
     }
-    pub fn announcement(&self) -> Option<&[u8]> {
+    pub fn announcement(&self) -> Option<Announcement<'_, 'id>> {
         self.client.announcement()
     }
     pub fn idle(&self) -> bool {
         !self.closed && self.pending.is_none() && self.client.is_idle()
+    }
+    pub fn path_job(&self) -> Option<Job<'id>> {
+        match self.pending.as_ref()?.target {
+            Target::Path(job) => Some(job),
+            Target::OwnHello(_) => None,
+        }
     }
     pub fn start(
         &mut self,
@@ -137,12 +147,14 @@ impl<'id> Signer<'id> {
     }
     pub fn start_hello(
         &mut self,
-        revision: u64,
-        identity: Identity<'id>,
-        builder: &gnunet_hello::HelloBuilder<'_>,
-        expiration: AbsoluteTime,
+        request: SignRequest<'_, 'id>,
         hard: Instant,
     ) -> Result<(), Error> {
+        let SignRequest {
+            revision,
+            identity,
+            region,
+        } = request;
         if self.closed {
             return Err(Fault::Closed.into());
         }
@@ -157,9 +169,7 @@ impl<'id> Signer<'id> {
         }
         // This is a real purpose7 request on the same original PILS client.
         // No FEED/global identity change or second signing client is involved.
-        let operation = self
-            .client
-            .sign_hello(builder, expiration, KeyTarget::Exact(identity))?;
+        let operation = self.client.sign(region, KeyTarget::Exact(identity))?;
         self.pending = Some(Pending {
             target: Target::OwnHello(revision),
             identity,

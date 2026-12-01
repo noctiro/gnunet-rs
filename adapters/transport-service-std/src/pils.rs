@@ -1,21 +1,23 @@
 //! Actual PILS source/signature/FEED ownership. No local key loading, key
 //! export, private-seed fallback, fake crypto result or cross-MQ replay.
+mod jobs;
+
 use crate::{Failure, time::Bounds};
 use gnunet_client_host::EndpointSource;
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
-use gnunet_hello::{HelloBuilder, Limits as HelloLimits};
+use gnunet_hello::{AddressSet, Limits as HelloLimits};
 use gnunet_pils::{
     Profile,
     client::{
-        self as pc, Completion, Epoch, FeedDisposition, Identity, Inbound, KeyTarget, OperationId,
-        OperationKind,
+        self as pc, Announcement, Completion, Epoch, FeedDisposition, Identity, Inbound, KeyTarget,
+        OperationId, OperationKind,
     },
 };
 use gnunet_pils_host::client::{self as native, Client};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::{Error as Fault, Rejected};
+use jobs::{Jobs, Kind, Outcome, Row};
 use std::{
-    collections::VecDeque,
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -75,19 +77,26 @@ pub enum Event<'id, J> {
     /// Positive byte/protocol progress without a domain result.
     Activity,
 }
-#[derive(Clone, Copy)]
-enum Kind {
-    Sign(EddsaPublicKey),
-    Feed,
+enum Notice<'id> {
+    Connected(Epoch<'id>),
+    Identity {
+        identity: Identity<'id>,
+        changed: bool,
+    },
 }
-struct Row<'id, J> {
-    operation: OperationId<'id>,
-    epoch: Epoch<'id>,
-    origin: J,
-    kind: Kind,
-    bounds: Bounds,
-    cancelled: bool,
-    retire: Option<Instant>,
+
+impl<'id> Notice<'id> {
+    fn into_event<J>(self) -> Event<'id, J> {
+        match self {
+            Self::Connected(epoch) => Event::Connected(epoch),
+            Self::Identity { identity, changed } => Event::Identity { identity, changed },
+        }
+    }
+}
+
+struct SourceLost<'id> {
+    epoch: Option<Epoch<'id>>,
+    cause: Failure,
 }
 /// Explicit bounded native/phase resources; actual PILS source profile supplied.
 #[derive(Clone, Copy, Debug)]
@@ -102,7 +111,7 @@ pub struct Limits {
     pub input: Duration,
     /// Original cancelled suffix retirement maximum.
     pub retire: Duration,
-    /// Actual caller metadata slots, at most32.
+    /// Shared limit for original jobs and unread terminal results, at most 32.
     pub jobs: usize,
 }
 impl Default for Limits {
@@ -162,14 +171,15 @@ pub struct Pils<'id, J> {
     source: Bounds,
     initial: Option<Instant>,
     input: Option<Instant>,
-    rows: Vec<Row<'id, J>>,
-    events: VecDeque<Event<'id, J>>,
+    jobs: Jobs<'id, J>,
+    notice: Option<Notice<'id>>,
+    loss: Option<SourceLost<'id>>,
     limits: Limits,
     alarm: Option<Pin<Box<Sleep>>>,
     closed: bool,
 }
 impl<'id, J> Pils<'id, J> {
-    /// Reserve real client and fixed metadata only; never enable_local_key.
+    /// Prepare the native client and admit job storage on demand.
     pub fn new(
         instance: &'id mut pc::Instance,
         source: EndpointSource,
@@ -193,13 +203,7 @@ impl<'id, J> Pils<'id, J> {
                 .ok_or(Fault::Overflow)?
                 .min(bounds.hard),
         );
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(limits.jobs)
-            .map_err(|_| Fault::Capacity)?;
-        let mut events = VecDeque::new();
-        events
-            .try_reserve_exact(limits.jobs + 4)
-            .map_err(|_| Fault::Capacity)?;
+        let jobs = Jobs::new(limits.jobs)?;
         let client = Client::new(instance, source, profile, limits.client, hello)?;
         Ok(Self {
             client,
@@ -209,16 +213,17 @@ impl<'id, J> Pils<'id, J> {
             source: bounds,
             initial,
             input: None,
-            rows,
-            events,
+            jobs,
+            notice: None,
+            loss: None,
             limits,
             alarm: None,
             closed: false,
         })
     }
-    /// Original native job metadata still awaiting a terminal observation.
+    /// Original jobs still awaiting a terminal from the native client.
     pub fn pending_jobs(&self) -> usize {
-        self.rows.len()
+        self.jobs.live().len()
     }
     /// Whether the original PILS connection remains usable.
     pub fn reusable(&self) -> bool {
@@ -228,19 +233,19 @@ impl<'id, J> Pils<'id, J> {
     pub fn identity(&self) -> Option<Identity<'id>> {
         self.identity
     }
-    /// Exact current public HELLO; not a stronger address-authentication claim.
-    pub fn announcement(&self) -> Option<&[u8]> {
+    /// Exact current PILS observation, with the address coverage of its signature profile.
+    pub fn announcement(&self) -> Option<Announcement<'_, 'id>> {
         self.client.announcement()
     }
     /// Same canonical source for provider composition.
     pub fn clock(&self) -> Arc<dyn RuntimeClock> {
         self.clock.clone()
     }
-    fn reserve(&self, bounds: Bounds) -> Result<Epoch<'id>, Fault> {
+    fn job_epoch(&self, bounds: Bounds) -> Result<Epoch<'id>, Fault> {
         if self.closed {
             return Err(Fault::Closed);
         }
-        if self.rows.len() >= self.limits.jobs {
+        if self.jobs.full() {
             return Err(Fault::Capacity);
         }
         if !bounds.live(self.clock.sample()?.now.as_micros()) {
@@ -258,7 +263,7 @@ impl<'id, J> Pils<'id, J> {
         region: &[u8],
         bounds: Bounds,
     ) -> Result<OperationId<'id>, Rejected<J>> {
-        let epoch = match self.reserve(bounds) {
+        let epoch = match self.job_epoch(bounds) {
             Ok(e) => e,
             Err(reason) => {
                 return Err(Rejected {
@@ -276,42 +281,19 @@ impl<'id, J> Pils<'id, J> {
                 });
             }
         };
-        let operation = match self.client.sign(region, KeyTarget::Exact(identity)) {
-            Ok(op) => op,
-            Err(error) => {
-                let reason = match error {
-                    native::Error::Protocol(reason) => reason,
-                    other => {
-                        self.stop(Box::new(other), None);
-                        Fault::Io
-                    }
-                };
-                return Err(Rejected {
-                    value: origin,
-                    reason,
-                });
-            }
-        };
-        self.rows.push(Row {
-            operation,
-            epoch,
-            origin,
-            kind: Kind::Sign(expected),
-            bounds,
-            cancelled: false,
-            retire: None,
-        });
-        Ok(operation)
+        self.submit(origin, epoch, bounds, Kind::Sign(expected), |client| {
+            client.sign(region, KeyTarget::Exact(identity))
+        })
     }
     /// Actual unsigned FEED on a physically attached MQ. Empty actual address
     /// sets are valid, including bootstrap before a first public identity.
     pub fn feed(
         &mut self,
         origin: J,
-        builder: &HelloBuilder<'_>,
+        addresses: AddressSet<'_>,
         bounds: Bounds,
     ) -> Result<OperationId<'id>, Rejected<J>> {
-        let epoch = match self.reserve(bounds) {
+        let epoch = match self.job_epoch(bounds) {
             Ok(e) => e,
             Err(reason) => {
                 return Err(Rejected {
@@ -320,7 +302,29 @@ impl<'id, J> Pils<'id, J> {
                 });
             }
         };
-        let operation = match self.client.feed_addresses(builder) {
+        self.submit(origin, epoch, bounds, Kind::Feed, |client| {
+            client.feed_addresses(addresses)
+        })
+    }
+
+    fn submit(
+        &mut self,
+        origin: J,
+        epoch: Epoch<'id>,
+        bounds: Bounds,
+        kind: Kind,
+        command: impl FnOnce(&mut Client<'id, 32>) -> Result<OperationId<'id>, native::Error>,
+    ) -> Result<OperationId<'id>, Rejected<J>> {
+        let admission = match self.jobs.reserve() {
+            Ok(admission) => admission,
+            Err(reason) => {
+                return Err(Rejected {
+                    value: origin,
+                    reason,
+                });
+            }
+        };
+        let operation = match command(&mut self.client) {
             Ok(op) => op,
             Err(error) => {
                 let reason = match error {
@@ -336,11 +340,11 @@ impl<'id, J> Pils<'id, J> {
                 });
             }
         };
-        self.rows.push(Row {
+        admission.insert(Row {
             operation,
             epoch,
             origin,
-            kind: Kind::Feed,
+            kind,
             bounds,
             cancelled: false,
             retire: None,
@@ -350,13 +354,18 @@ impl<'id, J> Pils<'id, J> {
     /// Actual logical cancellation preserves the immutable copied suffix until
     /// operation_quiescent or original physical source retirement. No wire ACK.
     pub fn cancel(&mut self, operation: OperationId<'id>) -> Result<(), Failure> {
-        let Some(index) = self.rows.iter().position(|r| r.operation == operation) else {
+        let Some(index) = self
+            .jobs
+            .live()
+            .iter()
+            .position(|r| r.operation == operation)
+        else {
             if self.client.operation_quiescent(operation)? {
                 return Ok(());
             }
             return Err(Fault::Stale.into());
         };
-        let row = &mut self.rows[index];
+        let row = &mut self.jobs.live_mut()[index];
         if !row.cancelled {
             self.client.cancel(operation)?;
             row.cancelled = true;
@@ -398,7 +407,7 @@ impl<'id, J> Pils<'id, J> {
         self.initial = None;
         self.input = None;
         self.alarm = None;
-        for row in self.rows.drain(..) {
+        self.jobs.retire(|row| {
             let feed = if matches!(row.kind, Kind::Feed) {
                 report.and_then(|r| {
                     r.feeds()
@@ -408,16 +417,25 @@ impl<'id, J> Pils<'id, J> {
             } else {
                 None
             };
-            self.events.push_back(Event::Failed {
-                origin: row.origin,
-                reason: if row.cancelled {
-                    Reason::Cancelled
-                } else {
-                    Reason::Lost(feed)
-                },
-            });
-        }
-        self.events.push_back(Event::SourceLost { epoch, cause });
+            if row.cancelled {
+                Reason::Cancelled
+            } else {
+                Reason::Lost(feed)
+            }
+        });
+        self.loss = Some(SourceLost { epoch, cause });
+    }
+
+    fn next_event(&mut self) -> Option<Event<'id, J>> {
+        self.notice
+            .take()
+            .map(Notice::into_event)
+            .or_else(|| self.jobs.take())
+            .or_else(|| {
+                self.loss
+                    .take()
+                    .map(|SourceLost { epoch, cause }| Event::SourceLost { epoch, cause })
+            })
     }
     /// Actual no-clock physical retirement, returning every original metadata
     /// item through subsequent poll. This is not a new authority or remote erase.
@@ -434,7 +452,8 @@ impl<'id, J> Pils<'id, J> {
             || self.initial.is_some_and(|at| now >= at)
             || self.input.is_some_and(|at| now >= at)
             || self
-                .rows
+                .jobs
+                .live()
                 .iter()
                 .any(|r| now >= r.bounds.hard || r.retire.is_some_and(|at| now >= at))
         {
@@ -442,13 +461,9 @@ impl<'id, J> Pils<'id, J> {
             return Ok(());
         }
         let mut i = 0;
-        while i < self.rows.len() {
-            if self.rows[i].cancelled && self.client.operation_quiescent(self.rows[i].operation)? {
-                let row = self.rows.remove(i);
-                self.events.push_back(Event::Failed {
-                    origin: row.origin,
-                    reason: Reason::Cancelled,
-                });
+        while let Some(row) = self.jobs.live().get(i) {
+            if row.cancelled && self.client.operation_quiescent(row.operation)? {
+                self.jobs.complete(i, Outcome::Failed(Reason::Cancelled));
             } else {
                 i += 1;
             }
@@ -458,7 +473,8 @@ impl<'id, J> Pils<'id, J> {
             .chain(self.initial)
             .chain(self.input)
             .chain(
-                self.rows
+                self.jobs
+                    .live()
                     .iter()
                     .flat_map(|r| Some(r.bounds.hard).into_iter().chain(r.retire)),
             )
@@ -481,7 +497,7 @@ impl<'id, J> Pils<'id, J> {
                     return Err(Fault::Stale.into());
                 }
                 self.epoch = Some(epoch);
-                self.events.push_back(Event::Connected(epoch));
+                self.notice = Some(Notice::Connected(epoch));
             }
             native::Progress::Inbound(Inbound::Identity {
                 identity,
@@ -494,7 +510,7 @@ impl<'id, J> Pils<'id, J> {
                 }
                 self.identity = Some(identity);
                 self.initial = None;
-                self.events.push_back(Event::Identity {
+                self.notice = Some(Notice::Identity {
                     identity,
                     changed: identity_changed,
                 });
@@ -502,69 +518,52 @@ impl<'id, J> Pils<'id, J> {
             native::Progress::Inbound(Inbound::Complete(completion)) => {
                 self.input = None;
                 let operation = completion.operation();
-                let Some(i) = self.rows.iter().position(|r| r.operation == operation) else {
+                let Some((i, row)) = self
+                    .jobs
+                    .live()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, row)| row.operation == operation)
+                else {
                     return Ok(());
                 };
-                if Some(self.rows[i].epoch) != self.epoch {
+                if Some(row.epoch) != self.epoch {
                     return Err(Fault::Stale.into());
                 }
-                if !self.rows[i].cancelled {
-                    match &completion {
-                        Completion::Signature { peer, .. } if matches!(self.rows[i].kind,Kind::Sign(expected) if expected==*peer) =>
-                            {}
-                        Completion::Failed { .. } => {}
-                        _ => return Err(Fault::Authentication.into()),
-                    }
-                }
-                let row = self.rows.remove(i);
                 if row.cancelled {
-                    self.events.push_back(Event::Failed {
-                        origin: row.origin,
-                        reason: Reason::Cancelled,
-                    });
+                    self.jobs.complete(i, Outcome::Failed(Reason::Cancelled));
                     return Ok(());
                 }
-                match completion {
+                let outcome = match completion {
                     Completion::Signature {
                         peer, signature, ..
-                    } => {
-                        self.events.push_back(Event::Signature {
-                            origin: row.origin,
-                            peer,
-                            signature,
-                        });
+                    } if matches!(row.kind, Kind::Sign(expected) if expected == peer) => {
+                        Outcome::Signature { peer, signature }
                     }
-                    Completion::Failed { reason, .. } => self.events.push_back(Event::Failed {
-                        origin: row.origin,
-                        reason: Reason::Refused(reason),
-                    }),
-                    Completion::Decapsulated { .. } | Completion::Ecdh { .. } => {
-                        return Err(Fault::Malformed.into());
-                    }
-                }
+                    Completion::Failed { reason, .. } => Outcome::Failed(Reason::Refused(reason)),
+                    _ => return Err(Fault::Authentication.into()),
+                };
+                self.jobs.complete(i, outcome);
             }
             native::Progress::Inbound(Inbound::Ignored) => self.input = None,
             native::Progress::Written(written) => {
                 if written.kind == OperationKind::Feed
-                    && let Some(i) = self
-                        .rows
+                    && let Some((i, row)) = self
+                        .jobs
+                        .live()
                         .iter()
-                        .position(|r| r.operation == written.operation)
+                        .enumerate()
+                        .find(|(_, row)| row.operation == written.operation)
                 {
-                    if Some(self.rows[i].epoch) != self.epoch
-                        || !matches!(self.rows[i].kind, Kind::Feed)
-                    {
+                    if Some(row.epoch) != self.epoch || !matches!(row.kind, Kind::Feed) {
                         return Err(Fault::Stale.into());
                     }
-                    let row = self.rows.remove(i);
-                    self.events.push_back(if row.cancelled || written.canceled {
-                        Event::Failed {
-                            origin: row.origin,
-                            reason: Reason::Cancelled,
-                        }
+                    let outcome = if row.cancelled || written.canceled {
+                        Outcome::Failed(Reason::Cancelled)
                     } else {
-                        Event::FeedWritten(row.origin)
-                    });
+                        Outcome::FeedWritten
+                    };
+                    self.jobs.complete(i, outcome);
                 }
             }
             native::Progress::Lost { cause, report, .. } => {
@@ -592,7 +591,7 @@ impl<'id, J> Pils<'id, J> {
         if let Err(error) = self.native_guard(cx) {
             self.stop(error, None);
         }
-        if let Some(event) = self.events.pop_front() {
+        if let Some(event) = self.next_event() {
             return Poll::Ready(Ok(event));
         }
         if self.closed {
@@ -602,12 +601,12 @@ impl<'id, J> Pils<'id, J> {
             Ok(s) => s.now.as_micros(),
             Err(error) => {
                 self.stop(Box::new(error), None);
-                return Poll::Ready(Ok(self.events.pop_front().ok_or(Fault::NotReady)?));
+                return Poll::Ready(Ok(self.next_event().ok_or(Fault::NotReady)?));
             }
         };
-        if now >= self.source.expires || self.rows.iter().any(|r| now >= r.bounds.expires) {
+        if now >= self.source.expires || self.jobs.live().iter().any(|r| now >= r.bounds.expires) {
             self.stop(Box::new(Fault::Deadline), None);
-            return Poll::Ready(Ok(self.events.pop_front().ok_or(Fault::NotReady)?));
+            return Poll::Ready(Ok(self.next_event().ok_or(Fault::NotReady)?));
         }
         let result = {
             let mut driving = std::pin::pin!(self.client.drive(None));
@@ -617,14 +616,14 @@ impl<'id, J> Pils<'id, J> {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => {
                 self.stop(Box::new(error), None);
-                Poll::Ready(Ok(self.events.pop_front().ok_or(Fault::NotReady)?))
+                Poll::Ready(Ok(self.next_event().ok_or(Fault::NotReady)?))
             }
             Poll::Ready(Ok(p)) => {
                 if let Err(error) = self.progress(p) {
                     self.stop(error, None);
                 }
                 self.native_guard(cx)?;
-                Poll::Ready(Ok(self.events.pop_front().unwrap_or(Event::Activity)))
+                Poll::Ready(Ok(self.next_event().unwrap_or(Event::Activity)))
             }
         }
     }

@@ -1,13 +1,14 @@
 //! Persistent official4-byte framing and exact service MQ send-attempt ownership.
 //! No service operation or processing confirmation is inferred from socket bytes.
-use gnunet_service_runtime::connection::Connection;
+use gnunet_service_runtime::{
+    connection::Connection,
+    framing::{FrameReadError, FrameReader, HEADER_LEN, ReadStep},
+};
 use std::{
     collections::VecDeque,
     fmt, io,
-    pin::Pin,
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, ReadBuf};
 /// Explicit transport frame/queue failure, independent of service semantics.
 #[derive(Debug)]
 pub enum Error {
@@ -52,14 +53,29 @@ struct Envelope {
     offset: usize,
     in_flight: bool,
 }
+
+/// Exclusive space for the complete frame whose bytes passed admission.
+pub(crate) struct SendSlot<'a> {
+    connection: &'a mut FramedConnection,
+    len: usize,
+}
+
+impl SendSlot<'_> {
+    pub(crate) fn commit(self, bytes: Vec<u8>) {
+        debug_assert_eq!(self.len, bytes.len());
+        self.connection.pending_bytes += self.len;
+        self.connection.tx.push_back(Envelope {
+            bytes,
+            offset: 0,
+            in_flight: false,
+        });
+    }
+}
+
 /// Owned accepted connection with bounded original RX and durable FIFO TX state.
 /// Dropping a pending receive/send future never swaps this descriptor or cursor.
 pub struct FramedConnection {
-    stream: Connection,
-    rx: Vec<u8>,
-    used: usize,
-    expected: usize,
-    complete: bool,
+    rx: FrameReader,
     failed: bool,
     tx: VecDeque<Envelope>,
     pending_bytes: usize,
@@ -68,8 +84,8 @@ pub struct FramedConnection {
     io_slice: usize,
 }
 impl FramedConnection {
-    /// Allocate bounded byte/metadata storage. Accepted peer/socket options/core
-    /// admission are the caller's responsibility; no request is sent here.
+    /// Validate queue and receive bounds without allocating frame storage.
+    /// The caller owns peer policy and core admission.
     pub fn new(
         stream: Connection,
         max_frame: usize,
@@ -77,28 +93,14 @@ impl FramedConnection {
         max_frames: usize,
         io_slice: usize,
     ) -> Result<Self, Error> {
-        if !(4..=65535).contains(&max_frame)
-            || max_pending_bytes < 4
-            || max_frames == 0
-            || io_slice == 0
-        {
+        if max_pending_bytes < HEADER_LEN || max_frames == 0 {
             return Err(Error::Capacity);
         }
-        let mut rx = Vec::new();
-        rx.try_reserve_exact(max_frame)
-            .map_err(|_| Error::Capacity)?;
-        rx.resize(max_frame, 0);
-        let mut tx = VecDeque::new();
-        tx.try_reserve_exact(max_frames)
-            .map_err(|_| Error::Capacity)?;
+        let rx = FrameReader::new(stream, max_frame, io_slice).map_err(|_| Error::Capacity)?;
         Ok(Self {
-            stream,
             rx,
-            used: 0,
-            expected: 4,
-            complete: false,
             failed: false,
-            tx,
+            tx: VecDeque::new(),
             pending_bytes: 0,
             max_pending_bytes,
             max_frames,
@@ -108,10 +110,23 @@ impl FramedConnection {
     /// Copy one exact complete official envelope into durable ownership before
     /// the producer releases its borrowed frame ticket. Rejection is atomic.
     pub fn enqueue(&mut self, frame: &[u8]) -> Result<(), Error> {
+        let slot = self.reserve(frame)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(frame.len())
+            .map_err(|_| Error::Capacity)?;
+        bytes.extend_from_slice(frame);
+        slot.commit(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn reserve(&mut self, frame: &[u8]) -> Result<SendSlot<'_>, Error> {
         if self.failed {
             return Err(Error::Closed);
         }
-        if frame.len() < 4 || usize::from(u16::from_be_bytes([frame[0], frame[1]])) != frame.len() {
+        if frame.len() < HEADER_LEN
+            || usize::from(u16::from_be_bytes([frame[0], frame[1]])) != frame.len()
+        {
             return Err(Error::Malformed);
         }
         if self.tx.len() == self.max_frames
@@ -122,28 +137,21 @@ impl FramedConnection {
         {
             return Err(Error::Capacity);
         }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(frame.len())
-            .map_err(|_| Error::Capacity)?;
-        bytes.extend_from_slice(frame);
-        self.pending_bytes += bytes.len();
-        self.tx.push_back(Envelope {
-            bytes,
-            offset: 0,
-            in_flight: false,
-        });
-        Ok(())
+        self.tx.try_reserve(1).map_err(|_| Error::Capacity)?;
+        Ok(SendSlot {
+            connection: self,
+            len: frame.len(),
+        })
     }
     /// Transfer only this original socket; queued metadata/buffers are dropped.
     /// Used for official persisted clients whose descriptor closes at owner drop.
     pub fn into_connection(self) -> Connection {
-        self.stream
+        self.rx.into_connection()
     }
     /// Bytes physically retained in the current incomplete/complete RX frame.
     /// A changed cursor after Pending is real ordinary work, before IDLE timers.
     pub fn buffered_bytes(&self) -> usize {
-        self.used
+        self.rx.used()
     }
     /// Actual durable unsent byte count, including the remaining partial head.
     pub fn pending_bytes(&self) -> usize {
@@ -160,20 +168,17 @@ impl FramedConnection {
     }
     /// Consume a fully dispatched original RX frame and erase only its used bytes.
     pub fn consume_frame(&mut self) -> Result<(), Error> {
-        if !self.complete {
-            return Err(Error::Malformed);
+        if self.rx.release() {
+            Ok(())
+        } else {
+            Err(Error::Malformed)
         }
-        self.rx[..self.used].fill(0);
-        self.used = 0;
-        self.expected = 4;
-        self.complete = false;
-        Ok(())
     }
     /// Nonconsuming actual readiness for enabled ordinary RX/TX tasks. Empty TX
     /// does not request POLLOUT, so idle writable sockets cannot starve IDLE.
     pub fn ordinary_ready(&self) -> io::Result<bool> {
         use gnunet_service_runtime::readiness::SocketInterest;
-        let receive = !self.complete && !self.failed;
+        let receive = self.rx.is_reading() && !self.failed;
         let transmit = !self.tx.is_empty() && !self.failed;
         let interest = match (receive, transmit) {
             (true, true) => SocketInterest::ReadWrite,
@@ -181,7 +186,7 @@ impl FramedConnection {
             (false, true) => SocketInterest::Writable,
             (false, false) => return Ok(false),
         };
-        Ok(self.stream.level_readiness(interest)?.is_some())
+        Ok(self.rx.connection().level_readiness(interest)?.is_some())
     }
     /// A borrowed frame cannot remain live while its RX storage is consumed:
     ///
@@ -219,46 +224,34 @@ impl FramedConnection {
         if self.failed {
             return Poll::Ready(Err(Error::Closed));
         }
-        if self.complete {
-            return Poll::Ready(Ok(Received::Frame(&self.rx[..self.used])));
-        }
-        let end = self.expected.min(self.used.saturating_add(self.io_slice));
-        let mut buffer = ReadBuf::new(&mut self.rx[self.used..end]);
-        match Pin::new(&mut self.stream).poll_read(cx, &mut buffer) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => {
-                self.failed = true;
-                Poll::Ready(Err(Error::Io(error)))
-            }
-            Poll::Ready(Ok(())) => {
-                let n = buffer.filled().len();
-                if n == 0 {
-                    return Poll::Ready(Ok(Received::Eof {
-                        partial: self.used != 0,
-                    }));
-                }
-                self.used += n;
-                if self.used == 4 && self.expected == 4 {
-                    let size = usize::from(u16::from_be_bytes([self.rx[0], self.rx[1]]));
-                    if size < 4 {
-                        self.failed = true;
-                        return Poll::Ready(Err(Error::Malformed));
-                    }
-                    if size > self.rx.len() {
-                        self.failed = true;
-                        return Poll::Ready(Err(Error::Capacity));
-                    }
-                    self.expected = size;
-                }
-                if self.used == self.expected {
-                    self.complete = true;
-                    Poll::Ready(Ok(Received::Frame(&self.rx[..self.used])))
-                } else {
+        if self.rx.frame().is_none() {
+            match self.rx.poll_read(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(ReadStep::Progress {
+                    complete: false, ..
+                })) => {
                     cx.waker().wake_by_ref();
-                    Poll::Pending
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(ReadStep::Progress { complete: true, .. })) => {}
+                Poll::Ready(Ok(ReadStep::Eof)) => {
+                    return Poll::Ready(Ok(Received::Eof { partial: false }));
+                }
+                Poll::Ready(Err(error)) => {
+                    let error = match error {
+                        FrameReadError::MalformedLength => Error::Malformed,
+                        FrameReadError::FrameLimit | FrameReadError::Allocation => Error::Capacity,
+                        FrameReadError::Io(error) => Error::Io(error),
+                        FrameReadError::Truncated => {
+                            return Poll::Ready(Ok(Received::Eof { partial: true }));
+                        }
+                    };
+                    self.failed = true;
+                    return Poll::Ready(Err(error));
                 }
             }
         }
+        Poll::Ready(self.rx.frame().map(Received::Frame).ok_or(Error::Malformed))
     }
     /// Perform at most one actual eligible write syscall. Positive, EAGAIN and
     /// EINTR first attempts mark the head in-flight; zero/fatal returns do not.
@@ -270,7 +263,8 @@ impl FramedConnection {
         let Some(head) = self.tx.front_mut() else {
             return Poll::Ready(Ok(false));
         };
-        match self.stream.poll_write_ready(cx) {
+        let stream = self.rx.connection();
+        match stream.poll_write_ready(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => {
                 self.failed = true;
@@ -282,7 +276,7 @@ impl FramedConnection {
             .bytes
             .len()
             .min(head.offset.saturating_add(self.io_slice));
-        let sent = match self.stream.try_write(&head.bytes[head.offset..end]) {
+        let sent = match stream.try_write(&head.bytes[head.offset..end]) {
             Ok(0) => {
                 self.failed = true;
                 return Poll::Ready(Err(Error::Io(io::ErrorKind::WriteZero.into())));

@@ -93,8 +93,8 @@ fn directory(child: Content) -> TestResult<Vec<u8>> {
         &mut md::NoCodec,
         md::Limits::default(),
     )?;
-    let mut arena = vec![0; item_bytes.len() + 512];
-    let entries = [dir::PreparedEntry::prepare(child.uri(), item, &mut arena)?];
+    let mut prefix = vec![0; dir::PreparedEntry::prefix_bytes(child.uri())?];
+    let entries = [dir::PreparedEntry::prepare(child.uri(), item, &mut prefix)?];
     let mut placements = [dir::Placement::default()];
     let plan = dir::plan(
         root,

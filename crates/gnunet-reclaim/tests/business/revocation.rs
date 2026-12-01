@@ -128,7 +128,11 @@ fn consume(
         } else {
             self::row(&name, &[])?
         };
-        complete(&mut job, source, Completion::Records(public.view()?))?;
+        complete(
+            &mut job,
+            source,
+            Completion::Records(public.view()?.records()),
+        )?;
     }
     Err(Error::Capacity)
 }

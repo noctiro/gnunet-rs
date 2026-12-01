@@ -48,8 +48,8 @@ impl Budget {
         })
     }
 }
-pub(crate) struct Driver<'r, 'id, 'slots, 'buffers> {
-    pub(super) client: Client<'id, 'slots, 'buffers>,
+pub(crate) struct Driver<'r, 'id, 'slots> {
+    pub(super) client: Client<'id, 'slots>,
     pub(super) resolver: &'r mut gnunet_resolver_broker::Driver<4, 256>,
     pub(super) signals: Signals,
     pub(super) source: Arc<dyn RuntimeClock>,
@@ -60,7 +60,7 @@ pub(crate) struct Driver<'r, 'id, 'slots, 'buffers> {
     pub(super) cursor: bool,
     pub(super) closed: bool,
 }
-impl<'id> Driver<'_, 'id, '_, '_> {
+impl<'id> Driver<'_, 'id, '_> {
     pub(super) fn budget(&self) -> Result<Budget, Failure> {
         if self.stop.get() || self.reports.failed() || self.closed {
             return Err("original DATASTORE owner stopped before new record intent".into());

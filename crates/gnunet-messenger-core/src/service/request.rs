@@ -1,10 +1,11 @@
 //! Live ingress authority for a signed REQUEST across working history cutover.
 
-use super::{ServiceAttribution, history::check_archive};
+use super::ServiceAttribution;
 use crate::{
     CommittedServiceOriginal, Core, Error, Hash, MessagePhase, MessageRef, Mode, Slot, Source,
     SourceObservation, SourceRole,
     archive::CommittedRoomHistory,
+    state::SessionReadBounds,
     wire::{body::Body, envelope::Kind, message::Message},
 };
 use gnunet_types::Error as Fault;
@@ -46,9 +47,15 @@ pub enum ServiceRequestOriginal<'a, 'id> {
     Committed {
         /// Exact signed original.
         original: CommittedServiceOriginal<'a>,
-        /// Verified signing session and ingress established by the token.
+        /// Verified original signer and live ingress. No member handle.
         attribution: ServiceAttribution<'id>,
     },
+}
+
+pub(super) struct ResolvedRequest<'a, 'id> {
+    pub(super) original: ServiceRequestOriginal<'a, 'id>,
+    pub(super) target: &'a Hash,
+    pub(super) bounds: SessionReadBounds,
 }
 
 impl<'id> ServiceRequestOriginal<'_, 'id> {
@@ -83,7 +90,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let Some(at) = row.find_node(hash) else {
             return Ok(None);
         };
-        let node = row.nodes.get(at)?;
+        let node = row.history.get(at)?;
         if node.kind != Kind::REQUEST
             || node.origin.live(self.instance) != Some(source)
             || !node.origin.is_first_received()
@@ -110,9 +117,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     ) -> Result<bool, Error> {
         self.check_request_source(source)?;
         let row = self.rooms.get(source.room)?;
-        check_archive(row, source.room, self.local_peer, archive)?;
+        self.check_service_history(source.room, archive)?;
         if let Some(at) = row.find_node(hash) {
-            let node = row.nodes.get(at)?;
+            let node = row.history.get(at)?;
             if node.auth.is_some() || node.origin.live(self.instance) == Some(source) {
                 return Ok(true);
             }
@@ -130,42 +137,44 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         archive: Option<CommittedRoomHistory<'a, '_>>,
     ) -> Result<ServiceRequestOriginal<'a, 'id>, Error> {
         self.resolve_request(authority, archive)
-            .map(|(original, _)| original)
+            .map(|resolved| resolved.original)
     }
 
     pub(super) fn resolve_request<'a>(
         &'a self,
         authority: ServiceRequestAuthority<'id>,
         archive: Option<CommittedRoomHistory<'a, '_>>,
-    ) -> Result<(ServiceRequestOriginal<'a, 'id>, &'a Hash), Error> {
+    ) -> Result<ResolvedRequest<'a, 'id>, Error> {
         let source = authority.source;
         let role = self.check_request_source(source)?;
         let row = self.rooms.get(source.room)?;
-        check_archive(row, source.room, self.local_peer, archive)?;
+        self.check_service_history(source.room, archive)?;
+        let sessions = archive.as_ref().map(CommittedRoomHistory::sessions).unwrap_or_default();
         if let Some(at) = row.find_node(authority.hash()) {
-            let node = row.nodes.get(at)?;
+            let node = row.history.get(at)?;
             if self.service_request_authority(source, authority.hash())? != Some(authority) {
                 return Err(Error::Permission);
             }
             if !node.semantic_applied || !node.epoch_indexed {
                 return Err(Fault::NotReady.into());
             }
-            let room = self.instance.room_id(source.room);
             let message = MessageRef::new(node, row, &self.frames, self.instance)?;
             let raw = match node.archived_original() {
                 Some(range) => archive.ok_or(Fault::NotReady)?.retained_original(range)?,
                 None => message.original().ok_or(Fault::Conflict)?,
             };
             let target = request_target(raw, message.layout(), message.padding())?;
-            let attribution = self.service_attribution(room, authority.hash())?;
-            return Ok((
-                ServiceRequestOriginal::Resident {
+            let attributed = self.resident_attribution(source.room, row, node, sessions)?;
+            let bounds = attributed.bounds.ok_or(Fault::Authentication)?;
+            return Ok(ResolvedRequest {
+                original: ServiceRequestOriginal::Resident {
                     message,
                     bytes: raw,
-                    attribution,
+                    attribution: attributed.route,
                 },
                 target,
-            ));
+                bounds,
+            });
         }
 
         let cold = archive
@@ -185,19 +194,20 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         {
             return Err(Error::Permission);
         }
-        let mut attribution = self.committed_attribution(source.room, row, &cold)?;
-        let member = cold.auth.session.ok_or(Fault::Authentication)?;
-        attribution.member = Some(self.member_id(source.room, member));
+        let attributed = self.committed_attribution(source.room, row, &cold, sessions)?;
+        let bounds = attributed.bounds.ok_or(Fault::Authentication)?;
+        let mut attribution = attributed.route;
         attribution.source = Some(source);
         let original = cold.original;
         let target = request_target(original.bytes(), original.layout(), original.padding())?;
-        Ok((
-            ServiceRequestOriginal::Committed {
+        Ok(ResolvedRequest {
+            original: ServiceRequestOriginal::Committed {
                 original,
                 attribution,
             },
             target,
-        ))
+            bounds,
+        })
     }
 
     fn check_request_source(&self, source: Source<'id>) -> Result<SourceRole, Error> {

@@ -1,13 +1,16 @@
 //! Bounded CORE driving over one reliable, validated TRANSPORT carrier.
 use crate::{
+    receive_buffer::ReceiveBuffer,
     record::ReceiveError,
     session::{Event, Identity, Monitor, Phase, Session},
-    wire::{INITIATOR_PAYLOAD, INITIATOR_PREFIX, RESPONDER_PAYLOAD, WordOrder},
+    wire::{INITIATOR_PAYLOAD, INITIATOR_PREFIX, WordOrder},
 };
-use core::num::NonZeroUsize;
-use gnunet_crypto::{EddsaPublicKey, Entropy};
+use core::convert::Infallible;
+use gnunet_crypto::{
+    EddsaPublicKey, Entropy,
+    fingerprint::{Buffer, View},
+};
 use gnunet_types::Error;
-use gnunet_wire::official::Frame;
 use zeroize::Zeroize;
 
 /// Local identity and handshake policy for a direct CORE peer.
@@ -38,9 +41,15 @@ pub enum Submission<T> {
 pub struct Peer<'identity, 'buffers, const F: usize = 1024> {
     local: Local<'identity>,
     session: Option<Session<'identity, F>>,
-    outbound: &'buffers mut [u8],
-    plaintext: &'buffers mut [u8],
-    pending: Option<NonZeroUsize>,
+    outbound: Buffer<&'buffers mut [u8]>,
+}
+
+struct Scratch<'a>(&'a mut [u8]);
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
 }
 
 impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
@@ -50,28 +59,20 @@ impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
     /// # Errors
     /// Refuses local services-info with a NUL or insufficient capacity for its
     /// handshake. Larger frames still require enough capacity at admission.
-    pub fn new(
-        local: Local<'identity>,
-        outbound: &'buffers mut [u8],
-        plaintext: &'buffers mut [u8],
-    ) -> Result<Self, Error> {
+    pub fn new(local: Local<'identity>, outbound: &'buffers mut [u8]) -> Result<Self, Error> {
         let flight = (INITIATOR_PREFIX + INITIATOR_PAYLOAD + 16)
             .checked_add(local.services.len())
             .ok_or(Error::Capacity)?;
         if local.services.contains(&0) {
             return Err(Error::InvalidInput);
         }
-        if flight > F.min(outbound.len()).min(usize::from(u16::MAX))
-            || plaintext.len() < INITIATOR_PAYLOAD.max(RESPONDER_PAYLOAD)
-        {
+        if flight > F.min(outbound.len()).min(usize::from(u16::MAX)) {
             return Err(Error::Capacity);
         }
         Ok(Self {
             local,
             session: None,
-            outbound,
-            plaintext,
-            pending: None,
+            outbound: Buffer::new(outbound),
         })
     }
 
@@ -97,7 +98,7 @@ impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
     /// Drop the original association and disarm every staged frame on loss.
     pub fn carrier_lost(&mut self) {
         self.session = None;
-        self.clear_pending();
+        self.outbound.clear();
     }
 
     /// Whether the original session has explicitly confirmed its association.
@@ -121,7 +122,7 @@ impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
     /// Whether an encoded frame still owns the original output slot.
     #[must_use]
     pub const fn has_pending(&self) -> bool {
-        self.pending.is_some()
+        self.outbound.is_retained()
     }
 
     /// Association expiry independent of the original output slot.
@@ -141,7 +142,7 @@ impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
         {
             return false;
         }
-        self.clear_pending();
+        self.outbound.clear();
         true
     }
 
@@ -166,15 +167,19 @@ impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
     ///
     /// # Errors
     /// Propagates the original session's crypto, entropy or capacity error.
-    pub fn tick(&mut self, now: u64, entropy: &mut impl Entropy) -> Result<Event, Error> {
+    pub fn tick(
+        &mut self,
+        now: u64,
+        entropy: &mut impl Entropy,
+    ) -> Result<Event<Infallible>, Error> {
         if self.has_pending() {
             return Ok(Event::None);
         }
         let Some(session) = &mut self.session else {
             return Ok(Event::None);
         };
-        let event = session.tick(now, entropy, self.outbound)?;
-        self.retain(event);
+        let event = session.tick(now, entropy, self.outbound.writable()?)?;
+        self.retain(event)?;
         Ok(event)
     }
 
@@ -184,16 +189,14 @@ impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
     /// An occupied slot returns `WouldBlock` before mutating the session.
     /// Unconfirmed sends or invalid messages retain the session's original error.
     pub fn send(&mut self, now: u64, messages: &[u8]) -> Result<(), Error> {
-        self.require_empty()?;
+        let output = self.outbound.writable()?;
         let session = self.session.as_mut().ok_or(Error::NotReady)?;
-        let encoded = session.send(now, messages, self.outbound)?;
-        self.pending = NonZeroUsize::new(encoded);
-        Ok(())
+        let encoded = session.send(now, messages, output)?;
+        self.outbound.retain(encoded)
     }
 
-    /// Consume one original complete CORE frame from the validated peer.
-    /// Lend each authenticated application message in wire order to `deliver`.
-    /// The callback consumes or drops each borrow during its invocation.
+    /// Open an immutable CORE frame in temporary caller scratch. The scratch
+    /// used for this call is erased after delivering the borrowed messages.
     ///
     /// # Errors
     /// `Failed(WouldBlock)` leaves the input unconsumed while a prior response
@@ -203,27 +206,56 @@ impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
         now: u64,
         frame: &[u8],
         entropy: &mut impl Entropy,
+        scratch: &mut [u8],
+        deliver: impl FnMut(&[u8]),
+    ) -> Result<Event, ReceiveError> {
+        let used = frame.len().min(scratch.len());
+        let scratch = Scratch(&mut scratch[..used]);
+        self.receive_buffer(
+            now,
+            ReceiveBuffer::Separate {
+                wire: frame,
+                scratch: &mut *scratch.0,
+            },
+            entropy,
+            deliver,
+        )
+    }
+
+    /// Open a mutable CORE frame once and lend each authenticated message from
+    /// it in wire order. The owner erases or reuses the input after the call.
+    ///
+    /// # Errors
+    /// `Failed(WouldBlock)` leaves the original input untouched while a prior
+    /// response owns the output slot. Other errors follow the session contract.
+    pub fn receive_in_place(
+        &mut self,
+        now: u64,
+        frame: &mut [u8],
+        entropy: &mut impl Entropy,
+        deliver: impl FnMut(&[u8]),
+    ) -> Result<Event, ReceiveError> {
+        self.receive_buffer(now, ReceiveBuffer::InPlace(frame), entropy, deliver)
+    }
+
+    fn receive_buffer(
+        &mut self,
+        now: u64,
+        input: ReceiveBuffer<'_, '_>,
+        entropy: &mut impl Entropy,
         mut deliver: impl FnMut(&[u8]),
     ) -> Result<Event, ReceiveError> {
-        self.require_empty()?;
+        let output = self.outbound.writable()?;
         let session = self.session.as_mut().ok_or(Error::NotReady)?;
-        let used = frame.len().min(self.plaintext.len());
-        let result = session
-            .receive_classified(now, frame, entropy, self.outbound, self.plaintext)
-            .and_then(|event| {
-                if let Event::Payload(size) = event {
-                    let mut messages = &self.plaintext[..size];
-                    while !messages.is_empty() {
-                        let (message, remainder) = Frame::decode_prefix(messages)?;
-                        deliver(&messages[..message.encoded_len()]);
-                        messages = remainder;
-                    }
+        let event = session
+            .receive_buffer(now, input, entropy, output)?
+            .map_payload(|messages| {
+                for frame in messages.encoded_frames() {
+                    deliver(frame);
                 }
-                Ok(event)
+                messages.bytes().len()
             });
-        self.plaintext[..used].zeroize();
-        let event = result?;
-        self.retain(event);
+        self.retain(event)?;
         Ok(event)
     }
 
@@ -239,25 +271,25 @@ impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
         &mut self,
         admit: impl FnOnce(&[u8]) -> Result<T, Error>,
     ) -> Result<Option<T>, Error> {
-        self.submit_progress(|frame| admit(frame).map(Submission::Complete))
+        self.submit_progress(|frame| admit(frame.bytes()).map(Submission::Complete))
     }
 
-    /// Lend the prepared frame without clearing it while an original lower
-    /// fragment sequence remains incomplete.
+    /// Lend the original frame and its digest cache while a lower fragment
+    /// sequence is incomplete.
     ///
     /// # Errors
     /// A refusal retains the same original bytes. An uncertain admission
     /// retires the carrier before those bytes can be offered again.
     pub fn submit_progress<T>(
         &mut self,
-        admit: impl FnOnce(&[u8]) -> Result<Submission<T>, Error>,
+        admit: impl FnOnce(&mut View<'_>) -> Result<Submission<T>, Error>,
     ) -> Result<Option<T>, Error> {
-        let Some(size) = self.pending else {
+        let Some(mut frame) = self.outbound.view() else {
             return Ok(None);
         };
-        match admit(&self.outbound[..size.get()]) {
+        match admit(&mut frame) {
             Ok(Submission::Complete(value)) => {
-                self.clear_pending();
+                self.outbound.clear();
                 Ok(Some(value))
             }
             Ok(Submission::Pending) => Ok(None),
@@ -269,22 +301,11 @@ impl<'identity, 'buffers, const F: usize> Peer<'identity, 'buffers, F> {
         }
     }
 
-    fn require_empty(&self) -> Result<(), Error> {
-        if self.has_pending() {
-            return Err(Error::WouldBlock);
-        }
-        Ok(())
-    }
-
-    fn retain(&mut self, event: Event) {
-        if let Event::Send(size) | Event::Established(size) = event {
-            self.pending = NonZeroUsize::new(size);
-        }
-    }
-
-    fn clear_pending(&mut self) {
-        if let Some(size) = self.pending.take() {
-            self.outbound[..size.get()].zeroize();
+    fn retain<P>(&mut self, event: Event<P>) -> Result<(), Error> {
+        match event {
+            Event::Established(0) => Ok(()),
+            Event::Send(size) | Event::Established(size) => self.outbound.retain(size),
+            _ => Ok(()),
         }
     }
 }
@@ -349,9 +370,9 @@ mod tests {
         } else {
             (&second, &first)
         };
-        let (mut itx, mut irx, mut rtx, mut rrx) = ([0; 256], [0; 256], [0; 256], [0; 256]);
-        let mut initiator = Peer::<256>::new(local(i), &mut itx, &mut irx)?;
-        let mut responder = Peer::<256>::new(local(r), &mut rtx, &mut rrx)?;
+        let (mut itx, mut rtx, mut scratch) = ([0; 256], [0; 256], [0; 256]);
+        let mut initiator = Peer::<256>::new(local(i), &mut itx)?;
+        let mut responder = Peer::<256>::new(local(r), &mut rtx)?;
         let mut entropy = Random(7);
         let mut wire = [0; 256];
         let mut refused = [0; 256];
@@ -374,7 +395,7 @@ mod tests {
         let size = admit(&mut initiator, &mut wire)?;
         assert!(matches!(
             responder
-                .receive(2, &wire[..size], &mut entropy, |_| {})
+                .receive(2, &wire[..size], &mut entropy, &mut scratch, |_| {})
                 .map_err(ReceiveError::cause)?,
             Event::Send(_)
         ));
@@ -388,23 +409,25 @@ mod tests {
             Err(Error::WouldBlock)
         );
         assert_eq!(responder.tick(4_000_000, &mut entropy)?, Event::None);
+        let original = wire;
         assert_eq!(
-            responder.receive(3, &wire[..size], &mut entropy, |_| {}),
+            responder.receive_in_place(3, &mut wire[..size], &mut entropy, |_| {}),
             Err(ReceiveError::Failed(Error::WouldBlock))
         );
+        assert_eq!(wire, original);
         let size = admit(&mut responder, &mut wire)?;
         assert_eq!(&wire[..size], &refused[..refused_size]);
 
         assert!(matches!(
             initiator
-                .receive(4, &wire[..size], &mut entropy, |_| {})
+                .receive_in_place(4, &mut wire[..size], &mut entropy, |_| {})
                 .map_err(ReceiveError::cause)?,
             Event::Send(_)
         ));
         let size = admit(&mut initiator, &mut wire)?;
         assert!(matches!(
             responder
-                .receive(5, &wire[..size], &mut entropy, |_| {})
+                .receive_in_place(5, &mut wire[..size], &mut entropy, |_| {})
                 .map_err(ReceiveError::cause)?,
             Event::Established(_)
         ));
@@ -412,7 +435,7 @@ mod tests {
         let size = admit(&mut responder, &mut wire)?;
         assert_eq!(
             initiator
-                .receive(6, &wire[..size], &mut entropy, |_| {})
+                .receive_in_place(6, &mut wire[..size], &mut entropy, |_| {})
                 .map_err(ReceiveError::cause)?,
             Event::Established(0)
         );
@@ -431,10 +454,12 @@ mod tests {
         assert_eq!(&wire[..size], &refused[..refused_size]);
         let mut offset = 0;
         let mut deliveries = 0;
+        let body = wire[crate::wire::RECORD_PREFIX..].as_ptr();
         assert_eq!(
             responder
-                .receive(9, &wire[..size], &mut entropy, |message| {
+                .receive_in_place(9, &mut wire[..size], &mut entropy, |message| {
                     assert_eq!(message, &APP[offset..offset + message.len()]);
+                    assert_eq!(message.as_ptr(), body.wrapping_add(offset));
                     offset += message.len();
                     deliveries += 1;
                 })

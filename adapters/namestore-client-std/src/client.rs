@@ -1,19 +1,23 @@
 use crate::{
-    Cancellation, Completion, Control, ControlKind, ControlLoss, Epoch, Error, Instance, Kind,
-    Limits, LocalReason, Loss, LossCause, Operation, Outcome, Progress, SecretKey, Stored,
-    Submission, ZoneKey, ipc, scope::Scope,
+    Cancellation, Control, ControlKind, ControlLoss, Epoch, Error, Instance, Kind, Limits,
+    LocalReason, Loss, LossCause, Operation, Progress, SecretKey, Submission, ZoneKey, ipc,
+    scope::Scope,
 };
 use gnunet_client_host::{EndpointSource, channel::Channel};
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
     framing::OwnedFrame,
 };
 use gnunet_types::Error as Fault;
-use std::{pin::Pin, sync::Arc, time::Duration};
+use operations::Operations;
+use std::{pin::Pin, sync::Arc};
 use tokio::time::{Instant, Sleep};
-use zeroize::Zeroizing;
+mod admission;
 mod control;
 mod io;
+mod operations;
+mod store;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Mode {
     General,
@@ -68,53 +72,17 @@ impl ControlState<'_> {
         }
     }
 }
-#[derive(Clone, Copy)]
-struct OperationDeadline {
-    expires: u64,
-    hard: Instant,
-}
-struct State<'id> {
-    operation: Operation<'id>,
-    rid: u32,
-    kind: Kind,
-    zone: Option<SecretKey>,
-    source: Option<OwnedFrame>,
-    len: usize,
-    deadline: Option<OperationDeadline>,
-    retirement: Option<Instant>,
-    epoch: Option<Epoch<'id>>,
-    queued: bool,
-    sent: usize,
-    written: bool,
-    reason: Option<LocalReason>,
-    outcome: Option<Outcome>,
-}
-impl State<'_> {
-    fn submission(&self) -> Submission {
-        if self.written {
-            Submission::Written { bytes: self.len }
-        } else if self.sent > 0 {
-            Submission::Partial {
-                bytes: self.sent,
-                total: self.len,
-            }
-        } else {
-            Submission::Unsent
-        }
-    }
-}
 /// One original NAMESTORE general MQ. All private key/record frame buffers
 /// erase on release; native writes and actual service results stay distinct.
 /// Dedicated iterator/monitor wrappers reuse this driver with bounded credit.
 pub struct Client<'id> {
-    scope: Scope<'id>,
     channel: Channel<Origin<'id>>,
     clock: Arc<dyn RuntimeClock>,
     limits: Limits,
     mode: Mode,
     stream: Option<StreamMeta<'id>>,
     control: Option<ControlState<'id>>,
-    slots: Vec<Option<State<'id>>>,
+    operations: Operations<'id>,
     bytes: usize,
     admission_loss: Option<(Loss<'id>, Fault)>,
     control_close: Option<Loss<'id>>,
@@ -133,8 +101,8 @@ pub struct Client<'id> {
     native_at: Option<Instant>,
 }
 impl<'id> Client<'id> {
-    /// Reserve finite operation metadata and subscribe to the explicit source's
-    /// shared canonical clock. Opens no socket and creates no Resolver/task.
+    /// Set operation limits and subscribe to the source's shared canonical
+    /// clock. Operation storage grows on admission; construction opens no socket.
     pub fn new(
         instance: &'id Instance,
         source: EndpointSource,
@@ -142,21 +110,16 @@ impl<'id> Client<'id> {
     ) -> Result<Self, Error> {
         limits.validate()?;
         let scope = Scope::new(instance)?;
+        let operations = Operations::new(scope, limits.operations)?;
         let clock = source.clock();
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(limits.operations)
-            .map_err(|_| Fault::Capacity)?;
-        slots.resize_with(limits.operations, || None);
         Ok(Self {
-            scope,
             channel: Channel::new(source, limits.framing())?,
             clock,
             limits,
             mode: Mode::General,
             stream: None,
             control: None,
-            slots,
+            operations,
             bytes: 0,
             admission_loss: None,
             control_close: None,
@@ -188,27 +151,23 @@ impl<'id> Client<'id> {
     /// Current request, partial-drain, and undelivered result rows.
     #[must_use]
     pub fn pending(&self) -> usize {
-        self.slots.iter().flatten().count()
+        self.operations.len()
+    }
+    /// Largest frame that fits the current operation and byte budgets.
+    /// This does not sample the clock or check source readiness.
+    #[must_use]
+    pub fn available_frame_bytes(&self) -> usize {
+        if self.operations.is_full() {
+            return 0;
+        }
+        self.limits
+            .frame_bytes
+            .min(self.limits.source_bytes.saturating_sub(self.bytes))
     }
     /// Exact official RID for a live original token; no foreign/stale fallback.
     pub fn request_id(&self, operation: Operation<'id>) -> Result<Option<u32>, Error> {
-        let s = self.slots[self.index(operation)?]
-            .as_ref()
-            .ok_or(Fault::StaleGeneration)?;
-        Ok(if s.kind == Kind::Monitor {
-            None
-        } else {
-            Some(s.rid)
-        })
-    }
-    fn index(&self, operation: Operation<'id>) -> Result<usize, Error> {
-        if !self.scope.same(operation.scope) {
-            return Err(Fault::StaleGeneration.into());
-        }
-        self.slots
-            .iter()
-            .position(|s| s.as_ref().is_some_and(|s| s.operation == operation))
-            .ok_or_else(|| Fault::StaleGeneration.into())
+        let slot = self.operations.slot(operation)?;
+        Ok(self.operations.get(slot)?.request_id())
     }
     fn admission_now(&mut self) -> Result<u64, Error> {
         match self.clock.sample() {
@@ -229,76 +188,6 @@ impl<'id> Client<'id> {
     fn rid(&self) -> Result<u32, Fault> {
         u32::try_from(self.next_rid).map_err(|_| Fault::Overflow)
     }
-    fn append(
-        &mut self,
-        request: ipc::Request<'_>,
-        kind: Kind,
-        zone: Option<SecretKey>,
-        until: u64,
-    ) -> Result<Operation<'id>, Error> {
-        if self.closed {
-            return Err(Fault::Closed.into());
-        }
-        if self.blocked || self.paused || self.admission_loss.is_some() {
-            return Err(Fault::NotReady.into());
-        }
-        let now = self.admission_now()?;
-        if until <= now || until == u64::MAX {
-            return Err(Fault::Deadline.into());
-        }
-        let hard = Instant::now()
-            .checked_add(Duration::from_micros(until - now))
-            .ok_or(Fault::Overflow)?;
-        let row = self
-            .slots
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::Capacity)?;
-        let len = request.encoded_len()?;
-        let total = self.bytes.checked_add(len).ok_or(Fault::Overflow)?;
-        if len > self.limits.frame_bytes {
-            return Err(Fault::TooLarge.into());
-        }
-        if total > self.limits.source_bytes {
-            return Err(Fault::Capacity.into());
-        }
-        let rid = self.rid()?;
-        if request.request_id().is_some_and(|r| r != rid) {
-            return Err(Fault::Conflict.into());
-        }
-        let mut encoded = Zeroizing::new(Vec::new());
-        encoded
-            .try_reserve_exact(len)
-            .map_err(|_| Fault::Capacity)?;
-        encoded.resize(len, 0);
-        request.encode(&mut encoded)?;
-        let operation = self.scope.operation()?;
-        let next = self.next_rid.checked_add(1).ok_or(Fault::Overflow)?;
-        self.slots[row] = Some(State {
-            operation,
-            rid,
-            kind,
-            zone,
-            source: Some(OwnedFrame::new(std::mem::take(&mut *encoded))),
-            len,
-            deadline: Some(OperationDeadline {
-                expires: until,
-                hard,
-            }),
-            retirement: None,
-            epoch: None,
-            queued: false,
-            sent: 0,
-            written: false,
-            reason: None,
-            outcome: None,
-        });
-        self.bytes = total;
-        self.next_rid = next;
-        self.alarm = None;
-        self.alarm_at = None;
-        Ok(operation)
-    }
     fn label<'a>(&self, bytes: &'a [u8], nonempty: bool) -> Result<ipc::CString<'a>, Error> {
         if bytes.len() > self.limits.label_bytes {
             return Err(Fault::TooLarge.into());
@@ -313,101 +202,6 @@ impl<'id> Client<'id> {
             return Err(Fault::TooLarge.into());
         }
         Ok(ipc::CString::new(bytes)?)
-    }
-    /// Submit complete STORE sets in one official frame. single_tx applies only
-    /// to this frame; no standalone/cross-frame transaction control is invented.
-    pub fn store(
-        &mut self,
-        zone: &SecretKey,
-        sets: ipc::RecordSets<'_>,
-        single_tx: bool,
-        until: u64,
-    ) -> Result<Operation<'id>, Error> {
-        if usize::from(sets.count()) > self.limits.record_sets {
-            return Err(Fault::TooLarge.into());
-        }
-        for set in sets.iter() {
-            let set = set?;
-            self.label(set.label.wire_bytes(), false)?;
-            if usize::from(set.records.count()) > self.limits.records {
-                return Err(Fault::TooLarge.into());
-            }
-        }
-        let rid = self.rid()?;
-        self.append(
-            ipc::Request::Store {
-                rid,
-                zone: zone.view()?,
-                single_tx: u16::from(single_tx),
-                reserved: 0,
-                sets,
-            },
-            Kind::Store,
-            Some(zone.try_clone_secret()),
-            until,
-        )
-    }
-    /// Encode the largest complete-set prefix that fits this one frame/resource
-    /// budget and return its exact count. No partial label or record is emitted.
-    /// The caller explicitly submits any remainder with its own operation.
-    pub fn store_batch(
-        &mut self,
-        zone: &SecretKey,
-        sets: &[ipc::StoreSet<'_>],
-        single_tx: bool,
-        until: u64,
-    ) -> Result<Stored<'id>, Error> {
-        if self.closed {
-            return Err(Fault::Closed.into());
-        }
-        if self.blocked || self.paused || self.admission_loss.is_some() {
-            return Err(Fault::NotReady.into());
-        }
-        let now = self.admission_now()?;
-        if until <= now || until == u64::MAX {
-            return Err(Fault::Deadline.into());
-        }
-        if self.pending() == self.limits.operations {
-            return Err(Fault::Capacity.into());
-        }
-        let prefix = ipc::STORE_PREFIX
-            .checked_add(gnunet_identity::KEY_LEN)
-            .ok_or(Fault::Overflow)?;
-        let capacity = self
-            .limits
-            .frame_bytes
-            .min(self.limits.source_bytes.saturating_sub(self.bytes))
-            .saturating_sub(prefix);
-        let (mut count, mut len) = (0usize, 0usize);
-        for set in sets
-            .iter()
-            .take(self.limits.record_sets.min(usize::from(u16::MAX)))
-        {
-            self.label(set.label.wire_bytes(), false)?;
-            if usize::from(set.records.count()) > self.limits.records {
-                return Err(Fault::TooLarge.into());
-            }
-            let next = len.checked_add(set.encoded_len()?).ok_or(Fault::Overflow)?;
-            if next > capacity {
-                break;
-            }
-            len = next;
-            count += 1;
-        }
-        if count == 0 && !sets.is_empty() {
-            return Err(Fault::Capacity.into());
-        }
-        let mut bytes = Zeroizing::new(Vec::new());
-        bytes.try_reserve_exact(len).map_err(|_| Fault::Capacity)?;
-        bytes.resize(len, 0);
-        ipc::encode_sets(&sets[..count], &mut bytes)?;
-        let sent = u16::try_from(count).map_err(|_| Fault::Overflow)?;
-        let batch = ipc::RecordSets::new(&bytes, sent)?;
-        let operation = self.store(zone, batch, single_tx, until)?;
-        Ok(Stored {
-            operation,
-            sets_sent: sent,
-        })
     }
     /// Actual filtered label lookup. It returns the service's found1/0/-1 and
     /// opaque record set without conflating loss/error with an absent label.
@@ -474,7 +268,7 @@ impl<'id> Client<'id> {
                 reserved: 0,
             },
             Kind::EditBegin,
-            Some(zone.try_clone_secret()),
+            None,
             until,
         )
     }
@@ -501,109 +295,38 @@ impl<'id> Client<'id> {
                 replacement,
             },
             Kind::EditCancel,
-            Some(zone.try_clone_secret()),
+            None,
             until,
         )
     }
-    fn local(state: &mut State<'id>, reason: LocalReason) {
-        state.outcome = Some(Outcome::Local {
-            reason,
-            submission: state.submission(),
-        });
-        state.source = None;
-        state.zone = None;
-    }
-    fn retire_request(&mut self, row: usize, reason: LocalReason) -> Result<Cancellation, Error> {
-        let state = self.slots[row].as_mut().ok_or(Fault::StaleGeneration)?;
-        if state.outcome.is_some() {
-            return Ok(Cancellation::Completed);
-        }
-        if state.reason.is_some() {
-            return Ok(Cancellation::Draining);
-        }
-        state.reason = Some(reason);
-        if !state.queued {
-            self.bytes = self.bytes.checked_sub(state.len).ok_or(Fault::Conflict)?;
-            Self::local(state, reason);
-            return Ok(Cancellation::Unsent);
-        }
-        if state.sent == 0 {
-            let operation = state.operation;
-            let count = self
-                .channel
-                .framing_mut()
-                .ok_or(Fault::StaleGeneration)?
+    fn retire_request(
+        &mut self,
+        slot: PackedSlot,
+        reason: LocalReason,
+    ) -> Result<Cancellation, Error> {
+        let retired = self.operations.retire(slot, reason, self.limits.retirement_grace, |operation| {
+            let count = self.channel.framing_mut().ok_or(Fault::StaleGeneration)?
                 .remove_unwritten(
-                    |origin, _| matches!(origin,Origin::Request{operation:op,..}if op==operation),
+                    |origin, _| matches!(origin, Origin::Request { operation: original, .. } if original == operation),
                     |_, _| {},
                 );
-            if count != 1 {
-                return Err(Fault::Conflict.into());
-            }
-            self.bytes = self.bytes.checked_sub(state.len).ok_or(Fault::Conflict)?;
-            state.queued = false;
-            Self::local(state, reason);
-            return Ok(Cancellation::Unsent);
-        }
-        // RID-addressed replies need no FIFO tombstone after a full write. IDs
-        // are never reused; the eventual old reply is safely ignored.
-        if state.written {
-            Self::local(state, reason);
-            return Ok(Cancellation::Unknown);
-        }
-        state.retirement = Some(
-            Instant::now()
-                .min(state.deadline.ok_or(Fault::Conflict)?.hard)
-                .checked_add(self.limits.retirement_grace)
-                .ok_or(Fault::Overflow)?,
-        );
-        Ok(Cancellation::Draining)
+            if count == 1 { Ok(()) } else { Err(Fault::Conflict) }
+        })?;
+        self.bytes = self
+            .bytes
+            .checked_sub(retired.released)
+            .ok_or(Fault::Conflict)?;
+        Ok(retired.cancellation)
     }
     /// Suppress this original callback. No wire CANCEL exists. Partial originals
     /// retain their exact suffix until whole local write or physical MQ stop.
     pub fn cancel(&mut self, operation: Operation<'id>) -> Result<Cancellation, Error> {
-        let row = self.index(operation)?;
-        self.retire_request(row, LocalReason::Cancelled)
-    }
-    fn complete(&mut self) -> Option<Completion<'id>> {
-        let row = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(row, s)| {
-                s.as_ref()
-                    .filter(|s| s.outcome.is_some())
-                    .map(|s| (row, s.operation.serial))
-            })
-            .min_by_key(|(_, serial)| *serial)
-            .map(|(row, _)| row)?;
-        let mut state = self.slots[row].take()?;
-        Some(Completion {
-            operation: state.operation,
-            epoch: state.epoch,
-            request_id: if state.kind == Kind::Monitor {
-                None
-            } else {
-                Some(state.rid)
-            },
-            kind: state.kind,
-            outcome: state.outcome.take()?,
-        })
+        let slot = self.operations.slot(operation)?;
+        self.retire_request(slot, LocalReason::Cancelled)
     }
     fn invalidate(&mut self, reason: LocalReason) -> Loss<'id> {
         let epoch = self.epoch.take();
-        let (mut operations, mut exposed) = (0, 0);
-        for state in self.slots.iter_mut().flatten() {
-            if state.outcome.is_some() {
-                continue;
-            }
-            operations += 1;
-            if state.sent > 0 {
-                exposed += 1;
-            }
-            let local = state.reason.unwrap_or(reason);
-            Self::local(state, local);
-        }
+        let (operations, exposed) = self.operations.invalidate(reason);
         let control = self.control.take().map(|c| ControlLoss {
             control: c.id,
             kind: c.kind,
@@ -669,13 +392,16 @@ impl<'id> Client<'id> {
     /// originals. Queued completions remain drainable. This is no wire CANCEL,
     /// database/advisory rollback, fsync acknowledgement, or close errno.
     pub fn close(&mut self) -> Option<Loss<'id>> {
+        self.close_with(LocalReason::Closed)
+    }
+    fn close_with(&mut self, reason: LocalReason) -> Option<Loss<'id>> {
         if self.closed {
             return None;
         }
         self.channel.close();
         self.closed = true;
         self.retry = false;
-        Some(self.invalidate(LocalReason::Closed))
+        Some(self.invalidate(reason))
     }
 }
 impl Drop for Client<'_> {

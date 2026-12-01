@@ -145,7 +145,7 @@ impl Fixture {
         self.engine.dv_enqueue_transfer(
             &self.source,
             &self.queue,
-            &message(crate::dv::BOX_TYPE, bytes)?,
+            message(crate::dv::BOX_TYPE, bytes)?.as_slice().into(),
             false,
             Duration(50_000_000),
             Times::shared_coordinate(10),
@@ -154,6 +154,19 @@ impl Fixture {
     fn pump(&mut self) -> Result<(), Error> {
         self.engine.retry_deferred(10, &mut self.random)?;
         Ok(())
+    }
+    fn staged_send(&self, parent: &TransferId) -> Result<SendId, Error> {
+        self.engine
+            .output
+            .iter()
+            .find_map(|output| {
+                let Output::Frame { client, bytes } = output else {
+                    return None;
+                };
+                let send = self.engine.dv_frame_tag(client, bytes)?;
+                (self.engine.dv_chunk_parent(&send).as_ref() == Some(parent)).then_some(send)
+            })
+            .ok_or(Error::NotFound)
     }
     fn route(&self) -> Result<&crate::engine::Route, Error> {
         self.engine
@@ -165,8 +178,7 @@ impl Fixture {
     fn peer(&self) -> Result<&crate::engine::Peer, Error> {
         self.engine
             .peers
-            .iter()
-            .find(|p| p.id == self.queue.peer)
+            .find(self.queue.peer)
             .ok_or(Error::NotFound)
     }
 }
@@ -177,13 +189,13 @@ fn unpumped_parent_is_unsent_without_changing_original_grants_or_serials() -> Re
     let available = f.route()?.available;
     let serial = f.engine.message_serial;
     let parent = f.stage(80)?;
-    check(f.engine.dv_transfer_state(&parent)?.job_pending && f.engine.buffered == 80)?;
+    check(f.engine.dv_transfer_state(&parent)?.job_pending && f.engine.buffered_bytes() == 80)?;
     check(
         f.engine.dv_cancel_pre_native_transfer(&parent, None)?
             == TransferCancellation::Unsent { pending: false },
     )?;
     check(f.route()?.available == available && f.route()?.inflight == 0)?;
-    check(f.engine.buffered == 0 && f.engine.message_serial == serial)?;
+    check(f.engine.buffered_bytes() == 0 && f.engine.message_serial == serial)?;
     check(
         f.engine.dv_transfer_state(&parent)?
             == TransferState {
@@ -232,30 +244,13 @@ fn all_staged_chunks_and_exact_pending_cancel_atomically_without_touching_anothe
         )? == TransferCancellation::NeedsRetirement,
     )?;
     check(f.engine.snapshot() == before)?;
-    let other_send = f
-        .engine
-        .dv_bridge
-        .sends
-        .iter()
-        .find(|r| belongs(r, &other))
-        .ok_or(Error::NotFound)?
-        .id
-        .clone();
+    let other_send = f.staged_send(&other)?;
     let other_state = f.engine.dv_send_state(&other_send)?;
-    let other_job = f
-        .engine
-        .dv_bridge
-        .tx
-        .transfers
-        .iter()
-        .find(|t| t.id == other)
-        .ok_or(Error::NotFound)?
-        .job;
     let other_charge = f
         .engine
         .jobs
         .iter()
-        .find(|j| j.id == other_job)
+        .find(|j| j.id == other.job)
         .ok_or(Error::NotFound)?
         .charge();
     let history = f.peer()?.outbound_used;
@@ -279,7 +274,7 @@ fn all_staged_chunks_and_exact_pending_cancel_atomically_without_touching_anothe
             && f.route()?.available == available - 1,
     )?;
     check(
-        f.engine.buffered == other_charge
+        f.engine.buffered_bytes() == other_charge
             && f.peer()?.outbound_used == history
             && f.peer()?.flow_dirty,
     )?;
@@ -290,7 +285,31 @@ fn all_staged_chunks_and_exact_pending_cancel_atomically_without_touching_anothe
         f.engine.dv_cancel_pre_native_transfer(&parent, None)?
             == TransferCancellation::Unsent { pending: false },
     )?;
-    check((f.route()?.available, f.route()?.inflight) == grants)
+    check((f.route()?.available, f.route()?.inflight) == grants)?;
+    check(f.engine.dv_transfer_completion(&parent)? == Some(TransferOutcome::Unsent))
+}
+
+#[test]
+fn retiring_a_middle_transfer_keeps_other_handles_live_after_more_admissions() -> Result<(), Error>
+{
+    let mut f = Fixture::new(true, 32)?;
+    let first = f.stage(4)?;
+    let middle = f.stage(4)?;
+    let last = f.stage(4)?;
+    f.engine.dv_cancel_pre_native_transfer(&middle, None)?;
+    f.engine
+        .dv_take_transfer(middle.clone())
+        .map_err(|r| r.reason)?;
+    let next = f.stage(4)?;
+
+    check(f.engine.dv_transfer_state(&middle) == Err(Error::Stale))?;
+    for id in [last, next, first] {
+        check(f.engine.dv_transfer_state(&id)?.job_pending)?;
+        f.engine.dv_cancel_pre_native_transfer(&id, None)?;
+        let state = f.engine.dv_take_transfer(id).map_err(|r| r.reason)?;
+        check(state.outcome == Some(TransferOutcome::Unsent))?;
+    }
+    check(f.engine.dv_source_debts(&f.source) == 0)
 }
 
 #[test]
@@ -299,26 +318,32 @@ fn expired_attempt_refunds_only_the_unspent_grant_without_double_subtracting_inf
     let mut f = Fixture::new(false, 32)?;
     let available = f.route()?.available;
     let parent = f.stage(4)?;
+    let other = f.stage(4)?;
     f.pump()?;
-    let send = f
-        .engine
-        .dv_bridge
-        .sends
-        .iter()
-        .find(|r| belongs(r, &parent))
-        .ok_or(Error::NotFound)?
-        .id
-        .clone();
+    let send = f.staged_send(&parent)?;
+    let other_send = f.staged_send(&other)?;
     let history = f.peer()?.outbound_used;
     f.engine.expire_outbound(6_000_010)?;
-    check(f.route()?.inflight == 0 && f.route()?.available == available - 1)?;
-    check(f.engine.completed.iter().any(|a| a.message_id == send.mid))?;
+    check(f.route()?.inflight == 0 && f.route()?.available == available - 2)?;
+    check(matches!(
+        f.engine.callbacks.lookup(send.mid),
+        Some(LocatedAttempt::Completed(_))
+    ))?;
     check(
         f.engine.dv_cancel_pre_native_transfer(&parent, None)?
             == TransferCancellation::Unsent { pending: false },
     )?;
+    check(f.route()?.inflight == 0 && f.route()?.available == available - 1)?;
+    check(f.engine.callbacks.lookup(send.mid).is_none())?;
+    check(matches!(
+        f.engine.callbacks.lookup(other_send.mid),
+        Some(LocatedAttempt::Completed(_))
+    ))?;
+    check(
+        f.engine.dv_cancel_pre_native_transfer(&other, None)?
+            == TransferCancellation::Unsent { pending: false },
+    )?;
     check(f.route()?.inflight == 0 && f.route()?.available == available)?;
-    check(!f.engine.completed.iter().any(|a| a.message_id == send.mid))?;
     check(f.peer()?.outbound_used == history && f.engine.remote_acks.len() == 0)
 }
 
@@ -372,15 +397,7 @@ fn partial_packet_callback_and_native_admission_cannot_be_reclassified_unsent() 
                 .queue_state
                 .is_some_and(|queue| queue.mtu == 64 && queue.inflight == 1),
     )?;
-    let send = f
-        .engine
-        .dv_bridge
-        .sends
-        .iter()
-        .find(|r| belongs(r, &parent))
-        .ok_or(Error::NotFound)?
-        .id
-        .clone();
+    let send = f.staged_send(&parent)?;
     f.engine.receive(
         &f.queue.owner,
         &wire(Request::Sent {
@@ -423,15 +440,7 @@ fn partial_packet_callback_and_native_admission_cannot_be_reclassified_unsent() 
     check(f.engine.snapshot() == before)?;
     let other = f.stage(4)?;
     f.pump()?;
-    let send = f
-        .engine
-        .dv_bridge
-        .sends
-        .iter()
-        .find(|r| belongs(r, &other))
-        .ok_or(Error::NotFound)?
-        .id
-        .clone();
+    let send = f.staged_send(&other)?;
     let _parent = f.engine.dv_chunk_queued(&send)?;
     check(
         f.engine.dv_cancel_pre_native_transfer(&other, None)?
@@ -610,6 +619,89 @@ fn set_queue_mtu(f: &mut Fixture, mtu: u32) -> Result<(), Error> {
 }
 
 #[test]
+fn reliable_whole_transfer_keeps_the_original_allocation_within_the_byte_budget()
+-> Result<(), Error> {
+    use gnunet_wire::official::FrameBuffer;
+
+    let bytes = opaque_box(8192, true)?;
+    let prefix = communicator::SEND_PREFIX_LEN;
+    let headroom = communicator::INCOMING_PREFIX_LEN + 32;
+    let times = Times::shared_coordinate(10);
+    for tight in [false, true] {
+        let mut f = Fixture::new(true, u64::MAX)?;
+        set_queue_mtu(&mut f, 16_384)?;
+        f.engine.limits.bytes = usize::from(u16::MAX);
+        if tight {
+            let offline = PeerId([19; 32]);
+            f.engine.ensure_peer(offline, 10)?;
+            let filler = message(
+                64,
+                f.engine.limits.bytes - f.engine.buffered_bytes() - bytes.len(),
+            )?;
+            f.engine
+                .enqueue(None, offline, &filler, None, Traffic::Payload)?;
+        }
+        let before = f.engine.buffered_bytes();
+        let mut frame = FrameBuffer::copy_from(&bytes, headroom)?;
+        let original = frame.as_ptr();
+        let original_capacity = frame.retained_bytes();
+        let refuse = f.engine.dv_enqueue_transfer(
+            &f.source,
+            &f.queue,
+            frame.input(),
+            true,
+            Duration(0),
+            times,
+        );
+        check(refuse == Err(Error::Deadline))?;
+        check(
+            frame.as_ptr() == original
+                && frame.bytes() == bytes
+                && f.engine.buffered_bytes() == before,
+        )?;
+
+        let transfer = f.engine.dv_enqueue_transfer(
+            &f.source,
+            &f.queue,
+            frame.input(),
+            true,
+            Duration(50_000_000),
+            times,
+        )?;
+        let job = f.engine.jobs.back().ok_or(Error::NotFound)?;
+        let pointer = job.message.as_ptr();
+        let charged = if tight {
+            bytes.len()
+        } else {
+            original_capacity - prefix
+        };
+        check((pointer == original) != tight && frame.is_empty() != tight)?;
+        check(job.message.len() == bytes.len() && job.charge() == charged)?;
+        check(f.engine.buffered_bytes() == before + charged)?;
+
+        f.pump()?;
+        let mut sent = None;
+        while let Some(Output::Frame { client, bytes, .. }) = f.engine.output() {
+            if f.engine
+                .dv_frame_tag(&client, &bytes)
+                .and_then(|send| f.engine.dv_chunk_parent(&send))
+                .as_ref()
+                == Some(&transfer)
+            {
+                sent = Some(bytes);
+                break;
+            }
+        }
+        let sent = sent.ok_or(Error::NotFound)?;
+        let body = sent.get(prefix..).ok_or(Error::Truncated)?;
+        check(body == bytes && body.as_ptr() == pointer)?;
+        check(sent.retained_bytes() == charged + prefix)?;
+        check(f.engine.buffered_bytes() == before)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn flow_bypass_box_progresses_past_an_ordinary_partial_fragment_without_spending_its_window()
 -> Result<(), Error> {
     // The same actual queue update covers both an unfragmented control BOX and
@@ -622,7 +714,7 @@ fn flow_bypass_box_progresses_past_an_ordinary_partial_fragment_without_spending
             f.queue.peer,
             &message(64, 512)?,
             None,
-            false,
+            Traffic::Payload,
         )?;
         let ordinary = f.engine.job_serial;
         f.pump()?;
@@ -689,14 +781,14 @@ fn flow_bypass_box_progresses_past_an_ordinary_partial_fragment_without_spending
         check(
             f.route()?.available == 1
                 && f.route()?.inflight == 0
-                && f.engine.attempts.is_empty()
+                && f.engine.callbacks.is_empty()
                 && f.engine.output.is_empty(),
         )?;
         let original_box = opaque_control_box(control_size)?;
         let parent = f.engine.dv_enqueue_transfer(
             &f.source,
             &f.queue,
-            &original_box,
+            original_box.as_slice().into(),
             true,
             Duration(50_000_000),
             Times::shared_coordinate(10),
@@ -753,34 +845,30 @@ fn a_partial_flow_bypass_box_does_not_hold_later_ordinary_data() -> Result<(), E
     let control = f.engine.dv_enqueue_transfer(
         &f.source,
         &f.queue,
-        &original_box,
+        original_box.as_slice().into(),
         true,
         Duration(50_000_000),
         Times::shared_coordinate(10),
     )?;
     f.pump()?;
-    let control_job = f
-        .engine
-        .dv_bridge
-        .tx
-        .transfers
-        .iter()
-        .find(|t| t.id == control)
-        .ok_or(Error::NotFound)?
-        .job;
     let data = message(64, 40)?;
-    f.engine
-        .enqueue(Some(f.queue.route), f.queue.peer, &data, None, false)?;
+    f.engine.enqueue(
+        Some(f.queue.route),
+        f.queue.peer,
+        &data,
+        None,
+        Traffic::Payload,
+    )?;
     let ordinary = f.engine.job_serial;
     f.pump()?;
     let original = f
         .engine
         .jobs
         .iter()
-        .find(|j| j.id == control_job)
+        .find(|j| j.id == control.job)
         .ok_or(Error::NotFound)?;
     check(
-        !original.control
+        !original.traffic.is_control()
             && original.fragment.is_some()
             && original.coverage.is_none()
             && original.fresh_offset() == 448
@@ -798,7 +886,7 @@ fn partial_box_prefix(f: &mut Fixture) -> Result<(TransferId, SendId, u64), Erro
     let parent = f.engine.dv_enqueue_transfer(
         &f.source,
         &f.queue,
-        &bytes,
+        bytes.as_slice().into(),
         false,
         Duration(1_000),
         Times::shared_coordinate(10),
@@ -835,7 +923,7 @@ fn partial_box_prefix(f: &mut Fixture) -> Result<(TransferId, SendId, u64), Erro
     let expires = diagnostic.job.ok_or(Error::NotFound)?.expires;
     Ok((parent, send, expires))
 }
-fn prefix_result(f: &mut Fixture, send: &SendId, now: u64) -> Result<(), Error> {
+fn report_written(f: &mut Fixture, send: &SendId, now: u64) -> Result<(), Error> {
     f.engine.receive(
         &f.queue.owner,
         &wire(Request::Sent {
@@ -852,11 +940,43 @@ fn prefix_result(f: &mut Fixture, send: &SendId, now: u64) -> Result<(), Error> 
 }
 
 #[test]
+fn a_send_tag_requires_its_original_queue_and_cannot_alias_a_reused_slot() -> Result<(), Error> {
+    let mut f = Fixture::new(true, 8)?;
+    let first = f.stage(4)?;
+    let survivor = f.stage(4)?;
+    f.pump()?;
+    let Some(Output::Frame { client, bytes }) = f.engine.output() else {
+        return Err(Error::NotFound);
+    };
+    let send = f
+        .engine
+        .dv_frame_tag(&client, &bytes)
+        .ok_or(Error::NotFound)?;
+    check(f.engine.dv_chunk_parent(&send).as_ref() == Some(&first))?;
+
+    for offset in [7, 16] {
+        let mut different = bytes.to_vec();
+        different[offset] ^= 1;
+        check(f.engine.dv_frame_tag(&client, &different).is_none())?;
+    }
+    report_written(&mut f, &send, 10)?;
+    check(f.engine.dv_transfer_completion(&first)? == Some(TransferOutcome::Written))?;
+    let next = f.stage(4)?;
+    f.pump()?;
+    let next_send = f.staged_send(&next)?;
+    check(f.engine.dv_frame_tag(&client, &bytes).is_none())?;
+    check(matches!(f.engine.dv_send_state(&send), Err(Error::Stale)))?;
+    report_written(&mut f, &send, 10)?;
+    check(f.engine.dv_send_state(&next_send)?.packet.is_none())?;
+    check(f.engine.dv_transfer_completion(&survivor)?.is_none())
+}
+
+#[test]
 fn settled_prefix_and_expired_unscheduled_suffix_are_incomplete_without_native_debt()
 -> Result<(), Error> {
     let mut f = Fixture::new(true, 2)?;
     let (parent, send, expires) = partial_box_prefix(&mut f)?;
-    prefix_result(&mut f, &send, 10)?;
+    report_written(&mut f, &send, 10)?;
     let prefix = f
         .engine
         .dv_transfer_diagnostic(&parent)
@@ -908,9 +1028,9 @@ fn an_expired_partial_job_waits_for_its_exact_last_callback_before_becoming_inco
     )?;
     let mut wrong = send.clone();
     wrong.mid[7] ^= 0x80;
-    prefix_result(&mut f, &wrong, expires)?;
+    report_written(&mut f, &wrong, expires)?;
     check(f.engine.dv_transfer_diagnostic(&parent) == Some(waiting))?;
-    prefix_result(&mut f, &send, expires)?;
+    report_written(&mut f, &send, expires)?;
     let retired = f
         .engine
         .dv_transfer_diagnostic(&parent)
@@ -935,7 +1055,7 @@ fn a_normally_finished_job_still_requires_its_real_callback_after_cancel() -> Re
     let parent = f.engine.dv_enqueue_transfer(
         &f.source,
         &f.queue,
-        &opaque_box(200, false)?,
+        opaque_box(200, false)?.as_slice().into(),
         false,
         Duration(1_000),
         Times::shared_coordinate(10),
@@ -960,9 +1080,53 @@ fn a_normally_finished_job_still_requires_its_real_callback_after_cancel() -> Re
     check(before.queued && before.exposed && !before.job_pending && before.outcome.is_none())?;
     f.engine.dv_cancel_transfer(&parent)?;
     check(f.engine.dv_transfer_state(&parent)? == before)?;
-    prefix_result(&mut f, &send, 10)?;
+    report_written(&mut f, &send, 10)?;
     let actual = f.engine.dv_transfer_state(&parent)?;
     check(actual.outcome == Some(TransferOutcome::Written) && actual.queued && actual.exposed)
+}
+
+#[test]
+fn a_later_chunk_written_first_does_not_finish_the_transfer() -> Result<(), Error> {
+    let mut f = Fixture::new(true, 3)?;
+    set_queue_mtu(&mut f, 256)?;
+    let payload = opaque_box(400, false)?;
+    let parent = f.engine.dv_enqueue_transfer(
+        &f.source,
+        &f.queue,
+        payload.as_slice().into(),
+        false,
+        Duration(1_000),
+        Times::shared_coordinate(10),
+    )?;
+    let mut expose_chunk = |offset, expected_len| -> Result<SendId, Error> {
+        f.pump()?;
+        let Some(Output::Frame { client, bytes }) = f.engine.output() else {
+            return Err(Error::NotFound);
+        };
+        let chunk = p2p::Fragment::decode(bytes.get(48..).ok_or(Error::Truncated)?)?;
+        check(chunk.offset == offset && chunk.body.len() == expected_len)?;
+        let send = f
+            .engine
+            .dv_frame_tag(&client, &bytes)
+            .ok_or(Error::NotFound)?;
+        check(f.engine.dv_chunk_queued(&send)?.as_ref() == Some(&parent))?;
+        f.engine.dv_ipc_progress(&send, bytes.len(), true)?;
+        Ok(send)
+    };
+    let first = expose_chunk(0, 224)?;
+    let tail = expose_chunk(224, 176)?;
+
+    report_written(&mut f, &tail, 10)?;
+    let partial = f
+        .engine
+        .dv_transfer_diagnostic(&parent)
+        .ok_or(Error::NotFound)?;
+    check(partial.covered_bytes == 176 && partial.live_chunks == 1)?;
+    check(f.engine.dv_transfer_completion(&parent)?.is_none())?;
+
+    report_written(&mut f, &first, 10)?;
+    let complete = f.engine.dv_take_transfer(parent).map_err(|r| r.reason)?;
+    check(complete.outcome == Some(TransferOutcome::Written))
 }
 
 #[test]
@@ -972,7 +1136,7 @@ fn a_failed_chunk_does_not_hide_another_unknown_native_callback() -> Result<(), 
     let parent = f.engine.dv_enqueue_transfer(
         &f.source,
         &f.queue,
-        &opaque_box(512, false)?,
+        opaque_box(512, false)?.as_slice().into(),
         false,
         Duration(1_000),
         Times::shared_coordinate(10),
@@ -1025,7 +1189,7 @@ fn a_failed_chunk_does_not_hide_another_unknown_native_callback() -> Result<(), 
         .ok_or(Error::Conflict)?;
     check(rejected.reason == Error::NotReady && rejected.value == parent)?;
     let last = sends.last().ok_or(Error::NotFound)?;
-    prefix_result(&mut f, last, 10)?;
+    report_written(&mut f, last, 10)?;
     check(f.engine.dv_transfer_completion(&parent)? == Some(TransferOutcome::Failed(7)))?;
     let actual = f.engine.dv_take_transfer(parent).map_err(|r| r.reason)?;
     check(actual.outcome == Some(TransferOutcome::Failed(7)))

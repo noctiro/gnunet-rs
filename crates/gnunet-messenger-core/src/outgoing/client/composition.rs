@@ -142,7 +142,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             .epochs
             .get(row.find_epoch(&row.current_epoch).ok_or(Fault::NotReady)?)?;
         let contact = row.sessions.get(member.slot)?.contact;
-        if !epoch.complete || !row.epoch_has_member(epoch, contact) {
+        if !epoch.is_complete() || !row.epoch_has_member(epoch, contact) {
             return Err(Error::Permission);
         }
         let group = epoch

@@ -1,7 +1,7 @@
 //! Original SETI/CADET owners under explicit standard SERVICE startup.
 use crate::{
     lifecycle::{Cleanup, Resolver},
-    settings::{Settings, bytes, filled},
+    settings::{Settings, filled},
 };
 use gnunet_cadet_host::{self as cadet, EndpointSource};
 use gnunet_config::Configuration;
@@ -48,13 +48,6 @@ impl fmt::Display for EntropyFailure {
     }
 }
 impl Error for EntropyFailure {}
-struct Backing {
-    members: Vec<u8>,
-    active: Vec<u8>,
-    reported: Vec<u8>,
-    bloom: Vec<u8>,
-    context: Vec<u8>,
-}
 /// Diagnostic values from an original physically retired source, not a receipt.
 #[derive(Clone, Copy)]
 struct BackendLoss {
@@ -204,7 +197,7 @@ pub(super) struct Inputs<'a> {
 }
 #[expect(
     clippy::too_many_lines,
-    reason = "One lexical scope retains actual branded SETI/CADET slots and the same Server through unconditional physical close; protocol allocation construction is unchanged"
+    reason = "One lexical scope retains the branded SETI and CADET slots through physical close"
 )]
 pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
     let Inputs {
@@ -248,42 +241,17 @@ pub(super) async fn run(input: Inputs<'_>) -> Result<(), Cause> {
         .element_slots
         .checked_add(settings.large_slots)
         .ok_or("element capacity overflow")?;
-    let mut values = Vec::new();
-    values.try_reserve_exact(count)?;
-    for _ in 0..settings.element_slots {
-        values.push(bytes(settings.element_bytes)?);
-    }
-    for _ in 0..settings.large_slots {
-        values.push(bytes(settings.large_bytes)?);
-    }
     let mut elements = Vec::new();
     elements.try_reserve_exact(count)?;
-    for value in &mut values {
-        elements.push(core::ElementSlot::new(value));
-    }
-    let bitmap = count.checked_add(7).ok_or("bitmap overflow")? / 8;
-    let mut backing = Vec::new();
-    backing.try_reserve_exact(settings.native.operations)?;
-    for _ in 0..settings.native.operations {
-        backing.push(Backing {
-            members: bytes(bitmap)?,
-            active: bytes(bitmap)?,
-            reported: bytes(bitmap)?,
-            bloom: bytes(settings.core.bloom_bytes)?,
-            context: bytes(settings.context_bytes)?,
-        });
-    }
-    let mut operations = Vec::new();
-    operations.try_reserve_exact(settings.native.operations)?;
-    for b in &mut backing {
-        operations.push(core::OperationSlot::new(
-            &mut b.members,
-            &mut b.active,
-            &mut b.reported,
-            &mut b.bloom,
-            &mut b.context,
-        ));
-    }
+    elements.extend(
+        (0..settings.element_slots).map(|_| core::ElementSlot::with_limit(settings.element_bytes)),
+    );
+    elements.extend(
+        (0..settings.large_slots).map(|_| core::ElementSlot::with_limit(settings.large_bytes)),
+    );
+    let mut operations = filled(settings.native.operations, || {
+        core::OperationSlot::with_limits(settings.core.bloom_bytes, settings.context_bytes)
+    })?;
     let service = core::Service::new(
         &mut instance,
         &mut clients,

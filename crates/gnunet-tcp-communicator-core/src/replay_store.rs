@@ -361,7 +361,10 @@ fn reject<E>(
 mod tests {
     use super::*;
     use crate::{
-        session::{Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, KeyRing, Policy, Scope},
+        session::{
+            Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, KeyRing, Policy, ReplaySlot,
+            Scope,
+        },
         wire,
     };
     use core::num::NonZeroUsize;
@@ -426,18 +429,18 @@ mod tests {
         let mut send_scope = Scope::new();
         let mut send_rx = std::vec![0; wire::MAX_RECORD];
         let mut send_tx = std::vec![0; CIPHERTEXT_CAPACITY];
-        let mut send_plain = std::vec![0; wire::MAX_RECORD];
         let mut send_completions = [CompletionSlot::default()];
+        let mut send_replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
         let mut sender = Session::new(
             &mut send_scope,
             Identity::from_keys(&remote),
             Some(local.public()),
-            Buffers {
-                receive: &mut send_rx,
-                transmit: &mut send_tx,
-                plaintext: &mut send_plain,
-                completions: &mut send_completions,
-            },
+            Buffers::borrowed(
+                &mut send_rx,
+                &mut send_tx,
+                &mut send_completions,
+                &mut send_replay,
+            ),
             policy,
             TIME,
             &mut random,
@@ -458,18 +461,13 @@ mod tests {
             let mut scope = Scope::new();
             let mut rx = std::vec![0; wire::MAX_RECORD];
             let mut tx = std::vec![0; CIPHERTEXT_CAPACITY];
-            let mut plain = std::vec![0; wire::MAX_RECORD];
             let mut completions = [CompletionSlot::default()];
+            let mut replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
             let mut receiver = Session::new(
                 &mut scope,
                 Identity::from_keys(&local),
                 None,
-                Buffers {
-                    receive: &mut rx,
-                    transmit: &mut tx,
-                    plaintext: &mut plain,
-                    completions: &mut completions,
-                },
+                Buffers::borrowed(&mut rx, &mut tx, &mut completions, &mut replay),
                 policy,
                 TIME,
                 &mut random,

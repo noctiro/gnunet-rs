@@ -24,10 +24,16 @@ iteration/initial-monitor/live phase; structural decoding adds no peer proof.
 Every operation requires a finite original absolute UTC deadline, independently
 of a stored record's cache expiry. Original request bytes remain bounded
 by `source_bytes`; the shared physical FIFO has independent retained frame/byte
-bounds. Slots contain small metadata and actual-length frame allocations,
-rather than one maximum-size array per operation. STORE source bytes are erased
-and released after the original full request write. Filter/source bytes for an
-iterator or monitor remain immutable until retirement. One earliest source
+bounds. Operation rows and their completion queue grow with admitted work,
+within the configured limit. When requests overlap, the client indexes active
+request IDs, the earliest deadline and START/STOP work. An idle client and a
+dedicated monitor do not allocate these indexes. Admission reserves one
+completion per live row so connection loss needs no new completion storage.
+STORE moves its original frame into the physical FIFO and keeps its source
+charge until the whole frame is written or retired. Iterators and monitors
+share their immutable START encoding with the FIFO and retain it for filter
+checks while their intent is live. A restoring monitor writes the same
+encoding on its new MQ. One earliest source
 `Deadline` registers one independent change listener alongside the shared
 CLIENT's listener. There is no per-operation timer task or implicit thread. Clock rollback rechecks the original absolute target; source/timer refusal
 physically closes the MQ before local settlement and exposes the error. `recover_ports` is explicit and reconstructs no prior STORE or iterator.
@@ -66,6 +72,13 @@ MQ. A finite original drain-grace bound closes a stalled original MQ before
 terminating debt; unrelated pending requests on that MQ receive their own
 local outcomes. New peer/MQ slots cannot silently assume old debt. Closing the client releases connections and clock/deadline listeners;
 retained terminal observations remain drainable through `next_event`/`drive`.
+
+`MonitorSlot::open` and `Client::park_monitor` let a caller release an idle
+dedicated channel and its clock subscription while retaining the request ID,
+epoch and write sequences. Parking requires every operation and observation
+to have drained. `drive_writes` advances queued writes, deadlines and
+retirement without consuming incoming frames. A caller holding a record can
+use it to drain STOP while it defers reads and NEXT credit.
 
 `drive(Some(native_target))` registers that caller's original observation alarm
 even while shared CLIENT clock stabilization returns Pending. It reuses the

@@ -4,13 +4,16 @@
 //! encoded as the official ordinary HELLO record. This grants no managed local
 //! origin or address authentication beyond that profile's actual coverage.
 use gnunet_config::{Configuration, ProcessEnvironment};
-use gnunet_hello::{AbsoluteTime, Hello, Limits, SignatureCoverage, SignatureProfile};
+use gnunet_hello::{
+    AbsoluteTime, Hello, Limits, SignatureCoverage, SignatureProfile, Workspace, WorkspaceError,
+};
 use gnunet_native::filesystem::{Directory as NativeDirectory, Entries, EntryInfo};
 use gnunet_peerstore::Record;
 use gnunet_types::Error;
 use std::{
     ffi::OsStr,
     fmt,
+    fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
 };
@@ -19,7 +22,13 @@ use std::{
 pub const SUBSYSTEM: &[u8] = b"peerstore";
 /// `GNUNET_PEERSTORE_HELLO_KEY`; values are binary HELLO_URI frames.
 pub const KEY: &[u8] = b"peerstore-peer-hello-uri";
-const MAX_BYTES: usize = 65535;
+const MAX_FILE_BYTES: usize = u16::MAX as usize;
+const READ_LIMIT: usize = MAX_FILE_BYTES + 1;
+const HELLO_LIMITS: Limits = Limits {
+    maximum_input_bytes: MAX_FILE_BYTES,
+    maximum_address_bytes: MAX_FILE_BYTES,
+    maximum_addresses: MAX_FILE_BYTES,
+};
 
 /// Explicit absolute startup directory and traversal budget; absence disables import.
 /// The caller owns a stable, trusted asset directory for the entire import.
@@ -217,14 +226,18 @@ pub struct Summary {
 /// Missing directories and disabled imports are empty. Any native/budget error
 /// ends this cursor; callers must not restart it as a transparent store retry.
 pub struct Import {
-    source: Option<NativeDirectory>,
-    entries: Option<Entries>,
+    scan: Option<Scan>,
+}
+
+struct Scan {
+    directory: NativeDirectory,
+    entries: Entries,
     path: PathBuf,
     remaining: usize,
     profile: SignatureProfile,
     now: AbsoluteTime,
     input: Vec<u8>,
-    scratch: Vec<u8>,
+    hello: Workspace,
 }
 impl Import {
     /// Open one selected directory under one explicit signature/time profile.
@@ -234,122 +247,112 @@ impl Import {
         profile: SignatureProfile,
         now: AbsoluteTime,
     ) -> Result<Self, Failure> {
-        let (source, path, remaining) = match directory {
-            None => (None, PathBuf::new(), 0),
-            Some(directory) => {
-                let source = match NativeDirectory::open_source(&directory.path) {
-                    Ok(source) => Some(source),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                    Err(error) => {
-                        return Err(Failure::Io {
-                            path: directory.path.clone(),
-                            error,
-                        });
-                    }
-                };
-                (source, directory.path.clone(), directory.maximum_entries)
+        let scan = match directory {
+            Some(directory) => Scan::open(directory, profile, now)?,
+            None => None,
+        };
+        Ok(Self { scan })
+    }
+}
+
+impl Iterator for Import {
+    type Item = Result<Event, Failure>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let result = self.scan.as_mut()?.next_event();
+        if !matches!(&result, Some(Ok(_))) {
+            self.scan = None;
+        }
+        result
+    }
+}
+
+impl core::iter::FusedIterator for Import {}
+
+impl Scan {
+    fn open(
+        policy: &Directory,
+        profile: SignatureProfile,
+        now: AbsoluteTime,
+    ) -> Result<Option<Self>, Failure> {
+        let directory = match NativeDirectory::open_source(&policy.path) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(Failure::Io {
+                    path: policy.path.clone(),
+                    error,
+                });
             }
         };
-        let entries = source
-            .as_ref()
-            .map(NativeDirectory::entries)
-            .transpose()
-            .map_err(|error| Failure::Io {
-                path: path.clone(),
-                error,
-            })?;
-        let (input, scratch) = if entries.is_some() {
-            (buffer(MAX_BYTES + 1)?, buffer(MAX_BYTES)?)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        Ok(Self {
-            source,
+        let entries = directory.entries().map_err(|error| Failure::Io {
+            path: policy.path.clone(),
+            error,
+        })?;
+        Ok(Some(Self {
+            directory,
             entries,
-            path,
-            remaining,
+            path: policy.path.clone(),
+            remaining: policy.maximum_entries,
             profile,
             now,
-            input,
-            scratch,
-        })
+            input: Vec::new(),
+            hello: Workspace::default(),
+        }))
     }
 
-    fn read(&mut self, name: &OsStr, path: PathBuf) -> Result<Event, Failure> {
+    fn read(&mut self, name: &OsStr, path: PathBuf, observed_bytes: u64) -> Result<Event, Failure> {
         let mut file = self
-            .source
-            .as_ref()
-            .ok_or(Error::Closed)?
+            .directory
             .open_file(name)
             .map_err(|error| Failure::Io {
                 path: path.clone(),
                 error,
             })?;
-        let mut length = 0;
-        while length < self.input.len() {
-            let count = file
-                .read(&mut self.input[length..])
-                .map_err(|error| Failure::Io {
-                    path: path.clone(),
-                    error,
-                })?;
-            if count == 0 {
-                break;
-            }
-            length += count;
-        }
-        if length > MAX_BYTES {
+        let Some(input) = read_input(&mut file, &mut self.input, observed_bytes, &path)? else {
             return Ok(Event::Skipped {
                 path,
                 reason: SkipReason::Oversized,
             });
-        }
-        let input = &self.input[..length];
+        };
         // Match the original public C string boundary, without treating a
         // truncated oversized file prefix as an independently accepted URL.
         let input = &input[..input
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(input.len())];
-        let parsed = checked(input, &mut self.scratch, self.profile, self.now);
-        let (hello, coverage, length) = match parsed {
-            Ok(parsed) => parsed,
-            Err(error) => {
-                return Ok(Event::Skipped {
-                    path,
-                    reason: SkipReason::Invalid(error),
-                });
-            }
-        };
+        let (hello, coverage, length) =
+            match checked(input, &mut self.hello, self.profile, self.now) {
+                Ok(parsed) => parsed,
+                Err(WorkspaceError::Input(error)) => {
+                    return Ok(Event::Skipped {
+                        path,
+                        reason: SkipReason::Invalid(error),
+                    });
+                }
+                Err(WorkspaceError::Allocation) => return Err(Error::Capacity.into()),
+            };
         // Allocate only the actual immutable output, after all input checks.
         // Allocation failure is terminal, not a malformed-file observation.
         let mut value = buffer(length)?;
-        let encoded = hello
-            .encode_message(&mut value)
-            .and_then(|_| gnunet_hello::message_expiration(&value));
-        let expiry = match encoded {
-            Ok(expiry) => expiry.as_micros(),
-            Err(error) => {
-                return Ok(Event::Skipped {
-                    path,
-                    reason: SkipReason::Invalid(error),
-                });
-            }
-        };
+        if let Err(error) = hello.encode_message(&mut value) {
+            return Ok(Event::Skipped {
+                path,
+                reason: SkipReason::Invalid(error),
+            });
+        }
         Ok(Event::Included(Included {
             path,
             peer: *hello.peer().as_bytes(),
-            expiry,
+            expiry: hello.expiration().as_micros(),
             value,
             coverage,
         }))
     }
-}
-impl Iterator for Import {
-    type Item = Result<Event, Failure>;
-    fn next(&mut self) -> Option<Self::Item> {
+
+    fn next_event(&mut self) -> Option<Result<Event, Failure>> {
         loop {
-            let entry = self.entries.as_mut()?.next()?;
+            let entry = self.entries.next()?;
             let result = (|| {
                 let name = entry.map_err(|error| Failure::Io {
                     path: self.path.clone(),
@@ -361,57 +364,90 @@ impl Iterator for Import {
                 self.remaining -= 1;
                 let path = self.path.join(&name);
                 let kind = self
-                    .source
-                    .as_ref()
-                    .ok_or(Error::Closed)?
+                    .directory
                     .entry_info(&name)
                     .map_err(|error| Failure::Io {
                         path: path.clone(),
                         error,
                     })?;
-                if !matches!(kind, EntryInfo::File(_)) {
+                let EntryInfo::File(info) = kind else {
                     return Ok(None);
-                }
-                self.read(&name, path).map(Some)
+                };
+                self.read(&name, path, info.bytes).map(Some)
             })();
             match result {
                 Ok(None) => continue,
-                Ok(Some(event)) => return Some(Ok(event)),
-                Err(error) => {
-                    self.entries = None;
-                    return Some(Err(error));
-                }
+                result => return result.transpose(),
             }
         }
     }
 }
+
+fn read_input<'a>(
+    file: &mut File,
+    input: &'a mut Vec<u8>,
+    observed_bytes: u64,
+    path: &Path,
+) -> Result<Option<&'a [u8]>, Failure> {
+    let io_fault = |error| Failure::Io {
+        path: path.to_path_buf(),
+        error,
+    };
+    // Directory metadata is only a sizing hint. Refuse a known oversized file
+    // on the actual opened handle before reserving storage for it.
+    let hint = if observed_bytes > MAX_FILE_BYTES as u64 {
+        file.metadata().map_err(io_fault)?.len()
+    } else {
+        observed_bytes
+    };
+    if hint > MAX_FILE_BYTES as u64 {
+        return Ok(None);
+    }
+
+    let initial = usize::try_from(hint).map_err(|_| Error::Overflow)? + 1;
+    if initial > input.len() {
+        let target = initial.max((2 * input.len()).min(READ_LIMIT));
+        grow_zeroed(input, target)?;
+    }
+    let mut used = 0;
+    loop {
+        let count = file.read(&mut input[used..]).map_err(io_fault)?;
+        if count == 0 {
+            return Ok(Some(&input[..used]));
+        }
+        used += count;
+        if used == READ_LIMIT {
+            return Ok(None);
+        }
+        if used == input.len() {
+            grow_zeroed(input, (2 * used).min(READ_LIMIT))?;
+        }
+    }
+}
+
 fn checked<'a>(
     input: &[u8],
-    scratch: &'a mut [u8],
+    work: &'a mut Workspace,
     profile: SignatureProfile,
     now: AbsoluteTime,
-) -> Result<(Hello<'a>, SignatureCoverage, usize), Error> {
-    let hello = Hello::parse_url(
-        input,
-        scratch,
-        Limits {
-            maximum_input_bytes: MAX_BYTES,
-            maximum_address_bytes: MAX_BYTES,
-            maximum_addresses: MAX_BYTES,
-        },
-    )?;
+) -> Result<(Hello<'a>, SignatureCoverage, usize), WorkspaceError> {
+    let hello = work.parse_url(input, HELLO_LIMITS)?;
     let coverage = hello.verify_at(profile, now)?.coverage();
-    let length = hello.message_len()?;
-    if length > MAX_BYTES {
-        return Err(Error::TooLarge);
-    }
-    Ok((hello, coverage, length))
+    Ok((hello, coverage, hello.message_len()?))
 }
+
 fn buffer(length: usize) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| Error::Capacity)?;
-    bytes.resize(length, 0);
+    grow_zeroed(&mut bytes, length)?;
     Ok(bytes)
+}
+
+fn grow_zeroed(bytes: &mut Vec<u8>, length: usize) -> Result<(), Error> {
+    if length > bytes.len() {
+        bytes
+            .try_reserve_exact(length - bytes.len())
+            .map_err(|_| Error::Capacity)?;
+        bytes.resize(length, 0);
+    }
+    Ok(())
 }

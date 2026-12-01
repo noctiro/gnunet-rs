@@ -8,7 +8,7 @@
 //! No native shared-object ABI, `void *`, varargs or unbounded sentinel scan is
 //! exposed. Associated `Creation` values carry a plugin's typed varargs instead.
 use crate::{
-    BlockType, GroupState, Hash, ReplyEvaluation, ReturnValue,
+    BlockType, GroupState, Hash, Reply, ReplyEvaluation, ReturnValue,
     bloom::{BloomGroup, NativeEndian},
     plugins::{Clock, Context, GroupSizing, KeyResult, Plugin, Work},
 };
@@ -83,17 +83,6 @@ pub trait PluginFunctions {
     ) -> Result<ReplyEvaluation, Error>
     where
         Self: 'a;
-}
-/// The three immutable reply inputs travel together; no copied wire or signature
-/// authority is implied by constructing this view.
-#[derive(Clone, Copy, Debug)]
-pub struct Reply<'a> {
-    /// Original query hash.
-    pub query: &'a Hash,
-    /// NULL and a present empty CString remain distinct for REGEX.
-    pub xquery: Option<&'a [u8]>,
-    /// Complete reply bytes.
-    pub block: &'a [u8],
 }
 /// Fixed-size owning registry. First matching plugin wins, as in block.c.
 ///
@@ -220,7 +209,7 @@ impl<P: PluginFunctions, const N: usize> CallbackContext<P, N> {
             let Some(plugin) = self.find(kind) else {
                 return Ok(ReplyEvaluation::Unsupported);
             };
-            match plugin.delegation(kind, request.block) {
+            match plugin.delegation(kind, request.block()) {
                 Delegation::Direct => {
                     return plugin.check_reply(kind, group, request, work, clock);
                 }
@@ -231,7 +220,7 @@ impl<P: PluginFunctions, const N: usize> CallbackContext<P, N> {
                     match nested {
                         Some((next, bytes)) => {
                             kind = next;
-                            request.block = bytes;
+                            request = request.nested(bytes);
                         }
                         None => return plugin.check_reply(kind, group, request, work, clock),
                     }
@@ -328,14 +317,7 @@ impl PluginFunctions for Plugin {
     where
         Self: 'a,
     {
-        Context::new(core::slice::from_ref(self), NativeEndian::native()).check_reply(
-            kind,
-            group,
-            request.query,
-            request.xquery,
-            request.block,
-            work,
-            clock,
-        )
+        Context::new(core::slice::from_ref(self), NativeEndian::native())
+            .check_reply(kind, group, request, work, clock)
     }
 }

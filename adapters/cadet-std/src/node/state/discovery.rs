@@ -13,7 +13,14 @@ pub(super) struct Repair<'book> {
 impl<'node, 'book, 'app, E: Entropy> State<'node, 'book, '_, 'app, '_, '_, '_, '_, E> {
     fn open_at(&self, index: usize) -> Option<(Discovery<'node, 'app>, Instant)> {
         let channel = self.channels.get(index)?;
-        let (open, expires) = channel.open?;
+        let Some(Endpoint::Opening {
+            open,
+            expires,
+            hard,
+        }) = channel.endpoint
+        else {
+            return None;
+        };
         if channel.closing
             || !self
                 .server
@@ -28,7 +35,7 @@ impl<'node, 'book, 'app, E: Entropy> State<'node, 'book, '_, 'app, '_, '_, '_, '
                 peer: channel.owner.as_ref()?.address().remote_peer,
                 expires,
             },
-            channel.open_hard?,
+            hard,
         ))
     }
 
@@ -55,14 +62,16 @@ impl<'node, 'book, 'app, E: Entropy> State<'node, 'book, '_, 'app, '_, '_, '_, '
     fn can_repair(&self, index: usize) -> bool {
         let tunnel = &self.tunnels[index];
         !tunnel.closing
+            && self.ctns.channel_count(index) != 0
             && tunnel.owner.as_ref().is_some_and(|owner| {
                 let snapshot = owner.snapshot();
                 !snapshot.closed && snapshot.confirmed.is_some()
             })
-            && self.channels.iter().any(|channel| {
-                channel.tunnel == index
+            && self.channel_slots.occupied_from(0).any(|slot| {
+                let channel = &self.channels[slot];
+                channel.number.is_some_and(|number| number.tunnel == index)
                     && !channel.closing
-                    && channel.binding.is_some_and(|binding| {
+                    && matches!(&channel.endpoint, Some(Endpoint::Bound { binding, .. }) if {
                         self.server
                             .channel_info(binding.channel())
                             .is_ok_and(|info| info.phase == app::Phase::Ready)
@@ -79,10 +88,11 @@ impl<'node, 'book, 'app, E: Entropy> State<'node, 'book, '_, 'app, '_, '_, '_, '
             return None;
         }
         match wanted.owner {
-            DiscoveryOwner::Open(_) => (0..self.channels.len()).find_map(|index| {
+            DiscoveryOwner::Open(open) => {
+                let index = self.app_index(open.channel())?;
                 let (current, hard) = self.open_at(index)?;
-                (current == wanted).then_some((self.channels[index].tunnel, hard))
-            }),
+                (current == wanted).then_some((self.channels[index].number?.tunnel, hard))
+            }
             DiscoveryOwner::Repair { scope, .. } => {
                 let index = self.tunnel_index(scope.peer())?;
                 let (current, hard) = self.repair_at(index)?;
@@ -131,10 +141,11 @@ impl<'node, 'book, 'app, E: Entropy> State<'node, 'book, '_, 'app, '_, '_, '_, '
             return None;
         }
         let channels = self.channels.len();
-        for index in cursor..channels {
+        for index in self.channel_slots.occupied_from(cursor) {
             if let Some((wanted, _)) = self.open_at(index)
+                && let Some(number) = self.channels[index].number
                 && Self::wants_path(book, wanted.peer)
-                && self.repair_at(self.channels[index].tunnel).is_none()
+                && self.repair_at(number.tunnel).is_none()
             {
                 return Some((index + 1, wanted));
             }
@@ -166,12 +177,10 @@ impl<'node, 'book, 'app, E: Entropy> State<'node, 'book, '_, 'app, '_, '_, '_, '
         let (tunnel, _) = self.locate(wanted).ok_or(ProtocolError::StaleGeneration)?;
         match wanted.owner {
             DiscoveryOwner::Open(open) => {
-                let channel = self
-                    .channels
-                    .iter_mut()
-                    .find(|channel| channel.open == Some((open, wanted.expires)))
+                let slot = self
+                    .app_index(open.channel())
                     .ok_or(ProtocolError::StaleGeneration)?;
-                channel.closing = true;
+                self.channels[slot].closing = true;
                 self.fail(wanted.peer, None, ProtocolError::Deadline);
             }
             DiscoveryOwner::Repair { .. } => {
@@ -244,7 +253,25 @@ impl<'node, 'book, 'app, E: Entropy> State<'node, 'book, '_, 'app, '_, '_, '_, '
     fn end_repair(&mut self, index: usize, now: MonoInstant) {
         let tunnel = &mut self.tunnels[index];
         tunnel.repair = None;
-        tunnel.repair_after = MonoInstant(now.0.saturating_add(self.limits.route_tick_micros));
+        tunnel.repair_after = MonoInstant(now.0.saturating_add(self.limits.repair_backoff_micros));
+    }
+
+    pub(super) fn repair_deadlines<const P: usize>(
+        &self,
+        index: usize,
+        book: &Book<'book, '_, '_, P>,
+        deadlines: &mut Deadlines,
+    ) {
+        let tunnel = &self.tunnels[index];
+        if let Some(repair) = tunnel.repair {
+            deadlines.add_canonical(repair.expires);
+            deadlines.add_native(repair.hard);
+        } else if tunnel.repair_after > deadlines.now
+            && tunnel.peer.is_some_and(|peer| Self::wants_path(book, peer))
+            && self.can_repair(index)
+        {
+            deadlines.add_canonical(tunnel.repair_after);
+        }
     }
 
     pub(in crate::node) fn fence_repair_paths<const P: usize>(

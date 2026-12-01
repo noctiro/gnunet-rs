@@ -5,9 +5,12 @@
 //! A completed local write never asserts remote application delivery.
 #![forbid(unsafe_code)]
 
+mod message;
+mod sends;
+
 pub use gnunet_client::core::{
     ClassOrder, ConnectionEpoch, Direction, Instance, KxState, MonitorEvent, Peer, PeerClass,
-    PeerId, SendCompletion, SendId, SendOutcome,
+    PeerId, PeerSlot, SendCompletion, SendId, SendOutcome, SendSlot,
 };
 use gnunet_client::core::{CoreClient, Event, Monitor as PureMonitor, SendOperation, Traffic};
 /// Original CLIENT configuration, protocol or native error.
@@ -22,13 +25,19 @@ use gnunet_client_host::{
 pub use gnunet_service_runtime::clock;
 use gnunet_service_runtime::{
     clock::{ClockSubscription, RuntimeClock},
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{
+        Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep,
+        ReceiveStorage,
+    },
 };
 use gnunet_types::{Error as ProtocolError, Rejected};
 use gnunet_wire::official::{
-    MessageHeader,
+    HEADER_LEN, MessageHeader,
     core::{INIT_PREFIX, SEND_PREFIX, SEND_REQUEST_LEN},
 };
+pub use message::Message;
+use message::TRAFFIC_STORAGE;
+use sends::Sends;
 use std::{
     future::{Future, poll_fn},
     io,
@@ -38,36 +47,7 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-use zeroize::Zeroizing;
 
-/// Exact owned original application bytes, erased on drop; no mutable view exists.
-pub struct Message(Zeroizing<Vec<u8>>);
-impl Message {
-    /// Copy one complete nonempty official message sequence, without native I/O.
-    pub fn copy_from(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        gnunet_wire::official::core::message_sequence(bytes)?;
-        let mut owned = allocate(bytes.len())?;
-        owned.copy_from_slice(bytes);
-        Ok(Self(Zeroizing::new(owned)))
-    }
-    /// Freeze an existing exact message sequence without copying or reallocating.
-    /// Refusal returns the unchanged original Vec; its caller retains erasure duty.
-    /// Admission charges its full retained allocation capacity, including spare bytes.
-    pub fn try_from_owned(bytes: Vec<u8>) -> Result<Self, Rejected<Vec<u8>>> {
-        if let Err(reason) = gnunet_wire::official::core::message_sequence(&bytes) {
-            return Err(Rejected {
-                value: bytes,
-                reason,
-            });
-        }
-        Ok(Self(Zeroizing::new(bytes)))
-    }
-}
-impl AsRef<[u8]> for Message {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
 fn allocate(len: usize) -> Result<Vec<u8>, ProtocolError> {
     let mut bytes = Vec::new();
     bytes
@@ -337,16 +317,6 @@ enum Origin<'a> {
     Request(SendId<'a>),
     Payload(SendId<'a>),
 }
-struct Pending<'a> {
-    operation: Option<SendOperation<'a, Message>>,
-    peer: Peer<'a>,
-    epoch: ConnectionEpoch<'a>,
-    size: usize,
-    charge: usize,
-    ready: bool,
-    prepared: bool,
-    written: usize,
-}
 // Shared CLIENT lifecycle for application and monitor. No protocol or epoch authority.
 struct Physical<'a> {
     attempt: Option<ConnectionAttempt>,
@@ -449,7 +419,11 @@ impl<'a> Physical<'a> {
             }
         }
     }
-    fn poll_connect(&mut self, cx: &mut Context<'_>) -> Poll<Result<ConnectionStep, Error>> {
+    fn poll_connect(
+        &mut self,
+        cx: &mut Context<'_>,
+        receive_storage: ReceiveStorage,
+    ) -> Poll<Result<ConnectionStep, Error>> {
         if let Some(error) = &self.port_error {
             return Poll::Ready(Err(Error::Io(error.to_io())));
         }
@@ -503,7 +477,11 @@ impl<'a> Physical<'a> {
             }
             Poll::Ready(Ok(connection)) => {
                 self.attempt = None;
-                self.framed = Some(Framed::new(connection, self.limits.framing())?);
+                self.framed = Some(Framed::with_receive_storage(
+                    connection,
+                    self.limits.framing(),
+                    receive_storage,
+                )?);
                 Poll::Ready(Ok(ConnectionStep::Attached))
             }
         }
@@ -594,7 +572,7 @@ pub enum NativeOperation {
 /// Public numeric metadata for a matching retained host send row.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PendingContext {
-    /// One-based current host row, not a wire ID or reusable capability.
+    /// One-based original send slot, not a wire ID or reusable capability.
     pub row: std::num::NonZeroUsize,
     /// Previously committed actual CORE_SEND bytes.
     pub written: usize,
@@ -625,8 +603,7 @@ pub struct Client<'a, const P: usize = 64, const S: usize = 32> {
     physical: Physical<'a>,
     core: CoreClient<'a, P, S>,
     epoch: Option<ConnectionEpoch<'a>>,
-    pending: Vec<Pending<'a>>,
-    source_bytes: usize,
+    pending: Sends<'a>,
     init_len: usize,
     init_bytes: Option<Vec<u8>>,
     pending_loss: Option<LossCause>,
@@ -655,18 +632,14 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         if init_len > limits.frame_bytes {
             return Err(ProtocolError::Capacity.into());
         }
-        let mut pending = Vec::new();
-        pending
-            .try_reserve_exact(limits.sends)
-            .map_err(|_| ProtocolError::Capacity)?;
-        let core = CoreClient::new(instance, order, options, types)?;
+        let core = CoreClient::with_send_limit(instance, order, options, types, limits.sends)?;
+        let pending = Sends::new(limits.sends)?;
         let physical = Physical::new(source, limits)?;
         Ok(Self {
             physical,
             core,
             epoch: None,
             pending,
-            source_bytes: 0,
             init_len,
             init_bytes: None,
             pending_loss: None,
@@ -684,7 +657,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
     pub fn failure_context(&self) -> Option<OperationContext> {
         self.context_failed.then_some(self.context).flatten()
     }
-    fn operation(&mut self, operation: NativeOperation, index: Option<usize>) {
+    fn operation(&mut self, operation: NativeOperation, row: Option<SendSlot>) {
         self.context_failed = false;
         self.context = Some(OperationContext {
             operation,
@@ -692,18 +665,18 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                 .epoch
                 .and_then(|epoch| std::num::NonZeroU64::new(epoch.value())),
             pending_count: self.pending.len(),
-            pending: index.and_then(|index| self.pending_context(index)),
+            pending: row.and_then(|row| self.pending_context(row)),
             input_type: None,
             io_bytes: 0,
             io_complete: false,
         });
     }
-    fn pending_context(&self, index: usize) -> Option<PendingContext> {
-        let pending = self.pending.get(index)?;
+    fn pending_context(&self, row: SendSlot) -> Option<PendingContext> {
+        let pending = self.pending.get(row).ok()?;
         Some(PendingContext {
-            row: std::num::NonZeroUsize::new(index.checked_add(1)?)?,
-            written: pending.written,
-            frame_bytes: SEND_PREFIX + pending.size,
+            row: std::num::NonZeroUsize::MIN.saturating_add(row.index()),
+            written: pending.written(),
+            frame_bytes: SEND_PREFIX + pending.size(),
         })
     }
     /// Clone the same canonical source clock; reserve no additional listener.
@@ -722,32 +695,48 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         body_bytes: usize,
         source_charge: usize,
     ) -> Result<bool, Error> {
-        if body_bytes < 4 || source_charge < body_bytes {
+        if body_bytes < HEADER_LEN || source_charge < body_bytes {
             return Err(ProtocolError::InvalidInput.into());
         }
-        if self.closed || self.draining {
-            return Err(ProtocolError::Closed.into());
-        }
-        if self.epoch.is_none() {
-            return Err(ProtocolError::NotReady.into());
-        }
-        let framed = self
-            .physical
-            .framed
-            .as_ref()
-            .ok_or(ProtocolError::NotReady)?;
-        Ok(self.core.request_available(peer)?
-            && self.pending.len() < self.physical.limits.sends
-            && source_charge
-                <= self
-                    .physical
-                    .limits
-                    .source_bytes
-                    .saturating_sub(self.source_bytes)
+        let framed = self.request_output()?;
+        Ok(self.peer_request_available(peer)?
+            && source_charge <= self.source_capacity(framed)
             && body_bytes
                 .checked_add(SEND_PREFIX)
-                .is_some_and(|size| size <= self.physical.limits.frame_bytes)
-            && framed.capacity(SEND_REQUEST_LEN, Class::Ordinary))
+                .is_some_and(|size| size <= self.physical.limits.frame_bytes))
+    }
+    /// Check the original peer's current request frontier and active request.
+    /// Shared send slots, retained bytes and framed output room are separate.
+    pub fn peer_request_available(&self, peer: Peer<'a>) -> Result<bool, ProtocolError> {
+        self.core.peer_request_available(peer)
+    }
+    /// Retained source bytes available for a new request from any peer.
+    /// Returns zero if the shared slots or request output queue cannot admit
+    /// one request. The peer and final payload frame must still be checked.
+    #[must_use]
+    pub fn request_source_capacity(&self) -> usize {
+        self.request_output()
+            .map_or(0, |framed| self.source_capacity(framed))
+    }
+    fn request_output(&self) -> Result<&Framed<Origin<'a>>, ProtocolError> {
+        if self.closed || self.draining {
+            return Err(ProtocolError::Closed);
+        }
+        if self.epoch.is_none() {
+            return Err(ProtocolError::NotReady);
+        }
+        self.physical.framed.as_ref().ok_or(ProtocolError::NotReady)
+    }
+    fn source_capacity(&self, framed: &Framed<Origin<'a>>) -> usize {
+        let limits = self.physical.limits;
+        if self.pending.len() < limits.sends
+            && self.core.send_slot_available()
+            && framed.capacity(SEND_REQUEST_LEN, Class::Ordinary)
+        {
+            limits.source_bytes.saturating_sub(self.pending.bytes())
+        } else {
+            0
+        }
     }
     /// Current announced peer, including actual local loopback.
     #[must_use]
@@ -767,7 +756,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
     /// Aggregate original allocation capacities currently retained.
     #[must_use]
     pub const fn source_bytes(&self) -> usize {
-        self.source_bytes
+        self.pending.bytes()
     }
     /// Admit one original immutable source. Capacity refusal returns it unchanged.
     pub fn send(
@@ -775,10 +764,10 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         peer: Peer<'a>,
         priority: u32,
         deadline: u64,
-        message: Message,
+        mut message: Message,
     ) -> Result<SendId<'a>, Rejected<Message>> {
         let size = message.as_ref().len();
-        let charge = message.0.capacity();
+        let charge = message.retained_bytes();
         let setup = (|| {
             if self.closed || self.draining {
                 return Err(ProtocolError::Closed);
@@ -790,7 +779,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                         .physical
                         .limits
                         .source_bytes
-                        .saturating_sub(self.source_bytes)
+                        .saturating_sub(self.pending.bytes())
                 || size
                     .checked_add(SEND_PREFIX)
                     .ok_or(ProtocolError::Capacity)?
@@ -804,6 +793,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                 .as_mut()
                 .ok_or(ProtocolError::NotReady)?;
             framed.reserve(SEND_REQUEST_LEN, Class::Ordinary)?;
+            message.reserve_send_storage()?;
             Ok((epoch, allocate(SEND_REQUEST_LEN)?))
         })();
         let (epoch, mut bytes) = match setup {
@@ -834,17 +824,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                 )
                 .map_err(|r| r.reason)
             });
-        self.pending.push(Pending {
-            operation: Some(operation),
-            peer,
-            epoch,
-            size,
-            charge,
-            ready: false,
-            prepared: false,
-            written: 0,
-        });
-        self.source_bytes += charge;
+        self.pending.push(operation, peer);
         if let Err(reason) = admitted {
             self.physical.stop();
             let _retired = self.core.connection_lost(epoch);
@@ -854,91 +834,66 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         }
         Ok(send)
     }
-    fn index(&self, send: SendId<'_>) -> Result<usize, ProtocolError> {
-        self.pending
-            .iter()
-            .position(|p| p.operation.as_ref().is_some_and(|o| o.id() == send))
-            .ok_or(ProtocolError::Stale)
-    }
     /// Cancel exactly the original operation. A started immutable payload drains;
     /// an admitted request is never removed as there is no wire cancellation.
     pub fn cancel(&mut self, send: SendId<'a>) -> Result<Option<SendCompletion<Message>>, Error> {
-        let index = self.index(send)?;
-        if self.pending[index].written > 0 {
+        let index = self.pending.find(send)?;
+        let pending = self.pending.get(index)?;
+        if pending.written() > 0 {
             self.core.cancel_started(send)?;
             return Ok(None);
         }
-        if self.pending[index].prepared {
+        if pending.prepared() {
             let removed = self
                 .physical
                 .framed
                 .as_mut()
                 .ok_or(ProtocolError::NotReady)?
-                .remove_unwritten(|origin, _| origin == Origin::Payload(send), |_, _| {});
+                .send_queue()
+                .remove_unwritten_by_origin(|origin| origin == Origin::Payload(send), |_, _| {});
             if removed != 1 {
                 return Err(ProtocolError::Conflict.into());
             }
         }
-        let operation = self.pending[index]
-            .operation
-            .take()
-            .ok_or(ProtocolError::Stale)?;
-        match self.core.cancel_unwritten(operation) {
-            Ok(completion) => {
-                self.source_bytes -= self.pending[index].charge;
-                drop(self.pending.remove(index));
-                Ok(Some(completion))
-            }
-            Err(rejected) => {
-                self.pending[index].operation = Some(rejected.value);
-                Err(rejected.reason.into())
-            }
-        }
+        let resolved = self
+            .pending
+            .resolve(index, |op| self.core.cancel_unwritten(op))?;
+        Ok(Some(resolved.completion))
     }
     fn finish_one(&mut self) -> Result<Option<Progress<'a>>, Error> {
-        for index in 0..self.pending.len() {
-            self.operation(NativeOperation::Finish, Some(index));
-            let operation = self.pending[index]
-                .operation
-                .take()
-                .ok_or(ProtocolError::Stale)?;
-            let send = operation.id();
-            match self.core.finish(operation) {
-                Ok(completion) => {
-                    let pending = self.pending.remove(index);
-                    if pending.prepared
-                        && pending.written == 0
-                        && let Some(framed) = &mut self.physical.framed
-                    {
-                        let _removed = framed.remove_unwritten(
-                            |origin, _| origin == Origin::Payload(send),
-                            |_, _| {},
-                        );
-                    }
-                    self.source_bytes -= pending.charge;
-                    return Ok(Some(Progress::Finished {
-                        epoch: pending.epoch,
-                        peer: pending.peer,
-                        send,
-                        payload: PayloadState {
-                            epoch: pending.epoch,
-                            peer: pending.peer,
-                            send,
-                            written: pending.written,
-                            frame_bytes: SEND_PREFIX + pending.size,
-                        },
-                        completion,
-                    }));
-                }
-                Err(rejected) => {
-                    self.pending[index].operation = Some(rejected.value);
-                    if rejected.reason != ProtocolError::WouldBlock {
-                        return Err(rejected.reason.into());
-                    }
-                }
-            }
+        let next = if self.draining {
+            self.pending.drain_head()
+        } else {
+            self.pending.terminal()
+        };
+        let Some(index) = next else {
+            return Ok(None);
+        };
+        self.operation(NativeOperation::Finish, Some(index));
+        let epoch = self.epoch.ok_or(ProtocolError::Stale)?;
+        let resolved = self.pending.resolve(index, |op| self.core.finish(op))?;
+        let send = resolved.send;
+        let completion = resolved.completion;
+        let payload = PayloadState {
+            epoch,
+            peer: resolved.peer,
+            send,
+            written: resolved.written,
+            frame_bytes: SEND_PREFIX + completion.source.as_ref().len(),
+        };
+        let discard_frame = resolved.prepared && !payload.exposed();
+        if discard_frame && let Some(framed) = &mut self.physical.framed {
+            framed
+                .send_queue()
+                .remove_unwritten_by_origin(|origin| origin == Origin::Payload(send), |_, _| {});
         }
-        Ok(None)
+        Ok(Some(Progress::Finished {
+            epoch,
+            peer: payload.peer(),
+            send,
+            payload,
+            completion,
+        }))
     }
     fn retire(&mut self, cause: LossCause) -> Result<Progress<'a>, Error> {
         self.operation(NativeOperation::Retire, None);
@@ -980,37 +935,36 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         }
         self.physical.recover_ports()
     }
-    fn setup_payload(&mut self) -> Result<Option<Progress<'a>>, Error> {
-        let Some(index) = self.pending.iter().position(|p| p.ready && !p.prepared) else {
-            return Ok(None);
+    fn setup_payload(&mut self) -> Result<(), Error> {
+        let Some(index) = self.pending.next_payload() else {
+            return Ok(());
         };
         self.operation(NativeOperation::SetupPayload, Some(index));
-        let len = SEND_PREFIX + self.pending[index].size;
-        let framed = self
+        let len = SEND_PREFIX + self.pending.get(index)?.size();
+        let mut queue = self
             .physical
             .framed
             .as_mut()
-            .ok_or(ProtocolError::NotReady)?;
-        if !framed.capacity(len, Class::Ordinary) {
-            return Ok(None);
+            .ok_or(ProtocolError::NotReady)?
+            .send_queue();
+        if !queue.capacity(len, Class::Ordinary) {
+            return Ok(());
         }
-        framed.reserve(len, Class::Ordinary)?;
-        let mut bytes = allocate(len)?;
-        let operation = self.pending[index]
-            .operation
-            .as_ref()
-            .ok_or(ProtocolError::Stale)?;
-        let prepared = self.core.prepare_payload(operation, &mut bytes)?;
-        let send = prepared.send();
-        if let Err(rejected) = framed.enqueue_owned(
-            OwnedFrame::new(bytes),
-            Origin::Payload(send),
-            Class::Ordinary,
-        ) {
-            return self.retire(LossCause::Resource(rejected.reason)).map(Some);
-        }
-        self.pending[index].prepared = true;
-        Ok(None)
+        self.pending.queue_payload(index, |pending| {
+            self.core.admit_payload(&pending.operation, |send, frame| {
+                let (prefix, body) = frame.parts();
+                let origin = Origin::Payload(send);
+                if let Some(shared) = pending.operation.source().shared_for_output() {
+                    queue.enqueue_prefixed(prefix, shared, origin, Class::Ordinary)
+                } else {
+                    let frame = OwnedFrame::copy_from_parts(prefix, body)?;
+                    queue
+                        .enqueue_owned(frame, origin, Class::Ordinary)
+                        .map_err(|rejected| rejected.reason)
+                }
+            })
+        })?;
+        Ok(())
     }
     fn dispatch(&mut self, epoch: ConnectionEpoch<'a>) -> Result<Progress<'a>, Error> {
         self.operation(NativeOperation::Dispatch, None);
@@ -1025,14 +979,6 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                 .get(2..4)
                 .map(|kind| u16::from_be_bytes([kind[0], kind[1]]));
         }
-        // Allocate owned traffic before pure receive changes any state or releases RX.
-        let owned = match gnunet_client::core::Response::decode(bytes, ClassOrder::Little) {
-            Ok(gnunet_client::core::Response::Traffic {
-                traffic: Traffic::Full(message),
-                ..
-            }) => Some(Message::copy_from(message)?),
-            _ => None,
-        };
         let result = self.core.receive(epoch, bytes);
         let event = match result {
             Err(ProtocolError::Capacity) => return Ok(Progress::Capacity(epoch)),
@@ -1046,16 +992,26 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                     previous_identity,
                 },
                 Event::Connected(peer) => Inbound::Connected(peer),
-                Event::Disconnected(peer) => Inbound::Disconnected(peer),
+                Event::Disconnected { peer, terminal } => {
+                    if let Some(send) = terminal {
+                        let index = self.pending.find(send)?;
+                        self.pending.mark_terminal(index)?;
+                    }
+                    Inbound::Disconnected(peer)
+                }
                 Event::SendReady { send, capacity } => {
                     if let Some(context) = self.context.as_mut() {
                         context.operation = NativeOperation::SendReady;
                     }
-                    let index = self.index(send)?;
-                    self.pending[index].ready = true;
+                    let index = self.pending.find(send)?;
+                    self.pending.grant(index)?;
                     Inbound::SendReady { send, capacity }
                 }
-                Event::Rejected(send) => Inbound::Rejected(send),
+                Event::Rejected(send) => {
+                    let index = self.pending.find(send)?;
+                    self.pending.mark_terminal(index)?;
+                    Inbound::Rejected(send)
+                }
                 Event::IgnoredReady { peer, request_id } => {
                     Inbound::IgnoredReady { peer, request_id }
                 }
@@ -1071,22 +1027,21 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                     direction,
                     traffic: match traffic {
                         Traffic::Full(_) => {
-                            OwnedTraffic::Full(owned.ok_or(ProtocolError::NotReady)?)
+                            // Successful traffic validation makes no CORE state change.
+                            // A failed copy leaves this exact frame ready for retry.
+                            OwnedTraffic::Full(
+                                framed
+                                    .with_frame_input(Message::from_notification)
+                                    .ok_or(ProtocolError::NotReady)??,
+                            )
                         }
                         Traffic::Header(header) => OwnedTraffic::Header(header),
                     },
                 },
             },
         };
-        if !self
-            .physical
-            .framed
-            .as_mut()
-            .ok_or(ProtocolError::NotReady)?
-            .release_frame()
-        {
-            return Err(ProtocolError::NotReady.into());
-        }
+        // A transferred buffer has already advanced the receive cursor.
+        framed.release_frame();
         Ok(Progress::Inbound { epoch, event })
     }
     fn write(
@@ -1113,21 +1068,24 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
                         context.io_bytes = progress.bytes;
                         context.io_complete = progress.complete;
                     }
-                    let index = self.index(send)?;
+                    let index = self.pending.find(send)?;
                     let pending = self.pending_context(index);
                     if let Some(context) = self.context.as_mut() {
                         context.pending = pending;
                     }
-                    self.core.payload_bytes_written(send, progress.bytes)?;
-                    self.pending[index].written += progress.bytes;
-                    let pending = &self.pending[index];
+                    let outcome = self.core.payload_bytes_written(send, progress.bytes)?;
+                    let written = self.pending.get_mut(index)?.write(progress.bytes)?;
+                    if outcome.is_some() {
+                        self.pending.mark_terminal(index)?;
+                    }
+                    let pending = self.pending.get(index)?;
                     Some(PayloadWrite {
                         state: PayloadState {
-                            epoch: pending.epoch,
+                            epoch,
                             peer: pending.peer,
                             send,
-                            written: pending.written,
-                            frame_bytes: SEND_PREFIX + pending.size,
+                            written,
+                            frame_bytes: SEND_PREFIX + pending.size(),
                         },
                         bytes: progress.bytes,
                     })
@@ -1226,7 +1184,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
             if self.init_bytes.is_none() {
                 self.init_bytes = Some(allocate(self.init_len)?);
             }
-            match self.physical.poll_connect(cx) {
+            match self.physical.poll_connect(cx, TRAFFIC_STORAGE) {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(ConnectionStep::Retry(error, retry_after))) => {
                     return Poll::Ready(Ok(Progress::ConnectRetry { error, retry_after }));
@@ -1276,9 +1234,7 @@ impl<'a, const P: usize, const S: usize> Client<'a, P, S> {
         {
             return Poll::Ready(self.dispatch(epoch));
         }
-        if let Some(progress) = self.setup_payload()? {
-            return Poll::Ready(Ok(progress));
-        }
+        self.setup_payload()?;
         if self.read_first {
             if let Poll::Ready(event) = self.read(cx, epoch) {
                 return Poll::Ready(event);
@@ -1440,7 +1396,7 @@ impl<'a> Monitor<'a> {
             if self.init_bytes.is_none() {
                 self.init_bytes = Some(allocate(4)?);
             }
-            match self.physical.poll_connect(cx) {
+            match self.physical.poll_connect(cx, ReceiveStorage::Reuse) {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(ConnectionStep::Retry(error, retry_after))) => {
                     return Poll::Ready(Ok(MonitorProgress::ConnectRetry { error, retry_after }));

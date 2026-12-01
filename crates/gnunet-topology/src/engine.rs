@@ -1,63 +1,28 @@
 use super::*;
-use alloc::{rc::Rc, vec::Vec};
-#[derive(Debug)]
-struct Domain;
-/// Original peer-row allocation, distinct across eviction/reuse.
-#[derive(Clone, Debug)]
-pub struct Node {
-    domain: Rc<Domain>,
-    row: usize,
-    serial: u64,
-}
-impl PartialEq for Node {
-    fn eq(&self, o: &Self) -> bool {
-        Rc::ptr_eq(&self.domain, &o.domain) && self.row == o.row && self.serial == o.serial
-    }
-}
-impl Eq for Node {}
-impl Node {
-    /// Diagnostic allocation value; cannot reconstruct authority.
-    pub const fn value(&self) -> u64 {
-        self.serial
-    }
-}
-/// Original immutable full HELLO advertisement intent.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Gossip {
-    target: Node,
-    source: Node,
-    revision: u64,
-    connection: u64,
-    serial: u64,
-}
-impl Gossip {
-    /// Original recipient allocation.
-    pub const fn target(&self) -> &Node {
-        &self.target
-    }
-    /// Original advertised peer allocation.
-    pub const fn source(&self) -> &Node {
-        &self.source
-    }
-    /// Original HELLO revision.
-    pub const fn revision(&self) -> u64 {
-        self.revision
-    }
-}
-/// Prepared borrowed bytes; failure to copy/admit changes no policy state.
-pub struct Advertisement<'a> {
-    /// Original immutable intent.
-    pub job: Gossip,
-    /// Exact full official HELLO message.
-    pub bytes: &'a [u8],
+use alloc::vec::Vec;
+use core::num::NonZeroU64;
+
+mod gossip;
+mod peers;
+mod suppression;
+
+use gossip::InFlight;
+pub use gossip::{Advertisement, Gossip};
+pub use peers::Node;
+use peers::Peers;
+use suppression::Sent;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Change {
+    serial: NonZeroU64,
+    before: u32,
+    after: u32,
 }
 /// Original connection-hint change. Completion proves only actual local writes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Control {
     node: Node,
-    serial: u64,
-    before: u32,
-    after: u32,
+    change: Change,
 }
 impl Control {
     /// Original peer row.
@@ -66,42 +31,72 @@ impl Control {
     }
     /// Previous whole-written local hint strength.
     pub const fn before(&self) -> u32 {
-        self.before
+        self.change.before
     }
     /// New desired hint strength (zero cancels).
     pub const fn after(&self) -> u32 {
-        self.after
+        self.change.after
     }
 }
 struct HelloRow {
     bytes: Vec<u8>,
     expiration: u64,
     addresses: usize,
-    revision: u64,
     suppression_until: u64,
 }
 struct Row {
-    node: Node,
+    serial: NonZeroU64,
     peer: Peer,
     hello: Option<HelloRow>,
+    hello_revision: u64,
     connected: bool,
     connection: u64,
     next: u64,
     cursor: usize,
-    gossip: Option<Gossip>,
+    sent: Sent,
+    gossip: Option<InFlight>,
+    // Other recipients' admitted sends pin this source even without a HELLO.
+    gossip_references: u16,
     strength: u32,
-    control: Option<Control>,
+    control: Option<Change>,
     control_retry: u64,
 }
+
+impl Row {
+    fn new(peer: Peer, serial: NonZeroU64) -> Self {
+        Self {
+            serial,
+            peer,
+            hello: None,
+            hello_revision: 0,
+            connected: false,
+            connection: 0,
+            next: 0,
+            cursor: 0,
+            sent: Sent::default(),
+            gossip: None,
+            gossip_references: 0,
+            strength: 0,
+            control: None,
+            control_retry: 0,
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        !self.connected
+            && self.hello.is_none()
+            && self.gossip.is_none()
+            && self.gossip_references == 0
+            && self.control.is_none()
+            && self.strength == 0
+    }
+}
 /// Alloc-enabled bounded topology engine. The default crate remains noalloc.
-/// One bit per configured source/recipient records the current HELLO suppression
-/// window. No cryptographic hash or per-pair timestamp is needed.
+/// Each admitted recipient owns its current HELLO suppression mask.
 pub struct Engine {
     limits: Limits,
-    domain: Rc<Domain>,
-    rows: Vec<Option<Row>>,
-    stamps: Vec<u64>,
-    words: usize,
+    peers: Peers,
+    connected: usize,
     next: u64,
     bytes: usize,
     local: Option<Peer>,
@@ -115,26 +110,13 @@ fn plus(now: u64, d: u64) -> Result<u64, Error> {
         .ok_or(Error::Overflow)
 }
 impl Engine {
-    /// Allocate only the configured fixed metadata and exact suppression matrix.
+    /// Set resource bounds. Peer rows and wider suppression masks grow on demand.
     pub fn new(limits: Limits, now: u64) -> Result<Self, Error> {
         limits.validate()?;
-        let words = limits.peers.div_ceil(64);
-        let count = limits.peers.checked_mul(words).ok_or(Error::Overflow)?;
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(limits.peers)
-            .map_err(|_| Error::Capacity)?;
-        rows.resize_with(limits.peers, || None);
-        let mut stamps = Vec::new();
-        stamps
-            .try_reserve_exact(count)
-            .map_err(|_| Error::Capacity)?;
-        stamps.resize(count, 0);
         Ok(Self {
             limits,
-            domain: Rc::new(Domain),
-            rows,
-            stamps,
-            words,
+            peers: Peers::new(limits.peers)?,
+            connected: 0,
             next: 0,
             bytes: 0,
             local: None,
@@ -143,24 +125,19 @@ impl Engine {
             reconsider: now,
         })
     }
-    fn clear_marks(&mut self, source: usize) {
-        let start = source * self.words;
-        self.stamps[start..start + self.words].fill(0);
-    }
-    /// Actual retained deduplication word capacity, excluding peer/HELLO rows.
+    /// Heap bytes reserved for wider HELLO suppression masks, excluding inline words.
     pub fn suppression_bytes(&self) -> usize {
-        self.stamps.capacity() * core::mem::size_of::<u64>()
+        self.peers
+            .values()
+            .map(|row| row.sent.retained_bytes())
+            .sum()
     }
-    fn index(&self, node: &Node) -> Result<usize, Error> {
-        if !Rc::ptr_eq(&self.domain, &node.domain) {
-            return Err(Error::Stale);
-        }
-        self.rows
-            .get(node.row)
-            .and_then(Option::as_ref)
-            .filter(|r| r.node == *node)
-            .map(|_| node.row)
-            .ok_or(Error::Stale)
+
+    fn next_serial(&self) -> Result<NonZeroU64, Error> {
+        self.next
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Overflow)
     }
     /// Actual current own identity from the original PILS observation.
     pub fn set_local(&mut self, peer: Peer, now: u64) -> bool {
@@ -182,52 +159,23 @@ impl Engine {
     }
     /// Current exact original row for this public peer.
     pub fn find(&self, peer: Peer) -> Option<Node> {
-        self.rows
-            .iter()
-            .flatten()
-            .find(|r| r.peer == peer)
-            .map(|r| r.node.clone())
+        let (slot, row) = self.peers.find(peer)?;
+        Some(self.peers.node(slot, row))
     }
     /// Public identity for one original row.
     pub fn peer(&self, node: &Node) -> Result<Peer, Error> {
-        Ok(self.rows[self.index(node)?]
-            .as_ref()
-            .ok_or(Error::Stale)?
-            .peer)
+        Ok(self.peers.original(node)?.peer)
     }
     fn ensure(&mut self, peer: Peer) -> Result<Node, Error> {
-        if let Some(node) = self.find(peer) {
-            return Ok(node);
+        match self.find(peer) {
+            Some(node) => Ok(node),
+            None => self.insert_row(peer),
         }
-        let i = self
-            .rows
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
-        let serial = self.next.checked_add(1).ok_or(Error::Overflow)?;
-        let node = Node {
-            domain: self.domain.clone(),
-            row: i,
-            serial,
-        };
-        self.rows[i] = Some(Row {
-            node: node.clone(),
-            peer,
-            hello: None,
-            connected: false,
-            connection: 0,
-            next: 0,
-            cursor: 0,
-            gossip: None,
-            strength: 0,
-            control: None,
-            control_retry: 0,
-        });
-        self.clear_marks(i);
-        for n in 0..self.limits.peers {
-            self.stamps[n * self.words + i / 64] &= !(1u64 << (i % 64));
-        }
-        self.next = serial;
+    }
+    fn insert_row(&mut self, peer: Peer) -> Result<Node, Error> {
+        let serial = self.next_serial()?;
+        let node = self.peers.insert(peer, serial)?;
+        self.next = serial.get();
         Ok(node)
     }
     /// Admit only an actual verified original frame. A byte-identical duplicate
@@ -245,18 +193,15 @@ impl Engine {
             return Err(Error::Capacity);
         }
         let peer = *hello.peer().as_bytes();
-        let old = self.find(peer);
-        let old_size = old
-            .as_ref()
-            .and_then(|n| self.rows[n.row].as_ref()?.hello.as_ref())
-            .map_or(0, |h| h.bytes.len());
-        if let Some(node) = &old
-            && let Some(prior) = &self.rows[node.row].as_ref().ok_or(Error::Stale)?.hello
+        let old = self.peers.find(peer);
+        let previous = old.and_then(|(_, row)| row.hello.as_ref());
+        let old_size = previous.map_or(0, |h| h.bytes.len());
+        if let (Some((slot, row)), Some(prior)) = (old, previous)
             && (prior.bytes == frame.bytes()
                 || !(hello.expiration().as_micros() > prior.expiration
                     || hello.address_count() > prior.addresses))
         {
-            return Ok(Some(node.clone()));
+            return Ok(Some(self.peers.node(slot, row)));
         }
         let bytes = self
             .bytes
@@ -270,28 +215,38 @@ impl Engine {
         copy.try_reserve_exact(frame.bytes().len())
             .map_err(|_| Error::Capacity)?;
         copy.extend_from_slice(frame.bytes());
-        let revision = old
-            .as_ref()
-            .and_then(|n| self.rows[n.row].as_ref()?.hello.as_ref())
-            .map_or(Ok(1), |h| h.revision.checked_add(1).ok_or(Error::Overflow))?;
         let suppression_until = plus(now, self.limits.repeat_interval)?;
-        let node = self.ensure(peer)?;
-        self.rows[node.row].as_mut().ok_or(Error::Stale)?.hello = Some(HelloRow {
-            bytes: copy,
-            expiration: hello.expiration().as_micros(),
-            addresses: hello.address_count(),
-            revision,
-            suppression_until,
-        });
-        self.clear_marks(node.row);
+        let node = match old {
+            Some((slot, row)) => self.peers.node(slot, row),
+            None => self.insert_row(peer)?,
+        };
+        self.install_hello(
+            &node,
+            HelloRow {
+                bytes: copy,
+                expiration: hello.expiration().as_micros(),
+                addresses: hello.address_count(),
+                suppression_until,
+            },
+        )?;
         self.bytes = bytes;
         self.reconsider = now;
         Ok(Some(node))
     }
+    fn install_hello(&mut self, node: &Node, hello: HelloRow) -> Result<(), Error> {
+        let row = self.peers.original_mut(node)?;
+        // Removing a HELLO does not release original sends for this source.
+        row.hello_revision = row.hello_revision.checked_add(1).ok_or(Error::Overflow)?;
+        row.hello = Some(hello);
+        for row in self.peers.values_mut() {
+            row.sent.clear_source(node.slot);
+        }
+        Ok(())
+    }
     /// Actual monitor removal; an active original send keeps its own copied bytes.
     pub fn remove_hello(&mut self, peer: Peer, now: u64) {
-        if let Some(node) = self.find(peer)
-            && let Some(row) = &mut self.rows[node.row]
+        if let Some((slot, _)) = self.peers.find(peer)
+            && let Some(row) = self.peers.get_mut(slot)
         {
             if let Some(hello) = row.hello.take() {
                 self.bytes -= hello.bytes.len();
@@ -302,13 +257,14 @@ impl Engine {
     /// Actual CORE connection announcement, never a suggestion result.
     pub fn connected(&mut self, peer: Peer, now: u64) -> Result<Node, Error> {
         let node = self.ensure(peer)?;
-        let row = self.rows[node.row].as_mut().ok_or(Error::Stale)?;
+        let row = self.peers.original_mut(&node)?;
         if !row.connected {
             if row.gossip.is_some() {
                 return Err(Error::WouldBlock);
             }
             row.connection = row.connection.checked_add(1).ok_or(Error::Overflow)?;
             row.connected = true;
+            self.connected += 1;
             row.next = row.next.max(now);
             self.reconsider = now;
         }
@@ -317,146 +273,31 @@ impl Engine {
     /// Actual CORE disconnection. Old pending gossip is retired only by its
     /// matching original completion/loss receipt, never retagged onto a new peer.
     pub fn disconnected(&mut self, node: &Node, now: u64) -> Result<(), Error> {
-        let i = self.index(node)?;
-        self.rows[i].as_mut().ok_or(Error::Stale)?.connected = false;
+        let row = self.peers.original_mut(node)?;
+        if row.connected {
+            row.connected = false;
+            self.connected -= 1;
+        }
         self.reconsider = now;
         Ok(())
     }
     /// Physical CORE MQ retired; original send receipts remain separately owned.
     pub fn connections_lost(&mut self, now: u64) {
-        for row in self.rows.iter_mut().flatten() {
-            row.connected = false;
+        if self.connected != 0 {
+            for row in self.peers.values_mut() {
+                row.connected = false;
+            }
+            self.connected = 0;
         }
         self.reconsider = now;
     }
     /// Number of current remote actual connections.
     pub fn connections(&self) -> usize {
-        self.rows
-            .iter()
-            .flatten()
-            .filter(|r| r.connected && Some(r.peer) != self.local)
-            .count()
-    }
-    /// Fair immutable candidate. Merely preparing does not consume dedup/rate state.
-    pub fn advertisement(&mut self, now: u64) -> Result<Option<Advertisement<'_>>, Error> {
-        for i in 0..self.rows.len() {
-            let expired = self.rows[i]
-                .as_ref()
-                .and_then(|r| r.hello.as_ref())
-                .is_some_and(|h| h.expiration > now && h.suppression_until <= now);
-            if expired {
-                let until = plus(now, self.limits.repeat_interval)?;
-                self.clear_marks(i);
-                if let Some(hello) = self.rows[i].as_mut().and_then(|r| r.hello.as_mut()) {
-                    hello.suppression_until = until;
-                }
-            }
-        }
-        if self.local.is_none() {
-            return Ok(None);
-        }
-        for off in 0..self.rows.len() {
-            let ti = (self.cursor + off) % self.rows.len();
-            let Some(target) = &self.rows[ti] else {
-                continue;
-            };
-            if !target.connected
-                || Some(target.peer) == self.local
-                || target.gossip.is_some()
-                || now < target.next
-            {
-                continue;
-            }
-            for off in 0..self.rows.len() {
-                let si = (target.cursor + off) % self.rows.len();
-                let Some(source) = &self.rows[si] else {
-                    continue;
-                };
-                let Some(hello) = &source.hello else { continue };
-                if source.peer == target.peer || hello.expiration <= now {
-                    continue;
-                }
-                if self.stamps[si * self.words + ti / 64] & (1u64 << (ti % 64)) != 0 {
-                    continue;
-                }
-                let serial = self.next.checked_add(1).ok_or(Error::Overflow)?;
-                return Ok(Some(Advertisement {
-                    job: Gossip {
-                        target: target.node.clone(),
-                        source: source.node.clone(),
-                        revision: hello.revision,
-                        connection: target.connection,
-                        serial,
-                    },
-                    bytes: &hello.bytes,
-                }));
-            }
-        }
-        Ok(None)
-    }
-    /// Actual immutable native send admission, after fallible copying succeeded.
-    pub fn gossip_queued(&mut self, job: &Gossip) -> Result<(), Error> {
-        let ti = self.index(&job.target)?;
-        let si = self.index(&job.source)?;
-        let t = self.rows[ti].as_ref().ok_or(Error::Stale)?;
-        let h = self.rows[si]
-            .as_ref()
-            .and_then(|s| s.hello.as_ref())
-            .ok_or(Error::Stale)?;
-        if job.serial != self.next.checked_add(1).ok_or(Error::Overflow)?
-            || t.gossip.is_some()
-            || !t.connected
-            || t.connection != job.connection
-            || h.revision != job.revision
-        {
-            return Err(Error::Stale);
-        }
-        self.next = job.serial;
-        self.rows[ti].as_mut().ok_or(Error::Stale)?.gossip = Some(job.clone());
-        self.cursor = (ti + 1) % self.rows.len();
-        Ok(())
-    }
-    /// Original send terminal observation. `whole` must come from actual complete
-    /// CORE payload bytes; it proves no remote delivery or address authentication.
-    pub fn gossip_finished(&mut self, job: &Gossip, whole: bool, now: u64) -> Result<(), Error> {
-        let ti = self.index(&job.target)?;
-        self.index(&job.source)?;
-        let row = self.rows[ti].as_ref().ok_or(Error::Stale)?;
-        if row.gossip.as_ref() != Some(job) {
-            return Err(Error::Stale);
-        }
-        let next = plus(
-            now,
-            if whole {
-                self.limits.advertisement_interval
-            } else {
-                self.limits.retry_interval
-            },
-        )?;
-        let row = self.rows[ti].as_mut().ok_or(Error::Stale)?;
-        row.gossip = None;
-        row.next = next;
-        row.cursor = (job.source.row + 1) % self.limits.peers;
-        if whole
-            && self.rows[job.source.row]
-                .as_ref()
-                .and_then(|r| r.hello.as_ref())
-                .is_some_and(|h| h.revision == job.revision)
-        {
-            self.stamps[job.source.row * self.words + ti / 64] |= 1u64 << (ti % 64);
-        }
-        Ok(())
-    }
-    /// Actual original native cancellation/retirement, without sampling a clock.
-    pub fn gossip_retired(&mut self, job: &Gossip) -> Result<(), Error> {
-        let i = self.index(&job.target)?;
-        let row = self.rows[i].as_mut().ok_or(Error::Stale)?;
-        if row.gossip.as_ref() != Some(job) {
-            return Err(Error::Stale);
-        }
-        row.gossip = None;
-        row.next = 0;
-        Ok(())
+        let local_connected = self
+            .local
+            .and_then(|local| self.peers.find(local))
+            .is_some_and(|(_, row)| row.connected);
+        self.connected - usize::from(local_connected)
     }
     /// Fresh desired hint policy; unchanged actual strength produces no repeated
     /// suggestion and therefore cannot reset TRANSPORT's retry state.
@@ -465,9 +306,7 @@ impl Engine {
             return Ok(None);
         }
         let below = self.local.is_some() && self.connections() < self.limits.target;
-        for off in 0..self.rows.len() {
-            let i = (self.control_cursor + off) % self.rows.len();
-            let Some(row) = &self.rows[i] else { continue };
+        for (slot, row) in self.peers.round(self.control_cursor) {
             if row.control.is_some() || now < row.control_retry {
                 continue;
             }
@@ -480,10 +319,12 @@ impl Engine {
             };
             if desired != row.strength {
                 return Ok(Some(Control {
-                    node: row.node.clone(),
-                    serial: self.next.checked_add(1).ok_or(Error::Overflow)?,
-                    before: row.strength,
-                    after: desired,
+                    node: self.peers.node(slot, row),
+                    change: Change {
+                        serial: self.next_serial()?,
+                        before: row.strength,
+                        after: desired,
+                    },
                 }));
             }
         }
@@ -494,35 +335,31 @@ impl Engine {
     }
     /// Actual bounded native control admission, not connection success.
     pub fn control_queued(&mut self, job: &Control) -> Result<(), Error> {
-        let i = self.index(&job.node)?;
-        let row = self.rows[i].as_mut().ok_or(Error::Stale)?;
-        if row.control.is_some()
-            || row.strength != job.before
-            || job.serial != self.next.checked_add(1).ok_or(Error::Overflow)?
-        {
+        let next = self.next_serial();
+        let row = self.peers.original_mut(&job.node)?;
+        if row.control.is_some() || row.strength != job.before() || job.change.serial != next? {
             return Err(Error::Stale);
         }
-        self.next = job.serial;
-        row.control = Some(job.clone());
-        self.control_cursor = (i + 1) % self.limits.peers;
+        self.next = job.change.serial.get();
+        row.control = Some(job.change);
+        self.control_cursor = job.node.slot.after();
         Ok(())
     }
     /// Both original cancellation/new suggestion frames completely locally written.
     pub fn control_written(&mut self, job: &Control) -> Result<(), Error> {
-        let i = self.index(&job.node)?;
-        let row = self.rows[i].as_mut().ok_or(Error::Stale)?;
-        if row.control.as_ref() != Some(job) {
+        let row = self.peers.original_mut(&job.node)?;
+        if row.control != Some(job.change) {
             return Err(Error::Stale);
         }
         row.control = None;
-        row.strength = job.after;
+        row.strength = job.after();
         Ok(())
     }
     /// Original application MQ physically closed. Its hints are gone; new desired
     /// intent may later be created, with new native source/effect authority.
     pub fn controls_lost(&mut self, now: u64) -> Result<(), Error> {
         let retry = plus(now, self.limits.retry_interval)?;
-        for row in self.rows.iter_mut().flatten() {
+        for row in self.peers.values_mut() {
             row.strength = 0;
             row.control = None;
             row.control_retry = retry;
@@ -532,7 +369,7 @@ impl Engine {
     /// Actual original TRANSPORT source physically retired, independent of clock.
     pub fn controls_retired(&mut self) {
         self.reconsider = 0;
-        for row in self.rows.iter_mut().flatten() {
+        for row in self.peers.values_mut() {
             row.strength = 0;
             row.control = None;
             row.control_retry = 0;
@@ -540,36 +377,20 @@ impl Engine {
     }
     /// Remove stale bytes and unused rows, never evict an original active debt.
     pub fn expire(&mut self, now: u64) {
-        for row in self.rows.iter_mut().flatten() {
+        let bytes = &mut self.bytes;
+        self.peers.retain_mut(|row| {
             if row.hello.as_ref().is_some_and(|h| h.expiration <= now)
                 && let Some(h) = row.hello.take()
             {
-                self.bytes -= h.bytes.len();
+                *bytes -= h.bytes.len();
             }
-        }
-        for i in 0..self.rows.len() {
-            if self.rows[i].as_ref().is_some_and(|r| {
-                !r.connected
-                    && r.hello.is_none()
-                    && r.gossip.is_none()
-                    && r.control.is_none()
-                    && r.strength == 0
-                    && !self.rows.iter().flatten().any(|other| {
-                        other
-                            .gossip
-                            .as_ref()
-                            .is_some_and(|job| job.source == r.node)
-                    })
-            }) {
-                self.rows[i] = None;
-            }
-        }
+            !row.is_idle()
+        });
     }
     /// Earliest meaningful policy wake; finite host ticks may also observe source IO.
     pub fn next_deadline(&self, now: u64) -> u64 {
-        self.rows
-            .iter()
-            .flatten()
+        self.peers
+            .values()
             .flat_map(|r| {
                 r.hello
                     .as_ref()
@@ -591,61 +412,4 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod window_model {
-    use super::*;
-    use alloc::vec;
-
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Public scheduling metadata with fallible bounded setup"
-    )]
-    fn old_revision_write_cannot_suppress_new_hello_window() -> Result<(), Error> {
-        let mut engine = Engine::new(
-            Limits {
-                peers: 3,
-                target: 2,
-                advertisement_interval: 5,
-                repeat_interval: 100,
-                ..Limits::default()
-            },
-            10,
-        )?;
-        engine.set_local([4; 32], 10);
-        let source = engine.ensure([1; 32])?;
-        engine.connected([2; 32], 10)?;
-        engine.connected([3; 32], 10)?;
-        // Mock retention metadata only. This one-byte marker creates no
-        // VerifiedFrame, signature, hash, key, native write or provider receipt.
-        engine.rows[source.row].as_mut().ok_or(Error::Stale)?.hello = Some(HelloRow {
-            bytes: vec![0],
-            expiration: 1000,
-            addresses: 1,
-            revision: 1,
-            suppression_until: 110,
-        });
-        engine.bytes = 1;
-        let first = engine.advertisement(10)?.ok_or(Error::NotReady)?.job;
-        engine.gossip_queued(&first)?;
-        engine.gossip_finished(&first, true, 10)?;
-        let old = engine.advertisement(11)?.ok_or(Error::NotReady)?.job;
-        engine.gossip_queued(&old)?;
-        let hello = engine.rows[source.row]
-            .as_mut()
-            .and_then(|r| r.hello.as_mut())
-            .ok_or(Error::Stale)?;
-        hello.revision = 2;
-        hello.suppression_until = 112;
-        engine.clear_marks(source.row);
-        engine.gossip_finished(&old, true, 12)?;
-        for now in [16, 17] {
-            let current = engine.advertisement(now)?.ok_or(Error::NotReady)?.job;
-            assert_eq!(current.revision(), 2);
-            engine.gossip_queued(&current)?;
-            engine.gossip_finished(&current, true, now)?;
-        }
-        assert!(engine.advertisement(30)?.is_none());
-        assert!(engine.advertisement(112)?.is_some());
-        Ok(())
-    }
-}
+mod tests;

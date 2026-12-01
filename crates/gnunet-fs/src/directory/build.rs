@@ -50,50 +50,59 @@ impl<'a> PreparedMetadata<'a> {
     }
 }
 
-/// Complete URI+NUL+length+metadata record over distinct caller arena storage.
+/// Complete directory record borrowing its encoded prefix and validated metadata.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedEntry<'a> {
-    bytes: &'a [u8],
-    selection: Option<metadata::Report>,
+    prefix: &'a [u8],
+    metadata: PreparedMetadata<'a>,
 }
 impl<'a> PreparedEntry<'a> {
-    /// Canonically encode an entry after all capacity/URI checks. KSK refuses.
-    /// Existing FULL_DATA items remain unverified hints; no raw data is invented.
-    pub fn prepare(
-        uri: Uri<'_>,
-        metadata: PreparedMetadata<'_>,
-        output: &'a mut [u8],
-    ) -> Result<Self, Error> {
+    /// Workspace bytes for the canonical URI, NUL terminator and metadata length.
+    /// KSK is not a directory target.
+    pub fn prefix_bytes(uri: Uri<'_>) -> Result<usize, Error> {
         if matches!(uri, Uri::Keywords(_)) {
             return Err(Error::Keyword);
         }
-        let uri_len = uri.encoded_len().map_err(Error::Uri)?;
-        let md_len = u32::try_from(metadata.bytes.len()).map_err(|_| Error::Overflow)?;
-        let length = uri_len
+        uri.encoded_len()
+            .map_err(Error::Uri)?
             .checked_add(5)
-            .and_then(|n| n.checked_add(metadata.bytes.len()))
-            .ok_or(Error::Overflow)?;
-        if output.len() < length {
-            return Err(Error::Capacity);
-        }
-        uri.encode(&mut output[..uri_len]).map_err(Error::Uri)?;
-        output[uri_len] = 0;
-        output[uri_len + 1..uri_len + 5].copy_from_slice(&md_len.to_be_bytes());
-        output[uri_len + 5..length].copy_from_slice(metadata.bytes);
-        Ok(Self {
-            bytes: &output[..length],
-            selection: metadata.selection,
-        })
+            .ok_or(Error::Overflow)
     }
-    /// Exact prepared bytes.
+
+    /// Encode the prefix into caller storage and borrow the original metadata.
+    /// Refusal leaves the prefix workspace unchanged; bytes beyond the prefix
+    /// are untouched. Existing FULL_DATA items remain unverified hints.
+    pub fn prepare(
+        uri: Uri<'_>,
+        metadata: PreparedMetadata<'a>,
+        workspace: &'a mut [u8],
+    ) -> Result<Self, Error> {
+        let prefix_bytes = Self::prefix_bytes(uri)?;
+        let md_len = u32::try_from(metadata.bytes.len()).map_err(|_| Error::Overflow)?;
+        prefix_bytes
+            .checked_add(metadata.bytes.len())
+            .ok_or(Error::Overflow)?;
+        let prefix = workspace.get_mut(..prefix_bytes).ok_or(Error::Capacity)?;
+        let uri_len = prefix_bytes - 5;
+        uri.encode(&mut prefix[..uri_len]).map_err(Error::Uri)?;
+        prefix[uri_len] = 0;
+        prefix[uri_len + 1..].copy_from_slice(&md_len.to_be_bytes());
+        Ok(Self { prefix, metadata })
+    }
+    /// Prefix and metadata in wire order; both slices contain the exact bytes.
     #[must_use]
-    pub const fn bytes(self) -> &'a [u8] {
-        self.bytes
+    pub const fn wire_parts(self) -> [&'a [u8]; 2] {
+        [self.prefix, self.metadata.bytes]
+    }
+    /// Complete on-wire record length, even though the slices are separate.
+    #[must_use]
+    pub const fn wire_bytes(self) -> usize {
+        self.prefix.len() + self.metadata.bytes.len()
     }
     /// Explicit local metadata omissions, if prepared from a local plan.
     #[must_use]
     pub const fn selection(self) -> Option<metadata::Report> {
-        self.selection
+        self.metadata.selection()
     }
 }
 /// Entry inclusion, independent of metadata item inclusion.
@@ -187,9 +196,11 @@ impl BuildPlan<'_> {
         output[8..12].copy_from_slice(&(self.root.bytes.len() as u32).to_be_bytes());
         output[12..12 + self.root.bytes.len()].copy_from_slice(self.root.bytes);
         for placement in self.placements {
-            let bytes = self.entries[placement.source_index].bytes;
+            let [prefix, metadata] = self.entries[placement.source_index].wire_parts();
             let start = placement.offset as usize;
-            output[start..start + bytes.len()].copy_from_slice(bytes);
+            let body = start + prefix.len();
+            output[start..body].copy_from_slice(prefix);
+            output[body..body + metadata.len()].copy_from_slice(metadata);
         }
         Ok(n)
     }
@@ -212,15 +223,17 @@ impl BuildPlan<'_> {
         copy_intersection(0, &header, offset, target);
         copy_intersection(12, self.root.bytes, offset, target);
         let first = self.placements.partition_point(|placement| {
-            placement.offset + self.entries[placement.source_index].bytes.len() as u64 <= offset
+            placement.offset + self.entries[placement.source_index].wire_bytes() as u64 <= offset
         });
         for placement in &self.placements[first..] {
             if placement.offset >= end {
                 break;
             }
+            let [prefix, metadata] = self.entries[placement.source_index].wire_parts();
+            copy_intersection(placement.offset, prefix, offset, target);
             copy_intersection(
-                placement.offset,
-                self.entries[placement.source_index].bytes,
+                placement.offset + prefix.len() as u64,
+                metadata,
                 offset,
                 target,
             );
@@ -279,11 +292,11 @@ pub fn plan<'a>(
         if index >= options.max_trials {
             return Err(Error::Limit);
         }
-        let lost = entry.selection.map_or(0, |r| r.omitted_entries);
+        let lost = entry.metadata.omissions();
         if lost != 0 && !options.allow_partial_metadata {
             return Err(Error::PartialMetadata);
         }
-        let len = u64::try_from(entry.bytes.len()).map_err(|_| Error::Overflow)?;
+        let len = u64::try_from(entry.wire_bytes()).map_err(|_| Error::Overflow)?;
         let start = position(end, len)?;
         let next = start.checked_add(len).ok_or(Error::Overflow)?;
         if next > options.max_output_bytes || selected == options.max_entries {

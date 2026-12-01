@@ -1,18 +1,24 @@
-//! Allocation-free official FS query service ownership over explicit local and
-//! peer effects. No socket, task, storage or private wire identifier is created.
+//! Bounded official FS queries over explicit local and peer effects.
 //!
 //! A native host must retain an original datastore operation until it settles,
 //! and admit an encoded result to its original socket queue before commit_reply.
 //! Disconnect invalidates every query/lease for that physical client. There is
 //! no local search END, negative reply or per-query wire cancellation message.
+mod seen;
+mod slot_list;
+
+use core::num::NonZeroU64;
 use gnunet_crypto::hash512;
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    AbsoluteTime, MAX_MESSAGE_SIZE,
+    AbsoluteTime, FrameParts, MAX_MESSAGE_SIZE,
     datastore::Data,
-    fs::{BlockType, ClientPut, Response, SEARCH_CONTINUED, SEARCH_LOOPBACK_ONLY, Search},
+    fs::{BlockType, CLIENT_PUT_PREFIX, ClientPut, SEARCH_CONTINUED, SEARCH_LOOPBACK_ONLY, Search},
 };
 use subtle::ConstantTimeEq;
+
+use seen::Seen;
+use slot_list::{Links, List, Slot};
 
 /// Exclusive identity storage borrowed while this service and its tokens exist.
 #[derive(Debug, Default)]
@@ -27,16 +33,34 @@ impl Instance {
     }
 }
 /// One caller-provided physical client slot.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ClientSlot {
-    serial: u64,
-    active: bool,
+#[derive(Clone, Copy, Debug)]
+pub struct ClientSlot(ClientSlotState);
+
+#[derive(Clone, Copy, Debug)]
+enum ClientSlotState {
+    Free(Option<Slot>),
+    Active { serial: NonZeroU64, queries: List },
+}
+
+impl Default for ClientSlot {
+    fn default() -> Self {
+        Self(ClientSlotState::Free(None))
+    }
+}
+
+impl ClientSlot {
+    fn owned_queries(&mut self, expected: u64) -> Result<&mut List, Error> {
+        match &mut self.0 {
+            ClientSlotState::Active { serial, queries } if serial.get() == expected => Ok(queries),
+            _ => Err(Error::Stale),
+        }
+    }
 }
 /// Original physical client authority; its diagnostic number is not a wire RID.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientId<'id> {
     owner: &'id Instance,
-    slot: usize,
+    slot: Slot,
     serial: u64,
 }
 impl PartialEq for ClientId<'_> {
@@ -53,12 +77,18 @@ impl ClientId<'_> {
     pub const fn value(self) -> u64 {
         self.serial
     }
+    /// Index for parallel host storage. Compare the full ID before using a row:
+    /// another connection can later occupy the same slot.
+    #[must_use]
+    pub const fn slot_index(self) -> usize {
+        self.slot.index()
+    }
 }
 /// One original query, scoped to this instance and physical client lifetime.
 #[derive(Clone, Copy, Debug)]
 pub struct QueryId<'id> {
     owner: &'id Instance,
-    slot: usize,
+    slot: Slot,
     serial: u64,
 }
 impl PartialEq for QueryId<'_> {
@@ -96,7 +126,8 @@ pub struct Descriptor<'id> {
 enum Local {
     Assembling,
     Ready(u64),
-    Pending { attempt: u64, next_uid: u64 },
+    // The original lookup lease carries the cursor while the attempt is pending.
+    Pending(u64),
     Interrupted,
     Exhausted,
 }
@@ -105,13 +136,22 @@ enum Network {
     None,
     Ready,
     Active(u64),
+    Retiring(u64),
     Dormant,
+}
+impl Network {
+    fn owner(self) -> Option<u64> {
+        match self {
+            Self::Active(serial) | Self::Retiring(serial) => Some(serial),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug)]
 struct State {
     serial: u64,
-    client_slot: usize,
-    client_serial: u64,
+    // A client may reuse its slot only after all queries on its list retire.
+    client_slot: Slot,
     block_type: BlockType,
     anonymity: u32,
     target: [u8; 32],
@@ -122,22 +162,138 @@ struct State {
     complete: bool,
     revision: u64,
 }
-/// Query state and its exact whole-block digest set use caller-provided storage.
-/// Seen hashes are kept sorted; unused caller entries carry no authority.
+impl State {
+    fn local_ready(&self) -> bool {
+        !self.complete && matches!(self.local, Local::Ready(_))
+    }
+
+    fn route_ready(&self) -> bool {
+        !self.complete && !self.local_only && self.network == Network::Ready
+    }
+
+    fn retry_route(&mut self) -> Result<(), Error> {
+        if self.complete || self.local_only || self.local == Local::Assembling {
+            return Err(Error::InvalidInput);
+        }
+        if self.network.owner().is_some()
+            || (self.network == Network::None && self.local != Local::Exhausted)
+        {
+            return Err(Error::WouldBlock);
+        }
+        self.network = Network::Ready;
+        Ok(())
+    }
+
+    fn rescan(&mut self) -> Result<(), Error> {
+        if self.complete {
+            return Err(Error::InvalidInput);
+        }
+        match self.local {
+            Local::Interrupted => {}
+            _ if !matches!(self.block_type, BlockType::ANY | BlockType::UBLOCK) => {
+                return Err(Error::InvalidInput);
+            }
+            Local::Exhausted => {}
+            _ => return Err(Error::WouldBlock),
+        }
+        self.local = Local::Ready(0);
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Work {
+    free: Option<Slot>,
+    local: List,
+    route: List,
+    owned_routes: usize,
+}
+
+impl Work {
+    fn replace(&mut self, slots: &mut [QuerySlot<'_>], item: Slot, next: Option<State>) {
+        let before = slots[item.index()].state.as_ref();
+        let after = next.as_ref();
+        let local = (
+            before.is_some_and(State::local_ready),
+            after.is_some_and(State::local_ready),
+        );
+        let route = (
+            before.is_some_and(State::route_ready),
+            after.is_some_and(State::route_ready),
+        );
+        let owns_route = |state: &State| state.network.owner().is_some();
+        match (
+            before.is_some_and(owns_route),
+            after.is_some_and(owns_route),
+        ) {
+            (false, true) => self.owned_routes += 1,
+            (true, false) => self.owned_routes -= 1,
+            _ => {}
+        }
+        match local {
+            (false, true) => self
+                .local
+                .push_back(slots, item, |slot| &mut slot.links.local),
+            (true, false) => self.local.remove(slots, item, |slot| &mut slot.links.local),
+            _ => {}
+        }
+        match route {
+            (false, true) => self
+                .route
+                .push_back(slots, item, |slot| &mut slot.links.route),
+            (true, false) => self.route.remove(slots, item, |slot| &mut slot.links.route),
+            _ => {}
+        }
+        slots[item.index()].state = next;
+    }
+}
+
+struct QueryLinks {
+    owner: Links,
+    local: Links,
+    route: Links,
+}
+impl QueryLinks {
+    const EMPTY: Self = Self {
+        owner: Links::EMPTY,
+        local: Links::EMPTY,
+        route: Links::EMPTY,
+    };
+}
+
+/// Query state and its sorted, bounded set of exact whole-block digests.
 pub struct QuerySlot<'seen> {
-    seen: &'seen mut [[u8; 64]],
-    seen_len: usize,
+    seen: Seen<'seen>,
     state: Option<State>,
+    links: QueryLinks,
 }
 impl<'seen> QuerySlot<'seen> {
     /// Empty query slot using this exact hash buffer. No allocation occurs.
     #[must_use]
-    pub fn new(seen: &'seen mut [[u8; 64]]) -> Self {
+    pub const fn new(seen: &'seen mut [[u8; 64]]) -> Self {
         Self {
-            seen,
-            seen_len: 0,
+            seen: Seen::borrowed(seen),
             state: None,
+            links: QueryLinks::EMPTY,
         }
+    }
+
+    /// Empty query slot that allocates hashes as needed, up to `limit` digests.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub const fn lazy(limit: usize) -> Self {
+        Self {
+            seen: Seen::lazy(limit),
+            state: None,
+            links: QueryLinks::EMPTY,
+        }
+    }
+
+    fn reset(&mut self, next: Option<Slot>) {
+        self.seen.clear();
+        self.state = None;
+        self.links = QueryLinks::EMPTY;
+        self.links.owner = Links::free(next);
     }
 }
 /// Explicit block/expiry policy, separate from socket and datastore resources.
@@ -208,8 +364,8 @@ impl<'id> Lookup<'id> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Route<'id> {
     query: QueryId<'id>,
-    descriptor: Descriptor<'id>,
-    attempt: u64,
+    client: ClientId<'id>,
+    serial: u64,
 }
 impl<'id> Route<'id> {
     /// Original query owner, invalidated by physical disconnect.
@@ -220,24 +376,13 @@ impl<'id> Route<'id> {
     /// Original physical client.
     #[must_use]
     pub const fn client(self) -> ClientId<'id> {
-        self.descriptor.client
+        self.client
     }
-    /// Actual routing inputs; copy the exact seen set separately through Service::seen.
+    /// Correlation value for the original provider attempt within this service.
+    /// Values increase across attempts and never appear in GNUnet frames.
     #[must_use]
-    pub const fn descriptor(self) -> Descriptor<'id> {
-        self.descriptor
-    }
-    /// Official search inputs with no borrowed seen buffer. No private routing field.
-    #[must_use]
-    pub const fn search(self) -> Search<'static> {
-        Search {
-            options: 0,
-            block_type: self.descriptor.block_type,
-            anonymity: self.descriptor.anonymity,
-            target: self.descriptor.target,
-            query: self.descriptor.query,
-            seen: &[],
-        }
+    pub const fn value(self) -> u64 {
+        self.serial
     }
 }
 /// Why a real candidate was not emitted. No variant encodes an FS negative reply.
@@ -272,17 +417,11 @@ impl<'id> Advance<'id> {
 }
 #[derive(Clone, Copy, Debug)]
 enum Origin {
-    Local {
-        attempt: u64,
-        cursor: u64,
-        advance: Option<u64>,
-    },
-    Peer {
-        attempt: u64,
-    },
+    Local { attempt: u64, advance: Option<u64> },
+    Peer { attempt: u64 },
 }
-/// Exact encoded reply prefix with deferred seen/cursor changes. Retain its output
-/// bytes on the original socket before committing this opaque preparation.
+/// Exact encoded reply prefix with deferred seen/cursor changes. Queue it with
+/// the original validated block on its client socket before committing it.
 #[derive(Clone, Copy, Debug)]
 pub struct PreparedReply<'id> {
     query: QueryId<'id>,
@@ -291,13 +430,20 @@ pub struct PreparedReply<'id> {
     origin: Origin,
     digest: Option<[u8; 64]>,
     terminal: bool,
-    bytes: usize,
+    prefix: [u8; CLIENT_PUT_PREFIX],
 }
 impl<'id> PreparedReply<'id> {
-    /// Number of already encoded official response bytes.
+    /// Complete wire prefix, including the total length for the original block.
     #[must_use]
-    pub const fn bytes(self) -> usize {
-        self.bytes
+    pub const fn prefix(&self) -> &[u8; CLIENT_PUT_PREFIX] {
+        &self.prefix
+    }
+    /// Copy the prefix and the original validated block into caller-owned output.
+    ///
+    /// # Errors
+    /// A mismatched block length or insufficient space leaves output unchanged.
+    pub fn encode(&self, block: &[u8], output: &mut [u8]) -> Result<usize, Error> {
+        FrameParts::new(&self.prefix, block)?.encode(output)
     }
     /// Original query authority.
     #[must_use]
@@ -344,7 +490,7 @@ impl OnDemand {
 /// Pure preparation result for one original actual local datastore DATA.
 #[derive(Clone, Copy, Debug)]
 pub enum LocalResult<'id> {
-    /// Output bytes exist, but query state has not yet advanced.
+    /// Reply prefix prepared for the original value; the query has not advanced.
     Reply(PreparedReply<'id>),
     /// No output bytes; commit this original candidate's UID advancement explicitly.
     Skip(Advance<'id>),
@@ -355,12 +501,12 @@ pub enum LocalResult<'id> {
 /// Pure preparation of a candidate from the original real peer route.
 #[derive(Clone, Copy, Debug)]
 pub enum PeerResult<'id> {
-    /// Output exists; commit only after admission to the original native queue.
+    /// Reply prefix prepared; commit after queueing it with the original block.
     Reply(PreparedReply<'id>),
     /// An irrelevant, duplicate or invalid result; no query mutation or wire reply.
     Ignored(SkipReason),
 }
-/// Shared query owner with explicit connection/query/seen capacity and no allocator.
+/// Shared query owner with explicit connection, query and digest limits.
 pub struct Service<'id, 'slots, 'seen> {
     owner: &'id Instance,
     clients: &'slots mut [ClientSlot],
@@ -369,11 +515,23 @@ pub struct Service<'id, 'slots, 'seen> {
     client_serial: u64,
     query_serial: u64,
     attempt_serial: u64,
-    local_cursor: usize,
-    route_cursor: usize,
+    free_clients: Option<Slot>,
+    route_slot_span: u64,
+    work: Work,
 }
 impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
-    /// Number of caller query slots, for native work/scratch preflight.
+    /// Number of caller client slots.
+    #[must_use]
+    pub fn client_capacity(&self) -> usize {
+        self.clients.len()
+    }
+    /// Slot the next successful connection will claim. The host can reserve
+    /// storage here before attaching the physical connection.
+    #[must_use]
+    pub fn next_client_slot(&self) -> Option<usize> {
+        self.free_clients.map(Slot::index)
+    }
+    /// Number of caller query slots.
     #[must_use]
     pub fn query_capacity(&self) -> usize {
         self.queries.len()
@@ -389,12 +547,25 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
         if limits.max_block_bytes == 0 || limits.max_block_bytes > MAX_MESSAGE_SIZE - 32 {
             return Err(Error::InvalidInput);
         }
-        for client in clients.iter_mut() {
-            *client = ClientSlot::default();
+        if [clients.len(), queries.len()].into_iter().any(|len| {
+            len.checked_sub(1)
+                .is_some_and(|last| Slot::from_index(last).is_none())
+        }) {
+            return Err(Error::Capacity);
         }
-        for query in queries.iter_mut() {
-            query.state = None;
-            query.seen_len = 0;
+        let route_slot_span = queries
+            .len()
+            .checked_next_power_of_two()
+            .ok_or(Error::Overflow)? as u64;
+        let mut free_clients = None;
+        for (index, client) in clients.iter_mut().enumerate().rev() {
+            *client = ClientSlot(ClientSlotState::Free(free_clients));
+            free_clients = Slot::from_index(index);
+        }
+        let mut work = Work::default();
+        for (index, query) in queries.iter_mut().enumerate().rev() {
+            query.reset(work.free);
+            work.free = Slot::from_index(index);
         }
         Ok(Self {
             owner,
@@ -404,16 +575,32 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
             client_serial: 0,
             query_serial: 0,
             attempt_serial: 0,
-            local_cursor: 0,
-            route_cursor: 0,
+            free_clients,
+            route_slot_span,
+            work,
         })
     }
-    fn client(&self, client: ClientId<'id>) -> Result<(), Error> {
+    fn set_state(&mut self, slot: Slot, state: State) {
+        self.work.replace(self.queries, slot, Some(state));
+    }
+    fn clear_query(&mut self, slot: Slot, client: ClientId<'id>) -> Result<(), Error> {
+        let owned = self.clients[client.slot.index()].owned_queries(client.serial)?;
+        owned.remove(self.queries, slot, |query| &mut query.links.owner);
+        self.work.replace(self.queries, slot, None);
+        self.queries[slot.index()].reset(self.work.free);
+        self.work.free = Some(slot);
+        Ok(())
+    }
+    fn client(&self, client: ClientId<'id>) -> Result<&List, Error> {
         if !core::ptr::eq(self.owner, client.owner) {
             return Err(Error::Stale);
         }
-        match self.clients.get(client.slot) {
-            Some(slot) if slot.active && slot.serial == client.serial => Ok(()),
+        match self.clients.get(client.slot.index()) {
+            Some(ClientSlot(ClientSlotState::Active { serial, queries }))
+                if serial.get() == client.serial =>
+            {
+                Ok(queries)
+            }
             _ => Err(Error::Stale),
         }
     }
@@ -422,44 +609,57 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
             return Err(Error::Stale);
         }
         self.queries
-            .get(query.slot)
+            .get(query.slot.index())
             .and_then(|slot| slot.state)
             .filter(|state| state.serial == query.serial)
             .ok_or(Error::Stale)
     }
-    fn id(&self, slot: usize, state: State) -> QueryId<'id> {
+    fn id(&self, slot: Slot, state: &State) -> QueryId<'id> {
         QueryId {
             owner: self.owner,
             slot,
             serial: state.serial,
         }
     }
-    fn client_id(&self, state: State) -> ClientId<'id> {
-        ClientId {
-            owner: self.owner,
-            slot: state.client_slot,
-            serial: state.client_serial,
+    fn client_id(&self, slot: Slot) -> Result<ClientId<'id>, Error> {
+        match self.clients.get(slot.index()) {
+            Some(ClientSlot(ClientSlotState::Active { serial, .. })) => Ok(ClientId {
+                owner: self.owner,
+                slot,
+                serial: serial.get(),
+            }),
+            _ => Err(Error::Stale),
         }
     }
-    fn description(&self, state: State) -> Descriptor<'id> {
-        Descriptor {
-            client: self.client_id(state),
+    fn route_id(
+        &self,
+        slot: Slot,
+        state: &State,
+        client: ClientId<'id>,
+        serial: u64,
+    ) -> Route<'id> {
+        Route {
+            query: self.id(slot, state),
+            client,
+            serial,
+        }
+    }
+    fn description(&self, state: &State) -> Result<Descriptor<'id>, Error> {
+        Ok(Descriptor {
+            client: self.client_id(state.client_slot)?,
             block_type: state.block_type,
             anonymity: state.anonymity,
             target: state.target,
             query: state.query,
             local_only: state.local_only,
-        }
+        })
     }
     fn lookup_state(&self, lookup: Lookup<'id>) -> Result<State, Error> {
         let state = self.state(lookup.query)?;
         self.client(lookup.client)?;
         if state.complete
-            || state.local
-                != (Local::Pending {
-                    attempt: lookup.attempt,
-                    next_uid: lookup.next_uid,
-                })
+            || state.client_slot != lookup.client.slot
+            || state.local != Local::Pending(lookup.attempt)
         {
             return Err(Error::Stale);
         }
@@ -467,45 +667,82 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
     }
     fn route_state(&self, route: Route<'id>) -> Result<State, Error> {
         let state = self.state(route.query)?;
-        self.client(route.descriptor.client)?;
-        if state.complete || state.network != Network::Active(route.attempt) {
+        self.client(route.client)?;
+        if state.complete
+            || state.client_slot != route.client.slot
+            || state.network != Network::Active(route.serial)
+        {
             return Err(Error::Stale);
         }
         Ok(state)
     }
     /// Admit one actual physical client. Exhaustion leaves all caller state unchanged.
     pub fn connect(&mut self) -> Result<ClientId<'id>, Error> {
-        let slot = self
-            .clients
-            .iter()
-            .position(|slot| !slot.active)
-            .ok_or(Error::Capacity)?;
-        let serial = self.client_serial.checked_add(1).ok_or(Error::Overflow)?;
-        self.client_serial = serial;
-        self.clients[slot] = ClientSlot {
-            serial,
-            active: true,
+        let slot = self.free_clients.ok_or(Error::Capacity)?;
+        let ClientSlotState::Free(next) = self.clients[slot.index()].0 else {
+            return Err(Error::Stale);
         };
+        let serial = self
+            .client_serial
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Overflow)?;
+        self.client_serial = serial.get();
+        self.free_clients = next;
+        self.clients[slot.index()] = ClientSlot(ClientSlotState::Active {
+            serial,
+            queries: List::default(),
+        });
         Ok(ClientId {
             owner: self.owner,
             slot,
-            serial,
+            serial: serial.get(),
         })
     }
     /// Invalidate all queries/leases for a physically closed client. The host
     /// still drains its original datastore operation before reusing that MQ.
     pub fn disconnect(&mut self, client: ClientId<'id>) -> Result<(), Error> {
-        self.client(client)?;
-        self.clients[client.slot].active = false;
-        for slot in self.queries.iter_mut() {
-            if slot.state.is_some_and(|state| {
-                state.client_serial == client.serial && state.client_slot == client.slot
-            }) {
-                slot.state = None;
-                slot.seen_len = 0;
+        self.disconnect_with_routes(client, |_| {})
+    }
+    /// Invalidate one physical client and pass each revoked lease to its host
+    /// for native cancellation. A stale client cannot revoke a replacement.
+    pub fn disconnect_with_routes(
+        &mut self,
+        client: ClientId<'id>,
+        mut retire: impl FnMut(Route<'id>),
+    ) -> Result<(), Error> {
+        while let Some(slot) = self.client(client)?.front() {
+            let state = self.queries[slot.index()].state.ok_or(Error::Stale)?;
+            if state.client_slot != client.slot {
+                return Err(Error::Stale);
+            }
+            let route = state
+                .network
+                .owner()
+                .map(|serial| self.route_id(slot, &state, client, serial));
+            self.clear_query(slot, client)?;
+            if let Some(route) = route {
+                retire(route);
             }
         }
+        self.clients[client.slot.index()] = ClientSlot(ClientSlotState::Free(self.free_clients));
+        self.free_clients = Some(client.slot);
         Ok(())
+    }
+    fn continuation(&self, mut cursor: Option<Slot>, search: Search<'_>) -> Option<(Slot, State)> {
+        // Only unfinished searches occupy the prefix of each client's list.
+        while let Some(slot) = cursor {
+            let row = &self.queries[slot.index()];
+            let state = row
+                .state
+                .as_ref()
+                .filter(|state| state.local == Local::Assembling)?;
+            if state.block_type == search.block_type && state.query == search.query {
+                return Some((slot, *state));
+            }
+            cursor = row.links.owner.next;
+        }
+        None
     }
     /// Retain or extend a real Search. CONTINUED fragments assemble only the same
     /// still-unstarted query/type and must preserve its other routing fields.
@@ -515,54 +752,44 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
         client: ClientId<'id>,
         search: Search<'_>,
     ) -> Result<Admission<'id>, Error> {
-        self.client(client)?;
+        let owned_head = self.client(client)?.front();
         search.validate()?;
         if !matches!(search.block_type.value(), 0 | 1 | 2 | 9) {
             return Err(Error::Unsupported);
         }
         let local_only = search.options & SEARCH_LOOPBACK_ONLY != 0;
         let assembling = search.options & SEARCH_CONTINUED != 0;
-        let existing = self.queries.iter().position(|slot| {
-            slot.state.is_some_and(|state| {
-                state.client_serial == client.serial
-                    && state.client_slot == client.slot
-                    && state.local == Local::Assembling
-                    && state.block_type == search.block_type
-                    && state.query == search.query
-            })
-        });
-        if let Some(index) = existing {
-            let mut state = self.queries[index].state.ok_or(Error::Stale)?;
+        let hashes = search.seen.as_chunks::<64>().0;
+        if let Some((slot, mut state)) = self.continuation(owned_head, search) {
             if state.anonymity != search.anonymity
                 || state.target != search.target
                 || state.local_only != local_only
             {
                 return Err(Error::Conflict);
             }
-            reserve_seen(&self.queries[index], search.seen)?;
-            append_seen(&mut self.queries[index], search.seen)?;
+            let owned = self.clients[client.slot.index()].owned_queries(client.serial)?;
+            self.queries[slot.index()].seen.extend(hashes)?;
             if !assembling {
+                owned.remove(self.queries, slot, |query| &mut query.links.owner);
+                owned.push_back(self.queries, slot, |query| &mut query.links.owner);
                 state.local = Local::Ready(0);
-                self.queries[index].state = Some(state);
+                self.set_state(slot, state);
             }
             return Ok(Admission {
-                query: self.id(index, state),
+                query: self.id(slot, &state),
                 assembling,
                 merged: true,
             });
         }
-        let index = self
-            .queries
-            .iter()
-            .position(|slot| slot.state.is_none())
-            .ok_or(Error::Capacity)?;
-        reserve_seen(&self.queries[index], search.seen)?;
+        let slot = self.work.free.ok_or(Error::Capacity)?;
         let serial = self.query_serial.checked_add(1).ok_or(Error::Overflow)?;
-        append_seen(&mut self.queries[index], search.seen)?;
+        let owned = self.clients[client.slot.index()].owned_queries(client.serial)?;
+        let row = &mut self.queries[slot.index()];
+        row.seen.extend(hashes)?;
+        self.work.free = row.links.owner.next;
         let state = State {
             serial,
             client_slot: client.slot,
-            client_serial: client.serial,
             block_type: search.block_type,
             anonymity: search.anonymity,
             target: search.target,
@@ -577,53 +804,66 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
             complete: false,
             revision: 0,
         };
+        if assembling {
+            owned.push_front(self.queries, slot, |query| &mut query.links.owner);
+        } else {
+            owned.push_back(self.queries, slot, |query| &mut query.links.owner);
+        }
         self.query_serial = serial;
-        self.queries[index].state = Some(state);
+        self.set_state(slot, state);
         Ok(Admission {
-            query: self.id(index, state),
+            query: self.id(slot, &state),
             assembling,
             merged: false,
         })
     }
     /// Copy routing fields for one still-retained original query.
     pub fn descriptor(&self, query: QueryId<'id>) -> Result<Descriptor<'id>, Error> {
-        self.state(query).map(|state| self.description(state))
+        self.description(&self.state(query)?)
     }
-    /// Borrow the full sorted exact whole-UBLOCK seen set. No Bloom false-positive
-    /// profile or hidden allocation is used by this implementation.
+    /// Borrow the committed, sorted set of exact whole-UBLOCK digests.
     pub fn seen(&self, query: QueryId<'id>) -> Result<&[[u8; 64]], Error> {
         self.state(query)?;
-        let slot = &self.queries[query.slot];
-        Ok(&slot.seen[..slot.seen_len])
+        Ok(self.queries[query.slot.index()].seen.as_slice())
     }
     /// Iterate retained query authorities without allocating an ID list.
     pub fn query_ids(&self) -> impl Iterator<Item = QueryId<'id>> + '_ {
         self.queries
             .iter()
             .enumerate()
-            .filter_map(|(slot, query)| query.state.map(|state| self.id(slot, state)))
+            .filter_map(|(index, query)| {
+                Some(self.id(Slot::from_index(index)?, query.state.as_ref()?))
+            })
     }
     /// Lease one next real local GET fairly. Allocate/admit native command storage
     /// before calling; the resulting original lease must settle exactly once.
     pub fn next_local(&mut self) -> Result<Option<Lookup<'id>>, Error> {
-        for offset in 0..self.queries.len() {
-            let index = (self.local_cursor + offset) % self.queries.len();
-            let Some(mut state) = self.queries[index].state else {
-                continue;
-            };
+        self.next_local_if(|_| true)
+    }
+    /// Lease the oldest ready GET whose client can receive another result.
+    /// Ineligible queries keep their position and do not consume an attempt.
+    pub fn next_local_if(
+        &mut self,
+        mut eligible: impl FnMut(ClientId<'id>) -> bool,
+    ) -> Result<Option<Lookup<'id>>, Error> {
+        let mut cursor = self.work.local.front();
+        while let Some(slot) = cursor {
+            let row = &self.queries[slot.index()];
+            let state = row.state.as_ref().ok_or(Error::Stale)?;
             let Local::Ready(next_uid) = state.local else {
-                continue;
+                return Err(Error::Stale);
             };
-            if state.complete {
+            let client = self.client_id(state.client_slot)?;
+            if !eligible(client) {
+                cursor = row.links.local.next;
                 continue;
             }
             let attempt = self.attempt_serial.checked_add(1).ok_or(Error::Overflow)?;
-            let query = self.id(index, state);
-            let client = self.client_id(state);
-            state.local = Local::Pending { attempt, next_uid };
-            self.queries[index].state = Some(state);
+            let query = self.id(slot, state);
+            let mut state = *state;
+            state.local = Local::Pending(attempt);
+            self.set_state(slot, state);
             self.attempt_serial = attempt;
-            self.local_cursor = (index + 1) % self.queries.len();
             return Ok(Some(Lookup {
                 query,
                 client,
@@ -644,7 +884,7 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
     pub fn local_failed(&mut self, lookup: Lookup<'id>) -> Result<(), Error> {
         let mut state = self.lookup_state(lookup)?;
         state.local = Local::Ready(lookup.next_uid);
-        self.queries[lookup.query.slot].state = Some(state);
+        self.set_state(lookup.query.slot, state);
         Ok(())
     }
     fn finish_local(state: &mut State) {
@@ -659,7 +899,7 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
     pub fn local_end(&mut self, lookup: Lookup<'id>) -> Result<(), Error> {
         let mut state = self.lookup_state(lookup)?;
         Self::finish_local(&mut state);
-        self.queries[lookup.query.slot].state = Some(state);
+        self.set_state(lookup.query.slot, state);
         Ok(())
     }
     /// Stop this local phase after a permanent dependency failure while
@@ -675,7 +915,7 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
         if !state.local_only && state.network == Network::None {
             state.network = Network::Ready;
         }
-        self.queries[lookup.query.slot].state = Some(state);
+        self.set_state(lookup.query.slot, state);
         Ok(())
     }
     /// Prepare explicit advancement for a native on-demand failure, retaining the
@@ -697,13 +937,13 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
             reason,
         })
     }
-    /// Check/encode an actual local DATA without mutating query state. A type6
-    /// descriptor remains pending while native indexed-file work completes.
+    /// Validate actual local DATA and encode the reply prefix. Preparation may reserve space for
+    /// a digest; the cursor and seen set change only after queue admission.
+    /// A type 6 descriptor remains pending while indexed-file work completes.
     pub fn prepare_local(
-        &self,
+        &mut self,
         lookup: Lookup<'id>,
         record: Data<'_>,
-        output: &mut [u8],
         now: AbsoluteTime,
     ) -> Result<LocalResult<'id>, Error> {
         let state = self.lookup_state(lookup)?;
@@ -740,11 +980,9 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
             lookup.query,
             Origin::Local {
                 attempt: lookup.attempt,
-                cursor: lookup.next_uid,
                 advance: record.uid.checked_add(1),
             },
             result,
-            output,
             now,
         )? {
             Preparation::Reply(reply) => Ok(LocalResult::Reply(reply)),
@@ -752,12 +990,11 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
         }
     }
     fn prepare(
-        &self,
+        &mut self,
         state: State,
         query: QueryId<'id>,
         origin: Origin,
         result: ClientPut<'_>,
-        output: &mut [u8],
         now: AbsoluteTime,
     ) -> Result<Preparation<'id>, Error> {
         state.revision.checked_add(1).ok_or(Error::Overflow)?;
@@ -780,27 +1017,28 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
             if self.limits.expire_ublocks && result.expiration <= now {
                 return Ok(Preparation::Skip(SkipReason::Expired));
             }
-            let slot = &self.queries[query.slot];
-            if slot.seen[..slot.seen_len].binary_search(&digest).is_ok() {
+            let seen = &self.queries[query.slot.index()].seen;
+            if seen.contains(&digest) {
                 return Ok(Preparation::Skip(SkipReason::Duplicate));
-            }
-            if slot.seen_len == slot.seen.len() {
-                return Err(Error::Capacity);
             }
         } else if !bool::from(digest.ct_eq(&state.query)) {
             return Ok(Preparation::Skip(SkipReason::Invalid(
                 Error::Authentication,
             )));
         }
-        let bytes = Response::Put(result).encode(output)?;
+        let mut prefix = [0; CLIENT_PUT_PREFIX];
+        result.encode_prefix(&mut prefix)?;
+        if kind == BlockType::UBLOCK {
+            self.queries[query.slot.index()].seen.reserve(1)?;
+        }
         Ok(Preparation::Reply(PreparedReply {
             query,
-            client: self.client_id(state),
+            client: self.client_id(state.client_slot)?,
             revision: state.revision,
             origin,
             digest: (kind == BlockType::UBLOCK).then_some(digest),
             terminal: kind != BlockType::UBLOCK,
-            bytes,
+            prefix,
         }))
     }
     /// Commit a prepared response only after the native host retained its bytes on
@@ -809,19 +1047,11 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
     pub fn commit_reply(&mut self, reply: PreparedReply<'id>) -> Result<bool, Error> {
         let mut state = self.state(reply.query)?;
         self.client(reply.client)?;
-        if state.complete || self.client_id(state) != reply.client {
+        if state.complete || state.client_slot != reply.client.slot {
             return Err(Error::Stale);
         }
         let original = match reply.origin {
-            Origin::Local {
-                attempt, cursor, ..
-            } => {
-                state.local
-                    == Local::Pending {
-                        attempt,
-                        next_uid: cursor,
-                    }
-            }
+            Origin::Local { attempt, .. } => state.local == Local::Pending(attempt),
             Origin::Peer { attempt } => state.network == Network::Active(attempt),
         };
         if !original {
@@ -832,20 +1062,25 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
         }
         let revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
         if let Some(digest) = reply.digest {
-            insert_seen(&mut self.queries[reply.query.slot], digest)?;
+            self.queries[reply.query.slot.index()]
+                .seen
+                .insert_reserved(digest)?;
         }
         state.revision = revision;
         if reply.terminal {
             state.complete = true;
             state.local = Local::Exhausted;
-            state.network = Network::Dormant;
+            state.network = match state.network {
+                Network::Active(serial) => Network::Retiring(serial),
+                _ => Network::Dormant,
+            };
         } else if let Origin::Local { advance, .. } = reply.origin {
             match advance {
                 Some(uid) => state.local = Local::Ready(uid),
                 None => Self::finish_local(&mut state),
             }
         }
-        self.queries[reply.query.slot].state = Some(state);
+        self.set_state(reply.query.slot, state);
         Ok(state.complete)
     }
     /// Commit one prepared local skip after retaining its original diagnostic.
@@ -859,56 +1094,93 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
             Some(uid) => state.local = Local::Ready(uid),
             None => Self::finish_local(&mut state),
         }
-        self.queries[advance.lookup.query.slot].state = Some(state);
+        self.set_state(advance.lookup.query.slot, state);
         Ok(())
     }
     /// Lease one route only after the real local phase concluded. A port with no
     /// connected peers should park it with route_idle rather than manufacture a
     /// successful route or spin. Future topology availability can retry_route.
     pub fn next_route(&mut self) -> Result<Option<Route<'id>>, Error> {
-        for offset in 0..self.queries.len() {
-            let index = (self.route_cursor + offset) % self.queries.len();
-            let Some(mut state) = self.queries[index].state else {
-                continue;
-            };
-            if state.complete || state.local_only || state.network != Network::Ready {
-                continue;
-            }
-            let attempt = self.attempt_serial.checked_add(1).ok_or(Error::Overflow)?;
-            let query = self.id(index, state);
-            let descriptor = self.description(state);
-            state.network = Network::Active(attempt);
-            self.queries[index].state = Some(state);
-            self.attempt_serial = attempt;
-            self.route_cursor = (index + 1) % self.queries.len();
-            return Ok(Some(Route {
-                query,
-                descriptor,
-                attempt,
-            }));
+        let Some(slot) = self.work.route.front() else {
+            return Ok(None);
+        };
+        let mut state = self.queries[slot.index()].state.ok_or(Error::Stale)?;
+        let attempt = self.attempt_serial.checked_add(1).ok_or(Error::Overflow)?;
+        // Leave enough low bits to recover the query slot in constant time.
+        // The upper bits increase even when a lower slot is reused.
+        let serial = attempt
+            .checked_mul(self.route_slot_span)
+            .and_then(|base| base.checked_add(slot.index() as u64))
+            .ok_or(Error::Overflow)?;
+        let route = self.route_id(slot, &state, self.client_id(state.client_slot)?, serial);
+        state.network = Network::Active(serial);
+        self.set_state(slot, state);
+        self.attempt_serial = attempt;
+        Ok(Some(route))
+    }
+    /// Resolve a provider observation to its live original query and client.
+    /// Values from retired attempts, even in a reused slot, resolve to nothing.
+    #[must_use]
+    pub fn current_route(&self, serial: u64) -> Option<Route<'id>> {
+        let slot = Slot::from_index((serial & (self.route_slot_span - 1)) as usize)?;
+        let state = self.queries.get(slot.index())?.state.as_ref()?;
+        if state.complete || state.network != Network::Active(serial) {
+            return None;
         }
-        Ok(None)
+        let client = self.client_id(state.client_slot).ok()?;
+        Some(self.route_id(slot, state, client, serial))
+    }
+    /// Count routes retained for provider delivery or awaiting terminal release.
+    #[must_use]
+    pub const fn owned_routes(&self) -> usize {
+        self.work.owned_routes
     }
     /// Park an original real route after no peer/dependency availability or after
     /// its actual termination. No synthetic peer result or wire frame is emitted.
     pub fn route_idle(&mut self, route: Route<'id>) -> Result<(), Error> {
         let mut state = self.route_state(route)?;
         state.network = Network::Dormant;
-        self.queries[route.query.slot].state = Some(state);
+        self.set_state(route.query.slot, state);
         Ok(())
     }
-    /// Re-arm peer routing after an explicit topology/port retry decision. The
-    /// previous route token becomes stale; an active port must be canceled first.
+    /// Park routes when their provider retires, passing each revoked route to
+    /// the host. A retained result can keep its original route until it settles.
+    pub fn park_peer_routes(
+        &mut self,
+        retained: Option<Route<'id>>,
+        mut retire: impl FnMut(Route<'id>),
+    ) {
+        if self.work.owned_routes == 0 {
+            return;
+        }
+        for index in 0..self.queries.len() {
+            let Some(mut state) = self.queries[index].state else {
+                continue;
+            };
+            let Some(serial) = state.network.owner() else {
+                continue;
+            };
+            let Some(slot) = Slot::from_index(index) else {
+                continue;
+            };
+            let Ok(client) = self.client_id(state.client_slot) else {
+                continue;
+            };
+            let route = self.route_id(slot, &state, client, serial);
+            if retained == Some(route) {
+                continue;
+            }
+            state.network = Network::Dormant;
+            self.set_state(slot, state);
+            retire(route);
+        }
+    }
+    /// Re-arm inactive peer routing after an explicit topology or port retry.
+    /// An active attempt must settle through route_idle before it can be retried.
     pub fn retry_route(&mut self, query: QueryId<'id>) -> Result<(), Error> {
         let mut state = self.state(query)?;
-        if state.complete || state.local_only || state.local == Local::Assembling {
-            return Err(Error::InvalidInput);
-        }
-        if state.network == Network::None && state.local != Local::Exhausted {
-            return Err(Error::WouldBlock);
-        }
-        state.network = Network::Ready;
-        self.queries[query.slot].state = Some(state);
+        state.retry_route()?;
+        self.set_state(query.slot, state);
         Ok(())
     }
     /// Read the still-active original route and its current whole-result seen
@@ -918,17 +1190,27 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
         &self,
         route: Route<'id>,
     ) -> Result<(Search<'static>, &[[u8; 64]]), Error> {
-        self.route_state(route)?;
-        Ok((route.search(), self.seen(route.query)?))
+        let state = self.route_state(route)?;
+        let search = Search {
+            options: 0,
+            block_type: state.block_type,
+            anonymity: state.anonymity,
+            target: state.target,
+            query: state.query,
+            seen: &[],
+        };
+        Ok((
+            search,
+            self.queries[route.query.slot.index()].seen.as_slice(),
+        ))
     }
-    /// Validate/encode a candidate from the original active peer route. The
+    /// Validate a candidate from the active peer route and encode its reply prefix. The
     /// explicit local composition supplies transmission counters and timestamps;
-    /// this method forwards them without inferring their source or authority.
+    /// this method forwards them and reserves any digest space before admission.
     pub fn prepare_peer(
-        &self,
+        &mut self,
         route: Route<'id>,
         result: ClientPut<'_>,
-        output: &mut [u8],
         now: AbsoluteTime,
     ) -> Result<PeerResult<'id>, Error> {
         let state = self.route_state(route)?;
@@ -936,10 +1218,9 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
             state,
             route.query,
             Origin::Peer {
-                attempt: route.attempt,
+                attempt: route.serial,
             },
             result,
-            output,
             now,
         )? {
             Preparation::Reply(reply) => Ok(PeerResult::Reply(reply)),
@@ -951,80 +1232,48 @@ impl<'id, 'slots, 'seen> Service<'id, 'slots, 'seen> {
     /// Preserve the whole-block seen set and any original peer route.
     pub fn rescan(&mut self, query: QueryId<'id>) -> Result<(), Error> {
         let mut state = self.state(query)?;
-        if state.complete {
-            return Err(Error::InvalidInput);
-        }
-        match state.local {
-            Local::Interrupted => {}
-            _ if !matches!(state.block_type, BlockType::ANY | BlockType::UBLOCK) => {
-                return Err(Error::InvalidInput);
-            }
-            Local::Exhausted => {}
-            _ => return Err(Error::WouldBlock),
-        }
-        state.local = Local::Ready(0);
-        self.queries[query.slot].state = Some(state);
+        state.rescan()?;
+        self.set_state(query.slot, state);
         Ok(())
+    }
+    /// Schedule eligible local rescans and inactive route retries in one pass.
+    /// Already admitted local and peer work retains its original authority.
+    pub fn rescan_queries(&mut self) {
+        for index in 0..self.queries.len() {
+            let Some(mut state) = self.queries[index].state else {
+                continue;
+            };
+            let network = state.network;
+            let routing_changed = state.retry_route().is_ok() && network != state.network;
+            let local_scheduled = state.rescan().is_ok();
+            if (routing_changed || local_scheduled)
+                && let Some(slot) = Slot::from_index(index)
+            {
+                self.set_state(slot, state);
+            }
+        }
     }
     /// Whether a real terminal D/I result or local-only exhaustion completed this query.
     pub fn completed(&self, query: QueryId<'id>) -> Result<bool, Error> {
         self.state(query).map(|state| state.complete)
     }
-    /// Release completed query storage after retaining any terminal output bytes.
-    /// Active query cancellation is only via actual physical client disconnect.
-    pub fn release(&mut self, query: QueryId<'id>) -> Result<(), Error> {
-        if !self.state(query)?.complete {
+    /// Release a completed query after retaining any terminal output bytes.
+    /// Returns its revoked peer route, if any, for the host to cancel.
+    pub fn release(&mut self, query: QueryId<'id>) -> Result<Option<Route<'id>>, Error> {
+        let state = self.state(query)?;
+        if !state.complete {
             return Err(Error::WouldBlock);
         }
-        let slot = &mut self.queries[query.slot];
-        slot.state = None;
-        slot.seen_len = 0;
-        Ok(())
+        let client = self.client_id(state.client_slot)?;
+        let route = state
+            .network
+            .owner()
+            .map(|serial| self.route_id(query.slot, &state, client, serial));
+        self.clear_query(query.slot, client)?;
+        Ok(route)
     }
 }
 enum Preparation<'id> {
     Reply(PreparedReply<'id>),
     Skip(SkipReason),
-}
-fn reserve_seen(slot: &QuerySlot<'_>, input: &[u8]) -> Result<(), Error> {
-    let mut additions = 0_usize;
-    for (index, hash) in input.as_chunks::<64>().0.iter().enumerate() {
-        if slot.seen[..slot.seen_len].binary_search(hash).is_err()
-            && !input[..index * 64]
-                .as_chunks::<64>()
-                .0
-                .iter()
-                .any(|previous| previous == hash)
-        {
-            additions = additions.checked_add(1).ok_or(Error::Overflow)?;
-        }
-    }
-    if slot
-        .seen_len
-        .checked_add(additions)
-        .is_none_or(|count| count > slot.seen.len())
-    {
-        return Err(Error::Capacity);
-    }
-    Ok(())
-}
-fn append_seen(slot: &mut QuerySlot<'_>, input: &[u8]) -> Result<(), Error> {
-    for hash in input.as_chunks::<64>().0 {
-        insert_seen(slot, *hash)?;
-    }
-    Ok(())
-}
-fn insert_seen(slot: &mut QuerySlot<'_>, digest: [u8; 64]) -> Result<(), Error> {
-    match slot.seen[..slot.seen_len].binary_search(&digest) {
-        Ok(_) => Ok(()),
-        Err(index) => {
-            if slot.seen_len == slot.seen.len() {
-                return Err(Error::Capacity);
-            }
-            slot.seen.copy_within(index..slot.seen_len, index + 1);
-            slot.seen[index] = digest;
-            slot.seen_len += 1;
-            Ok(())
-        }
-    }
 }

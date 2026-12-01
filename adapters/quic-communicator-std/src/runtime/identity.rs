@@ -25,6 +25,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         self.register_queued = false;
         self.register_written = false;
         self.ready = false;
+        self.rows.discard_publications();
         self.restored = false;
         self.local_advertised = false;
         self.local_address_wire = 0;
@@ -42,8 +43,12 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             next,
             facts,
         });
-        for row in self.rows.iter_mut().flatten() {
-            capture_send(row)?;
+        let mut position = 0;
+        while let Some(mut edit) = self.rows.edit(position) {
+            position += 1;
+            let row = &mut *edit.row;
+            let link = row.link().and_then(|slot| self.links.get_mut(slot));
+            capture_send(row, link.as_deref())?;
             if let Some(send) = row.send.take()
                 && !send.orphaned
             {
@@ -59,36 +64,40 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                     unknown: send.unknown,
                 });
             }
-            if let Some(incoming) = row.incoming.take() {
+            if let Some(incoming) = edit.take_incoming() {
                 self.incoming_lost += 1;
                 observe(Event::IncomingRetired {
                     generation: facts.generation,
-                    flow_id: incoming.id,
+                    flow_id: incoming.id(),
                     written: incoming.written,
                 });
             }
-            drop(row.connecting.take());
-            if let Some(link) = &mut row.link {
+            let row = &mut *edit.row;
+            let was_closing = row.is_closing();
+            row.begin_close(Some(bound));
+            if let Some(link) = link {
                 link.close();
             }
-            if !row.closing {
+            if !was_closing {
                 observe(Event::QueueRetired {
                     epoch: self.epoch,
-                    queue: row.id,
+                    queue: row.id(),
                 });
             }
-            row.closing = true;
             row.advertised = false;
             row.down = true;
             row.down_written = true;
             row.input = None;
-            row.retire_hard = Some(row.retire_hard.map_or(bound, |old| old.min(bound)));
         }
-        for row in self.rows.iter().flatten() {
+        self.rows.reclaim();
+        for row in self.rows.values() {
             self.endpoint
                 .as_mut()
                 .ok_or(Protocol::Closed)?
-                .retire_driver_at(&row.driver, row.retire_hard.ok_or(Protocol::Conflict)?)?;
+                .retire_driver_at(
+                    &row.driver,
+                    row.retire_deadline().ok_or(Protocol::Conflict)?,
+                )?;
         }
         Ok(())
     }
@@ -100,18 +109,21 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             return Ok(false);
         }
         let mut progress = false;
-        for i in 0..self.rows.len() {
-            if self.rows[i].is_none() {
-                continue;
-            }
-            if self.driver_retired(i, Instant::now())? {
-                let forced = self.reap_row(i, observe)?;
+        let mut position = 0;
+        while let Some((slot, _)) = self.rows.at(position) {
+            if self.driver_retired(slot, Instant::now())? {
+                let forced = self.reap_row(slot, observe)?;
                 self.identity_forced_drivers += usize::from(forced);
                 progress = true;
+            } else {
+                position += 1;
             }
         }
-        if self.rows.iter().all(Option::is_none) {
-            if !self.loans.available() {
+        if self.rows.deadline() <= Instant::now() {
+            self.rows.refresh_deadline();
+        }
+        if self.rows.is_empty() {
+            if !self.links.available() {
                 return Err(Protocol::Conflict.into());
             }
             if self.identity.can_admit() {

@@ -4,7 +4,7 @@
 //! `gnunet-service-statistics.c:321-455`. Names are two NUL-terminated byte
 //! strings. GET has no request ID, so one connection has one outstanding GET.
 use gnunet_types::Error;
-use gnunet_wire::official::{Frame, MessageHeader, MessageType, message_type};
+use gnunet_wire::official::{Frame, HEADER_LEN, MessageHeader, MessageType, message_type};
 
 /// Persistence flag in VALUE's UID; different from SET's persistence flag.
 pub const PERSIST_BIT: u32 = 1 << 31;
@@ -141,21 +141,33 @@ pub struct Set<'a> {
     pub value: u64,
 }
 impl Set<'_> {
-    /// Encode the exact upstream SET layout, with preflight capacity validation.
-    pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
+    /// Size of the header, flags and value before the two terminated names.
+    pub const FIXED_SIZE: usize = HEADER_LEN + 4 + 8;
+
+    fn header(self) -> Result<MessageHeader, Error> {
         let body_len = self
             .selector
             .payload_len()?
-            .checked_add(12)
+            .checked_add(Self::FIXED_SIZE - HEADER_LEN)
             .ok_or(Error::Overflow)?;
-        let header = MessageHeader::new(message_type::STATISTICS_SET, body_len)?;
+        MessageHeader::new(message_type::STATISTICS_SET, body_len)
+    }
+
+    /// Validate the names and return the complete SET size without encoding it.
+    pub fn encoded_len(self) -> Result<usize, Error> {
+        Ok(self.header()?.size())
+    }
+
+    /// Encode the exact upstream SET layout, with preflight capacity validation.
+    pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
+        let header = self.header()?;
         if output.len() < header.size() {
             return Err(Error::Capacity);
         }
         header.encode(output)?;
         output[4..8].copy_from_slice(&self.flags.to_be_bytes());
         output[8..16].copy_from_slice(&self.value.to_be_bytes());
-        write_names(self.selector, &mut output[16..header.size()]);
+        write_names(self.selector, &mut output[Self::FIXED_SIZE..header.size()]);
         Ok(header.size())
     }
 }

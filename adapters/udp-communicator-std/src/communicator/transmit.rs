@@ -2,9 +2,60 @@
 use super::*;
 
 impl Communicator<'_> {
+    pub(super) fn completion_endpoint(&self, completion: &Completion) -> Result<&Endpoint, Error> {
+        self.endpoints
+            .get(completion.endpoint)
+            .filter(|endpoint| endpoint.generation() == completion.generation)
+            .ok_or(Error::Stale)
+    }
+
+    fn pending_for(&self, index: Slot, endpoint: &Endpoint) -> Result<Option<Slot>, Error> {
+        let Some(slot) = self
+            .sockets
+            .get(endpoint.socket())
+            .and_then(DatagramSocket::pending_completion)
+        else {
+            return Ok(None);
+        };
+        let completion = self.completions.get(slot).ok_or(Error::Stale)?;
+        if completion.endpoint != index {
+            return Ok(None);
+        }
+        if completion.generation != endpoint.generation() {
+            return Err(Error::Stale);
+        }
+        Ok(Some(slot))
+    }
+
+    fn remove_completion(&mut self, slot: Slot) -> Result<Completion, Error> {
+        let completion = self
+            .completions
+            .remove_retaining_initial_capacity(slot)
+            .ok_or(Error::Stale)?;
+        self.completions.reclaim_sparse_capacity();
+        Ok(completion)
+    }
+
+    pub(super) fn cancel_completion(&mut self, slot: Slot) -> Result<Completion, Error> {
+        let completion = self.completions.get(slot).ok_or(Error::Stale)?;
+        let endpoint = self.completion_endpoint(completion)?;
+        let target = endpoint.target();
+        let index = endpoint.socket();
+        let socket = self.sockets.get_mut(index).ok_or(Error::Stale)?;
+        if socket.pending_completion() != Some(slot)
+            || socket.pending().is_none_or(|(actual, packet)| {
+                actual != target || packet.operation() != completion.operation
+            })
+        {
+            return Err(Error::Stale);
+        }
+        drop(socket.cancel_send());
+        self.remove_completion(slot)
+    }
+
     pub(super) fn fail_endpoint_send(
         &mut self,
-        index: usize,
+        index: Slot,
         failure: OwnedFrame,
     ) -> Result<(), Error> {
         // A negative SEND result makes TRANSPORT discard the QID. Both KX
@@ -12,11 +63,11 @@ impl Communicator<'_> {
         // credit or make a later CREATE appear to have a live queue. Preserve
         // the original failure first, then let bounded maintenance drain the
         // existing generation's completion and DOWNs without replaying it.
-        if self.endpoints.get(index).is_none_or(Option::is_none) {
+        if self.endpoints.get(index).is_none() {
             return Err(Error::Stale);
         }
         self.push(failure, Origin::Effect)?;
-        self.endpoints[index].as_mut().ok_or(Error::Stale)?.retiring = true;
+        self.endpoints.mark_retiring(index)?;
         Ok(())
     }
 
@@ -25,61 +76,64 @@ impl Communicator<'_> {
         cx: &mut Context<'_>,
         now: u64,
     ) -> Poll<Result<Activity, Failure>> {
-        for offset in 0..self.sockets.len() {
-            let socket = (self.tx_cursor + offset) % self.sockets.len();
-            let Some(completion) = self.completions[socket].as_ref() else {
-                continue;
-            };
+        let mut round = self.completions.round_from(self.tx_cursor);
+        while let Some(slot) = round.next(&self.completions) {
+            let completion = self.completions.get(slot).ok_or(Error::Stale)?;
             let index = completion.endpoint;
-            let endpoint = self.endpoints[index].as_ref().ok_or(Error::Stale)?;
-            if endpoint.generation != completion.generation {
+            let endpoint = self.completion_endpoint(completion)?;
+            let socket = endpoint.socket();
+            let target = endpoint.target();
+            let live = self.endpoints.live_at(endpoint, now);
+            let native = self.sockets.get_mut(socket).ok_or(Error::Stale)?;
+            if native.pending_completion() != Some(slot) {
                 return Poll::Ready(Err(Error::Stale.into()));
             }
             // A retained send can outlive its preparation while the socket is
             // backpressured. Check the same live endpoint's actual ACK target
             // before every native retry, even when transmission wins the fair
             // turn before maintenance. Retirement preserves the original failure.
-            if endpoint.retiring
-                || now.saturating_sub(endpoint.last_ack)
-                    >= self.configuration.transmit.acknowledgement_timeout_us
-            {
-                if let Some(activity) = self.retire_endpoint(index)? {
-                    self.tx_cursor = (socket + 1) % self.sockets.len();
+            if !live {
+                if let Some(activity) = self.retire_endpoint(index, None)? {
+                    self.tx_cursor = slot.after();
                     return Poll::Ready(Ok(activity));
                 }
                 continue;
             }
-            let result = match self.sockets[socket].poll_send(cx) {
+            let result = match native.poll_send(cx) {
                 Poll::Pending => continue,
                 Poll::Ready(result) => result,
             };
-            self.tx_cursor = (socket + 1) % self.sockets.len();
-            let completion = self.completions[socket].take().ok_or(Error::Stale)?;
+            self.tx_cursor = slot.after();
+            let completion = if result.is_ok() {
+                self.remove_completion(slot)?
+            } else {
+                self.cancel_completion(slot)?
+            };
+            let peer = completion.callback.peer;
             match result {
                 Ok(sent) => {
-                    if sent.operation != completion.operation || sent.target != completion.target {
-                        self.fail_endpoint_send(index, completion.failure)?;
+                    if sent.operation != completion.operation || sent.target != target {
+                        self.fail_endpoint_send(index, completion.callback.finish(false)?)?;
                         return Poll::Ready(Err(Error::Stale.into()));
                     }
-                    self.push(completion.success, Origin::Effect)?;
+                    self.push(completion.callback.finish(true)?, Origin::Effect)?;
                     return Poll::Ready(Ok(Activity::NativeSent {
-                        peer: completion.peer,
-                        target: completion.target,
+                        peer,
+                        target,
                         mode: completion.mode,
                         bytes: sent.bytes,
                     }));
                 }
                 Err(error) => {
-                    drop(self.sockets[socket].cancel_send());
-                    self.fail_endpoint_send(index, completion.failure)?;
+                    self.fail_endpoint_send(index, completion.callback.finish(false)?)?;
                     return match error {
                         SocketError::Io(error)
                             if gnunet_native::network::isolated_datagram_send_error(&error) =>
                         {
                             Poll::Ready(Ok(Activity::SendError {
                                 socket,
-                                peer: completion.peer,
-                                target: completion.target,
+                                peer,
+                                target,
                                 error,
                             }))
                         }
@@ -90,60 +144,51 @@ impl Communicator<'_> {
         }
         Poll::Pending
     }
-    pub(super) fn retire_endpoint(&mut self, index: usize) -> Result<Option<Activity>, Failure> {
-        if self.endpoints[index].as_ref().is_some_and(|endpoint| {
-            endpoint.source_generation != self.publication_source.generation
-        }) {
-            return self.drop_detached_endpoint(index).map(Some);
-        }
-        let Some(endpoint) = self.endpoints[index].as_mut() else {
+    pub(super) fn retire_endpoint(
+        &mut self,
+        index: Slot,
+        room: Option<Budget>,
+    ) -> Result<Option<Activity>, Failure> {
+        let Some(endpoint) = self.endpoints.get(index) else {
             return Ok(None);
         };
+        let queues = endpoint.queues();
+        if queues.source != self.publication_source.generation {
+            self.remove_endpoint(index)?;
+            return Ok(Some(Activity::Retired));
+        }
         // Retirement is terminal for this generation, including while failure
         // and queue-down effects are backpressured. No later ACK or command may
         // revive the sender between those bounded steps.
-        endpoint.retiring = true;
-        let endpoint = self.endpoints[index].as_ref().ok_or(Error::Stale)?;
-        let socket = endpoint.socket;
-        let has_completion = self.completions[socket].as_ref().is_some_and(|completion| {
-            completion.endpoint == index && completion.generation == endpoint.generation
-        });
-        if has_completion {
+        let held = self.pending_for(index, endpoint)?;
+        if let Some(slot) = held {
+            self.endpoints.mark_retiring(index)?;
             // Release this completion's reserved slots with its original failure
             // first. Requiring both queue-down frames in the same step can exceed
             // the valid four-frame budget while another socket also owns a TX.
-            if !self.room_without(1, 52, Some(socket)) {
+            if !self.room_without(1, transport::SEND_RESULT_BYTES, Some(slot)) {
                 return Ok(None);
             }
-            let completion = self.completions[socket].take().ok_or(Error::Stale)?;
-            drop(self.sockets[socket].cancel_send());
-            self.push(completion.failure, Origin::Effect)?;
+            let completion = self.cancel_completion(slot)?;
+            self.push(completion.callback.finish(false)?, Origin::Effect)?;
             return Ok(Some(Activity::Command));
         }
-        let frames = 1 + usize::from(endpoint.boxed.is_some());
-        let bytes = 40 + usize::from(endpoint.boxed.is_some()) * 40;
-        if !self.room(frames, bytes) {
+        let room = room.unwrap_or_else(|| self.effect_room(None).unwrap_or_default());
+        if !queues.downs().fits(room) {
+            self.endpoints.block_withdrawal(index)?;
             return Ok(None);
         }
-        let queue = Self::queue_for(endpoint, endpoint.kx, 0, false)?;
-        let kx = frozen(40, |out| queue.down(out))?;
-        let boxed = if let Some(id) = endpoint.boxed {
-            let queue = Self::queue_for(endpoint, id, 0, true)?;
-            Some(frozen(40, |out| queue.down(out))?)
+        self.endpoints.mark_retiring(index)?;
+        let endpoint = self.endpoints.get(index).ok_or(Error::Stale)?;
+        let queue = endpoint.queue(queues.kx, 0, false)?;
+        let kx = frozen(transport::QUEUE_DOWN_BYTES, |out| queue.down(out))?;
+        let boxed = if let Some(id) = queues.boxed {
+            let queue = endpoint.queue(id, 0, true)?;
+            Some(frozen(transport::QUEUE_DOWN_BYTES, |out| queue.down(out))?)
         } else {
             None
         };
-        let mut endpoint = self.endpoints[index].take().ok_or(Error::Stale)?;
-        endpoint.sender.close();
-        if socket >= self.defaults
-            && !self
-                .endpoints
-                .iter()
-                .flatten()
-                .any(|other| other.socket == socket)
-        {
-            self.sockets[socket].close();
-        }
+        self.remove_endpoint(index)?;
         self.push(kx, Origin::Effect)?;
         if let Some(frame) = boxed {
             self.push(frame, Origin::Effect)?;
@@ -154,5 +199,26 @@ impl Communicator<'_> {
             self.restore_fence = self.next_effect;
         }
         Ok(Some(Activity::Retired))
+    }
+
+    pub(super) fn remove_endpoint(&mut self, index: Slot) -> Result<(), Error> {
+        let endpoint = self.endpoints.get(index).ok_or(Error::Stale)?;
+        if self.pending_for(index, endpoint)?.is_some() {
+            return Err(Error::Stale);
+        }
+        let mut removed = self.endpoints.remove(index).ok_or(Error::Stale)?;
+        removed.endpoint.sender.close();
+        if removed.last_for_peer {
+            self.peers
+                .routes_gone(removed.endpoint.sender.peer(), self.last_clock);
+        }
+        let socket = removed.endpoint.socket();
+        if !self.closing
+            && socket >= self.sockets.defaults().len()
+            && !self.endpoints.uses_socket(socket)
+        {
+            self.sockets.remove_scan(socket);
+        }
+        Ok(())
     }
 }

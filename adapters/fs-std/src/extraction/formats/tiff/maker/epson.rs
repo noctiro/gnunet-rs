@@ -36,12 +36,7 @@ pub(super) fn visit<E>(
     else {
         return Ok(());
     };
-    for selected in fields
-        .rows
-        .iter()
-        .flatten()
-        .filter(|selected| !selected.duplicate)
-    {
+    for selected in fields.entries().filter(|selected| !selected.duplicate) {
         let row = selected.row;
         let owned = row.external_offset().is_none_or(|offset| {
             offset >= start

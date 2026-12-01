@@ -9,8 +9,8 @@ use gnunet_session_crypto::exchange::EcdheSecret;
 use gnunet_tcp_communicator_core::{
     registry::{Registry, Slot},
     session::{
-        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, Policy, ResultKind, Scope, Session,
-        Time,
+        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, Policy, REPLAY_CAPACITY,
+        ReplaySlot, ResultKind, Scope, Session, Time,
     },
     wire,
 };
@@ -32,28 +32,17 @@ fn linear_admission_rejects_second_constructor_and_foreign_retirement() -> Resul
     let identity = Identity::new(&key, &ex)?;
     let mut policy = Policy::reference(NonZeroUsize::new(1).ok_or(Error::Capacity)?);
     policy.max_backpressure = 1;
-    let (mut arx, mut atx, mut apl) = (
-        vec![0; wire::MAX_RECORD],
-        vec![0; CIPHERTEXT_CAPACITY],
-        vec![0; wire::MAX_RECORD],
-    );
-    let (mut brx, mut btx, mut bpl) = (
-        vec![0; wire::MAX_RECORD],
-        vec![0; CIPHERTEXT_CAPACITY],
-        vec![0; wire::MAX_RECORD],
-    );
+    let (mut arx, mut atx) = (vec![0; wire::MAX_RECORD], vec![0; CIPHERTEXT_CAPACITY]);
+    let (mut brx, mut btx) = (vec![0; wire::MAX_RECORD], vec![0; CIPHERTEXT_CAPACITY]);
     let (mut ac, mut bc) = ([CompletionSlot::default()], [CompletionSlot::default()]);
+    let mut a_replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
+    let mut b_replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
     let admission = registry.session(id)?;
     assert_eq!(registry.session(id).map(|_| ()), Err(Error::NotReady));
     let mut first = Session::managed(
         admission,
         identity,
-        Buffers {
-            receive: &mut arx,
-            transmit: &mut atx,
-            plaintext: &mut apl,
-            completions: &mut ac,
-        },
+        Buffers::borrowed(&mut arx, &mut atx, &mut ac, &mut a_replay),
         policy,
         Time { now: 0, signed: 0 },
         &mut NoEntropy,
@@ -64,12 +53,7 @@ fn linear_admission_rejects_second_constructor_and_foreign_retirement() -> Resul
         &mut foreign_scope,
         identity,
         None,
-        Buffers {
-            receive: &mut brx,
-            transmit: &mut btx,
-            plaintext: &mut bpl,
-            completions: &mut bc,
-        },
+        Buffers::borrowed(&mut brx, &mut btx, &mut bc, &mut b_replay),
         policy,
         Time { now: 0, signed: 0 },
         &mut NoEntropy,

@@ -1,8 +1,7 @@
 //! Exact active TNG network framing from v0.29.1 production TRANSPORT handlers.
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
-use gnunet_wire::official::Frame;
-use gnunet_wire::official::{MessageHeader, MessageType};
+use gnunet_wire::official::{Frame, MessageHeader, MessageType, message_type as mt};
 
 /// Validation signature purpose in the official GANA purpose registry.
 pub const CHALLENGE_PURPOSE: u32 = 35;
@@ -229,6 +228,8 @@ impl Flow {
         out
     }
 }
+pub(crate) const RELIABLE_HEADER_LEN: usize = 24;
+
 /// One complete reliability envelope with the UUID of this transmission attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Reliable<'a> {
@@ -244,7 +245,7 @@ impl<'a> Reliable<'a> {
     /// A zero countdown requests an immediate remote acknowledgement.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
         Frame::decode(self.message)?;
-        let size = 24usize
+        let size = RELIABLE_HEADER_LEN
             .checked_add(self.message.len())
             .ok_or(Error::Overflow)?;
         if size > usize::from(u16::MAX) {
@@ -255,8 +256,8 @@ impl<'a> Reliable<'a> {
         }
         header(output, 1216, size)?;
         output[4..8].copy_from_slice(&self.countdown.to_be_bytes());
-        output[8..24].copy_from_slice(&self.uuid);
-        output[24..size].copy_from_slice(self.message);
+        output[8..RELIABLE_HEADER_LEN].copy_from_slice(&self.uuid);
+        output[RELIABLE_HEADER_LEN..size].copy_from_slice(self.message);
         Ok(size)
     }
     /// Decode and validate the complete nested frame.
@@ -265,7 +266,7 @@ impl<'a> Reliable<'a> {
         if f.header().message_type().value() != 1216 {
             return Err(Error::Malformed);
         }
-        let message = input.get(24..).ok_or(Error::Truncated)?;
+        let message = input.get(RELIABLE_HEADER_LEN..).ok_or(Error::Truncated)?;
         Frame::decode(message)?;
         Ok(Self {
             countdown: u32_at(input, 4)?,
@@ -294,6 +295,21 @@ impl<'a> Fragment<'a> {
     /// Encode one exact official fragment without allocating or changing IDs.
     /// The fragment body is a slice of the original frame, not a nested envelope.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
+        let size = self.wire_len()?;
+        let output = output.get_mut(..size).ok_or(Error::Capacity)?;
+        let (prefix, body) = output.split_at_mut(FRAGMENT_HEADER_LEN);
+        self.write_prefix(size, prefix)?;
+        body.copy_from_slice(self.body);
+        Ok(size)
+    }
+
+    pub(crate) fn encode_prefix(self) -> Result<[u8; FRAGMENT_HEADER_LEN], Error> {
+        let mut prefix = [0; FRAGMENT_HEADER_LEN];
+        self.write_prefix(self.wire_len()?, &mut prefix)?;
+        Ok(prefix)
+    }
+
+    fn wire_len(self) -> Result<usize, Error> {
         let size = FRAGMENT_HEADER_LEN
             .checked_add(self.body.len())
             .ok_or(Error::Overflow)?;
@@ -306,21 +322,21 @@ impl<'a> Fragment<'a> {
         {
             return Err(Error::Malformed);
         }
-        if output.len() < size {
-            return Err(Error::Capacity);
-        }
-        header(output, 1214, size)?;
+        Ok(size)
+    }
+
+    fn write_prefix(self, size: usize, output: &mut [u8]) -> Result<(), Error> {
+        MessageHeader::from_total_size(mt::TRANSPORT_FRAGMENT, size)?.encode(output)?;
         output[4..6].copy_from_slice(&self.offset.to_be_bytes());
         output[6..8].copy_from_slice(&self.total.to_be_bytes());
         output[8..24].copy_from_slice(&self.ack);
         output[24..32].copy_from_slice(&self.message_id);
-        output[FRAGMENT_HEADER_LEN..size].copy_from_slice(self.body);
-        Ok(size)
+        Ok(())
     }
     /// Validate nonempty bounded fragment bytes before reassembly.
     pub fn decode(input: &'a [u8]) -> Result<Self, Error> {
         let f = Frame::decode(input)?;
-        if f.header().message_type().value() != 1214 {
+        if f.header().message_type() != mt::TRANSPORT_FRAGMENT {
             return Err(Error::Malformed);
         }
         let offset = u16::from_be_bytes(bytes(input, 4)?);

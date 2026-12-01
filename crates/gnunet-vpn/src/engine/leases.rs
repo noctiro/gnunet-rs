@@ -1,21 +1,21 @@
 //! Actual bounded IPC response/address leases; no phantom route/connect success.
 use super::*;
+
+fn retain_lease(
+    leases: &mut IndexedRows<'_, LeaseSlot>,
+    expiry: &mut Expiry,
+    activity: Option<MonoInstant>,
+    row: usize,
+    address: Address,
+    lease: LeaseState,
+) -> Result<(), Error> {
+    let release = lease.release_gate(activity);
+    leases.replace(row, address, lease)?;
+    expiry.note_lease(release);
+    Ok(())
+}
+
 impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
-    /// Call only for an actual accepted original IPC MQ, never from a wire RID.
-    pub fn attach_client(&mut self) -> Result<Client<'id>, Error> {
-        let row = self
-            .store
-            .clients
-            .iter()
-            .position(|c| c.state.is_none())
-            .ok_or(Error::Capacity)?;
-        let serial = self.serial()?;
-        self.store.clients[row].state = Some(ClientState {
-            serial,
-            pending: None,
-        });
-        Ok(Client(self.handle(Reference { row, serial })))
-    }
     fn allocation_address(
         &self,
         prefix: Prefix,
@@ -26,8 +26,8 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         let max = self
             .store
             .leases
-            .len()
-            .checked_add(self.store.flows.len())
+            .capacity()
+            .checked_add(self.store.flows.capacity())
             .and_then(|n| n.checked_add(4))
             .ok_or(Error::Overflow)?;
         let mask = prefix.mask()?;
@@ -48,12 +48,12 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
             {
                 continue;
             }
-            if self.store.leases.iter().enumerate().any(|(i, l)| {
-                i != victim
-                    && l.state.is_some_and(|l| {
-                        l.address == candidate && l.owns_address(now, self.last_activity)
-                    })
-            }) {
+            if self
+                .store
+                .leases
+                .matching(|address| address.cmp(&candidate))
+                .any(|(row, l)| row != victim && l.state.owns_address(now, self.last_activity))
+            {
                 continue;
             }
             // A lease may expire/evict, but an original active tuple still owns
@@ -61,8 +61,9 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
             if self
                 .store
                 .flows
-                .iter()
-                .any(|f| f.state.is_some_and(|f| f.tuple.destination == candidate))
+                .matching(|tuple| tuple.destination.cmp(&candidate))
+                .next()
+                .is_some()
             {
                 continue;
             }
@@ -72,23 +73,15 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     }
 
     fn available_lease(&self, now: AbsoluteTime) -> Option<usize> {
-        self.store
-            .leases
-            .iter()
-            .position(|l| l.state.is_none())
-            .or_else(|| {
-                self.store
-                    .leases
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, l)| {
-                        l.state
-                            .filter(|l| !l.owns_address(now, self.last_activity))
-                            .map(|l| (i, l.used))
-                    })
-                    .min_by_key(|(_, used)| *used)
-                    .map(|(i, _)| i)
-            })
+        self.store.leases.vacant().or_else(|| {
+            self.store
+                .leases
+                .iter()
+                .filter(|(_, l)| !l.state.owns_address(now, self.last_activity))
+                .map(|(row, l)| (row, l.state.used))
+                .min_by_key(|(_, used)| *used)
+                .map(|(i, _)| i)
+        })
     }
 
     const fn prefix(&self, family: Family) -> Option<Prefix> {
@@ -112,17 +105,14 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         until: AbsoluteTime,
     ) -> Option<(Address, AbsoluteTime)> {
         self.current_tun().ok()?;
-        self.store
-            .leases
-            .iter()
-            .filter_map(|slot| slot.state)
-            .find_map(|lease| {
-                (matches!(lease.publication, LeasePublication::LocalPublished)
-                    && lease.target == Target::Internet(destination)
-                    && lease.address.family() == destination.family()
-                    && lease.expires > until)
-                    .then_some((lease.address, lease.expires))
-            })
+        self.store.leases.iter().find_map(|(_, entry)| {
+            let lease = &entry.state;
+            (lease.publication() == Some(LeasePublication::Published)
+                && lease.target() == Target::Internet(destination)
+                && entry.key.family() == destination.family()
+                && lease.expires > until)
+                .then_some((entry.key, lease.expires))
+        })
     }
 
     /// Reserve a same-family Internet address for a native reply. Pass the
@@ -164,14 +154,22 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
                 serial: self.serial()?,
             }
         };
-        self.store.leases[row].state = Some(LeaseState {
-            serial: original.serial,
+        retain_lease(
+            &mut self.store.leases,
+            &mut self.expiry,
+            self.last_activity,
+            row,
             address,
-            target: Target::Internet(destination),
-            expires,
-            used: now,
-            publication: LeasePublication::Reserved,
-        });
+            LeaseState {
+                serial: original.serial,
+                target: LeaseTarget::Native {
+                    destination,
+                    publication: LeasePublication::Reserved,
+                },
+                expires,
+                used: now,
+            },
+        )?;
         Ok((Reservation(self.handle(original)), address))
     }
 
@@ -184,8 +182,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         self.store
             .leases
             .get(original.row)
-            .and_then(|slot| slot.state)
-            .filter(|lease| lease.serial == original.serial && lease.publication == phase)
+            .filter(|lease| lease.serial == original.serial && lease.publication() == Some(phase))
             .map(|_| original)
             .ok_or(Error::StaleGeneration)
     }
@@ -204,19 +201,15 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
             .store
             .leases
             .iter()
-            .filter_map(|slot| slot.state)
-            .any(|lease| lease.serial == original.serial && lease.expires <= now)
+            .any(|(_, lease)| lease.state.serial == original.serial && lease.state.expires <= now)
         {
             return Err(Error::Deadline);
         }
-        for lease in self
-            .store
-            .leases
-            .iter_mut()
-            .filter_map(|slot| slot.state.as_mut())
-        {
-            if lease.serial == original.serial {
-                lease.publication = LeasePublication::Armed;
+        for lease in self.store.leases.states_mut() {
+            if lease.serial == original.serial
+                && let Some(publication) = lease.publication_mut()
+            {
+                *publication = LeasePublication::Armed;
             }
         }
         Ok(())
@@ -227,14 +220,11 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// the group is armed again under the current time and route checks.
     pub fn defer_reservations(&mut self, token: Reservation<'id>) -> Result<(), Error> {
         let original = self.reservation(token, LeasePublication::Armed)?;
-        for lease in self
-            .store
-            .leases
-            .iter_mut()
-            .filter_map(|slot| slot.state.as_mut())
-        {
-            if lease.serial == original.serial {
-                lease.publication = LeasePublication::Reserved;
+        for lease in self.store.leases.states_mut() {
+            if lease.serial == original.serial
+                && let Some(publication) = lease.publication_mut()
+            {
+                *publication = LeasePublication::Reserved;
             }
         }
         Ok(())
@@ -254,44 +244,65 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         } else {
             self.reservation(token, LeasePublication::Armed)?
         };
-        let publication = match outcome {
-            ReservationOutcome::Unsent => None,
-            ReservationOutcome::Submitted => Some(LeasePublication::LocalPublished),
-            ReservationOutcome::Uncertain { deadline } => {
-                Some(LeasePublication::Uncertain(deadline))
-            }
+        let belongs = |lease: &LeaseState| {
+            lease.serial == original.serial
+                && matches!(
+                    lease.publication(),
+                    Some(LeasePublication::Reserved | LeasePublication::Armed)
+                )
         };
-        for row in 0..self.store.leases.len() {
-            if let Some(mut lease) = self.store.leases[row].state.filter(|lease| {
-                lease.serial == original.serial
-                    && matches!(
-                        lease.publication,
-                        LeasePublication::Reserved | LeasePublication::Armed
-                    )
-            }) {
-                let Some(publication) = publication else {
-                    self.store.leases[row].state = None;
-                    continue;
-                };
-                lease.publication = publication;
-                if publication == LeasePublication::LocalPublished
-                    && let Some(previous) = self
-                        .store
-                        .leases
-                        .iter_mut()
-                        .filter_map(|slot| slot.state.as_mut())
-                        .find(|existing| {
-                            existing.publication == LeasePublication::LocalPublished
-                                && existing.address == lease.address
-                                && existing.target == lease.target
-                        })
-                {
-                    previous.expires = previous.expires.max(lease.expires);
-                    previous.used = previous.used.max(lease.used);
-                    self.store.leases[row].state = None;
-                } else {
-                    self.store.leases[row].state = Some(lease);
-                }
+        let publication = match outcome {
+            ReservationOutcome::Unsent => {
+                self.store.leases.remove_where(belongs);
+                return Ok(());
+            }
+            ReservationOutcome::Submitted => LeasePublication::Published,
+            ReservationOutcome::Uncertain { deadline } => LeasePublication::Uncertain(deadline),
+        };
+        for row in 0..self.store.leases.span() {
+            let Some(entry) = self
+                .store
+                .leases
+                .entry(row)
+                .filter(|entry| belongs(&entry.state))
+            else {
+                continue;
+            };
+            let lease = &entry.state;
+            let previous_row = if publication == LeasePublication::Published {
+                self.store
+                    .leases
+                    .matching(|address| address.cmp(&entry.key))
+                    .find_map(|(row, entry)| {
+                        (entry.state.publication() == Some(LeasePublication::Published)
+                            && entry.state.target() == lease.target())
+                        .then_some(row)
+                    })
+            } else {
+                None
+            };
+            if let Some(previous_row) = previous_row {
+                let (expires, used) = (lease.expires, lease.used);
+                let previous = self
+                    .store
+                    .leases
+                    .get_mut(previous_row)
+                    .ok_or(Error::StaleGeneration)?;
+                previous.expires = previous.expires.max(expires);
+                previous.used = previous.used.max(used);
+                self.store
+                    .leases
+                    .remove(row)
+                    .ok_or(Error::StaleGeneration)?;
+            } else {
+                let lease = self
+                    .store
+                    .leases
+                    .get_mut(row)
+                    .ok_or(Error::StaleGeneration)?;
+                *lease.publication_mut().ok_or(Error::StaleGeneration)? = publication;
+                self.expiry
+                    .note_lease(lease.release_gate(self.last_activity));
             }
         }
         Ok(())
@@ -391,178 +402,82 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         if result_af != 0 {
             self.limits.ipc_af.family(result_af)?;
         }
+        let list = self.store.clients[c.row]
+            .state
+            .as_ref()
+            .ok_or(Error::StaleGeneration)?
+            .requests;
         if self
             .store
             .requests
-            .iter()
-            .any(|r| r.state.is_some_and(|r| r.client == c && r.id == id))
+            .for_client(list)
+            .any(|(_, request)| request.id == id)
         {
             return Err(Error::Conflict);
         }
-        let row = self
-            .store
-            .requests
-            .iter()
-            .position(|r| r.state.is_none())
-            .ok_or(Error::Capacity)?;
+        if self.store.requests.is_full() {
+            return Err(Error::Capacity);
+        }
         // Never silently retarget an unexpired virtual address retained by an
         // application. Bounded exhaustion returns official AF_UNSPEC failure.
-        let victim = self.available_lease(now);
-        let address =
-            if policy == Allocation::Denied || expires <= now || self.current_tun().is_err() {
-                None
-            } else if let Some(victim) = victim {
-                self.choose_address(result_af, victim, now)?
-            } else {
-                None
-            };
+        let address = if policy == Allocation::Allowed
+            && expires > now
+            && self.current_tun().is_ok()
+            && let Some(row) = self.available_lease(now)
+        {
+            self.choose_address(result_af, row, now)?
+                .map(|address| (row, address))
+        } else {
+            None
+        };
         self.preflight(if address.is_some() { 2 } else { 1 })?;
         let mut bytes = [0; 32];
         let len = Response {
             request_id: id,
-            address,
+            address: address.map(|(_, address)| address),
         }
         .encode_with_profile(&mut bytes, self.limits.ipc_af)?;
-        let serial = self.serial()?;
-        let lease = if let (Some(address), Some(victim)) = (address, victim) {
-            let serial = self.serial()?;
-            let r = Reference {
-                row: victim,
-                serial,
-            };
-            self.store.leases[victim].state = Some(LeaseState {
-                serial,
-                address,
-                target,
-                expires,
-                used: now,
-                publication: LeasePublication::Published,
-            });
-            Some(r)
-        } else {
-            None
-        };
-        self.store.requests[row].state = Some(RequestState {
-            serial,
-            client: c,
-            id,
-            lease,
-            bytes,
-            len,
-            status: Outcome::Buffered,
-            attempt: None,
-            canceled: false,
-            dead: false,
-        });
-        Ok(Request(self.handle(Reference { row, serial })))
-    }
-    /// Explicit local-only callback suppression. This never encodes a wire CANCEL
-    /// or claims the already allocated mapping was remotely revoked.
-    pub fn cancel_request(&mut self, request: Request<'id>) -> Result<(), Error> {
-        let r = self.request_ref(request)?;
-        let s = self.store.requests[r.row]
+        let len = u8::try_from(len).map_err(|_| Error::Overflow)?;
+        let store = &mut self.store;
+        let list = &mut store.clients[c.row]
             .state
             .as_mut()
-            .ok_or(Error::StaleGeneration)?;
-        s.canceled = true;
-        if s.status == Outcome::Buffered {
-            s.status = Outcome::Canceled
-        }
-        Ok(())
-    }
-    /// Actual original local MQ stopped before logical request retirement.
-    /// Allocation leases intentionally outlive callback/socket ownership.
-    pub fn client_lost(&mut self, client: Client<'id>, reason: Error) -> Result<Loss, Error> {
-        let c = self.client_ref(client)?;
-        let mut loss = Loss {
-            outputs: 0,
-            exposed: 0,
-            reason,
-        };
-        for r in &mut *self.store.requests {
-            if let Some(r) = r.state.as_mut()
-                && r.client == c
-            {
-                r.dead = true;
-                r.canceled = true;
-                if !r.status.terminal() {
-                    loss.outputs += 1;
-                    if r.status.exposed() {
-                        loss.exposed += 1
-                    }
-                    r.status = Outcome::Lost {
-                        queued: r.status.queued(),
-                        exposed: r.status.exposed(),
-                        reason,
-                    }
-                }
-            }
-        }
-        self.store.clients[c.row].state = None;
-        Ok(loss)
-    }
-    /// Release an original settled callback/result row. Late callbacks cannot
-    /// select a reused row, and this does not revoke its separate logical lease.
-    pub fn retire_request(&mut self, request: Request<'id>) -> Result<(), Error> {
-        let r = self.request_ref(request)?;
-        let s = self.store.requests[r.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
-        if !s.status.terminal() {
-            return Err(Error::WouldBlock);
-        }
-        if let Some(c) = self
-            .store
-            .clients
-            .get_mut(s.client.row)
-            .and_then(|c| c.state.as_mut())
-            && c.serial == s.client.serial
-            && c.pending == Some(r)
-        {
-            c.pending = None
-        }
-        self.store.requests[r.row].state = None;
-        Ok(())
-    }
-    /// Expire wire address leases against actual absolute time, and local idle
-    /// flows against their original native activity epoch. Logical adjustments
-    /// cannot renew or prematurely consume an idle budget.
-    pub fn expire(
-        &mut self,
-        absolute: AbsoluteTime,
-        activity: MonoInstant,
-    ) -> Result<usize, Error> {
-        self.observe_activity(activity)?;
-        let mut count = 0;
-        for l in &mut *self.store.leases {
-            if l.state
-                .is_some_and(|l| !l.owns_address(absolute, Some(activity)))
-            {
-                l.state = None;
-                count += 1
-            }
-        }
-        let mut next = 0;
-        while next < self.store.flows.len() {
-            let expired = self.store.flows[next]
-                .state
-                .filter(|f| {
-                    f.phase != Phase::Closing
-                        && activity
-                            .duration_since(f.used)
-                            .is_ok_and(|elapsed| elapsed.0 >= self.limits.idle_micros)
-                })
-                .map(|f| Reference {
-                    row: next,
-                    serial: f.serial,
-                });
-            if let Some(r) = expired {
-                self.close_flow(self.flow(r), Error::Deadline)?;
-                count += 1
-            }
-            next += 1;
-        }
-        Ok(count)
+            .ok_or(Error::StaleGeneration)?
+            .requests;
+        let reference = store.requests.insert(list, || {
+            let serial = self.domain.issue()?;
+            let lease = if let Some((row, address)) = address {
+                let serial = self.domain.issue()?;
+                retain_lease(
+                    &mut store.leases,
+                    &mut self.expiry,
+                    self.last_activity,
+                    row,
+                    address,
+                    LeaseState {
+                        serial,
+                        target: LeaseTarget::Redirect(target),
+                        expires,
+                        used: now,
+                    },
+                )?;
+                Some(Reference { row, serial })
+            } else {
+                None
+            };
+            Ok(RequestState {
+                serial,
+                client: c,
+                id,
+                lease,
+                bytes,
+                len,
+                status: Outcome::Buffered,
+                attempt: None,
+                canceled: false,
+            })
+        })?;
+        Ok(Request(self.handle(reference)))
     }
 }
 

@@ -2,18 +2,14 @@
 
 use crate::{
     Error, Limits,
-    slots::{Entry, EntryCell, Table},
+    slots::{
+        Entry, EntryCell,
+        bounded::{BoundedTable, EmptyCell},
+    },
     state::{EpochRow, MissingRow, OperationRow, SessionRow, SourceRow, Subscription},
-    storage::Backing,
 };
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
 use core::{fmt, iter, mem::size_of};
 use gnunet_types::Error as Fault;
-
-pub(crate) trait VacantRoomCell: Sized {
-    fn empty_cell() -> Self;
-}
 
 macro_rules! room_cell {
     ($doc:literal, $cell:ident, $row:ty) => {
@@ -33,7 +29,7 @@ macro_rules! room_cell {
             }
         }
 
-        impl VacantRoomCell for $cell {
+        impl EmptyCell for $cell {
             fn empty_cell() -> Self {
                 Self::empty()
             }
@@ -121,13 +117,6 @@ impl<'id> RoomTableStorage<'id> {
             }
         }
 
-        self.sources.fill_with(SourceCell::empty);
-        self.sessions.fill_with(SessionCell::empty);
-        self.epochs.fill_with(EpochCell::empty);
-        self.subscriptions.fill_with(SubscriptionCell::empty);
-        self.operations.fill_with(OperationCell::empty);
-        self.missing.fill_with(MissingCell::empty);
-
         let mut sources = self.sources.chunks_exact_mut(limits.sources_per_room);
         let mut sessions = self.sessions.chunks_exact_mut(limits.sessions_per_room);
         let mut epochs = self.epochs.chunks_exact_mut(limits.epochs_per_room);
@@ -149,95 +138,36 @@ impl<'id> RoomTableStorage<'id> {
     }
 }
 
-pub(crate) struct BorrowedRoomCells<'id, C: VacantRoomCell>(&'id mut [C]);
-
-impl<'id, C: VacantRoomCell> BorrowedRoomCells<'id, C> {
-    fn into_clean_cells(mut self) -> &'id mut [C] {
-        let cells = core::mem::take(&mut self.0);
-        cells.fill_with(C::empty_cell);
-        cells
-    }
-}
-
-impl<C: VacantRoomCell> AsRef<[C]> for BorrowedRoomCells<'_, C> {
-    fn as_ref(&self) -> &[C] {
-        self.0
-    }
-}
-
-impl<C: VacantRoomCell> AsMut<[C]> for BorrowedRoomCells<'_, C> {
-    fn as_mut(&mut self) -> &mut [C] {
-        self.0
-    }
-}
-
-impl<C: VacantRoomCell> Drop for BorrowedRoomCells<'_, C> {
-    fn drop(&mut self) {
-        self.0.fill_with(C::empty_cell);
-    }
-}
-
-pub(crate) type RoomTable<'id, T, C> = Table<T, Backing<C, BorrowedRoomCells<'id, C>>, C>;
-
-impl<'id, T, C: EntryCell<T> + VacantRoomCell> RoomTable<'id, T, C> {
-    #[cfg(feature = "alloc")]
-    fn owned(limit: usize) -> Result<Self, Error> {
-        let mut cells = Vec::new();
-        cells
-            .try_reserve_exact(limit)
-            .map_err(|_| Fault::Capacity)?;
-        cells.resize_with(limit, C::empty_cell);
-        Ok(Self::start(Backing::Owned(cells)))
-    }
-
-    fn fixed(cells: &'id mut [C]) -> Self {
-        Self::start(Backing::fixed(BorrowedRoomCells(cells)))
-    }
-
-    pub fn bytes(&self) -> Result<usize, Error> {
-        self.storage()
-            .capacity()
-            .checked_mul(size_of::<C>())
-            .ok_or_else(|| Fault::Overflow.into())
-    }
-
-    fn into_fixed_cells(self) -> Option<&'id mut [C]> {
-        self.into_storage()
-            .into_fixed()
-            .map(BorrowedRoomCells::into_clean_cells)
-    }
-}
-
 pub(crate) struct RoomTables<'id> {
-    pub sources: RoomTable<'id, SourceRow, SourceCell>,
-    pub sessions: RoomTable<'id, SessionRow, SessionCell>,
-    pub epochs: RoomTable<'id, EpochRow, EpochCell>,
-    pub subscriptions: RoomTable<'id, Subscription, SubscriptionCell>,
-    pub operations: RoomTable<'id, OperationRow, OperationCell>,
-    pub missing: RoomTable<'id, MissingRow, MissingCell>,
+    pub sources: BoundedTable<'id, SourceRow, SourceCell>,
+    pub sessions: BoundedTable<'id, SessionRow, SessionCell>,
+    pub epochs: BoundedTable<'id, EpochRow, EpochCell>,
+    pub subscriptions: BoundedTable<'id, Subscription, SubscriptionCell>,
+    pub operations: BoundedTable<'id, OperationRow, OperationCell>,
+    pub missing: BoundedTable<'id, MissingRow, MissingCell>,
 }
 
 impl<'id> RoomTables<'id> {
     #[cfg(feature = "alloc")]
-    pub fn owned(limits: Limits) -> Result<Self, Error> {
-        Ok(Self {
-            sources: RoomTable::owned(limits.sources_per_room)?,
-            sessions: RoomTable::owned(limits.sessions_per_room)?,
-            epochs: RoomTable::owned(limits.epochs_per_room)?,
-            subscriptions: RoomTable::owned(limits.subscriptions_per_room)?,
-            operations: RoomTable::owned(limits.operations_per_room)?,
-            missing: RoomTable::owned(limits.missing_per_room)?,
-        })
+    pub fn owned(limits: Limits) -> Self {
+        Self {
+            sources: BoundedTable::owned(limits.sources_per_room),
+            sessions: BoundedTable::owned(limits.sessions_per_room),
+            epochs: BoundedTable::owned(limits.epochs_per_room),
+            subscriptions: BoundedTable::owned(limits.subscriptions_per_room),
+            operations: BoundedTable::owned(limits.operations_per_room),
+            missing: BoundedTable::owned(limits.missing_per_room),
+        }
     }
 
     pub fn fixed(partition: RoomTableStorage<'id>) -> Self {
         Self {
-            sources: RoomTable::fixed(partition.sources),
-            sessions: RoomTable::fixed(partition.sessions),
-            epochs: RoomTable::fixed(partition.epochs),
-            subscriptions: RoomTable::fixed(partition.subscriptions),
-            operations: RoomTable::fixed(partition.operations),
-            missing: RoomTable::fixed(partition.missing),
+            sources: BoundedTable::fixed(partition.sources),
+            sessions: BoundedTable::fixed(partition.sessions),
+            epochs: BoundedTable::fixed(partition.epochs),
+            subscriptions: BoundedTable::fixed(partition.subscriptions),
+            operations: BoundedTable::fixed(partition.operations),
+            missing: BoundedTable::fixed(partition.missing),
         }
     }
 
@@ -252,8 +182,8 @@ impl<'id> RoomTables<'id> {
         ))
     }
 
-    /// Minimum bytes for one room's tables, before any heap over-allocation.
-    pub fn required_bytes(limits: Limits) -> Result<usize, Error> {
+    /// Bytes in one caller-owned table partition.
+    pub fn fixed_bytes(limits: Limits) -> Result<usize, Error> {
         [
             (limits.sources_per_room, size_of::<SourceCell>()),
             (limits.sessions_per_room, size_of::<SessionCell>()),
@@ -273,7 +203,7 @@ impl<'id> RoomTables<'id> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SourceRole, wire::padding};
+    use crate::{SourceRole, storage::RetainedBudget, wire::padding};
 
     #[test]
     #[expect(
@@ -309,7 +239,7 @@ mod tests {
         let mut room = RoomTables::fixed(parts.next().ok_or(Fault::Conflict)?);
         let other = RoomTables::fixed(parts.next().ok_or(Fault::Conflict)?);
         assert!(parts.next().is_none());
-        assert_eq!(room.sources.limit(), 2);
+        assert_eq!(room.sources.backed_slots(), 2);
         assert_eq!(
             room.sources.bytes()?
                 + room.sessions.bytes()?
@@ -317,12 +247,12 @@ mod tests {
                 + room.subscriptions.bytes()?
                 + room.operations.bytes()?
                 + room.missing.bytes()?,
-            RoomTables::required_bytes(limits)?
+            RoomTables::fixed_bytes(limits)?
         );
 
-        let old = room
-            .sources
-            .insert(SourceRow {
+        let mut used = 0;
+        let old = room.sources.admit(
+            SourceRow {
                 role: SourceRole::Client,
                 attached: true,
                 padding: padding::Decode::Absent,
@@ -332,13 +262,14 @@ mod tests {
                 pending_member_id: None,
                 join_required: false,
                 join_operation: None,
-            })
-            .map_err(|(error, _)| error)?;
+            },
+            &mut RetainedBudget::new(&mut used, 0),
+        )?;
         assert!(other.sources.slot_at(old.index).is_none());
 
         let reclaimed = RoomTables::fixed(room.into_fixed().ok_or(Fault::Conflict)?);
         assert!(reclaimed.sources.slot_at(old.index).is_none());
-        assert_eq!(reclaimed.sources.next_key()?.index, old.index);
+        assert_eq!(reclaimed.sources.plan_slot()?.key.index, old.index);
         Ok(())
     }
 }

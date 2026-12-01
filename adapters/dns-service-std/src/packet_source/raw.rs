@@ -2,8 +2,9 @@
 use super::input::{InputRefusal, OriginalInput, ReplyOwner};
 use crate::packet;
 use gnunet_service_runtime::framing::OwnedFrame;
-use gnunet_tun_host::Received;
+use gnunet_tun_host::OwnedPacket;
 use gnunet_types::Error as Fault;
+use tokio::time::Instant;
 
 #[derive(Debug, Default)]
 pub(super) enum Route {
@@ -59,6 +60,7 @@ fn decode(
     storage: OwnedFrame,
     layout: Layout,
     route: Route,
+    received_at: Instant,
 ) -> Result<OriginalInput, InputRefusal> {
     let parsed = match layout {
         Layout::Helper => packet::decode_helper_packet(storage.bytes()),
@@ -92,32 +94,44 @@ fn decode(
         storage,
         start..end,
         ReplyOwner::Raw(Reply { tuple, route }),
+        received_at,
     ))
 }
-pub(super) fn helper(frame: OwnedFrame) -> Result<OriginalInput, InputRefusal> {
-    decode(frame, Layout::Helper, Route::None)
+impl OriginalInput {
+    pub(crate) fn from_helper(frame: OwnedFrame) -> Result<Self, InputRefusal> {
+        decode(frame, Layout::Helper, Route::None, Instant::now())
+    }
 }
-pub(super) fn device(packet: Received) -> Result<OriginalInput, InputRefusal> {
+pub(super) fn device(packet: OwnedPacket) -> Result<OriginalInput, InputRefusal> {
+    let received_at = Instant::now();
     let prefix = packet.native_bytes().len() - packet.bytes().len();
     decode(
         OwnedFrame::new(packet.into_native_bytes()),
         Layout::Native { prefix },
         Route::None,
+        received_at,
     )
 }
 #[cfg(windows)]
 pub(super) fn captured(
     packet: Vec<u8>,
     route: gnunet_native::windivert::ReplyAddress,
+    received_at: Instant,
 ) -> Result<OriginalInput, InputRefusal> {
     decode(
         OwnedFrame::new(packet),
         Layout::Native { prefix: 0 },
         Route::Captured(route),
+        received_at,
     )
 }
 
 #[cfg(test)]
 pub(super) fn native(packet: OwnedFrame, prefix: usize) -> Result<OriginalInput, InputRefusal> {
-    decode(packet, Layout::Native { prefix }, Route::None)
+    decode(
+        packet,
+        Layout::Native { prefix },
+        Route::None,
+        Instant::now(),
+    )
 }

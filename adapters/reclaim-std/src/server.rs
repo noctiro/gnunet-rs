@@ -7,10 +7,11 @@ use gnunet_reclaim::{
     ipc::{Iteration, Request},
 };
 use gnunet_service_runtime::{
-    accepted::{AcceptState, AcceptedConnection},
+    accepted::AcceptState,
     clock::ClockSubscription,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
-    service::{Listener, PeerAddress, ShutdownMode},
+    framing::{Accounting, Budget, Limits as FrameLimits},
+    readiness::FramedSources,
+    service::{Listener, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
 use std::{
@@ -22,52 +23,19 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-use zeroize::Zeroizing;
 mod backend;
+mod client;
+mod jobs;
 mod lifecycle;
 mod metrics;
 pub use metrics::{METRIC_NAMES, Metrics};
 mod types;
+use self::{
+    client::Peer,
+    jobs::{Entry, Jobs, Tag},
+};
 pub use types::*;
 type GnsClient<'g> = gns::BoundedClient<'g, 1, { gns::MAX_NAME_BYTES }>;
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Tag {
-    row: usize,
-    serial: u64,
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct Origin {
-    client: u64,
-    job: Tag,
-    sequence: u64,
-    rid: u32,
-}
-struct OutputSend {
-    origin: Origin,
-    token: Output,
-    total: usize,
-    sent: usize,
-}
-struct Peer {
-    client: Client,
-    io: Framed<Origin>,
-    first: bool,
-    first_until: Instant,
-    input_until: Option<Instant>,
-    read_first: bool,
-    output: Option<OutputSend>,
-}
-struct Entry {
-    tag: Tag,
-    client: Option<Client>,
-    rid: u32,
-    iteration: Option<Iteration>,
-    readonly: bool,
-    stopped: bool,
-    job: Job,
-    hard: Instant,
-    output_until: Option<Instant>,
-}
 struct Native<T> {
     tag: Tag,
     effect: Effect,
@@ -110,11 +78,10 @@ pub struct Server<'n, 'g> {
     limits: Limits,
     ports: Ports,
     providers: SystemProviders,
-    peers: Vec<Option<Peer>>,
-    jobs: Vec<Option<Entry>>,
+    peers: FramedSources<Peer>,
+    jobs: Jobs,
     domain: Rc<Domain>,
     next_client: u64,
-    next_job: u64,
     next_output: u64,
     ns_instance: &'n ns::Instance,
     ns: ns::Client<'n>,
@@ -137,8 +104,6 @@ pub struct Server<'n, 'g> {
     last_now: u64,
     timer: Pin<Box<Sleep>>,
     class: usize,
-    peer_cursor: usize,
-    job_cursor: usize,
     listener_cursor: usize,
     shutdown: Option<ShutdownMode>,
     closed: bool,
@@ -241,25 +206,15 @@ impl<'n, 'g> Server<'n, 'g> {
         )?;
         let sample = ports.clock.sample().map_err(Error::Clock)?;
         let subscription = ports.clock.subscribe().map_err(Error::Clock)?;
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Fault::Capacity)?;
-        peers.resize_with(limits.clients, || None);
-        let mut jobs = Vec::new();
-        jobs.try_reserve_exact(limits.operations)
-            .map_err(|_| Fault::Capacity)?;
-        jobs.resize_with(limits.operations, || None);
         Ok(Self {
             factory,
             limits,
             ports,
             providers,
-            peers,
-            jobs,
+            peers: FramedSources::new(limits.clients)?,
+            jobs: Jobs::new(limits.operations)?,
             domain: Rc::new(Domain { _private: 0 }),
             next_client: 0,
-            next_job: 0,
             next_output: 0,
             ns_instance,
             ns,
@@ -282,8 +237,6 @@ impl<'n, 'g> Server<'n, 'g> {
             last_now: sample.now.as_micros(),
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
             class: 0,
-            peer_cursor: 0,
-            job_cursor: 0,
             listener_cursor: 0,
             shutdown: None,
             closed: false,
@@ -293,18 +246,10 @@ impl<'n, 'g> Server<'n, 'g> {
         })
     }
     fn entry(&self, tag: Tag) -> Result<&Entry, Fault> {
-        self.jobs
-            .get(tag.row)
-            .and_then(Option::as_ref)
-            .filter(|e| e.tag == tag)
-            .ok_or(Fault::StaleGeneration)
+        self.jobs.entry(tag).ok_or(Fault::StaleGeneration)
     }
     fn entry_mut(&mut self, tag: Tag) -> Result<&mut Entry, Fault> {
-        self.jobs
-            .get_mut(tag.row)
-            .and_then(Option::as_mut)
-            .filter(|e| e.tag == tag)
-            .ok_or(Fault::StaleGeneration)
+        self.jobs.edit(tag).ok_or(Fault::StaleGeneration)
     }
     /// Current actual local counters; no secret-bearing diagnostics.
     #[must_use]
@@ -316,424 +261,5 @@ impl<'n, 'g> Server<'n, 'g> {
     #[must_use]
     pub const fn metrics(&self) -> Metrics {
         self.metrics
-    }
-    /// Actually enforce configured ACL and kernel Unix credentials before any
-    /// private request allocation, then adopt one original Framed owner.
-    pub fn admit(
-        &mut self,
-        accepted: AcceptedConnection,
-        observe: &mut impl FnMut(Event),
-    ) -> Result<Option<Client>, Error> {
-        let (connection, address, diagnostics) = accepted.into_parts();
-        for d in diagnostics {
-            observe(Event::Socket(
-                gnunet_service_runtime::accepted::SocketEvent::Diagnostic(d),
-            ));
-        }
-        let allowed = match address {
-            PeerAddress::Tcp(p) => self.ports.options.access.allows(p.ip()),
-            PeerAddress::Unix => self.ports.unix.allows(&connection)?,
-        };
-        if !allowed {
-            drop(connection);
-            observe(Event::Rejected(address));
-            return Ok(None);
-        }
-        if self.shutdown.is_some() {
-            drop(connection);
-            return Err(Fault::Closed.into());
-        }
-        let row = self
-            .peers
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::Capacity)?;
-        let serial = self.next_client.checked_add(1).ok_or(Fault::Overflow)?;
-        let client = Client {
-            domain: self.domain.clone(),
-            serial,
-        };
-        let io = Framed::new(connection, self.limits.framing())?;
-        let first_until = Instant::now()
-            .checked_add(self.limits.first_input)
-            .ok_or(Fault::Overflow)?;
-        self.next_client = serial;
-        self.peers[row] = Some(Peer {
-            client: client.clone(),
-            io,
-            first: true,
-            first_until,
-            input_until: None,
-            read_first: false,
-            output: None,
-        });
-        self.report.accepted = self.report.accepted.saturating_add(1);
-        observe(Event::Accepted(client.clone()));
-        Ok(Some(client))
-    }
-    fn close_peer(&mut self, row: usize, cause: CloseCause, observe: &mut impl FnMut(Event)) {
-        if let Some(mut peer) = self.peers[row].take() {
-            peer.io.retire(); // Actual physical original owner fence, no clock.
-            for entry in self.jobs.iter_mut().flatten() {
-                if entry.client.as_ref() == Some(&peer.client) {
-                    entry.client = None;
-                    if entry.job.status().output_debt {
-                        self.report.dropped_outputs = self.report.dropped_outputs.saturating_add(1);
-                    }
-                    entry.job.output_lost();
-                }
-            }
-            if let Some(output) = peer.output.take() {
-                let exposure = if output.sent == output.total {
-                    Exposure::Written { bytes: output.sent }
-                } else if output.sent > 0 {
-                    Exposure::Partial { bytes: output.sent }
-                } else {
-                    Exposure::Unsent
-                };
-                observe(Event::OutputRetired {
-                    client: peer.client.clone(),
-                    job: output.origin.job.serial,
-                    rid: output.origin.rid,
-                    exposure,
-                });
-            }
-            self.accept.client_closed();
-            self.report.closed = self.report.closed.saturating_add(1);
-            observe(Event::Closed {
-                client: peer.client,
-                cause,
-            });
-        }
-    }
-    /// Close this exact original app source. Provider mutations remain owned
-    /// until their original actual SDK result or physical retirement.
-    pub fn close_client(
-        &mut self,
-        client: &Client,
-        observe: &mut impl FnMut(Event),
-    ) -> Result<(), Error> {
-        let row = self
-            .peers
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.client == *client))
-            .ok_or(Fault::StaleGeneration)?;
-        self.close_peer(row, CloseCause::Shutdown, observe);
-        Ok(())
-    }
-    /// Stop admission. Soft still accepts actual NEXT/STOP of existing iterators;
-    /// an outer finite grace eventually calls close_all for physical shutdown.
-    pub fn request_shutdown(&mut self, mode: ShutdownMode) {
-        if self.shutdown != Some(ShutdownMode::Immediate) {
-            self.shutdown = Some(mode)
-        }
-    }
-    fn process(&mut self, row: usize, observe: &mut impl FnMut(Event)) -> Result<(), Error> {
-        let peer = self.peers[row].as_ref().ok_or(Fault::Stale)?;
-        let client = peer.client.clone();
-        let input = peer.io.frame().ok_or(Fault::NotReady)?;
-        let request = Request::decode(input)?;
-        let rid = request.request_id();
-        let existing = self.jobs.iter().position(|e| {
-            e.as_ref()
-                .is_some_and(|e| e.client.as_ref() == Some(&client) && e.rid == rid)
-        });
-        match request {
-            Request::IterateNext { kind, .. } | Request::IterateStop { kind, .. } => {
-                let index = existing.ok_or(Fault::StaleGeneration)?;
-                let entry = self.jobs[index].as_mut().ok_or(Fault::Stale)?;
-                if entry.iteration != Some(kind) {
-                    return Err(Fault::Conflict.into());
-                }
-                if matches!(request, Request::IterateStop { .. }) {
-                    entry.stopped = true;
-                    entry.job.cancel();
-                } else {
-                    entry.job.grant_next()?;
-                }
-            }
-            _ => {
-                if self.shutdown.is_some() {
-                    return Err(Fault::Closed.into());
-                }
-                if existing.is_some() {
-                    return Err(Fault::Conflict.into());
-                }
-                if self
-                    .jobs
-                    .iter()
-                    .flatten()
-                    .filter(|e| e.client.as_ref() == Some(&client))
-                    .count()
-                    >= self.limits.per_client
-                {
-                    return Err(Fault::Capacity.into());
-                }
-                let index = self
-                    .jobs
-                    .iter()
-                    .position(Option::is_none)
-                    .ok_or(Fault::Capacity)?;
-                let now = self.last_now;
-                let duration = u64::try_from(self.limits.operation_lifetime.as_micros())
-                    .map_err(|_| Fault::Overflow)?;
-                let until = now
-                    .checked_add(duration)
-                    .filter(|n| *n != u64::MAX)
-                    .ok_or(Fault::Overflow)?;
-                let hard = Instant::now()
-                    .checked_add(self.limits.operation_lifetime)
-                    .ok_or(Fault::Overflow)?;
-                let job = self.factory.start(request, now, until)?;
-                let serial = self.next_job.checked_add(1).ok_or(Fault::Overflow)?;
-                let iteration = if let Request::IterateStart { kind, .. } = request {
-                    Some(kind)
-                } else {
-                    None
-                };
-                self.jobs[index] = Some(Entry {
-                    tag: Tag { row: index, serial },
-                    client: Some(client),
-                    rid,
-                    iteration,
-                    readonly: matches!(
-                        request,
-                        Request::ConsumeTicket { .. } | Request::IterateStart { .. }
-                    ),
-                    stopped: false,
-                    job,
-                    hard,
-                    output_until: None,
-                });
-                self.next_job = serial;
-                self.report.requests = self.report.requests.saturating_add(1);
-            }
-        }
-        let peer = self.peers[row].as_mut().ok_or(Fault::Stale)?;
-        if !peer.io.release_frame() {
-            return Err(Fault::Conflict.into());
-        }
-        peer.input_until = None;
-        peer.first = false;
-        let _observer = observe;
-        Ok(())
-    }
-    fn queue_output(&mut self, row: usize, observe: &mut impl FnMut(Event)) -> Result<bool, Error> {
-        let peer = self.peers[row].as_ref().ok_or(Fault::Stale)?;
-        if peer.io.queued_frames() != 0 {
-            return Ok(false);
-        }
-        let client = peer.client.clone();
-        let Some(index) = self.jobs.iter().position(|e| {
-            e.as_ref()
-                .is_some_and(|e| e.client.as_ref() == Some(&client) && e.job.response().is_some())
-        }) else {
-            return Ok(false);
-        };
-        let entry = self.jobs[index].as_ref().ok_or(Fault::Stale)?;
-        if Instant::now() >= entry.hard {
-            let until = entry.job.deadline();
-            self.jobs[index]
-                .as_mut()
-                .ok_or(Fault::Stale)?
-                .job
-                .expire(until);
-            return Ok(true);
-        }
-        let view = entry.job.response().ok_or(Fault::NotReady)?;
-        let sequence = self.next_output.checked_add(1).ok_or(Fault::Overflow)?;
-        let token = view.output.clone();
-        let origin = Origin {
-            client: client.serial,
-            job: entry.tag,
-            sequence,
-            rid: entry.rid,
-        };
-        let frame = OwnedFrame::copy_from(view.bytes.expose())?;
-        let total = frame.len();
-        let peer = self.peers[row].as_mut().ok_or(Fault::Stale)?;
-        peer.io.reserve(frame.len(), Class::Ordinary)?;
-        if let Err(rejected) = peer.io.enqueue_owned(frame, origin, Class::Ordinary) {
-            return Err(rejected.reason.into());
-        }
-        peer.output = Some(OutputSend {
-            origin,
-            token: token.clone(),
-            total,
-            sent: 0,
-        });
-        self.next_output = sequence;
-        self.entry_mut(origin.job)?.job.output_queued(&token)?;
-        observe(Event::Queued {
-            client,
-            rid: origin.rid,
-        });
-        Ok(true)
-    }
-    fn write_peer(
-        &mut self,
-        cx: &mut Context<'_>,
-        row: usize,
-        observe: &mut impl FnMut(Event),
-    ) -> Poll<Result<Progress, Error>> {
-        let progress = match self.peers[row]
-            .as_mut()
-            .ok_or(Fault::Stale)?
-            .io
-            .poll_write(cx)
-        {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => {
-                self.close_peer(row, CloseCause::Io(e), observe);
-                return Poll::Ready(Ok(Progress::Activity));
-            }
-            Poll::Ready(Ok(p)) => p,
-        };
-        let client = self.peers[row].as_ref().ok_or(Fault::Stale)?.client.clone();
-        if progress.origin.client != client.serial {
-            return Poll::Ready(Err(Fault::StaleGeneration.into()));
-        }
-        let outgoing = self.peers[row]
-            .as_mut()
-            .ok_or(Fault::Stale)?
-            .output
-            .as_mut()
-            .ok_or(Fault::Conflict)?;
-        if outgoing.origin != progress.origin {
-            return Poll::Ready(Err(Fault::StaleGeneration.into()));
-        }
-        outgoing.sent = outgoing
-            .sent
-            .checked_add(progress.bytes)
-            .filter(|n| *n <= outgoing.total)
-            .ok_or(Fault::Overflow)?;
-        if progress.complete != (outgoing.sent == outgoing.total) {
-            return Poll::Ready(Err(Fault::Conflict.into()));
-        }
-        let token = outgoing.token.clone();
-        let entry = self.entry_mut(progress.origin.job)?;
-        entry.job.output_exposed(&token, progress.bytes)?;
-        if progress.complete {
-            entry.job.output_written(&token)?;
-            entry.output_until = None;
-            self.peers[row].as_mut().ok_or(Fault::Stale)?.output = None;
-            self.report.written = self.report.written.saturating_add(1);
-            observe(Event::Written {
-                client,
-                rid: progress.origin.rid,
-            });
-        }
-        Poll::Ready(Ok(Progress::Activity))
-    }
-    fn read_peer(
-        &mut self,
-        cx: &mut Context<'_>,
-        row: usize,
-        observe: &mut impl FnMut(Event),
-    ) -> Poll<Result<Progress, Error>> {
-        if self.peers[row]
-            .as_ref()
-            .ok_or(Fault::Stale)?
-            .io
-            .frame()
-            .is_some()
-        {
-            match self.process(row, observe) {
-                Ok(()) => {}
-                Err(Error::Protocol(Fault::Capacity | Fault::WouldBlock | Fault::TooLarge)) => {
-                    self.close_peer(row, CloseCause::Capacity, observe)
-                }
-                Err(Error::Protocol(e)) => self.close_peer(row, CloseCause::Protocol(e), observe),
-                Err(e) => return Poll::Ready(Err(e)),
-            }
-            return Poll::Ready(Ok(Progress::Activity));
-        }
-        match self.peers[row]
-            .as_mut()
-            .ok_or(Fault::Stale)?
-            .io
-            .poll_read(cx)
-        {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => {
-                self.close_peer(row, CloseCause::Io(e), observe);
-                Poll::Ready(Ok(Progress::Activity))
-            }
-            Poll::Ready(Ok(ReadStep::Eof)) => {
-                self.close_peer(row, CloseCause::Eof, observe);
-                Poll::Ready(Ok(Progress::Activity))
-            }
-            Poll::Ready(Ok(ReadStep::Progress { .. })) => {
-                let peer = self.peers[row].as_mut().ok_or(Fault::Stale)?;
-                if peer.input_until.is_none() {
-                    peer.input_until = Some(
-                        Instant::now()
-                            .checked_add(self.limits.input_lifetime)
-                            .ok_or(Fault::Overflow)?,
-                    );
-                }
-                Poll::Ready(Ok(Progress::Activity))
-            }
-        }
-    }
-    fn peer(
-        &mut self,
-        cx: &mut Context<'_>,
-        row: usize,
-        observe: &mut impl FnMut(Event),
-    ) -> Poll<Result<Progress, Error>> {
-        match self.queue_output(row, observe) {
-            Ok(true) => return Poll::Ready(Ok(Progress::Activity)),
-            Ok(false) => {}
-            Err(Error::Protocol(Fault::Capacity | Fault::WouldBlock | Fault::TooLarge)) => {
-                self.close_peer(row, CloseCause::Capacity, observe);
-                return Poll::Ready(Ok(Progress::Activity));
-            }
-            Err(error) => return Poll::Ready(Err(error)),
-        }
-        let read_first = self.peers[row].as_ref().ok_or(Fault::Stale)?.read_first;
-        for n in 0..2 {
-            let read = (n == 0) == read_first;
-            let result = if read {
-                self.read_peer(cx, row, observe)
-            } else {
-                self.write_peer(cx, row, observe)
-            };
-            if result.is_ready() {
-                if let Some(peer) = self.peers[row].as_mut() {
-                    peer.read_first = !read;
-                }
-                return result;
-            }
-        }
-        Poll::Pending
-    }
-    fn accept_peer(
-        &mut self,
-        cx: &mut Context<'_>,
-        listeners: &[Listener<'_>],
-        observe: &mut impl FnMut(Event),
-    ) -> Poll<Result<Progress, Error>> {
-        if self.shutdown.is_some() || !self.accept.ready() || self.peers.iter().all(Option::is_some)
-        {
-            return Poll::Pending;
-        }
-        for n in 0..listeners.len() {
-            let row = (self.listener_cursor + n) % listeners.len();
-            match listeners[row].poll_canonical_connection(cx) {
-                Poll::Pending => {}
-                Poll::Ready(Err(e)) => {
-                    observe(Event::Socket(self.accept.failed(e)));
-                    self.listener_cursor = (row + 1) % listeners.len();
-                    return Poll::Ready(Ok(Progress::Activity));
-                }
-                Poll::Ready(Ok(accepted)) => {
-                    self.listener_cursor = (row + 1) % listeners.len();
-                    self.admit(accepted, observe)?;
-                    return Poll::Ready(Ok(Progress::Activity));
-                }
-            }
-        }
-        Poll::Pending
     }
 }

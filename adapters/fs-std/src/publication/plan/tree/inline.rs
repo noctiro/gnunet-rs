@@ -87,11 +87,7 @@ impl Scratch {
             }
         }
         let layout = Layout::new(content.size);
-        crate::resize(
-            &mut buffers.keys,
-            layout.required_keys(),
-            Default::default(),
-        )?;
+        buffers.reserve_layout(layout)?;
         let match_result = dir::verify_inline(
             dir::InlineHint {
                 index: 0,
@@ -106,8 +102,7 @@ impl Scratch {
             uri,
             dir::InlineBuffers {
                 keys: &mut buffers.keys,
-                index: &mut buffers.index,
-                encoded: &mut buffers.encoded,
+                encoded: &mut buffers.block,
             },
             layout.encoded_tree_bytes(),
         );

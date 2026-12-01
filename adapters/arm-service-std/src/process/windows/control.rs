@@ -1,8 +1,8 @@
 //! Retained original bootstrap, cooperative-stop outbox and exit observation.
 use super::registry_error;
+use crate::listeners::ManagedListener;
 use crate::process::{ChildRegistry, ControlEvent, ControlMode, LaunchError, OriginalChild};
 use gnunet_native::process::ProcessWait;
-use gnunet_native::socket_activation::OwnedSource;
 use gnunet_service_startup::{ControlSender, launch};
 use std::{
     io,
@@ -22,7 +22,8 @@ struct Session {
     stop_started: bool,
     stop_exit: Option<ProcessWait>,
     signal_notice: Option<LaunchError>,
-    sources: Vec<OwnedSource>,
+    // Keep each original socket and its path until import or failed-child reap.
+    sources: Vec<ManagedListener>,
 }
 
 pub(super) enum Initial {
@@ -39,7 +40,7 @@ impl Prepared {
         self,
         initial: Initial,
         mode: ControlMode,
-        sources: Vec<OwnedSource>,
+        sources: Vec<ManagedListener>,
     ) -> Control {
         let (parent, failure) = match initial {
             Initial::Starting(parent) => (Some(parent), None),
@@ -112,7 +113,7 @@ pub(crate) fn poll_control(
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(result) => {
                     if result.is_ok() {
-                        control.sources.clear();
+                        control.sources = Vec::new();
                     }
                     control.parent = None;
                     Poll::Ready(

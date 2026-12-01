@@ -68,7 +68,7 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
     let original_peer = *original.identity().public_key().as_bytes();
     let limits = Limits {
         backend: endpoint::Limits {
-            connections: 1,
+            connections: 2,
             bidi: 4,
             ..Default::default()
         },
@@ -80,14 +80,17 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
         ..Default::default()
     };
     let instance = Instance::new();
-    let mut raw_body = vec![0; limits.raw_body];
-    let mut raw_loans = [Some(&mut raw_body[..])];
-    let mut bodies = vec![vec![0; limits.h3_body]; limits.h3_polls + 2];
-    let mut slots: Vec<_> = bodies
+    let count = limits.backend.connections;
+    let mut raw_bodies = vec![vec![0; limits.raw_body]; count];
+    let mut raw_loans: Vec<_> = raw_bodies
         .iter_mut()
-        .map(|body| gnunet_transport_quic::h3::Slot::new(body))
+        .map(|body| Some(gnunet_transport_quic::frame::Slot::borrowed(body)))
         .collect();
-    let mut h3_loans = [Some(&mut slots[..])];
+    let reservation =
+        gnunet_transport_quic::h3::SlotReservation::new(limits.h3_polls + 2, limits.h3_body)?;
+    let mut h3_loans: Vec<_> = (0..count)
+        .map(|_| Some(gnunet_transport_quic::h3::SlotLoan::Deferred(reservation)))
+        .collect();
     let loans = match profile {
         crate::tls::Profile::Raw => Buffers::Raw(&mut raw_loans),
         crate::tls::Profile::Http3 => Buffers::Http3(&mut h3_loans),
@@ -115,8 +118,8 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
         Instant::now() + Duration::from_secs(15),
     )
     .map_err(Fault::from)?;
-    let mut connecting: Option<endpoint::Connecting> = None;
-    let mut connection = None;
+    let mut connecting: Vec<quinn::Connecting> = Vec::new();
+    let mut connections = Vec::new();
     let mut streams: Vec<(Stream, Vec<u8>, bool)> = Vec::new();
     let mut source = None;
     let mut accepted = 0;
@@ -128,13 +131,73 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
     let mut saw_unsigned = false;
     let mut cx = Context::from_waker(Waker::noop());
     let until = Instant::now() + Duration::from_secs(10);
+    let exercise_callbacks = matches!(profile, crate::tls::Profile::Raw) && !changed_peer;
+    let remote_profile = gnunet_transport_quic::Instance::new();
+    let remote_peer = [13; 32];
+    let mut remote_body = vec![0; limits.raw_body];
+    let mut remote_loan = Some(gnunet_transport_quic::frame::Slot::borrowed(
+        &mut remote_body,
+    ));
+    let mut remote_link = None;
+    let mut submitted = 0_u64;
+    let mut retired_queue = None;
+    let mut first_flow = None;
+    let mut released_first = false;
+    let mut held_flow = None;
     loop {
         peer.poll_drivers(&mut cx).map_err(Fault::from)?;
-        if let Some(attempt) = &mut connecting
-            && let Poll::Ready(result) = Pin::new(&mut attempt.connecting).poll(&mut cx)
-        {
-            connection = Some(result?);
-            connecting = None;
+        let mut position = 0;
+        while let Some(attempt) = connecting.get_mut(position) {
+            if let Poll::Ready(result) = Pin::new(attempt).poll(&mut cx) {
+                connections.push(result?);
+                drop(connecting.swap_remove(position));
+            } else {
+                position += 1;
+            }
+        }
+        if exercise_callbacks && !cut {
+            let now = runtime.mono()?;
+            if remote_link.is_none()
+                && let Some(connection) = connections.first()
+            {
+                remote_link = Some(
+                    raw::Link::adopt(
+                        connection,
+                        &remote_profile,
+                        now,
+                        &mut remote_loan,
+                        gnunet_transport_quic::raw::Options {
+                            local: remote_peer,
+                            role: Role::Initiator {
+                                expected: original_peer,
+                            },
+                            until: MonoInstant(micros(until - runtime.native_epoch)?),
+                            max_frame: limits.raw_body,
+                        },
+                    )
+                    .map_err(Fault::from)?,
+                );
+            }
+            if let Some(link) = &mut remote_link {
+                if let raw::Step::ProviderAccepted {
+                    id, complete: true, ..
+                } = link.poll(&mut cx, now).map_err(Fault::from)?
+                {
+                    link.take_accepted(id).map_err(Fault::from)?;
+                }
+                if (submitted == 0 || submitted == 1 && released_first)
+                    && link.may_send(now).map_err(Fault::from)?
+                {
+                    submitted += 1;
+                    link.queue(
+                        raw::SendId(submitted),
+                        zeroize::Zeroizing::new(vec![0, 4, 0, 0]),
+                        until,
+                        now,
+                    )
+                    .map_err(Fault::from)?;
+                }
+            }
         }
         if let Poll::Ready(result) = runtime.poll(&mut cx, None, &mut |event| match event {
             Event::IdentityEnded { .. } => losses += 1,
@@ -143,13 +206,39 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
                 bytes,
                 ..
             } => old_exposed += bytes,
+            Event::QueueWritten { queue, .. } if exercise_callbacks => retired_queue = Some(queue),
+            Event::IncomingWritten { flow_id, .. } if exercise_callbacks => {
+                if first_flow.is_none() {
+                    first_flow = Some(flow_id);
+                } else {
+                    held_flow = Some(flow_id);
+                }
+            }
             _ => {}
         }) {
             result?;
         }
+        if let Some(flow) = first_flow
+            && !released_first
+        {
+            if !matches!(
+                runtime.acknowledge_incoming(flow, [0; 32]),
+                Err(Fault::Protocol(Protocol::Conflict))
+            ) {
+                return Err("a callback for the wrong peer reached a native frame".into());
+            }
+            runtime.acknowledge_incoming(flow, remote_peer)?;
+            if !matches!(
+                runtime.rows.mark_incoming_written(flow),
+                Err(Protocol::Stale)
+            ) {
+                return Err("a consumed callback remained routable".into());
+            }
+            released_first = true;
+        }
         if cut && runtime.pils.epoch().is_some() {
             assert!(
-                runtime.rows.iter().all(Option::is_none) && runtime.loans.available(),
+                runtime.rows.is_empty() && runtime.links.available(),
                 "successor PILS source polled before old driver/loans retired"
             );
         }
@@ -186,14 +275,30 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
                 }
             }
         }
-        if runtime.restored && !cut && connecting.is_none() && connection.is_none() {
-            connecting = Some(peer.dial(bound).map_err(Fault::from)?);
+        if runtime.restored && !cut && connecting.is_empty() && connections.is_empty() {
+            for _ in 0..count {
+                connecting.push(peer.dial(bound, || Ok(())).map_err(Fault::from)?.connecting);
+            }
         }
         if !cut
-            && connection.is_some()
-            && runtime.rows.iter().flatten().any(|row| row.link.is_some())
+            && connections.len() == count
+            && runtime.rows.len() == count
+            && runtime.rows.values().all(|row| row.link().is_some())
+            && (!exercise_callbacks || held_flow.is_some())
         {
             assert_eq!(runtime.identity.selected(), Some(original_peer));
+            if exercise_callbacks {
+                let queue = retired_queue.ok_or("frame had no registered queue")?;
+                if first_flow == held_flow
+                    || runtime
+                        .rows
+                        .queue_mut(queue)
+                        .and_then(|change| change.row.peer())
+                        != Some(remote_peer)
+                {
+                    return Err("the second frame did not retain its own callback and queue".into());
+                }
+            }
             drop(source.take());
             cut = true;
         }
@@ -223,7 +328,16 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
             );
             assert_eq!(streams.len(), 2);
             assert!(streams[0].2, "old IPC stream remained open");
-            assert!(runtime.rows.iter().all(Option::is_none) && runtime.loans.available());
+            assert!(runtime.rows.is_empty() && runtime.links.available());
+            if let (Some(queue), Some(flow)) = (retired_queue, held_flow)
+                && (runtime.rows.queue_mut(queue).is_some()
+                    || !matches!(
+                        runtime.rows.mark_incoming_written(flow),
+                        Err(Protocol::Stale)
+                    ))
+            {
+                return Err("identity replacement kept an original IPC route".into());
+            }
             let mut captured = true;
             for (index, (_, bytes, _)) in streams.iter().enumerate() {
                 let mut input = bytes.as_slice();
@@ -276,7 +390,7 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
         assert!(
             Instant::now() < until,
             "source recovery stalled: profile={profile:?} accepted={accepted} losses={losses} cut={cut} rows={} ready={} restored={}",
-            runtime.rows.iter().flatten().count(),
+            runtime.rows.len(),
             runtime.ready,
             runtime.restored
         );
@@ -287,10 +401,10 @@ async fn case(profile: crate::tls::Profile, changed_peer: bool) -> Result<(), Fa
         closed.cleanup.is_none(),
         "runtime cleanup failed: {closed:?}"
     );
-    drop(connection);
+    drop(connections);
     drop(connecting);
     peer.begin_close();
-    peer.close().map_err(Fault::from)?;
+    let _closed = peer.close();
     Ok(())
 }
 #[test]

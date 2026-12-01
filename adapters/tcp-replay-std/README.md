@@ -18,10 +18,11 @@ peer, kind and stamp before authorizing a session effect.
 A strictly smaller received timestamp is refused; equality follows official
 GNUnet behavior. Capacity exhaustion refuses new records without eviction.
 Restore validates namespace, generation, exact length, count, identity, phase,
-reserved bytes and unique ordering. In-memory capacity grows with actual records
-up to the configured limit. Each new row reserves its slot before worker
-admission, so installing a committed result requires no allocation. Serialized
-buffers are erased on release.
+reserved bytes and unique ordering. The catalog retains the validated bytes for
+lookups. For each change the worker streams and checks the same immutable image
+with the prepared edit. New rows reserve space before worker admission; the
+reactor applies the edit only after the original verified commit. Image capacity
+grows with actual records up to the configured limit.
 
 `cancel` revokes business permission while preserving admitted filesystem work.
 A committed canceled job advances the catalog and yields `Retired`, never a new

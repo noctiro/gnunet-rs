@@ -240,6 +240,14 @@ impl<'storage, 'id> OriginalPool<'storage, 'id> {
         len: usize,
         write: impl FnOnce(&mut [u8]) -> Result<(), Error>,
     ) -> Result<OriginalId<'id>, Error> {
+        self.write_with(len, write).map(|(id, ())| id)
+    }
+
+    pub(crate) fn write_with<T>(
+        &mut self,
+        len: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<T, Error>,
+    ) -> Result<(OriginalId<'id>, T), Error> {
         let index = self.free.ok_or(Fault::Capacity)?;
         if len > self.capacity() - self.used {
             return Err(Fault::Capacity.into());
@@ -249,10 +257,10 @@ impl<'storage, 'id> OriginalPool<'storage, 'id> {
             bytes: &mut self.bytes[span.range()],
             committed: false,
         };
-        write(pending.bytes)?;
+        let result = write(pending.bytes)?;
         pending.committed = true;
         drop(pending);
-        Ok(self.commit_append(index, span))
+        Ok((self.commit_append(index, span), result))
     }
 
     /// Replace one original with a copy of already prepared bytes. A successful

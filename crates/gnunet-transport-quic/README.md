@@ -16,6 +16,13 @@ Both public identity proposals are merely presumed sender metadata, consistent w
 
 ## Stream ownership
 
+Both profiles accept caller-provided slabs. With `alloc`,
+`frame::Slot::lazy` defers a Raw slab until the decoder parses its first valid
+frame header. `h3::SlotLoan` accepts a fixed caller slice or a
+`SlotReservation` that allocates rows as requests are admitted. Each deferred
+HTTP/3 body allocates on its first nonempty DATA. Deferred storage is reused
+within the original connection and freed when its loan returns.
+
 `Instance` is a stable caller allocation domain using checked Cell counters, suitable for thread-confined noalloc owners and M0. Original Epoch/Stream tokens compare pointer, allocation and stream generation; callbacks cannot be rebound using only a reused numeric id. Every source/stream has a fixed finite monotonic bound, and time rollback is explicit TimeUncertain. Connection/source native deadlines must also be enforced by the native host before awaiting logical-clock work. Retirement/release is clock-free. Metadata release does not claim an stream reset/socket close. Body slabs are zeroized on reuse/drop; immutable TX buffers remain caller-owned.
 
 ## Output and cancellation

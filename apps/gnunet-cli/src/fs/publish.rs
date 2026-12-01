@@ -15,12 +15,15 @@ use gnunet::fs_host::{
     ipc::EndpointSource,
     publication::{
         self as task, Task,
-        auto_prepare::{self, Annotations, MetadataArtifact, Policy, Prepared, RootKeywords},
+        auto_prepare::{
+            self, Annotations, MetadataArtifact, Policy, Prepared, RootKeywords, RootMetadata,
+        },
     },
 };
 use serde_json::{Value, json};
 pub(crate) use standalone::run as run_official;
 use std::{
+    collections::VecDeque,
     error::Error,
     ffi::OsStr,
     fmt,
@@ -179,10 +182,19 @@ impl Gate {
             }
         }
     }
+    async fn admit_task(&mut self) -> bool {
+        poll_fn(|cx| {
+            self.poll(cx);
+            Poll::Ready(())
+        })
+        .await;
+        !self.stop.load(Ordering::Acquire)
+    }
 }
 #[derive(Debug)]
 enum OperationFailure {
     Source(gnunet_client_host::ConnectError),
+    Restore(Box<task::Failure>),
     Native(Box<task::Failure>),
     Incomplete(Box<task::Outcome>),
 }
@@ -190,7 +202,7 @@ impl fmt::Display for OperationFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source(e) => e.fmt(f),
-            Self::Native(e) => e.fmt(f),
+            Self::Restore(e) | Self::Native(e) => e.fmt(f),
             Self::Incomplete(o) => write!(f, "publication task stopped/cleanup failed: {o:?}"),
         }
     }
@@ -199,7 +211,7 @@ impl Error for OperationFailure {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Source(e) => Some(e),
-            Self::Native(e) => Some(e.as_ref()),
+            Self::Restore(e) | Self::Native(e) => Some(e.as_ref()),
             Self::Incomplete(o) => o
                 .cleanup
                 .as_ref()
@@ -348,6 +360,15 @@ async fn run_task(
         .await
     };
     completed(result)
+}
+fn task_summary(name: &Path, outcome: &task::Outcome) -> Value {
+    json!({
+        "task": name.to_str(),
+        "task_bytes": crate::argument::native_bytes(name.as_os_str()),
+        "accepted_puts": outcome.progress.recorded.accepted,
+        "accepted_bytes": outcome.progress.recorded.bytes,
+        "verified_puts": outcome.completed.as_ref().map(|c| c.verified.puts()),
+    })
 }
 pub(super) fn run(
     args: &[impl AsRef<OsStr>],
@@ -501,6 +522,11 @@ async fn execute(
         .signer()
         .map(|source| location::Owner::new(source, blocks.expiration, deadline, hard))
         .unzip();
+    let root_metadata = if namespace.is_some() {
+        RootMetadata::RetainWire
+    } else {
+        RootMetadata::ArtifactOnly
+    };
     let (sender, mut receiver) = tokio::sync::oneshot::channel();
     let worker = std::thread::Builder::new()
         .name("gnunet-fs-prepare".into())
@@ -525,6 +551,7 @@ async fn execute(
                 metadata,
                 root_keywords: &root_keywords,
                 observer,
+                root_metadata,
             };
             let result = if let Some(signer) = worker_signer {
                 auto_prepare::prepare_with_locations(
@@ -609,11 +636,15 @@ async fn execute(
     let mut display_records = None;
     let mut expected_keywords = 0usize;
     let mut metadata_objects = 0usize;
+    let mut namespace_root = None;
     if let Some(mut prepared) = prepared {
         expected_keywords = prepared.keywords.len();
         metadata_objects = prepared.metadata.len();
         if matches!(style, Style::Json) {
             content_uri = Some(prepared.content_uri.clone());
+        }
+        if let Some(wire) = prepared.root_metadata {
+            namespace_root = Some((prepared.content_uri, wire));
         }
         // Enabled automatic metadata with no usable KSK is an explicit refusal,
         // never successful searchable publication via an empty placeholder.
@@ -625,34 +656,70 @@ async fn execute(
         }
         if failure.original.is_none() && failure.worker.is_none() {
             let mut buffers = Buffers::new();
-            for (name, original, index) in
-                std::iter::once((Path::new("content"), &mut prepared.content, index)).chain(
-                    prepared
-                        .keywords
-                        .iter_mut()
-                        .map(|k| (k.name.as_path(), &mut k.task, None)),
+            if gate.admit_task().await {
+                match run_task(
+                    &mut prepared.content,
+                    &store,
+                    index,
+                    deadline,
+                    &mut gate,
+                    &mut buffers,
                 )
-            {
-                poll_fn(|cx| {
-                    gate.poll(cx);
-                    Poll::Ready(())
-                })
-                .await;
-                if gate.stop.load(Ordering::Acquire) {
-                    break;
-                }
-                match run_task(original, &store, index, deadline, &mut gate, &mut buffers).await {
+                .await
+                {
                     Ok(outcome) => {
                         completed_tasks += 1;
                         if matches!(style, Style::Json) {
-                            summaries.push(json!({"task":name.to_str(),"task_bytes":crate::argument::native_bytes(name.as_os_str()),"accepted_puts":outcome.progress.recorded.accepted,
-                                    "accepted_bytes":outcome.progress.recorded.bytes,"verified_puts":outcome.completed.as_ref().map(|c|c.verified.puts())}));
+                            summaries.push(task_summary(Path::new("content"), &outcome));
                         }
                     }
-                    Err(e) => {
-                        failure.task = Some(e);
+                    Err(error) => failure.task = Some(error),
+                }
+            }
+            let _content_lock = prepared.content.park();
+            if completed_tasks == 1 {
+                let mut keywords = VecDeque::from(prepared.keywords);
+                for _ in 0..keywords.len() {
+                    if !gate.admit_task().await {
                         break;
                     }
+                    let Some(mut keyword) = keywords.pop_front() else {
+                        failure.original = Some("missing prepared keyword task".into());
+                        break;
+                    };
+                    let mut original = match keyword.task.activate() {
+                        Ok(task) => task,
+                        Err(error) => {
+                            failure.task = Some(OperationFailure::Restore(error));
+                            break;
+                        }
+                    };
+                    if !gate.admit_task().await {
+                        break;
+                    }
+                    match run_task(
+                        &mut original,
+                        &store,
+                        None,
+                        deadline,
+                        &mut gate,
+                        &mut buffers,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => {
+                            completed_tasks += 1;
+                            if matches!(style, Style::Json) {
+                                summaries.push(task_summary(&keyword.name, &outcome));
+                            }
+                        }
+                        Err(error) => {
+                            failure.task = Some(error);
+                            break;
+                        }
+                    }
+                    keyword.task = original.park();
+                    keywords.push_back(keyword);
                 }
             }
         }
@@ -661,15 +728,10 @@ async fn execute(
     let mut namespace_uri = None;
     if all_tasks && let Some((namespace, graph_root)) = namespace {
         let result = async {
-            let root = display_records
+            let (root_target, root_wire) = namespace_root
                 .as_ref()
-                .and_then(|records| {
-                    records
-                        .iter()
-                        .find(|record| record.relative.as_os_str().is_empty())
-                })
                 .ok_or("publication namespace has no prepared root")?;
-            let target = gnunet::fs::Uri::parse(&root.target, Default::default())?;
+            let target = gnunet::fs::Uri::parse(root_target, Default::default())?;
             if !matches!(
                 target,
                 gnunet::fs::Uri::Content(_) | gnunet::fs::Uri::Location(_)
@@ -683,7 +745,7 @@ async fn execute(
                 .publish_content(
                     store,
                     target,
-                    &root.wire,
+                    root_wire,
                     gnunet::fs_host::network::ublock::UblockOptions::new(deadline, blocks),
                     graph_root.as_deref(),
                     &mut gate,

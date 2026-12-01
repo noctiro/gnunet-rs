@@ -3322,7 +3322,7 @@
         {
           "boundary": "Official NAT-auto request/result IPC",
           "code_status": "present",
-          "contract": "Return concrete status/NAT type/configuration diff for the active compiled mapper availability without claiming connectivity or applying configuration remotely; fixed active C only toggles ENABLE_UPNP based on upnpc availability.",
+          "contract": "Return the status, NAT type and configuration diff from the compiled mapper capability without starting NAT discovery or applying configuration. Write each reply before accepting the next request on the connection.",
           "id": "NAT_AUTO.autoconfigure",
           "official_refs": [
             {
@@ -3357,18 +3357,18 @@
             {
               "anchor": "let request = nat_auto::Request::decode(input)?;",
               "anchor_lines": [
-                620
+                695
               ],
               "path": "adapters/nat-std/src/server.rs",
-              "sha256": "3258b1394efd43125cc4ed6be4923706d024930a84e6aadedd640966b8734212"
+              "sha256": "10bd62d0b2b0fd50bf2af6cb3146cd9629d9e65b5ce4cf99cfebf9043d506323"
             },
             {
               "anchor": "pub fn propose(",
               "anchor_lines": [
-                19
+                40
               ],
               "path": "adapters/nat-std/src/auto.rs",
-              "sha256": "c78f574978e3ab524882db5815f58d24a48dee04c7057a928903be458b42700f"
+              "sha256": "c1e67d9a9e3653c5388a6151f9a3a152c35a93fd2f8047c3eb6ed5558d2cc1d5"
             },
             {
               "anchor": "pub struct AutoQuery",
@@ -3384,7 +3384,7 @@
         {
           "boundary": "Public NAT_AUTO test API and public gnunet-nat-server challenge sender",
           "code_status": "present",
-          "contract": "Use a real local registration/socket and opaque challenge against real external test server; TCP/UDP/reversal are distinct, original response/cancel/deadline owns every request; matched challenge is not cryptographic identity.",
+          "contract": "Correlate a TCP, UDP or reversal test to its original socket and opaque challenge. The server's admitted send keeps its own deadline after the one-request IPC session closes. A matching challenge does not authenticate the peer.",
           "id": "NAT_AUTO.reachability",
           "official_refs": [
             {
@@ -3413,34 +3413,34 @@
             {
               "anchor": "pub async fn start(",
               "anchor_lines": [
-                271
+                261
               ],
               "path": "adapters/nat-test-std/src/lib.rs",
-              "sha256": "0da691c47756499cf03e6782bb5871f5a578b5be987ecabb02b97e27444344ca"
+              "sha256": "aa71f348750fab77295738bdb9e61566ea9d1c48a098ac0d7baa8a128ced8aab"
             },
             {
               "anchor": "pub fn cancel(",
               "anchor_lines": [
-                555
+                469
               ],
               "path": "adapters/nat-test-std/src/lib.rs",
-              "sha256": "0da691c47756499cf03e6782bb5871f5a578b5be987ecabb02b97e27444344ca"
+              "sha256": "aa71f348750fab77295738bdb9e61566ea9d1c48a098ac0d7baa8a128ced8aab"
             },
             {
               "anchor": "pub fn test(",
               "anchor_lines": [
-                826
+                969
               ],
               "path": "adapters/nat-std/src/manager.rs",
-              "sha256": "c4d31cf1380b59f6195cd464b61a4c21d3b118c98f9b4d3c7990a2b3f31cd26b"
+              "sha256": "13b8a822b160425c4441a5571c7cc396f1f93caac2b58c84bb723310edb99c41"
             },
             {
               "anchor": "Mode::Test",
               "anchor_lines": [
-                79
+                9
               ],
               "path": "apps/gnunet-nat-server/src/main.rs",
-              "sha256": "b388e69305dea630af55c6e35c0413657ef545708fd5efeff07f7cfb943d24ac"
+              "sha256": "df739b9f4b950b3244af5534595e6b9a90333f4ddfe14b26f7ba5ad6870bbcb2"
             }
           ],
           "title": "Perform external TCP/UDP/reversal reachability tests"
@@ -3448,7 +3448,7 @@
         {
           "boundary": "Normal service/native client original epoch and hard deadline",
           "code_status": "present",
-          "contract": "Connect same official CLIENT/SERVICE environment, cancel original query without invented wire cancellation and preserve status, concrete cause and actual source retirement.",
+          "contract": "Use the official NAT-AUTO service endpoint and retire the original query on cancellation. The service bounds the initial and inter-request input wait without creating a resolver or NAT discovery manager.",
           "id": "NAT_AUTO.lifecycle",
           "official_refs": [
             {
@@ -3471,10 +3471,10 @@
             {
               "anchor": "Mode::Auto",
               "anchor_lines": [
-                79
+                9
               ],
               "path": "apps/gnunet-service-nat-auto/src/main.rs",
-              "sha256": "89d9a77e6cd684e522d9e773436e14d6b40b00bf777d0cbb60f0d9ad76d08d43"
+              "sha256": "54c3cb52dfbeda06eed56346a8dd8ac000a5e330efb91a8776760385c8c3c661"
             },
             {
               "anchor": "pub fn cancel(",
@@ -3493,12 +3493,12 @@
               "sha256": "3e945a23a61fca1944afde6417dcc7ecd93dda95a03817af870a24f6b4783ce5"
             },
             {
-              "anchor": "Mode::Auto",
+              "anchor": "Work::Auto => (",
               "anchor_lines": [
-                615
+                249
               ],
-              "path": "adapters/nat-std/src/server.rs",
-              "sha256": "3258b1394efd43125cc4ed6be4923706d024930a84e6aadedd640966b8734212"
+              "path": "adapters/nat-std/src/foreground.rs",
+              "sha256": "15f3005b7c4cac7c0d46fa788d64b14cdaa6fb74c1687084812bb3208f2a51c4"
             }
           ],
           "title": "Run autoconfig service, cancel and retain native result"
@@ -3523,34 +3523,34 @@
             {
               "anchor": "Action::Auto",
               "anchor_lines": [
-                91
+                104
               ],
               "path": "apps/gnunet-nat-auto/src/main.rs",
-              "sha256": "a2a0f73ac9639b749405a549a2e79f93b3edbf40609b353fc387a64004d4e322"
+              "sha256": "8ef5beeb220f5a14b2f6061de87d38745e8600dbad38c5a30bc60c1caf869503"
             },
             {
-              "anchor": "AutoQuery::from_configuration(",
+              "anchor": "AutoQuery::from_live(",
               "anchor_lines": [
-                38
+                33
               ],
               "path": "adapters/nat-test-std/src/cli/auto.rs",
-              "sha256": "ad74d122d75c54dfa920822151793be3a0d73e69967d063c8e5d99af1ee196ac"
+              "sha256": "472fa10bae83fca8b6a4eec94c8f73a1bb5d05532851b56a96239ddb7c2e8d02"
             },
             {
               "anchor": "Test::from_configuration(",
               "anchor_lines": [
-                54
+                49
               ],
               "path": "adapters/nat-test-std/src/cli/auto.rs",
-              "sha256": "ad74d122d75c54dfa920822151793be3a0d73e69967d063c8e5d99af1ee196ac"
+              "sha256": "472fa10bae83fca8b6a4eec94c8f73a1bb5d05532851b56a96239ddb7c2e8d02"
             },
             {
-              "anchor": "if options.write && changed",
+              "anchor": "if let Some(mut updated) = updated",
               "anchor_lines": [
-                142
+                140
               ],
               "path": "adapters/nat-test-std/src/cli/auto.rs",
-              "sha256": "ad74d122d75c54dfa920822151793be3a0d73e69967d063c8e5d99af1ee196ac"
+              "sha256": "472fa10bae83fca8b6a4eec94c8f73a1bb5d05532851b56a96239ddb7c2e8d02"
             }
           ],
           "title": "Run standard auto/test CLI and explicit configuration write"
@@ -7729,10 +7729,10 @@
             {
               "anchor": "Request::Init",
               "anchor_lines": [
-                446
+                78
               ],
-              "path": "adapters/dns-service-std/src/server.rs",
-              "sha256": "c592cb0ffddc26c7e4ac33d884ab812c758850fe82eff773033642b835087c5c"
+              "path": "adapters/dns-service-std/src/server/client.rs",
+              "sha256": "6fd56a46430d5ad768fb627b786bd44c42cf2e4f5349a558856418bbcc2f87df"
             },
             {
               "anchor": "pub fn reconnect(",
@@ -7833,10 +7833,10 @@
             {
               "anchor": "pub unsafe fn adopt(",
               "anchor_lines": [
-                92
+                93
               ],
               "path": "adapters/native-std/src/dns_proxy/tcp.rs",
-              "sha256": "f6dad97141fd918cb37ce476bcfb1d712bbda92c17303e611c834de536ecd5ff"
+              "sha256": "3f79e301a2d4d40e2d08121b8b1efe7b0ae9dc2c347be2ee3f0f7b0e245e7f9c"
             },
             {
               "anchor": "pub fn start_provider(",
@@ -8183,12 +8183,12 @@
               "sha256": "2520f5e3dc3910242ccc5589b4d42307563db69a8b029d82baec86552777f769"
             },
             {
-              "anchor": "fn upstream_endpoint(",
+              "anchor": "fn reserve_upstream(",
               "path": "adapters/native-std/src/dns_proxy/tcp.rs",
               "anchor_lines": [
-                122
+                118
               ],
-              "sha256": "f6dad97141fd918cb37ce476bcfb1d712bbda92c17303e611c834de536ecd5ff"
+              "sha256": "3f79e301a2d4d40e2d08121b8b1efe7b0ae9dc2c347be2ee3f0f7b0e245e7f9c"
             },
             {
               "anchor": "fn needs_recovery(",
@@ -8204,7 +8204,7 @@
         {
           "boundary": "Official REQUEST_MONITOR/PRE_RESOLUTION/POST_RESOLUTION/RESPONSE_MONITOR callback phases",
           "code_status": "present",
-          "contract": "Drive actual interception stages across subscribed clients, including request/response monitors, retaining per-request callback authority and bounded data/state.",
+          "contract": "Drive actual interception stages across subscribed clients, including request/response monitors. A client can owe decisions for multiple requests while at most one callback frame is in preparation or being written.",
           "id": "DNS.phases",
           "official_refs": [
             {
@@ -8227,39 +8227,47 @@
             {
               "anchor": "Phase::RequestMonitor",
               "anchor_lines": [
-                175,
-                247,
-                254,
-                324
+                290,
+                363,
+                369,
+                440
               ],
               "path": "crates/gnunet-dns-interception/src/engine.rs",
-              "sha256": "f52c62c604be7fe13b6f85464d5986ff6875e0b2f741ab7ddd4b09e93101acf3"
+              "sha256": "c333ab123c6d43c40e5458cb576274da726aad371aaef9b72e6b2623866f4c4e"
             },
             {
               "anchor": "Phase::PreResolution",
               "anchor_lines": [
-                176,
-                324,
-                325
+                291,
+                440,
+                441
               ],
               "path": "crates/gnunet-dns-interception/src/engine.rs",
-              "sha256": "f52c62c604be7fe13b6f85464d5986ff6875e0b2f741ab7ddd4b09e93101acf3"
+              "sha256": "c333ab123c6d43c40e5458cb576274da726aad371aaef9b72e6b2623866f4c4e"
             },
             {
               "anchor": "pub fn next_work(",
               "anchor_lines": [
-                275
+                391
               ],
               "path": "crates/gnunet-dns-interception/src/engine.rs",
-              "sha256": "f52c62c604be7fe13b6f85464d5986ff6875e0b2f741ab7ddd4b09e93101acf3"
+              "sha256": "c333ab123c6d43c40e5458cb576274da726aad371aaef9b72e6b2623866f4c4e"
             },
             {
               "anchor": "pub fn poll(",
               "anchor_lines": [
-                765
+                596
               ],
               "path": "adapters/dns-service-std/src/server.rs",
-              "sha256": "c592cb0ffddc26c7e4ac33d884ab812c758850fe82eff773033642b835087c5c"
+              "sha256": "a779b61fa543f6c27e20c881f6d0a5af4ababe9c035752974afeafbffc0095b7"
+            },
+            {
+              "anchor": "pub fn next_callback(",
+              "anchor_lines": [
+                404
+              ],
+              "path": "crates/gnunet-dns-interception/src/engine/schedule.rs",
+              "sha256": "fbbb9415377a3541e34d15c91b3b72af8cc6508f47e3c80f3cf2f4ba41780385"
             }
           ],
           "title": "Observe, preprocess and postprocess DNS requests"
@@ -8267,7 +8275,7 @@
         {
           "boundary": "Official client decision IPC and request completion",
           "code_status": "present",
-          "contract": "Apply only the current original callback token. Forward advances stages, drop suppresses the original request, and an answer replaces the actual packet with phase/shape checks; no wire ACK or remote delivery proof is invented.",
+          "contract": "Settle the exact original written callback, allowing independent decisions in any order. Forward advances stages, drop suppresses the original request, and an answer replaces the packet with phase/shape checks. A callback timeout closes the original IPC connection before releasing its callback effects; there is no wire ACK.",
           "id": "DNS.decisions",
           "official_refs": [
             {
@@ -8298,18 +8306,18 @@
             {
               "anchor": "Request::Reply",
               "anchor_lines": [
-                447
+                79
               ],
-              "path": "adapters/dns-service-std/src/server.rs",
-              "sha256": "c592cb0ffddc26c7e4ac33d884ab812c758850fe82eff773033642b835087c5c"
+              "path": "adapters/dns-service-std/src/server/client.rs",
+              "sha256": "6fd56a46430d5ad768fb627b786bd44c42cf2e4f5349a558856418bbcc2f87df"
             },
             {
               "anchor": "pub fn reply(",
               "anchor_lines": [
-                38
+                27
               ],
               "path": "crates/gnunet-dns-interception/src/engine/decisions.rs",
-              "sha256": "8d3a2228d77eee8a651850b6b3acda9e88b467ea8db820fe2de61270d4665c62"
+              "sha256": "4bbce587a2bb9bdeb368dfd962e69ba1e36268c4602923aef21ec33bffa9d397"
             },
             {
               "anchor": "pub(super) fn prepare_with(",
@@ -8322,10 +8330,10 @@
             {
               "anchor": "    pub fn matches_tcp_flow(&self, flow: &TcpFlow) -> bool {",
               "anchor_lines": [
-                177
+                174
               ],
               "path": "adapters/native-std/src/dns_proxy/connection/mod.rs",
-              "sha256": "eb820334d996309ac1ea473bc08c994496015630456a8b5e0b76e8366f912303"
+              "sha256": "838c0a3974f977df70579e86b1da4b9370d78be9107ce6a4af3be13ad3d0fd56"
             },
             {
               "anchor": "    pub(super) fn scope_for(",
@@ -8666,36 +8674,36 @@
               "sha256": "09f5098bc553be02505b6bd283938fc9051ac38e59f49a62ecbbe2cb7dd95d2a"
             },
             {
-              "anchor": "pub fn tcp_in_provider(",
+              "anchor": "pub fn tcp(",
               "anchor_lines": [
-                108
+                105
               ],
               "path": "adapters/native-std/src/dns_proxy/connection/mod.rs",
-              "sha256": "eb820334d996309ac1ea473bc08c994496015630456a8b5e0b76e8366f912303"
+              "sha256": "838c0a3974f977df70579e86b1da4b9370d78be9107ce6a4af3be13ad3d0fd56"
             },
             {
               "anchor": "pub fn udp_in_provider(",
               "anchor_lines": [
-                135
+                131
               ],
               "path": "adapters/native-std/src/dns_proxy/connection/mod.rs",
-              "sha256": "eb820334d996309ac1ea473bc08c994496015630456a8b5e0b76e8366f912303"
+              "sha256": "838c0a3974f977df70579e86b1da4b9370d78be9107ce6a4af3be13ad3d0fd56"
             },
             {
               "anchor": "pub fn begin_send(",
               "anchor_lines": [
-                207
+                204
               ],
               "path": "adapters/native-std/src/dns_proxy/connection/mod.rs",
-              "sha256": "eb820334d996309ac1ea473bc08c994496015630456a8b5e0b76e8366f912303"
+              "sha256": "838c0a3974f977df70579e86b1da4b9370d78be9107ce6a4af3be13ad3d0fd56"
             },
             {
               "anchor": "pub fn begin_receive(",
               "anchor_lines": [
-                250
+                247
               ],
               "path": "adapters/native-std/src/dns_proxy/connection/mod.rs",
-              "sha256": "eb820334d996309ac1ea473bc08c994496015630456a8b5e0b76e8366f912303"
+              "sha256": "838c0a3974f977df70579e86b1da4b9370d78be9107ce6a4af3be13ad3d0fd56"
             },
             {
               "anchor": "pub fn admit(",
@@ -9012,18 +9020,18 @@
             {
               "anchor": "pub fn request_cancel(",
               "anchor_lines": [
-                299
+                296
               ],
               "path": "adapters/native-std/src/dns_proxy/connection/mod.rs",
-              "sha256": "eb820334d996309ac1ea473bc08c994496015630456a8b5e0b76e8366f912303"
+              "sha256": "838c0a3974f977df70579e86b1da4b9370d78be9107ce6a4af3be13ad3d0fd56"
             },
             {
               "anchor": "pub fn poll_retirement(",
               "anchor_lines": [
-                307
+                304
               ],
               "path": "adapters/native-std/src/dns_proxy/connection/mod.rs",
-              "sha256": "eb820334d996309ac1ea473bc08c994496015630456a8b5e0b76e8366f912303"
+              "sha256": "838c0a3974f977df70579e86b1da4b9370d78be9107ce6a4af3be13ad3d0fd56"
             },
             {
               "anchor": "pub fn close(",
@@ -9036,18 +9044,18 @@
             {
               "anchor": "pub fn request_close(",
               "anchor_lines": [
-                259
+                260
               ],
               "path": "adapters/native-std/src/dns_proxy/tcp.rs",
-              "sha256": "f6dad97141fd918cb37ce476bcfb1d712bbda92c17303e611c834de536ecd5ff"
+              "sha256": "3f79e301a2d4d40e2d08121b8b1efe7b0ae9dc2c347be2ee3f0f7b0e245e7f9c"
             },
             {
               "anchor": "pub fn poll_retirement(",
               "anchor_lines": [
-                264
+                265
               ],
               "path": "adapters/native-std/src/dns_proxy/tcp.rs",
-              "sha256": "f6dad97141fd918cb37ce476bcfb1d712bbda92c17303e611c834de536ecd5ff"
+              "sha256": "3f79e301a2d4d40e2d08121b8b1efe7b0ae9dc2c347be2ee3f0f7b0e245e7f9c"
             },
             {
               "anchor": "pub fn finish(",
@@ -13404,12 +13412,8 @@
               "sha256": "fae8b66a796758c2b70aea5a0e5a668c07f32b11751dff53b392da8161ccb892"
             },
             {
-              "anchor": "pub fn seal_channel",
-              "anchor_lines": [
-                2168
-              ],
-              "path": "crates/gnunet-cadet/src/tunnel/controller.rs",
-              "sha256": "fae8b66a796758c2b70aea5a0e5a668c07f32b11751dff53b392da8161ccb892"
+              "anchor": "pub fn queue_channel",
+              "path": "crates/gnunet-cadet/src/tunnel/controller.rs"
             },
             {
               "anchor": "pub fn request_ratchet(",

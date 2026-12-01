@@ -1,6 +1,9 @@
 //! Bounded real FS cache writes, replication selections and peer migration pauses.
 //! Storage ACKs, native write completion and remote storage are distinct facts.
-use super::{Entropy, Neighbor, Path, SendRetired};
+use super::{
+    Entropy, Neighbor, Path, SendRetired,
+    frame_storage::{Frame, Slot},
+};
 use core::{cell::Cell, fmt, ptr};
 use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::{
@@ -128,22 +131,28 @@ struct Cached<'id> {
     key: [u8; 64],
     priority: u32,
     requested: bool,
-    length: usize,
     expiration: AbsoluteTime,
     running: bool,
 }
 /// Caller-owned original peer138 bytes retained until actual PUT terminal.
 pub struct CacheSlot<'id, 'bytes> {
-    record: Option<Cached<'id>>,
-    bytes: &'bytes mut [u8],
+    frame: Slot<'bytes, Cached<'id>>,
 }
 impl<'id, 'bytes> CacheSlot<'id, 'bytes> {
     /// Borrow finite cache admission storage, without admitting IO.
     #[must_use]
-    pub fn new(bytes: &'bytes mut [u8]) -> Self {
+    pub const fn new(bytes: &'bytes mut [u8]) -> Self {
         Self {
-            record: None,
-            bytes,
+            frame: Slot::borrowed(bytes),
+        }
+    }
+
+    /// Set the maximum frame size and allocate bytes only for an admitted PUT.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub fn with_frame_limit(limit: usize) -> Self {
+        Self {
+            frame: Slot::limited(limit),
         }
     }
 }
@@ -169,27 +178,38 @@ pub struct Metadata {
     pub expiration: AbsoluteTime,
 }
 #[derive(Clone, Copy)]
+struct BoundPath<'id> {
+    path: Path<'id>,
+    target: Neighbor<'id>,
+}
+
+#[derive(Clone, Copy)]
 struct Ready<'id> {
     token: Token<'id>,
     meta: Metadata,
-    length: usize,
     targets: [[u8; 32]; 3],
     used: usize,
-    path: Option<Path<'id>>,
-    target: Option<Neighbor<'id>>,
+    bound: Option<BoundPath<'id>>,
 }
 /// One actual selected replication block, retaining bounded canonical138 bytes.
 pub struct MigrationSlot<'id, 'bytes> {
-    record: Option<Ready<'id>>,
-    bytes: &'bytes mut [u8],
+    frame: Slot<'bytes, Ready<'id>>,
 }
 impl<'id, 'bytes> MigrationSlot<'id, 'bytes> {
     /// Borrow one selected-block buffer. No selection/decrement is performed.
     #[must_use]
-    pub fn new(bytes: &'bytes mut [u8]) -> Self {
+    pub const fn new(bytes: &'bytes mut [u8]) -> Self {
         Self {
-            record: None,
-            bytes,
+            frame: Slot::borrowed(bytes),
+        }
+    }
+
+    /// Set the maximum frame size and allocate bytes only for a retained selection.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub fn with_frame_limit(limit: usize) -> Self {
+        Self {
+            frame: Slot::limited(limit),
         }
     }
 }
@@ -343,8 +363,8 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             return Err(Error::InvalidInput);
         }
         if peers.iter().any(|p| p.record.is_some())
-            || cache.iter().any(|p| p.record.is_some())
-            || blocks.iter().any(|p| p.record.is_some())
+            || cache.iter().any(|p| p.frame.record().is_some())
+            || blocks.iter().any(|p| p.frame.record().is_some())
         {
             return Err(Error::Conflict);
         }
@@ -498,7 +518,7 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             Some(Declined::TooLarge)
         } else if put.expiration <= time.absolute {
             Some(Declined::Expired)
-        } else if self.cache.iter().all(|p| p.record.is_some()) {
+        } else if self.cache.iter().all(|p| p.frame.record().is_some()) {
             Some(Declined::Capacity)
         } else {
             None
@@ -516,26 +536,27 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
         let slot = self
             .cache
             .iter()
-            .position(|p| p.record.is_none())
+            .position(|p| p.frame.record().is_none())
             .ok_or(Error::Capacity)?;
-        if self.cache[slot].bytes.len() < frame.len() {
+        if self.cache[slot].frame.limit() < frame.len() {
             return Err(Error::Capacity);
         }
         let token = self.token()?;
         let expiration = put.expiration.min(AbsoluteTime::from_micros(
             time.absolute.as_micros().saturating_add(YEAR_US),
         ));
-        self.cache[slot].bytes[..frame.len()].copy_from_slice(frame);
-        self.cache[slot].record = Some(Cached {
-            token,
-            origin: n,
-            key,
-            priority,
-            requested,
-            length: frame.len(),
-            expiration,
-            running: false,
-        });
+        self.cache[slot].frame.retain(
+            Frame::Encoded(frame),
+            Cached {
+                token,
+                origin: n,
+                key,
+                priority,
+                requested,
+                expiration,
+                running: false,
+            },
+        )?;
         self.report.cache_admitted = self.report.cache_admitted.saturating_add(1);
         Ok(CacheAdmission::Queued(token))
     }
@@ -546,12 +567,12 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             return Ok(None);
         }
         for slot in &mut *self.cache {
-            if let Some(original) = slot
-                .record
-                .filter(|original| original.expiration <= time.absolute)
+            if slot
+                .frame
+                .record()
+                .is_some_and(|original| original.expiration <= time.absolute)
             {
-                slot.bytes[..original.length].fill(0);
-                slot.record = None;
+                slot.frame.clear();
                 self.report.cache_declined = self.report.cache_declined.saturating_add(1);
             }
         }
@@ -559,7 +580,7 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
         self.release_attempted_block(now);
         let selection_ready = self.limits.pushing
             && now >= self.next_selection
-            && self.blocks.iter().any(|b| b.record.is_none())
+            && self.blocks.iter().any(|b| b.frame.record().is_none())
             && self
                 .peers
                 .iter()
@@ -570,17 +591,16 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             self.after_cache = false;
             return Ok(Some(Command::Replication(token)));
         }
-        if let Some(i) = self
+        if let Some(row) = self
             .cache
-            .iter()
-            .position(|p| p.record.is_some_and(|c| !c.running))
+            .iter_mut()
+            .find_map(|p| p.frame.record_mut().filter(|c| !c.running))
         {
-            let c = self.cache[i].record.as_mut().ok_or(Error::Conflict)?;
-            c.running = true;
-            let c = *c;
-            self.active = Some(Active::Cache(c.token));
+            row.running = true;
+            let token = row.token;
+            self.active = Some(Active::Cache(token));
             self.after_cache = true;
-            return self.active_cache_write(c.token).map(Command::Put).map(Some);
+            return self.active_cache_write(token).map(Command::Put).map(Some);
         }
         if selection_ready {
             let token = self.token()?;
@@ -596,21 +616,20 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             .peers
             .iter()
             .filter_map(|slot| slot.record.filter(|peer| peer.live));
-        if self.blocks.iter().any(|slot| slot.record.is_none())
+        if self.blocks.iter().any(|slot| slot.frame.record().is_none())
             || !live.clone().any(|peer| !peer.paused.active(now))
         {
             return;
         }
         if let Some(slot) = self.blocks.iter_mut().find(|slot| {
-            slot.record.is_some_and(|block| {
-                block.path.is_none()
+            slot.frame.record().is_some_and(|block| {
+                block.bound.is_none()
                     && live
                         .clone()
                         .all(|peer| block.targets[..block.used].contains(&peer.identity))
             })
-        }) && let Some(block) = slot.record.take()
-        {
-            slot.bytes[..block.length].fill(0);
+        }) {
+            slot.frame.clear();
         }
     }
 
@@ -625,13 +644,13 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             .find_map(|slot| {
                 Some((
                     slot,
-                    slot.record
-                        .as_ref()
+                    slot.frame
+                        .record()
                         .filter(|row| row.token == token && row.running)?,
                 ))
             })
             .ok_or(Error::Conflict)?;
-        let put = Put::decode(&slot.bytes[..original.length])?;
+        let put = Put::decode(slot.frame.as_slice())?;
         Ok(CacheWrite {
             token,
             data: Data {
@@ -649,16 +668,24 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
     }
 
     /// Return a command refused by the backend before any physical admission.
-    /// The same staged cache bytes remain available for a later command.
+    /// Cache bytes remain available for a later command while the owner runs.
     pub fn defer(&mut self, token: Token<'id>) -> Result<(), Error> {
         match self.active {
             Some(Active::Cache(original)) if original == token => {
-                self.cache
+                let slot = self
+                    .cache
                     .iter_mut()
-                    .filter_map(|slot| slot.record.as_mut())
-                    .find(|row| row.token == token && row.running)
-                    .ok_or(Error::Conflict)?
-                    .running = false;
+                    .find(|slot| {
+                        slot.frame
+                            .record()
+                            .is_some_and(|row| row.token == token && row.running)
+                    })
+                    .ok_or(Error::Conflict)?;
+                if self.stopping {
+                    slot.frame.clear();
+                } else {
+                    slot.frame.record_mut().ok_or(Error::Conflict)?.running = false;
+                }
             }
             Some(Active::Replication(original)) if original == token => (),
             _ => return Err(Error::StaleGeneration),
@@ -681,9 +708,17 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
         let i = self
             .cache
             .iter()
-            .position(|p| p.record.is_some_and(|c| c.token == token && c.running))
+            .position(|p| {
+                p.frame
+                    .record()
+                    .is_some_and(|c| c.token == token && c.running)
+            })
             .ok_or(Error::StaleGeneration)?;
-        let c = self.cache[i].record.ok_or(Error::Conflict)?;
+        let c = self.cache[i]
+            .frame
+            .record()
+            .copied()
+            .ok_or(Error::Conflict)?;
         let pause = if self.stopping || code == 1 || c.requested {
             None
         } else if min_expiration.is_never() {
@@ -703,8 +738,7 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             }
             Some(Until::At(time.elapsed.0.saturating_add(u64::from(draw))))
         };
-        self.cache[i].record = None;
-        self.cache[i].bytes[..c.length].fill(0);
+        self.cache[i].frame.clear();
         self.active = None;
         if code == 1 {
             self.report.cache_stored = self.report.cache_stored.saturating_add(1);
@@ -801,29 +835,30 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
                 expiration: data.expiration,
             };
             self.report.last_selected = Some(meta);
-            if data
-                .expiration
-                .as_micros()
-                .saturating_sub(time.absolute.as_micros())
-                < MIN_PUSH_LIFETIME_US
+            if self.stopping
+                || data
+                    .expiration
+                    .as_micros()
+                    .saturating_sub(time.absolute.as_micros())
+                    < MIN_PUSH_LIFETIME_US
             {
                 self.report.selected_rejected = self.report.selected_rejected.saturating_add(1)
             } else {
                 let i = self
                     .blocks
                     .iter()
-                    .position(|b| b.record.is_none())
+                    .position(|b| b.frame.record().is_none())
                     .ok_or(Error::Capacity)?;
-                let n = put.encode(self.blocks[i].bytes)?;
-                self.blocks[i].record = Some(Ready {
-                    token,
-                    meta,
-                    length: n,
-                    targets: [[0; 32]; 3],
-                    used: 0,
-                    path: None,
-                    target: None,
-                });
+                self.blocks[i].frame.retain(
+                    Frame::Datastore(put),
+                    Ready {
+                        token,
+                        meta,
+                        targets: [[0; 32]; 3],
+                        used: 0,
+                        bound: None,
+                    },
+                )?;
                 self.report.selected = self.report.selected.saturating_add(1)
             }
         } else {
@@ -842,10 +877,8 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             return Err(Error::StaleGeneration);
         }
         for slot in &mut *self.cache {
-            if slot.record.is_some_and(|c| c.token == token)
-                && let Some(c) = slot.record.take()
-            {
-                slot.bytes[..c.length].fill(0)
+            if slot.frame.record().is_some_and(|c| c.token == token) {
+                slot.frame.clear();
             }
         }
         self.active = None;
@@ -863,21 +896,19 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             return Ok(None);
         }
         for i in 0..self.blocks.len() {
-            let Some(b) = self.blocks[i].record else {
+            let Some(b) = self.blocks[i].frame.record() else {
                 continue;
             };
-            if b.path.is_some() {
+            if b.bound.is_some() {
                 continue;
             }
-            if b.used >= 3
-                || b.meta
-                    .expiration
-                    .as_micros()
-                    .saturating_sub(time.absolute.as_micros())
-                    < MIN_PUSH_LIFETIME_US
+            if b.meta
+                .expiration
+                .as_micros()
+                .saturating_sub(time.absolute.as_micros())
+                < MIN_PUSH_LIFETIME_US
             {
-                self.blocks[i].record = None;
-                self.blocks[i].bytes[..b.length].fill(0);
+                self.blocks[i].frame.clear();
                 continue;
             }
             for off in 0..self.peers.len() {
@@ -895,7 +926,7 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
                 return Ok(Some(Push {
                     token: b.token,
                     neighbor: p.neighbor,
-                    frame: &self.blocks[i].bytes[..b.length],
+                    frame: self.blocks[i].frame.as_slice(),
                     metadata: b.meta,
                 }));
             }
@@ -917,37 +948,26 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
             return Err(Error::StaleGeneration);
         }
         let identity = peer.identity;
-        let slot = self
+        let b = self
             .blocks
             .iter_mut()
-            .find(|b| b.record.is_some_and(|b| b.token == token))
+            .find_map(|b| b.frame.record_mut().filter(|b| b.token == token))
             .ok_or(Error::StaleGeneration)?;
-        let b = slot.record.as_mut().ok_or(Error::Conflict)?;
-        if b.path.is_some() || b.used >= 3 || b.targets[..b.used].contains(&identity) {
+        if b.bound.is_some() || b.used >= b.targets.len() || b.targets[..b.used].contains(&identity)
+        {
             return Err(Error::Conflict);
         }
         b.targets[b.used] = identity;
         b.used += 1;
-        b.path = Some(path);
-        b.target = Some(n);
+        b.bound = Some(BoundPath { path, target: n });
         Ok(())
     }
     /// Actual original CORE handoff outcome; no remote storage is inferred.
     pub fn sent(&mut self, fact: SendRetired<'id>, confirmed_written: bool) -> Result<(), Error> {
         let Some(path) = fact.path else { return Ok(()) };
-        let Some(slot) = self
-            .blocks
-            .iter_mut()
-            .find(|b| b.record.is_some_and(|b| b.path == Some(path)))
-        else {
+        if !self.finish_path(path, Some(fact.neighbor))? {
             return Ok(());
-        };
-        let b = slot.record.as_mut().ok_or(Error::Conflict)?;
-        if b.target != Some(fact.neighbor) {
-            return Err(Error::Authentication);
         }
-        b.path = None;
-        b.target = None;
         if confirmed_written && fact.written {
             self.report.push_written = self.report.push_written.saturating_add(1)
         } else {
@@ -959,14 +979,17 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
     pub fn paths(&self) -> impl Iterator<Item = (Path<'id>, Neighbor<'id>)> + '_ {
         self.blocks
             .iter()
-            .filter_map(|b| b.record.and_then(|b| Some((b.path?, b.target?))))
+            .filter_map(|b| b.frame.record()?.bound)
+            .map(|bound| (bound.path, bound.target))
     }
     /// Original selected row metadata still bound to this unsolicited path.
     #[must_use]
     pub fn path_metadata(&self, path: Path<'id>) -> Option<Metadata> {
         self.blocks
             .iter()
-            .find_map(|slot| slot.record.filter(|b| b.path == Some(path)).map(|b| b.meta))
+            .filter_map(|slot| slot.frame.record())
+            .find(|b| b.bound.is_some_and(|bound| bound.path == path))
+            .map(|b| b.meta)
     }
     /// Read every original selected allocation and its attempted-target count.
     /// Counts are local attempts, never a remote replication acknowledgment.
@@ -975,19 +998,40 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
     ) -> impl Iterator<Item = (Token<'id>, Metadata, usize, Option<Path<'id>>)> + '_ {
         self.blocks
             .iter()
-            .filter_map(|slot| slot.record.map(|b| (b.token, b.meta, b.used, b.path)))
+            .filter_map(|slot| slot.frame.record())
+            .map(|b| (b.token, b.meta, b.used, b.bound.map(|bound| bound.path)))
     }
     /// Retire an unadmitted original path only after its owner reports it done.
     pub fn retire_path(&mut self, path: Path<'id>) -> Result<(), Error> {
-        let b = self
-            .blocks
-            .iter_mut()
-            .find_map(|b| b.record.as_mut().filter(|b| b.path == Some(path)))
-            .ok_or(Error::StaleGeneration)?;
-        b.path = None;
-        b.target = None;
+        if !self.finish_path(path, None)? {
+            return Err(Error::StaleGeneration);
+        }
         self.report.push_retired = self.report.push_retired.saturating_add(1);
         Ok(())
+    }
+
+    fn finish_path(
+        &mut self,
+        path: Path<'id>,
+        source: Option<Neighbor<'id>>,
+    ) -> Result<bool, Error> {
+        for slot in &mut *self.blocks {
+            let Some(block) = slot.frame.record_mut() else {
+                continue;
+            };
+            let Some(bound) = block.bound.filter(|bound| bound.path == path) else {
+                continue;
+            };
+            if source.is_some_and(|source| bound.target != source) {
+                return Err(Error::Authentication);
+            }
+            block.bound = None;
+            if self.stopping || block.used == block.targets.len() {
+                slot.frame.clear();
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
     /// Prepare one actual official pressure control; pending originals cannot be
     /// replaced by newer durations or rebound to a new peer allocation.
@@ -1081,7 +1125,7 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
                 (self.limits.pushing
                     && self.active.is_none()
                     && self.next_selection > now
-                    && self.blocks.iter().any(|b| b.record.is_none()))
+                    && self.blocks.iter().any(|b| b.frame.record().is_none()))
                 .then_some(self.next_selection),
             )
             .min()
@@ -1109,17 +1153,13 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
     pub fn request_shutdown(&mut self) {
         self.stopping = true;
         for c in &mut *self.cache {
-            if c.record.is_some_and(|c| !c.running)
-                && let Some(old) = c.record.take()
-            {
-                c.bytes[..old.length].fill(0)
+            if c.frame.record().is_some_and(|c| !c.running) {
+                c.frame.clear();
             }
         }
         for b in &mut *self.blocks {
-            if b.record.is_some_and(|b| b.path.is_none())
-                && let Some(old) = b.record.take()
-            {
-                b.bytes[..old.length].fill(0)
+            if b.frame.record().is_some_and(|b| b.bound.is_none()) {
+                b.frame.clear();
             }
         }
     }
@@ -1128,10 +1168,8 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
     pub fn quiesced(&self) -> bool {
         self.stopping
             && self.active.is_none()
-            && self
-                .blocks
-                .iter()
-                .all(|b| b.record.is_none_or(|b| b.path.is_none()))
+            && self.cache.iter().all(|c| c.frame.record().is_none())
+            && self.blocks.iter().all(|b| b.frame.record().is_none())
             && self
                 .peers
                 .iter()
@@ -1147,11 +1185,7 @@ impl<'id, 'slots, 'bytes> Owner<'id, 'slots, 'bytes> {
         if !self.stopping {
             return Err(Error::Conflict);
         }
-        if !self.quiesced()
-            || self.peers.iter().any(|slot| slot.record.is_some())
-            || self.cache.iter().any(|slot| slot.record.is_some())
-            || self.blocks.iter().any(|slot| slot.record.is_some())
-        {
+        if !self.quiesced() || self.peers.iter().any(|slot| slot.record.is_some()) {
             return Err(Error::WouldBlock);
         }
         self.next_selection = 0;

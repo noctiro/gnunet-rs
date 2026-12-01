@@ -1,5 +1,5 @@
 //! Service Control Manager entry to the shared foreground node driver.
-use crate::{Result, options::Options, reactor, run_node};
+use crate::{Result, lifecycle_output, options::Options, reactor, run_node};
 use std::{
     ffi::c_void,
     fmt::Display,
@@ -18,7 +18,8 @@ use windows_sys::{
         Foundation::{ERROR_CALL_NOT_IMPLEMENTED, ERROR_SERVICE_SPECIFIC_ERROR, NO_ERROR},
         System::{
             EventLog::{
-                DeregisterEventSource, EVENTLOG_ERROR_TYPE, RegisterEventSourceW, ReportEventW,
+                DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE,
+                RegisterEventSourceW, ReportEventW,
             },
             Services::{
                 RegisterServiceCtrlHandlerExW, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
@@ -34,6 +35,8 @@ use windows_sys::{
 
 const NAME: PCWSTR = w!("gnunet-node");
 const NODE_FAILED: u32 = 1;
+const NODE_READY: u32 = 2;
+const NODE_STOPPED: u32 = 3;
 // The SCM dispatches one service in this dedicated process. Its control
 // callback can outlive the node driver and borrows only static state.
 static STOP: Notify = Notify::const_new();
@@ -95,14 +98,27 @@ fn serve(status: &Status, argc: u32) -> Result<()> {
     let drain = options.timing().transport_drain();
     status.publish(State::Starting(startup))?;
     let mut stop = pin!(STOP.notified());
-    reactor()?.block_on(run_node(
+    let exit = reactor()?.block_on(run_node(
         options,
         |cx| match stop.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(()) => Poll::Ready(status.publish(State::Stopping(drain))),
         },
-        |_| status.publish(State::Running),
+        |ready| {
+            status.publish(State::Running)?;
+            report_event(
+                EVENTLOG_INFORMATION_TYPE,
+                NODE_READY,
+                lifecycle_output::ReadyLine(ready),
+            );
+            Ok(())
+        },
     ))?;
+    report_event(
+        EVENTLOG_INFORMATION_TYPE,
+        NODE_STOPPED,
+        lifecycle_output::stopped(&exit),
+    );
     Ok(())
 }
 
@@ -184,16 +200,20 @@ impl Status {
     }
 }
 
+fn record_failure(error: impl Display) {
+    FAILED.store(true, Ordering::Release);
+    report_event(EVENTLOG_ERROR_TYPE, NODE_FAILED, error);
+}
+
 #[expect(
     unsafe_code,
     reason = "Report one bounded string to an owned local event-source handle"
 )]
-fn record_failure(error: impl Display) {
-    FAILED.store(true, Ordering::Release);
+fn report_event(level: u16, event: u32, message: impl Display) {
     // SAFETY: NAME is static and NUL terminated, and null selects the local log.
     let source = unsafe { RegisterEventSourceW(ptr::null(), NAME) };
     if !source.is_null() {
-        let message = error.to_string();
+        let message = message.to_string();
         let end = message.floor_char_boundary(message.len().min(30_000));
         let wide: Vec<_> = message[..end]
             .encode_utf16()
@@ -206,9 +226,9 @@ fn record_failure(error: impl Display) {
         let written = unsafe {
             ReportEventW(
                 source,
-                EVENTLOG_ERROR_TYPE,
+                level,
                 0,
-                NODE_FAILED,
+                event,
                 ptr::null_mut(),
                 1,
                 0,
@@ -222,5 +242,5 @@ fn record_failure(error: impl Display) {
             return;
         }
     }
-    let _reported = writeln!(io::stderr().lock(), "gnunet-node: {error}");
+    let _reported = writeln!(io::stderr().lock(), "gnunet-node: {message}");
 }

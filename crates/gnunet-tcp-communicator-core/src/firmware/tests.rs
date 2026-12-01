@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     replay_store::{Commit, CommitFailure},
-    session::{CIPHERTEXT_CAPACITY, CompletionSlot, KeyRing, ReplayKind},
+    session::{CIPHERTEXT_CAPACITY, CompletionSlot, KeyRing, ReplayKind, ReplaySlot},
     stream::{Read, Write},
     wire,
 };
@@ -111,6 +111,7 @@ struct Evidence {
     replay_accessed: Cell<bool>,
     acknowledgement: Cell<bool>,
     delivery: Cell<bool>,
+    receive_address: Cell<usize>,
     queue_registered: Cell<bool>,
     sent: Cell<Option<Result<(), Error>>>,
     written: Cell<Option<Written>>,
@@ -163,10 +164,13 @@ impl Transport for Local {
     fn receive(
         &mut self,
         _: EddsaPublicKey,
-        message: &[u8],
+        message: &mut [u8],
         _: &mut TransportContext<'_, impl Entropy>,
     ) -> Result<Delivery, Error> {
         self.evidence.delivery.set(message == PAYLOAD);
+        self.evidence.receive_address.set(message.as_ptr().addr());
+        // A synchronous consumer may overwrite even the inner message header.
+        message.fill(0xa5);
         Ok(Delivery::Consumed)
     }
 
@@ -176,6 +180,7 @@ impl Transport for Local {
         admit: impl FnOnce(Outgoing<'_>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         if let Some(message) = &self.output {
+            let message = FrameParts::new(&message[..4], &message[4..])?;
             admit(match self.observe {
                 Some(id) => Outgoing::ObserveNative { message, id },
                 None => Outgoing::Buffered(message),
@@ -210,8 +215,8 @@ struct Storage {
     scope: Scope,
     receive: std::vec::Vec<u8>,
     transmit: std::vec::Vec<u8>,
-    plaintext: std::vec::Vec<u8>,
     completions: [CompletionSlot; 1],
+    replay: [ReplaySlot; REPLAY_OPERATIONS],
     scratch: [u8; 128],
 }
 
@@ -221,8 +226,8 @@ impl Storage {
             scope: Scope::new(),
             receive: std::vec![0; wire::MAX_RECORD],
             transmit: std::vec![0; CIPHERTEXT_CAPACITY],
-            plaintext: std::vec![0; wire::MAX_RECORD],
             completions: [CompletionSlot::default()],
+            replay: [const { ReplaySlot::new() }; REPLAY_OPERATIONS],
             scratch: [0; 128],
         }
     }
@@ -239,12 +244,12 @@ impl Storage {
             scope: &mut self.scope,
             identity: Identity::from_keys(key),
             handshake,
-            buffers: Buffers {
-                receive: &mut self.receive,
-                transmit: &mut self.transmit,
-                plaintext: &mut self.plaintext,
-                completions: &mut self.completions,
-            },
+            buffers: Buffers::borrowed(
+                &mut self.receive,
+                &mut self.transmit,
+                &mut self.completions,
+                &mut self.replay,
+            ),
             policy,
             scratch: Scratch::new(&mut self.scratch)?,
         })
@@ -310,6 +315,7 @@ fn authenticates_and_settles_replay_before_queue_delivery() -> Result<(), Fault<
     let b = Rc::new(Evidence::default());
     let mut a_storage = Storage::new();
     let mut b_storage = Storage::new();
+    let box_address = b_storage.receive[wire::BOX_PREFIX..].as_ptr().addr();
     let a_key = KeyRing::from_seed([41; 32]);
     let b_key = KeyRing::from_seed([7; 32]);
     let a_connection = a_storage
@@ -341,6 +347,9 @@ fn authenticates_and_settles_replay_before_queue_delivery() -> Result<(), Fault<
     if !b.delivery.get() || a.sent.get() != Some(Ok(())) {
         return Err(Fault::Session(Error::NotReady));
     }
+    if b.receive_address.get() != box_address {
+        return Err(Fault::Session(Error::Conflict));
+    }
     outgoing.stop().map_err(Fault::Session)?;
     for _ in 0..128 {
         outgoing.turn(ready)?;
@@ -349,7 +358,14 @@ fn authenticates_and_settles_replay_before_queue_delivery() -> Result<(), Fault<
             break;
         }
     }
-    if link.closed.iter().all(Cell::get) && !a.queue_registered.get() && !b.queue_registered.get() {
+    drop(incoming);
+    if link.closed.iter().all(Cell::get)
+        && !a.queue_registered.get()
+        && !b.queue_registered.get()
+        && b_storage.receive[..wire::BOX_PREFIX + PAYLOAD.len()]
+            .iter()
+            .all(|byte| *byte == 0)
+    {
         Ok(())
     } else {
         Err(Fault::Session(Error::Conflict))

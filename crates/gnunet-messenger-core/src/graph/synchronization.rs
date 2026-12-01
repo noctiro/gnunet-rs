@@ -83,7 +83,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             && (row.frontier_control.is_some()
                 || row.frontier_base.is_some()
                 || row.frontier_control_hash.is_some()
-                || row.queues.frontier.len() > 1
+                || row.history.frontier().len() > 1
                 || row
                     .frontier_validation
                     .as_ref()
@@ -171,7 +171,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             return Err(Fault::WouldBlock.into());
         }
         validation.targets.clear();
-        validation.targets.extend_from_slice(&row.queues.frontier);
+        validation.targets.extend_from_slice(row.history.frontier());
         validation.targets.extend(row.frontier_base);
         validation.targets.extend(row.frontier_control_hash);
         validation.targets.retain(|hash| *hash != [0; 64]);

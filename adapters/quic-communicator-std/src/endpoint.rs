@@ -166,14 +166,14 @@ impl Endpoint {
         let config = local_keys::endpoint_config()?;
         let gate = Gate::new(hard);
         let mut drivers = Drivers::new(limits.connections, gate.clone())?;
-        // No socket is created before all pool/limit reservations and TLS setup.
+        let admission = drivers.reserve()?;
+        // Reserve the endpoint driver before creating the socket.
         let socket = native::bind_with_socket_policy(address, socket_policy)?;
         socket.set_nonblocking(true)?;
-        let driver = drivers.reserve()?;
-        let inner = match drivers.construct(&driver, |runtime| {
-            quinn::Endpoint::new(config, Some(tls.server), socket, runtime)
-        }) {
-            Ok(endpoint) => endpoint,
+        let (endpoint_driver, inner) = match admission
+            .construct(|runtime| quinn::Endpoint::new(config, Some(tls.server), socket, runtime))
+        {
+            Ok(admitted) => admitted,
             Err(Construct::Backend(error)) => return Err(error.into()),
             Err(Construct::Protocol(error)) => return Err(error.into()),
             Err(Construct::MissingDriver(endpoint)) => {
@@ -193,7 +193,7 @@ impl Endpoint {
             inner: Some(inner),
             client: tls.client,
             drivers,
-            endpoint_driver: driver,
+            endpoint_driver,
             failed_driver: None,
             gate,
             hard,
@@ -218,20 +218,23 @@ impl Endpoint {
     pub(crate) fn is_poisoned(&self) -> bool {
         self.failed_driver.is_some()
     }
-    pub(crate) fn dial(&mut self, address: SocketAddr) -> Result<Connecting, Failure> {
+    /// Reserve the caller's row and this endpoint's driver before starting a dial.
+    pub(crate) fn dial(
+        &mut self,
+        address: SocketAddr,
+        admit: impl FnOnce() -> Result<(), Protocol>,
+    ) -> Result<Connecting, Failure> {
         if self.stopped || Instant::now() >= self.hard {
             return Err(Protocol::Closed.into());
         }
         self.validate_peer(address)?;
-        let id = self.drivers.reserve()?;
         let endpoint = self.inner.as_ref().ok_or(Protocol::Closed)?;
+        admit()?;
+        let admission = self.drivers.reserve()?;
         let config = self.client.clone();
-        match self
-            .drivers
-            .construct(&id, |_| endpoint.connect_with(config, address, "gnunet"))
-        {
-            Ok(connecting) => Ok(Connecting {
-                driver: id,
+        match admission.construct(|_| endpoint.connect_with(config, address, "gnunet")) {
+            Ok((driver, connecting)) => Ok(Connecting {
+                driver,
                 connecting,
                 remote: address,
             }),
@@ -247,11 +250,12 @@ impl Endpoint {
             }
         }
     }
-    /// Only this owner converts Incoming to Connecting, after a real reserved
-    /// backend slot. Excess attempts are refused without a connection driver.
+    /// Reserve the caller's row only once an admissible Incoming exists. Both
+    /// reservations must succeed before Quinn can create a connection driver.
     pub(crate) fn poll_accept(
         &mut self,
         cx: &mut Context<'_>,
+        admit: impl FnOnce() -> Result<(), Protocol>,
     ) -> Poll<Result<Connecting, Failure>> {
         if self.stopped || Instant::now() >= self.hard {
             return Poll::Ready(Err(Protocol::Closed.into()));
@@ -267,20 +271,20 @@ impl Endpoint {
             }
         };
         let remote = incoming.remote_address();
-        if let Err(reason) = self.validate_peer(remote) {
+        if let Err(reason) = self.validate_peer(remote).and_then(|()| admit()) {
             incoming.refuse();
             return Poll::Ready(Err(reason.into()));
         }
-        let id = match self.drivers.reserve() {
-            Ok(id) => id,
+        let admission = match self.drivers.reserve() {
+            Ok(admission) => admission,
             Err(e) => {
                 incoming.refuse();
                 return Poll::Ready(Err(e.into()));
             }
         };
-        Poll::Ready(match self.drivers.construct(&id, |_| incoming.accept()) {
-            Ok(connecting) => Ok(Connecting {
-                driver: id,
+        Poll::Ready(match admission.construct(|_| incoming.accept()) {
+            Ok((driver, connecting)) => Ok(Connecting {
+                driver,
                 connecting,
                 remote,
             }),
@@ -296,29 +300,21 @@ impl Endpoint {
             }
         })
     }
-    /// Poll all retained backend slots once, outside bookkeeping locks. A native
-    /// original hard guard precedes each individual future poll.
+    /// Drive the ready backend futures under the original source guard.
     pub(crate) fn poll_drivers(&mut self, cx: &mut Context<'_>) -> Result<bool, Failure> {
-        let mut progress = false;
-        for _ in 0..self.drivers.slots() {
-            if let Some(error) = self.gate.take_error() {
+        let gate = &self.gate;
+        let hard = self.hard;
+        let progress = self.drivers.poll_turn(cx, || {
+            if let Some(error) = gate.take_error() {
                 return Err(Failure::Io(error));
             }
-            if Instant::now() >= self.hard {
-                self.gate.close();
+            if Instant::now() >= hard {
+                gate.close();
                 return Err(Protocol::Deadline.into());
             }
-            if matches!(
-                self.drivers.poll(cx)?,
-                crate::drivers::Progress::Completed(_) | crate::drivers::Progress::Canceled(_)
-            ) {
-                progress = true
-            }
-            if let Some(error) = self.gate.take_error() {
-                return Err(Failure::Io(error));
-            }
-        }
-        if let Some(error) = self.gate.take_error() {
+            Ok(())
+        })?;
+        if let Some(error) = gate.take_error() {
             return Err(Failure::Io(error));
         }
         Ok(progress)
@@ -361,19 +357,17 @@ impl Endpoint {
         }
     }
     pub(crate) fn quiescent(&self) -> bool {
-        self.drivers.pending() == 0
+        self.drivers.is_quiescent()
     }
     /// Call after original app handles/IO debts were retired. No new clock is
     /// needed for hard/clock-failure cleanup; force-drop is reported explicitly.
-    pub(crate) fn close(mut self) -> Result<Closed, Failure> {
+    pub(crate) fn close(mut self) -> Closed {
         self.begin_close();
         self.gate.close();
-        drop(self.inner.take());
-        let forced_drivers = self.drivers.force_drop()?;
-        Ok(Closed {
-            forced_drivers,
+        Closed {
+            forced_drivers: self.drivers.force_drop(),
             handles_dropped: true,
-        })
+        }
     }
 }
 

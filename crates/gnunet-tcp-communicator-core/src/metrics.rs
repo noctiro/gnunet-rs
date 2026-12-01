@@ -66,20 +66,74 @@ impl Metrics {
     pub(crate) fn rekey_applied(&mut self) {
         self.add(5, 1);
     }
-    /// Aggregate exactly one currently owned Session snapshot. The owner must
-    /// start from its retained-retired baseline, not repeatedly add a live row.
+    /// Include one owner's current queue gauge and lifetime counters once.
     pub fn add_active(&mut self, source: Self) {
         for (index, value) in source.values.into_iter().enumerate() {
             self.add(index, value);
         }
         self.overflowed |= source.overflowed;
     }
-    /// Retain one original Session's counters when its actual owner is removed.
-    /// Its former live gauge is deliberately not retained. Call once at retirement.
+    /// Include only a retired owner's lifetime counters in a separate aggregate.
     pub fn add_retired(&mut self, source: Self) {
         for (index, value) in source.values.into_iter().enumerate().skip(1) {
             self.add(index, value);
         }
         self.overflowed |= source.overflowed;
+    }
+
+    /// Account for changes on an already included session.
+    /// The inputs bracket one update of the same session. Its lifetime counters
+    /// are monotonic, and only the live queue gauge can decrease.
+    pub fn update_active(&mut self, before: &Self, after: &Self) {
+        let previous_queues = before.values[0];
+        let current_queues = after.values[0];
+        if current_queues < previous_queues {
+            self.values[0] = self.values[0].saturating_sub(previous_queues - current_queues);
+        } else {
+            self.add(0, current_queues - previous_queues);
+        }
+        for index in 1..self.values.len() {
+            self.add(
+                index,
+                after.values[index].saturating_sub(before.values[index]),
+            );
+        }
+        self.overflowed |= after.overflowed;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Metrics;
+
+    #[test]
+    fn active_changes_keep_lifetime_overflow_after_queue_close() {
+        let mut totals = Metrics::default();
+        let mut other = Metrics::default();
+        other.queue(true);
+        other.add(1, u64::MAX);
+        totals.add_active(other);
+
+        let mut live = Metrics::default();
+        live.queue(true);
+        totals.add_active(live);
+        assert!(!totals.overflowed());
+        let mut updated = live;
+        updated.receive_failed();
+        totals.update_active(&live, &updated);
+        assert!(totals.overflowed());
+
+        let mut closed = updated;
+        closed.queue(false);
+        totals.update_active(&updated, &closed);
+        assert_eq!(totals.values(), &[1, u64::MAX, 0, 0, 0, 0]);
+        assert!(totals.overflowed());
+
+        let mut source_overflow = other;
+        source_overflow.receive_failed();
+        let mut totals = other;
+        totals.update_active(&other, &source_overflow);
+        assert_eq!(totals.values(), other.values());
+        assert!(totals.overflowed());
     }
 }

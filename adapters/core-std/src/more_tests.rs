@@ -36,9 +36,9 @@ async fn forever_clock_does_not_turn_a_waiting_peer_into_ready_work()
 pub(super) fn established_sessions<'a>(
     a: &'a Identity,
     b: &'a Identity,
-) -> Result<(Session<'a, 1024>, Session<'a, 1024>), Error> {
-    let mut sa = Session::new(a, b.public_key(), WordOrder::Little, b"")?;
-    let mut sb = Session::new(b, a.public_key(), WordOrder::Little, b"")?;
+) -> Result<(PeerSession<'a>, PeerSession<'a>), Error> {
+    let mut sa = PeerSession::new(a, b.public_key(), WordOrder::Little, b"")?;
+    let mut sb = PeerSession::new(b, a.public_key(), WordOrder::Little, b"")?;
     let (i, r) = if sa.phase() == Phase::Ready {
         (&mut sa, &mut sb)
     } else {
@@ -69,6 +69,80 @@ pub(super) fn established_sessions<'a>(
     );
     Ok((sa, sb))
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn retained_transport_record_delivers_once_and_credits_the_replay()
+-> Result<(), Box<dyn std::error::Error>> {
+    use gnunet_wire::official::{MessageHeader, MessageType};
+
+    let local = Identity::from_seed([60; 32]);
+    let remote = Identity::from_seed([61; 32]);
+    let (session, mut sender) = established_sessions(&local, &remote)?;
+    let peer = PeerId(*remote.public_key().as_bytes());
+    let mut host = Host::with_clock(
+        &local,
+        b"",
+        PeerClass::UNKNOWN,
+        endpoint()?,
+        Limits::default(),
+        ServiceOptions::default(),
+        Arc::new(ManualClock::new(0)),
+    )?;
+    host.peers
+        .insert(peer, Peer::new(session), &mut host.applications)?;
+    init(&mut host.applications, 1, FULL_INBOUND, &[0])?;
+    drop(outputs(&mut host.applications, 1));
+    let (connection, mut stream) = pair().await?;
+    host.attach_transport(connection)?;
+
+    let mut plain = vec![0x72; 62_576];
+    MessageHeader::from_total_size(MessageType::new(0), plain.len())?.encode(&mut plain)?;
+    let mut record = vec![0; gnunet_core::wire::RECORD_PREFIX + plain.len()];
+    let n = sender.send(0, &plain, &mut record)?;
+    let mut receive = vec![0; tr::RECEIVE_PREFIX_LEN + n];
+    tr::Response::Received {
+        peer: tr::PeerId(peer.0),
+        message: &record[..n],
+    }
+    .encode(&mut receive)?;
+    let (start, first_credit, second_credit) = alongside(&mut host, async {
+        stream.write_all(&receive).await?;
+        stream.write_all(&receive).await?;
+        Ok((
+            frame(&mut stream).await?,
+            frame(&mut stream).await?,
+            frame(&mut stream).await?,
+        ))
+    })
+    .await?;
+    assert!(matches!(
+        tr::Request::decode(&start)?,
+        tr::Request::Start(_)
+    ));
+    for credit in [first_credit, second_credit] {
+        assert!(
+            matches!(tr::Request::decode(&credit)?, tr::Request::ReceiveContinue {
+            peer: tr::PeerId(id), increase: 1,
+        } if id == peer.0)
+        );
+    }
+    let frames = outputs(&mut host.applications, 1);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        Response::decode(&frames[0], ClassOrder::Little)?,
+        Response::Traffic {
+            direction: Direction::Inbound,
+            peer,
+            traffic: Traffic::Full(&plain),
+        }
+    );
+    assert_eq!(host.report().payloads, 1);
+    assert_eq!(host.report().rejected_replay, 1);
+    assert_eq!(host.report().receive_credits, 2);
+    assert!(host.peers[&peer].session.established());
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn plaintext_waits_for_real_transport_credit_and_admitted_ciphertext_is_original()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -92,44 +166,64 @@ async fn plaintext_waits_for_real_transport_credit_and_admitted_ciphertext_is_or
     host.peers.insert(
         id,
         Peer {
-            session,
             credits: 0,
-            ciphertexts: VecDeque::new(),
-            bytes: 0,
-            state: 7,
-            timeout: 30_000_000,
+            ..Peer::new(session)
         },
-    );
+        &mut host.applications,
+    )?;
     let (connection, mut stream) = pair().await?;
     host.attach_transport(connection)?;
     init(&mut host.applications, 1, 0, &[0])?;
-    connected(&mut host.applications, id);
     drop(outputs(&mut host.applications, 1));
     request(&mut host.applications, 1, id, 8, 1)?;
     send(&mut host.applications, 1, id, &MESSAGE)?;
-    host.maintenance(0)?;
-    assert!(host.applications.submission(0).is_some());
-    assert!(host.peers[&id].ciphertexts.is_empty());
+    assert!(!host.maintenance(0)?);
+    assert!(host.applications.has_pending(id));
+    assert!(host.applications.find_submission(|_| true).is_none());
+    assert!(host.peers[&id].controls.is_empty());
     let mut credit = [0; 40];
     tr::Response::SendCredit(tr::PeerId(id.0)).encode(&mut credit)?;
     host.transport_frame(&credit, 0)?;
-    host.maintenance(0)?;
-    assert!(host.applications.submission(0).is_none());
-    assert!(host.peers[&id].ciphertexts.is_empty());
+    assert!(host.applications.find_submission(|_| true).is_some());
+
+    // A queued control uses the credit first. The plaintext stays pending
+    // until TRANSPORT also refunds that control's send.
+    let control = gnunet_core::wire::ACK;
+    host.peers
+        .edit(&id, &mut host.applications)
+        .ok_or(Error::Stale)?
+        .controls
+        .push(id, &control)?;
+    assert!(host.applications.find_submission(|_| true).is_none());
+    assert!(host.maintenance(0)?);
+    assert!(host.applications.has_pending(id));
+    assert!(host.peers[&id].controls.is_empty());
+    assert!(!host.maintenance(0)?);
+
+    host.transport_frame(&credit, 0)?;
+    assert!(host.maintenance(0)?);
+    assert!(!host.applications.has_pending(id));
+    assert!(host.peers[&id].controls.is_empty());
     assert_eq!(host.peers[&id].credits, 0);
-    let actual = alongside(&mut host, async {
-        let first = frame(&mut stream).await?;
-        let second = frame(&mut stream).await?;
-        Ok((first, second))
+    let [start, queued_control, queued_payload] = alongside(&mut host, async {
+        Ok([
+            frame(&mut stream).await?,
+            frame(&mut stream).await?,
+            frame(&mut stream).await?,
+        ])
     })
     .await?;
     assert!(matches!(
-        tr::Request::decode(&actual.0)?,
+        tr::Request::decode(&start)?,
         tr::Request::Start(_)
+    ));
+    assert!(matches!(
+        tr::Request::decode(&queued_control)?,
+        tr::Request::Send { priority: 0, message, .. } if message == control
     ));
     let tr::Request::Send {
         priority, message, ..
-    } = tr::Request::decode(&actual.1)?
+    } = tr::Request::decode(&queued_payload)?
     else {
         return Err("expected real queued TRANSPORT_SEND".into());
     };
@@ -165,24 +259,21 @@ async fn authenticated_association_loss_discards_unadmitted_work_before_app_disc
     host.peers.insert(
         id,
         Peer {
-            session,
             credits: 0,
-            ciphertexts: VecDeque::new(),
-            bytes: 0,
-            state: 7,
-            timeout: 30_000_000,
+            ..Peer::new(session)
         },
-    );
+        &mut host.applications,
+    )?;
     init(&mut host.applications, 1, 0, &[0])?;
-    connected(&mut host.applications, id);
     drop(outputs(&mut host.applications, 1));
     request(&mut host.applications, 1, id, 8, 1)?;
     send(&mut host.applications, 1, id, &MESSAGE)?;
     request(&mut host.applications, 1, id, 8, 2)?;
     host.peers
-        .get_mut(&id)
+        .edit(&id, &mut host.applications)
         .ok_or(Error::Stale)?
-        .enqueue(vec![0, 4, 0, 85], 0);
+        .controls
+        .push(id, &[0, 4, 0, 85])?;
     let original_phase = host.peers[&id].session.phase();
     let original_deadline = host.peers[&id].session.next_deadline();
     assert!(host.peers[&id].session.established());
@@ -206,14 +297,14 @@ async fn authenticated_association_loss_discards_unadmitted_work_before_app_disc
         })
     );
     assert!(!host.peers[&id].session.established());
-    assert!(host.peers[&id].ciphertexts.is_empty());
-    assert!(host.applications.find_submission(|_| true).is_none());
+    assert!(host.peers[&id].controls.is_empty());
+    assert!(!host.applications.has_pending(id));
     let frames = outputs(&mut host.applications, 1);
     assert!(
         matches!(Response::decode(frames.last().ok_or(Error::NotReady)?,ClassOrder::Little)?,Response::Disconnected(peer) if peer==id)
     );
     send(&mut host.applications, 1, id, &MESSAGE)?;
-    assert!(host.applications.find_submission(|_| true).is_none());
+    assert!(!host.applications.has_pending(id));
     host.shutdown();
     Ok(())
 }
@@ -233,24 +324,15 @@ async fn transport_peer_loss_ignores_unknown_and_unconfirmed_and_retains_first_o
         Arc::new(ManualClock::new(0)),
     )?;
     let id = PeerId(*b.public_key().as_bytes());
-    host.peers.insert(
-        id,
-        Peer {
-            session,
-            credits: tr::SEND_WINDOW,
-            ciphertexts: VecDeque::new(),
-            bytes: 0,
-            state: u32::MAX,
-            timeout: 0,
-        },
-    );
+    host.peers
+        .insert(id, Peer::new(session), &mut host.applications)?;
     init(&mut host.applications, 1, 0, &[0])?;
-    host.peer_state(id); // Publish the actually formed CAKE association.
     drop(outputs(&mut host.applications, 1));
     host.peers
-        .get_mut(&id)
+        .edit(&id, &mut host.applications)
         .ok_or(Error::Stale)?
-        .enqueue(vec![0, 4, 0, 85], 0);
+        .controls
+        .push(id, &[0, 4, 0, 85])?;
     let phase = host.peers[&id].session.phase();
     let next_deadline = host.peers[&id].session.next_deadline();
     assert!(host.peers[&id].session.established());
@@ -282,15 +364,14 @@ async fn transport_peer_loss_ignores_unknown_and_unconfirmed_and_retains_first_o
     host.transport_frame(&bytes, 9_000)?;
     host.peers.insert(
         id,
-        Peer {
-            session: Session::new(&a, b.public_key(), WordOrder::Little, b"")?,
-            credits: tr::SEND_WINDOW,
-            ciphertexts: VecDeque::new(),
-            bytes: 0,
-            state: u32::MAX,
-            timeout: 0,
-        },
-    );
+        Peer::new(PeerSession::new(
+            &a,
+            b.public_key(),
+            WordOrder::Little,
+            b"",
+        )?),
+        &mut host.applications,
+    )?;
     assert!(!host.peers[&id].session.established());
     host.transport_frame(&bytes, 10_000)?;
     assert_eq!(host.report().transport_disconnections, 1);
@@ -299,15 +380,11 @@ async fn transport_peer_loss_ignores_unknown_and_unconfirmed_and_retains_first_o
     host.peers.insert(
         id,
         Peer {
-            session,
             credits: 0,
-            ciphertexts: VecDeque::new(),
-            bytes: 0,
-            state: u32::MAX,
-            timeout: 0,
+            ..Peer::new(session)
         },
-    );
-    host.peer_state(id);
+        &mut host.applications,
+    )?;
     drop(outputs(&mut host.applications, 1));
     host.maintenance(300_000_000)?;
     assert!(!host.peers[&id].session.established());

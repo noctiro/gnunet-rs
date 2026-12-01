@@ -45,7 +45,7 @@ impl Line {
             .ok_or(Fault::Overflow)?;
         if total > self.limits.queued_bytes
             || self
-                .retained_bytes()?
+                .storage_commitment_bytes()?
                 .checked_add(capacity)
                 .and_then(|n| n.checked_add(size_of::<tokio::time::Sleep>()))
                 .ok_or(Fault::Overflow)?
@@ -207,7 +207,7 @@ impl Line {
                 }
             }
         }
-        if self.retained_bytes()? > self.limits.retained_bytes {
+        if self.storage_commitment_bytes()? > self.limits.retained_bytes {
             return Poll::Ready(Err(Fault::Capacity.into()));
         }
         let write = match self
@@ -302,7 +302,7 @@ impl Line {
                     for r in self.rows.iter_mut().flatten() {
                         r.info.epoch = Some(epoch.clone());
                     }
-                    if self.retained_bytes()? > self.limits.retained_bytes {
+                    if self.storage_commitment_bytes()? > self.limits.retained_bytes {
                         return Poll::Ready(Err(Fault::Capacity.into()));
                     }
                     self.check()?;

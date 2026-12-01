@@ -6,7 +6,16 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use gnunet_arm_core::wire::{ArmAbi, ResultCode, ServiceStatus, WireId};
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+use core::num::NonZeroU64;
+use gnunet_arm_core::wire::{ArmAbi, INFO_BYTES, ResultCode, ServiceStatus, WireId};
+
+mod frames;
+mod inventory;
+pub use frames::FrameSlot;
+pub use inventory::ServiceInventory;
 
 /// Explicit resource, authority or sequencing failure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -386,6 +395,7 @@ pub struct ClientSlot {
     mq_length: usize,
     resource_close: bool,
     persist: bool,
+    frame_lease: Option<NonZeroU64>,
 }
 impl Default for ClientSlot {
     fn default() -> Self {
@@ -402,35 +412,12 @@ impl ClientSlot {
             mq_length: 0,
             resource_close: false,
             persist: false,
+            frame_lease: None,
         }
     }
 }
-/// Exclusive caller byte buffer for one required or optional envelope.
-#[derive(Debug)]
-pub struct FrameSlot<'a> {
-    buffer: &'a mut [u8],
-    len: usize,
-    client: Option<ClientKey>,
-    reserved: bool,
-    sequence: u64,
-    generation: u64,
-    leased: bool,
-}
-impl<'a> FrameSlot<'a> {
-    /// Caller slices remain exclusively borrowed throughout the owner lifetime.
-    pub fn new(buffer: &'a mut [u8]) -> Self {
-        Self {
-            buffer,
-            len: 0,
-            client: None,
-            reserved: false,
-            sequence: 0,
-            generation: 0,
-            leased: false,
-        }
-    }
-}
-/// Borrowed frame view; copy to persistent host TX before releasing its ticket.
+/// Borrowed frame view. The host retains the bytes in persistent TX before
+/// releasing the ticket, or takes the allocation with the `alloc` feature.
 /// A view cannot escape an owner mutation.
 ///
 /// ```compile_fail,E0499
@@ -480,18 +467,17 @@ pub struct ReapReport {
     /// Number of monitor clients explicitly requiring resource closure.
     pub resource_closures: usize,
 }
-/// Caller-owned, allocation-free source transition owner.
+/// Caller-owned source transition owner. Fixed frame slots need no heap.
 #[derive(Debug)]
 pub struct Owner<'scope, 'spec, 'slots, 'bytes> {
     scope: Scope<'scope>,
-    specs: &'spec [ServiceSpec<'spec>],
+    inventory: ServiceInventory<'spec>,
     services: &'slots mut [ServiceSlot],
     listeners: &'slots mut [ListenerSlot],
     phase: Phase,
     startup_cursor: usize,
     clients: &'slots mut [ClientSlot],
     frames: &'slots mut [FrameSlot<'bytes>],
-    abi: ArmAbi,
     sequence: u64,
     monitor_order: u64,
     shutdown: bool,
@@ -522,28 +508,30 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         if specs.len() != services.len() {
             return Err(Error::Capacity);
         }
-        let mut total = abi.list_bytes();
-        for (i, spec) in specs.iter().enumerate() {
-            if spec.name.contains(&0)
-                || spec.binary.contains(&0)
-                || spec.name.eq_ignore_ascii_case(b"arm")
-                || specs[..i]
-                    .iter()
-                    .any(|old| old.name.eq_ignore_ascii_case(spec.name))
-            {
-                return Err(Error::Malformed);
-            }
-            total = total
-                .checked_add(28)
-                .and_then(|v| v.checked_add(spec.name.len()))
-                .and_then(|v| v.checked_add(spec.binary.len()))
-                .and_then(|v| v.checked_add(2))
-                .ok_or(Error::Capacity)?;
-        }
-        if total > u16::MAX as usize {
+        Self::with_inventory(
+            scope,
+            ServiceInventory::new(specs, abi)?,
+            services,
+            clients,
+            listeners,
+            frames,
+        )
+    }
+
+    /// Attach caller storage to a previously validated inventory. This lets the
+    /// host size the listener backing after binding its actual endpoints.
+    pub fn with_inventory(
+        scope: &'scope mut OwnerScope,
+        inventory: ServiceInventory<'spec>,
+        services: &'slots mut [ServiceSlot],
+        clients: &'slots mut [ClientSlot],
+        listeners: &'slots mut [ListenerSlot],
+        frames: &'slots mut [FrameSlot<'bytes>],
+    ) -> Result<Self, Error> {
+        if inventory.specs.len() != services.len() {
             return Err(Error::Capacity);
         }
-        for (state, spec) in services.iter_mut().zip(specs) {
+        for (state, spec) in services.iter_mut().zip(inventory.specs) {
             *state = ServiceSlot::new();
             state.force = spec.immediate;
         }
@@ -554,23 +542,17 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
             *slot = ClientSlot::new();
         }
         for slot in frames.iter_mut() {
-            slot.len = 0;
-            slot.client = None;
-            slot.reserved = false;
-            slot.sequence = 0;
-            slot.generation = 0;
-            slot.leased = false;
+            slot.reset();
         }
         Ok(Self {
             scope: Scope(scope),
-            specs,
+            inventory,
             services,
             listeners,
             phase: Phase::Configuring,
             startup_cursor: 0,
             clients,
             frames,
-            abi,
             sequence: 0,
             monitor_order: 0,
             shutdown: false,
@@ -586,6 +568,11 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
             shutdown_requested: false,
             shutdown_lease: false,
         })
+    }
+    /// Complete LIST frame width if every configured service is registered.
+    #[must_use]
+    pub const fn maximum_list_bytes(&self) -> usize {
+        self.inventory.maximum_list_bytes()
     }
     fn client_raw(&self, id: ClientId) -> Result<&ClientSlot, Error> {
         if id.scope != self.scope {
@@ -615,7 +602,7 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
             }
         }
         for i in 0..self.frames.len() {
-            if self.frames[i].client == Some(key) {
+            if self.frames[i].client() == Some(key) {
                 self.release_slot(i);
             }
         }
@@ -633,11 +620,10 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         1
     }
     fn publish_request(&mut self, request: Request, code: ResultCode) -> usize {
-        let valid = self.frames.get(request.reserved).is_some_and(|frame| {
-            frame.client == Some(request.client)
-                && frame.reserved
-                && frame.generation == request.frame_generation
-        });
+        let valid = self
+            .frames
+            .get(request.reserved)
+            .is_some_and(|frame| frame.reserved_for(request.client, request.frame_generation));
         if !valid {
             return 0;
         }
@@ -647,52 +633,18 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
             0
         }
     }
-    fn free_frame(&self, size: usize) -> Result<usize, Error> {
-        self.frames
-            .iter()
-            .position(|s| s.client.is_none() && s.buffer.len() >= size && s.generation < u64::MAX)
-            .ok_or(Error::Capacity)
-    }
-    fn reserve(&mut self, client: ClientId, size: usize) -> Result<usize, Error> {
-        self.client(client)?;
-        let slot = self.free_frame(size)?;
-        self.sequence.checked_add(1).ok_or(Error::Exhausted)?;
-        let s = &mut self.frames[slot];
-        s.client = Some(client.key());
-        s.reserved = true;
-        s.generation += 1;
-        s.len = 0;
-        Ok(slot)
-    }
-    fn release_slot(&mut self, slot: usize) {
-        let s = &mut self.frames[slot];
-        s.buffer[..s.len].fill(0);
-        s.len = 0;
-        s.client = None;
-        s.reserved = false;
-        s.leased = false;
-    }
-    fn publish(&mut self, slot: usize, len: usize) -> Result<(), Error> {
-        let next = self.sequence.checked_add(1).ok_or(Error::Exhausted)?;
-        let s = &mut self.frames[slot];
-        s.len = len;
-        s.reserved = false;
-        s.sequence = next;
-        self.sequence = next;
-        Ok(())
-    }
     fn result_at(&mut self, slot: usize, id: WireId, code: ResultCode) -> Result<(), Error> {
         let n = gnunet_arm_core::wire::ResultReply {
             reserved: 0,
             id,
             result: code,
         }
-        .encode(self.abi, self.frames[slot].buffer)
+        .encode(self.inventory.abi, self.frames[slot].buffer_mut())
         .map_err(|_| Error::Capacity)?;
         self.publish(slot, n)
     }
     fn reply(&mut self, client: ClientId, id: WireId, code: ResultCode) -> Result<(), Error> {
-        let slot = self.reserve(client, self.abi.result_bytes())?;
+        let slot = self.reserve(client, self.inventory.abi.result_bytes())?;
         self.result_at(slot, id, code)
     }
     fn check_idle_native(&self) -> Result<(), Error> {
@@ -707,7 +659,8 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         }
     }
     fn find(&self, name: &[u8]) -> Option<usize> {
-        self.specs
+        self.inventory
+            .specs
             .iter()
             .zip(self.services.iter())
             .position(|(spec, state)| state.registered && spec.name.eq_ignore_ascii_case(name))
@@ -735,6 +688,7 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         state.resource_close = false;
         state.persist = false;
         state.mq_length = 0;
+        state.frame_lease = None;
         Ok(ClientId {
             scope: self.scope,
             slot,
@@ -746,19 +700,7 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         self.client_raw(id)?;
         self.clients[id.slot].connected = false;
         self.clients[id.slot].monitor_order = 0;
-        for service in self.services.iter_mut() {
-            if service.stop_request.is_some_and(|r| r.client == id.key()) {
-                service.stop_request = None;
-            }
-            if service.start_request.is_some_and(|r| r.client == id.key()) {
-                service.start_request = None;
-            }
-        }
-        for i in 0..self.frames.len() {
-            if self.frames[i].client == Some(id.key()) {
-                self.release_slot(i);
-            }
-        }
+        self.revoke_key(id.key());
         Ok(())
     }
     /// Host supplies actual current logical MQ length; no kernel-ACK inference.
@@ -781,7 +723,7 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
             status: gnunet_arm_core::wire::MonitorStatus::MONITORING_STARTED,
             service: b"arm",
         }
-        .encode(self.frames[slot].buffer)
+        .encode(self.frames[slot].buffer_mut())
         .map_err(|_| Error::Capacity)?;
         self.publish(slot, n)?;
         if let Some(next) = next {
@@ -824,7 +766,7 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
                     status: gnunet_arm_core::wire::MonitorStatus(code),
                     service: name,
                 }
-                .encode(self.frames[frame].buffer)
+                .encode(self.frames[frame].buffer_mut())
                 .map_err(|_| Error::Capacity)?;
                 self.publish(frame, n)
             })();
@@ -842,7 +784,7 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         self.client(client)?;
         self.check_idle_native()?;
         let slot = self.reserve(client, 4)?;
-        self.frames[slot].buffer[..4].copy_from_slice(&[0, 4, 0, 15]);
+        self.frames[slot].buffer_mut()[..4].copy_from_slice(&[0, 4, 0, 15]);
         self.publish(slot, 4)
     }
     /// Build a complete immutable LIST envelope using caller scratch rows.
@@ -859,7 +801,7 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         if rows.len() < count {
             return Err(Error::Capacity);
         }
-        let mut size = self.abi.list_bytes();
+        let mut size = self.inventory.abi.list_bytes();
         let mut row = 0;
         for i in 0..self.services.len() {
             if !self.services[i].registered {
@@ -867,15 +809,15 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
             }
             let info = self.info(ServiceId(i, self.scope))?;
             rows[row] = gnunet_arm_core::wire::ServiceInfo {
-                name: self.specs[i].name,
-                binary: self.specs[i].binary,
+                name: self.inventory.specs[i].name,
+                binary: self.inventory.specs[i].binary,
                 status: info.status,
                 last_exit_status: info.last_exit,
                 restart_at: info.restart_at,
                 last_started_at: info.last_started,
             };
             size = size
-                .checked_add(28)
+                .checked_add(INFO_BYTES)
                 .and_then(|v| v.checked_add(info.name.len()))
                 .and_then(|v| v.checked_add(info.binary.len()))
                 .and_then(|v| v.checked_add(2))
@@ -884,10 +826,10 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         }
         let slot = self.reserve(client, size)?;
         let n = gnunet_arm_core::wire::encode_list(
-            self.abi,
+            self.inventory.abi,
             id,
             &rows[..count],
-            self.frames[slot].buffer,
+            self.frames[slot].buffer_mut(),
         )
         .map_err(|_| Error::Capacity)?;
         self.publish(slot, n)
@@ -904,12 +846,12 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
             .checked_add(u64::try_from(self.clients.len()).map_err(|_| Error::Exhausted)?)
             .and_then(|v| v.checked_add(1))
             .ok_or(Error::Exhausted)?;
-        let slot = self.reserve(client, self.abi.result_bytes())?;
+        let slot = self.reserve(client, self.inventory.abi.result_bytes())?;
         let required = Request {
             client: client.key(),
             id,
             reserved: slot,
-            frame_generation: self.frames[slot].generation,
+            frame_generation: self.frames[slot].generation(),
         };
         self.notify(spelling, 3);
         // Notification resource closure can revoke/reuse this reserved slot.
@@ -968,8 +910,8 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         if self.services[i].generation == u64::MAX || self.services[i].native_epoch == u64::MAX {
             return Err(Error::Exhausted);
         }
-        let reserved = self.reserve(client, self.abi.result_bytes())?;
-        let frame_generation = self.frames[reserved].generation;
+        let reserved = self.reserve(client, self.inventory.abi.result_bytes())?;
+        let frame_generation = self.frames[reserved].generation();
         let s = &mut self.services[i];
         s.generation += 1;
         s.force = true;
@@ -1073,7 +1015,11 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
     /// already unregistered during shutdown. This proves scope membership only;
     /// it grants no active-service, child, frame or native-effect authority.
     pub fn owns_service(&self, id: ServiceId<'_>) -> bool {
-        id.1 == self.scope && id.0 < self.services.len()
+        self.service_index(id).is_some()
+    }
+    /// Get the immutable registry position after checking membership in this owner.
+    pub fn service_index(&self, id: ServiceId<'_>) -> Option<usize> {
+        (id.1 == self.scope && id.0 < self.services.len()).then_some(id.0)
     }
     /// Lease the next native operation once. The host retains it across future cancellation.
     pub fn take_native(&mut self) -> Result<Option<NativeEffect<'spec, 'scope>>, Error> {
@@ -1124,8 +1070,8 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
                     generation: child.generation,
                 },
                 service: ServiceId(i, self.scope),
-                command: self.specs[i].command,
-                pipe_control: self.specs[i].pipe_control,
+                command: self.inventory.specs[i].command,
+                pipe_control: self.inventory.specs[i].pipe_control,
             }),
             Process::Term(child) => Some(NativeEffect::Term {
                 ticket,
@@ -1171,7 +1117,7 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
             };
             s.last_started = utc;
             if self.phase == Phase::Serving {
-                self.notify(self.specs[i].name, 2)
+                self.notify(self.inventory.specs[i].name, 2)
             } else {
                 0
             }
@@ -1231,8 +1177,8 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         if self.services[i].native_epoch == u64::MAX {
             return Err(Error::Exhausted);
         }
-        let reserved = self.reserve(client, self.abi.result_bytes())?;
-        let frame_generation = self.frames[reserved].generation;
+        let reserved = self.reserve(client, self.inventory.abi.result_bytes())?;
+        let frame_generation = self.frames[reserved].generation();
         let s = &mut self.services[i];
         s.force = false;
         s.killed_at = utc;
@@ -1286,7 +1232,7 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
         self.services[i].process = Process::None;
         self.services[i].native_leased = false;
         let request = self.services[i].stop_request.take();
-        let mut failures = self.notify(self.specs[i].name, 1);
+        let mut failures = self.notify(self.inventory.specs[i].name, 1);
         if let Some(r) = request {
             failures += self.publish_request(r, ResultCode::STOPPED);
         }
@@ -1785,69 +1731,6 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
                 generation: s.generation,
             })
     }
-    /// Lease the earliest queued complete envelope; bytes remain stable until release/EOF.
-    pub fn frame(&mut self) -> Option<Frame<'_, 'scope>> {
-        let slot = self
-            .frames
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                s.client.is_some()
-                    && !s.reserved
-                    && s.len > 0
-                    && !s.leased
-                    && !self.frames.iter().any(|earlier| {
-                        earlier.client == s.client
-                            && earlier.len > 0
-                            && !earlier.reserved
-                            && earlier.sequence < s.sequence
-                    })
-            })
-            .min_by_key(|(_, s)| s.sequence)
-            .map(|(i, _)| i)?;
-        let s = &mut self.frames[slot];
-        s.leased = true;
-        Some(Frame {
-            ticket: FrameTicket {
-                scope: self.scope,
-                slot,
-                generation: s.generation,
-            },
-            client: {
-                let key = s.client?;
-                ClientId {
-                    scope: self.scope,
-                    slot: key.slot,
-                    generation: key.generation,
-                }
-            },
-            bytes: &s.buffer[..s.len],
-        })
-    }
-    /// Borrow the original frame during a partial native write. The retained
-    /// ticket refers only to this exact queued envelope and recipient.
-    pub fn leased_frame(&self, ticket: FrameTicket) -> Result<&[u8], Error> {
-        if ticket.scope != self.scope {
-            return Err(Error::Stale);
-        }
-        let slot = self.frames.get(ticket.slot).ok_or(Error::Stale)?;
-        if slot.generation != ticket.generation || slot.client.is_none() || !slot.leased {
-            return Err(Error::Stale);
-        }
-        Ok(&slot.buffer[..slot.len])
-    }
-    /// Complete actual host handoff/write according to its persistent TX ownership contract.
-    pub fn release_frame(&mut self, ticket: FrameTicket) -> Result<(), Error> {
-        if ticket.scope != self.scope {
-            return Err(Error::Stale);
-        }
-        let s = self.frames.get(ticket.slot).ok_or(Error::Stale)?;
-        if s.generation != ticket.generation || s.client.is_none() || !s.leased {
-            return Err(Error::Stale);
-        }
-        self.release_slot(ticket.slot);
-        Ok(())
-    }
     /// Snapshot of actual source LIST status and clocks for typed serializer integration.
     pub fn info(&self, id: ServiceId) -> Result<ServiceInfo<'spec>, Error> {
         if id.1 != self.scope {
@@ -1866,8 +1749,8 @@ impl<'scope, 'spec, 'slots, 'bytes> Owner<'scope, 'spec, 'slots, 'bytes> {
             _ => ServiceStatus::STARTED,
         };
         Ok(ServiceInfo {
-            name: self.specs[id.0].name,
-            binary: self.specs[id.0].binary,
+            name: self.inventory.specs[id.0].name,
+            binary: self.inventory.specs[id.0].binary,
             status,
             last_exit: if status == ServiceStatus::FAILED {
                 s.last_exit as u16
@@ -2053,12 +1936,12 @@ mod boundaries {
             let c = o.connect().expect("client");
             o.services[0].generation = u64::MAX;
             assert_eq!(o.start(c, WireId(1), b"s"), Err(Error::Exhausted));
-            assert!(o.frames.iter().all(|f| f.client.is_none()));
+            assert!(o.frames.iter().all(|f| f.client().is_none()));
             assert_eq!(o.services[0].process, Process::None);
             o.services[0].generation = 0;
             o.sequence = u64::MAX;
             assert_eq!(o.stop_arm(c, WireId(2), b"arm"), Err(Error::Exhausted));
-            assert!(o.frames.iter().all(|f| f.client.is_none()));
+            assert!(o.frames.iter().all(|f| f.client().is_none()));
             assert!(!o.take_shutdown_request());
         });
     }
@@ -2157,7 +2040,7 @@ mod boundaries {
                 .expect("real child must be retained");
             assert_eq!(report.resource_closures, 1);
             assert_eq!(o.services[0].process, Process::Running(child.key()));
-            assert!(o.frames.iter().all(|f| f.client.is_none()));
+            assert!(o.frames.iter().all(|f| f.client().is_none()));
             assert!(matches!(o.client(c), Err(Error::Closed)));
             assert_eq!(o.client_persisted(c), Ok(false));
             o.services[0].native_epoch = u64::MAX;
@@ -2227,7 +2110,7 @@ mod boundaries {
             assert_eq!(report.resource_closures, 1);
             assert_eq!(o.services[0].process, Process::None);
             assert!(o.services[0].stop_request.is_none());
-            assert!(o.frames.iter().all(|f| f.client.is_none()));
+            assert!(o.frames.iter().all(|f| f.client().is_none()));
             o.begin_shutdown(4);
             assert!(o.children_drained());
         });
@@ -2322,7 +2205,7 @@ mod boundaries {
             assert_eq!(o.start(c, WireId(1), b"s"), Err(Error::Exhausted));
             assert_eq!(o.services[0].process, Process::None);
             assert!(!o.services[0].force);
-            assert!(o.frames.iter().all(|f| f.client.is_none()));
+            assert!(o.frames.iter().all(|f| f.client().is_none()));
             o.phase = Phase::Configuring;
             o.startup_cursor = 0;
             o.services[0].force = true;

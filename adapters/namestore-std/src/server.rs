@@ -4,6 +4,7 @@ use gnunet_namestore::{
     Change, ChangeKind, Code, Core, Decision, Filter, Monitor, Query, Reply, StreamProgress,
     Transaction, Write, ZoneIterator,
 };
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection},
     clock::ClockSubscription,
@@ -24,7 +25,7 @@ use zeroize::Zeroizing;
 mod streams;
 mod types;
 pub use crate::Error;
-use streams::{Driver, Target};
+use streams::{DeliveryProgress, MonitorState, Streams, Target};
 pub use types::*;
 #[derive(Clone, Copy)]
 struct Origin {
@@ -105,9 +106,7 @@ struct Peer {
     io: Framed<Origin>,
     output: VecDeque<Item>,
     flights: VecDeque<Flight>,
-    streams: Vec<Option<Driver>>,
-    next_stream: u64,
-    stream_cursor: usize,
+    streams: Streams,
     next_write: u64,
     first: bool,
     first_until: Instant,
@@ -115,27 +114,30 @@ struct Peer {
     output_until: Option<Instant>,
     read_first: bool,
 }
-impl Peer {
-    fn stream_mut(&mut self, t: Target) -> Option<&mut Driver> {
-        self.streams.iter_mut().flatten().find(|s| s.target() == t)
+struct MutationRequest {
+    slot: PackedSlot,
+    serial: u64,
+    rid: u32,
+}
+impl MutationRequest {
+    fn belongs_to(&self, client: &Client) -> bool {
+        self.serial == client.serial
     }
 }
 struct Pending {
     transaction: Transaction,
     job: worker::Job,
-    client: Client,
-    request: u32,
+    request: MutationRequest,
     kind: ChangeKind,
     until: Instant,
 }
 struct Notify {
-    client: Client,
-    request: u32,
+    request: MutationRequest,
     reply: Reply,
     change: Change,
-    cursor: usize,
     until: Instant,
     barrier: bool,
+    remaining: usize,
 }
 /// One actual caller-driven SERVICE. One explicit separately started shared
 /// snapshot Worker is borrowed; construction starts no task/thread/Resolver.
@@ -145,7 +147,7 @@ pub struct Server<'worker> {
     generation: u64,
     limits: Limits,
     ports: Ports,
-    peers: Vec<Option<Peer>>,
+    peers: PackedSlots<Peer>,
     domain: Rc<Domain>,
     next_client: u64,
     pending: Option<Pending>,
@@ -191,9 +193,6 @@ impl Limits {
         {
             return Err(Fault::Capacity);
         }
-        self.clients
-            .checked_mul(self.iterators.checked_add(1).ok_or(Fault::Overflow)?)
-            .ok_or(Fault::Overflow)?;
         for d in [
             self.first_input,
             self.input_lifetime,
@@ -223,18 +222,13 @@ impl<'worker> Server<'worker> {
         }
         let sample = ports.clock.sample().map_err(Error::Clock)?;
         let subscription = ports.clock.subscribe().map_err(Error::Clock)?;
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Fault::Capacity)?;
-        peers.resize_with(limits.clients, || None);
         Ok(Self {
             core,
             worker,
             generation,
             limits,
             ports,
-            peers,
+            peers: PackedSlots::new(limits.clients)?,
             domain: Rc::new(Domain { _private: 0 }),
             next_client: 0,
             pending: None,
@@ -284,11 +278,7 @@ impl<'worker> Server<'worker> {
             drop(connection);
             return Err(Fault::Closed.into());
         }
-        let index = self
-            .peers
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::Capacity)?;
+        self.peers.reserve_slot()?;
         let mut output = VecDeque::new();
         output
             .try_reserve_exact(self.limits.output_items)
@@ -297,11 +287,6 @@ impl<'worker> Server<'worker> {
         flights
             .try_reserve_exact(self.limits.output_frames)
             .map_err(|_| Fault::Capacity)?;
-        let mut streams = Vec::new();
-        streams
-            .try_reserve_exact(self.limits.iterators + 1)
-            .map_err(|_| Fault::Capacity)?;
-        streams.resize_with(self.limits.iterators + 1, || None);
         let serial = self.next_client.checked_add(1).ok_or(Fault::Overflow)?;
         let client = Client {
             domain: self.domain.clone(),
@@ -311,30 +296,37 @@ impl<'worker> Server<'worker> {
             .checked_add(self.limits.first_input)
             .ok_or(Fault::Overflow)?;
         let io = Framed::new(connection, self.limits.framing())?;
-        self.peers[index] = Some(Peer {
-            client: client.clone(),
-            io,
-            output,
-            flights,
-            streams,
-            next_stream: 0,
-            stream_cursor: 0,
-            next_write: 0,
-            first: true,
-            first_until,
-            input_until: None,
-            output_until: None,
-            read_first: false,
-        });
+        self.peers
+            .insert_reserved(Peer {
+                client: client.clone(),
+                io,
+                output,
+                flights,
+                streams: Streams::new(self.limits.iterators)?,
+                next_write: 0,
+                first: true,
+                first_until,
+                input_until: None,
+                output_until: None,
+                read_first: false,
+            })
+            .map_err(|rejected| rejected.reason)?;
         self.next_client = serial;
         self.report.accepted = self.report.accepted.saturating_add(1);
         observe(Event::Accepted(client.clone()));
         Ok(Some(client))
     }
-    fn close_index(&mut self, i: usize, cause: CloseCause, observe: &mut impl FnMut(Event)) {
-        if let Some(mut p) = self.peers[i].take() {
+    fn close_index(&mut self, i: PackedSlot, cause: CloseCause, observe: &mut impl FnMut(Event)) {
+        if let Some(mut p) = self.peers.remove(i) {
             p.io.retire();
-            for d in p.streams.iter_mut().flatten() {
+            if p.streams
+                .monitor()
+                .is_some_and(MonitorState::delivery_pending)
+                && let Some(notify) = self.notify.as_mut()
+            {
+                notify.remaining -= 1;
+            }
+            for d in p.streams.iter_mut() {
                 let request = d.request();
                 let debt = d.lost();
                 observe(Event::StreamLost {
@@ -359,7 +351,7 @@ impl<'worker> Server<'worker> {
         let i = self
             .peers
             .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.client == *client))
+            .find_map(|(slot, peer)| (peer.client == *client).then_some(slot))
             .ok_or(Fault::Stale)?;
         self.close_index(i, CloseCause::Shutdown, observe);
         Ok(())
@@ -369,8 +361,8 @@ impl<'worker> Server<'worker> {
     pub fn close_all(&mut self, observe: &mut impl FnMut(Event)) {
         self.shutdown = Some(ShutdownMode::Immediate);
         self.worker.request_stop();
-        for i in 0..self.peers.len() {
-            self.close_index(i, CloseCause::Shutdown, observe);
+        while let Some(slot) = self.peers.last_slot() {
+            self.close_index(slot, CloseCause::Shutdown, observe);
         }
     }
     /// Begin finite outer shutdown. Existing original output/worker debts remain;
@@ -385,11 +377,11 @@ impl<'worker> Server<'worker> {
     }
     fn queue(
         &mut self,
-        i: usize,
+        i: PackedSlot,
         item: Item,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
-        let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
+        let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
         if p.output.len() >= self.limits.output_items {
             self.close_index(i, CloseCause::Capacity, observe);
             return Ok(false);
@@ -406,13 +398,13 @@ impl<'worker> Server<'worker> {
     }
     fn business(
         &mut self,
-        i: usize,
+        i: PackedSlot,
         request: u32,
         reply: Reply,
         observe: &mut impl FnMut(Event),
     ) -> Result<(), Error> {
         let code = reply.code();
-        let client = self.peers[i].as_ref().map(|p| p.client.clone());
+        let client = self.peers.get(i).map(|p| p.client.clone());
         if self.queue(i, Item::Business { request, reply }, observe)?
             && let Some(client) = client
         {
@@ -424,8 +416,8 @@ impl<'worker> Server<'worker> {
         }
         Ok(())
     }
-    fn release(&mut self, i: usize) -> Result<(), Error> {
-        let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
+    fn release(&mut self, i: PackedSlot) -> Result<(), Error> {
+        let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
         if !p.io.release_frame() {
             return Err(Fault::Stale.into());
         }
@@ -435,11 +427,11 @@ impl<'worker> Server<'worker> {
     }
     fn process(
         &mut self,
-        i: usize,
+        i: PackedSlot,
         now: u64,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
-        let p = self.peers[i].as_ref().ok_or(Fault::Stale)?;
+        let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
         let input = p.io.frame().ok_or(Fault::NotReady)?;
         let request = match Request::decode(input) {
             Ok(r) => r,
@@ -449,8 +441,14 @@ impl<'worker> Server<'worker> {
             }
             Err(e) => return Err(e.into()),
         };
-        let owner_blocked = self.pending.as_ref().is_some_and(|x| x.client == p.client)
-            || self.notify.as_ref().is_some_and(|x| x.client == p.client);
+        let owner_blocked = self
+            .pending
+            .as_ref()
+            .is_some_and(|x| x.request.belongs_to(&p.client))
+            || self
+                .notify
+                .as_ref()
+                .is_some_and(|x| x.request.belongs_to(&p.client));
         if owner_blocked
             && !matches!(
                 request,
@@ -543,94 +541,52 @@ impl<'worker> Server<'worker> {
                 self.mutation(i, rid, d, observe)?;
             }
             Request::IterateStart { rid, zone, filter } => {
-                let p = self.peers[i].as_ref().ok_or(Fault::Stale)?;
-                if p.streams.iter().flatten().any(|s| s.request() == Some(rid)) {
-                    return Err(Fault::Conflict.into());
-                }
-                let at = p.streams[..self.limits.iterators]
-                    .iter()
-                    .position(Option::is_none)
-                    .ok_or(Fault::Capacity)?;
-                let generation = p.next_stream.checked_add(1).ok_or(Fault::Overflow)?;
-                let owner = ZoneIterator::new(
-                    &self.core,
-                    rid,
-                    zone,
-                    Filter::from_bits(filter),
-                    self.limits.streams,
-                )?;
-                let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
-                p.next_stream = generation;
-                p.streams[at] = Some(Driver::Iterator {
-                    request: rid,
-                    generation,
-                    owner,
-                });
+                p.streams.start_iterator(rid, || {
+                    ZoneIterator::new(
+                        &self.core,
+                        rid,
+                        zone,
+                        Filter::from_bits(filter),
+                        self.limits.streams,
+                    )
+                })?;
             }
             Request::IterateNext { rid, limit } => {
-                let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
-                let d = p
-                    .streams
-                    .iter_mut()
-                    .flatten()
-                    .find(|s| s.request() == Some(rid))
-                    .ok_or(Fault::Stale)?;
-                d.grant(limit)?;
+                p.streams
+                    .iterator_mut(rid)
+                    .ok_or(Fault::Stale)?
+                    .grant(limit)?;
             }
             Request::IterateStop { rid } => {
-                let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
-                let d = p
-                    .streams
-                    .iter_mut()
-                    .flatten()
-                    .find(|s| s.request() == Some(rid))
-                    .ok_or(Fault::Stale)?;
-                d.stop();
+                p.streams.iterator_mut(rid).ok_or(Fault::Stale)?.stop();
             }
             Request::MonitorStart {
                 zone,
                 iterate_first,
                 filter,
             } => {
-                let p = self.peers[i].as_ref().ok_or(Fault::Stale)?;
-                let at = self.limits.iterators;
-                if p.streams[at].is_some() {
-                    return Err(Fault::Conflict.into());
-                }
-                let generation = p.next_stream.checked_add(1).ok_or(Fault::Overflow)?;
-                let opened = self.core.snapshot()?.revision();
-                let owner = Monitor::new(
-                    &self.core,
-                    zone,
-                    iterate_first == 1,
-                    Filter::from_bits(filter),
-                    self.limits.streams,
-                )?;
-                let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
-                p.next_stream = generation;
-                p.streams[at] = Some(Driver::Monitor {
-                    generation,
-                    opened,
-                    offered: opened,
-                    owner,
-                });
+                p.streams.start_monitor(|| {
+                    Monitor::new(
+                        &self.core,
+                        zone,
+                        iterate_first == 1,
+                        Filter::from_bits(filter),
+                        self.limits.streams,
+                    )
+                })?;
             }
             Request::MonitorNext { limit, .. } => {
-                let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
-                p.streams[self.limits.iterators]
-                    .as_mut()
-                    .ok_or(Fault::Stale)?
-                    .grant(limit)?;
+                p.streams.monitor_mut().ok_or(Fault::Stale)?.grant(limit)?;
             }
         }
-        if self.peers[i].is_some() {
+        if self.peers.get(i).is_some() {
             self.release(i)?;
         }
         Ok(true)
     }
     fn mutation(
         &mut self,
-        i: usize,
+        i: PackedSlot,
         request: u32,
         decision: Decision,
         observe: &mut impl FnMut(Event),
@@ -641,7 +597,7 @@ impl<'worker> Server<'worker> {
         };
         let stage = self.core.staged().ok_or(Fault::Stale)?;
         let kind = stage.kind;
-        let body = match snapshot::encode(stage.after, self.limits.snapshot_body_bytes) {
+        let body = match snapshot::prepare(stage.after, self.limits.snapshot_body_bytes) {
             Ok(b) => b,
             Err(e) => {
                 if let Err(cleanup) = self.core.abort(&transaction, Code::UNKNOWN) {
@@ -666,12 +622,15 @@ impl<'worker> Server<'worker> {
                 return Err(e.into());
             }
         };
-        let client = self.peers[i].as_ref().ok_or(Fault::Stale)?.client.clone();
+        let client = self.peers.get(i).ok_or(Fault::Stale)?.client.clone();
         self.pending = Some(Pending {
             transaction,
             job: job.clone(),
-            client: client.clone(),
-            request,
+            request: MutationRequest {
+                slot: i,
+                serial: client.serial,
+                rid: request,
+            },
             kind,
             until,
         });
@@ -726,14 +685,28 @@ impl<'worker> Server<'worker> {
                 let until = self.deadline(self.limits.output_lifetime)?;
                 let barrier =
                     committed.change.kind() == ChangeKind::Store && !committed.change.is_empty();
+                let mut remaining = 0;
+                // Offer while this exact set of monitors owns the pre-commit
+                // view. A monitor started later opens on the committed revision.
+                for monitor in self
+                    .peers
+                    .values_mut()
+                    .filter_map(|peer| peer.streams.monitor_mut())
+                {
+                    if monitor.begin_delivery(&committed.change, barrier)? {
+                        remaining += 1;
+                    }
+                }
+                if remaining == 0 {
+                    return self.finish_mutation(p.request, committed.reply, observe);
+                }
                 self.notify = Some(Notify {
-                    client: p.client,
                     request: p.request,
                     reply: committed.reply,
                     change: committed.change,
-                    cursor: 0,
                     until,
                     barrier,
+                    remaining,
                 });
                 Ok(())
             }
@@ -753,67 +726,67 @@ impl<'worker> Server<'worker> {
             }
         }
     }
+    fn finish_mutation(
+        &mut self,
+        request: MutationRequest,
+        reply: Reply,
+        observe: &mut impl FnMut(Event),
+    ) -> Result<(), Error> {
+        if self
+            .peers
+            .get(request.slot)
+            .is_some_and(|p| request.belongs_to(&p.client))
+        {
+            self.business(request.slot, request.rid, reply, observe)?;
+        }
+        Ok(())
+    }
+    fn advance_notification(&mut self, i: PackedSlot) -> Result<bool, Error> {
+        let Some(n) = self.notify.as_mut() else {
+            return Ok(false);
+        };
+        let Some(monitor) = self.peers.get_mut(i).and_then(|p| p.streams.monitor_mut()) else {
+            return Ok(false);
+        };
+        match monitor.advance_delivery(&n.change, n.barrier)? {
+            DeliveryProgress::Idle => return Ok(false),
+            DeliveryProgress::Retried => {}
+            DeliveryProgress::Settled => n.remaining -= 1,
+        }
+        Ok(true)
+    }
     fn notification(&mut self, observe: &mut impl FnMut(Event)) -> Result<bool, Error> {
         let Some(n) = self.notify.as_ref() else {
             return Ok(false);
         };
-        let revision = n.change.after().revision();
-        let expired = Instant::now() >= n.until;
-        // Exactly one original-source offer per turn. A new monitor whose
-        // initial snapshot already includes this commit is not an old target.
-        let cursor = n.cursor;
-        if cursor < self.peers.len() {
-            if let Some(p) = self.peers[cursor].as_mut()
-                && let Some(Driver::Monitor {
-                    opened,
-                    offered,
-                    owner,
-                    ..
-                }) = p.streams[self.limits.iterators].as_mut()
-                && *opened < revision
-                && *offered < revision
-            {
-                match owner.offer(n.change.clone()) {
-                    Ok(()) => *offered = revision,
-                    Err((Fault::Capacity | Fault::WouldBlock, _original)) => {}
-                    Err((e, _original)) => return Err(e.into()),
-                }
+        if n.remaining != 0 {
+            if Instant::now() < n.until {
+                return Ok(false);
             }
-            self.notify.as_mut().ok_or(Fault::Stale)?.cursor += 1;
-            return Ok(true);
-        }
-        let barrier = n.barrier;
-        let mut lagging = false;
-        for i in 0..self.peers.len() {
-            let waits=self.peers[i].as_ref().is_some_and(|p|matches!(&p.streams[self.limits.iterators],Some(Driver::Monitor{opened,offered,owner,..})if *opened<revision&&(*offered<revision||barrier&&owner.queued_revision()<revision)));
-            if waits {
-                if expired {
-                    self.close_index(i, CloseCause::Deadline, observe);
+            let mut at = 0;
+            while let Some((slot, peer)) = self.peers.at(at) {
+                if peer
+                    .streams
+                    .monitor()
+                    .is_some_and(MonitorState::delivery_pending)
+                {
+                    self.close_index(slot, CloseCause::Deadline, observe);
                 } else {
-                    lagging = true;
+                    at += 1;
                 }
             }
-        }
-        if lagging {
-            return Ok(false);
         }
         let n = self.notify.take().ok_or(Fault::Stale)?;
-        if let Some(i) = self
-            .peers
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.client == n.client))
-        {
-            self.business(i, n.request, n.reply, observe)?;
-        }
+        self.finish_mutation(n.request, n.reply, observe)?;
         Ok(true)
     }
     fn prepare(
         &mut self,
-        i: usize,
+        i: PackedSlot,
         now: u64,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
-        let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
+        let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
         if let Some(item) = p.output.front() {
             let response = item.response()?;
             let size = response.encoded_len()?;
@@ -850,12 +823,8 @@ impl<'worker> Server<'worker> {
             });
             return Ok(true);
         }
-        let length = p.streams.len();
-        for n in 0..length {
-            let at = (p.stream_cursor + n) % length;
-            let Some(d) = p.streams[at].as_mut() else {
-                continue;
-            };
+        let mut offset = 0;
+        while let Some((at, d)) = p.streams.turn(offset) {
             match d.prepare(&self.core, now)? {
                 StreamProgress::Prepared => {
                     let prepared = d.prepared().ok_or(Fault::Stale)?;
@@ -898,7 +867,7 @@ impl<'worker> Server<'worker> {
                     });
                     d.queued(&w)?;
                     p.next_write = write;
-                    p.stream_cursor = (at + 1) % length;
+                    p.streams.advance(at);
                     observe(Event::Queued {
                         client: p.client.clone(),
                         write,
@@ -906,38 +875,33 @@ impl<'worker> Server<'worker> {
                     return Ok(true);
                 }
                 StreamProgress::Advanced => {
-                    p.stream_cursor = (at + 1) % length;
+                    p.streams.advance(at);
                     return Ok(true);
                 }
                 StreamProgress::Stopped | StreamProgress::Finished => {
-                    p.streams[at] = None;
-                    p.stream_cursor = (at + 1) % length;
+                    p.streams.retire(at);
                     return Ok(true);
                 }
                 _ => {}
             }
+            offset += 1;
         }
         Ok(false)
     }
     fn write_peer(
         &mut self,
         cx: &mut Context<'_>,
-        i: usize,
+        i: PackedSlot,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
-        match self.peers[i]
-            .as_mut()
-            .ok_or(Fault::Stale)?
-            .io
-            .poll_write(cx)
-        {
+        match self.peers.get_mut(i).ok_or(Fault::Stale)?.io.poll_write(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => {
                 self.close_index(i, CloseCause::Io(e), observe);
                 Poll::Ready(Ok(Progress::Activity))
             }
             Poll::Ready(Ok(actual)) => {
-                let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
+                let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
                 if actual.origin.client != p.client.serial {
                     return Poll::Ready(Err(Fault::Stale.into()));
                 }
@@ -947,7 +911,7 @@ impl<'worker> Server<'worker> {
                 }
                 let stream = front.stream.as_ref().map(|(t, w)| (*t, w.clone()));
                 if let Some((target, w)) = stream {
-                    let owner = p.stream_mut(target).ok_or(Fault::Stale)?;
+                    let owner = p.streams.by_target(target).ok_or(Fault::Stale)?;
                     owner.exposed(&w)?;
                     if actual.complete {
                         owner.written(&w)?;
@@ -961,10 +925,7 @@ impl<'worker> Server<'worker> {
                         write: actual.origin.write,
                     });
                 }
-                if p.output.is_empty()
-                    && p.io.queued_frames() == 0
-                    && !p.streams.iter().flatten().any(|d| d.prepared().is_some())
-                {
+                if p.output.is_empty() && p.io.queued_frames() == 0 && !p.streams.has_prepared() {
                     p.output_until = None;
                 }
                 Poll::Ready(Ok(Progress::Activity))
@@ -974,17 +935,14 @@ impl<'worker> Server<'worker> {
     fn read_peer(
         &mut self,
         cx: &mut Context<'_>,
-        i: usize,
+        i: PackedSlot,
         now: u64,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
         if self.shutdown.is_some() {
             return Poll::Pending;
         }
-        if self.peers[i]
-            .as_ref()
-            .is_some_and(|p| p.io.frame().is_some())
-        {
+        if self.peers.get(i).is_some_and(|p| p.io.frame().is_some()) {
             return match self.process(i, now, observe) {
                 Ok(true) => Poll::Ready(Ok(Progress::Activity)),
                 Ok(false) | Err(Error::Protocol(Fault::Capacity | Fault::WouldBlock)) => {
@@ -997,7 +955,7 @@ impl<'worker> Server<'worker> {
                 Err(e) => Poll::Ready(Err(e)),
             };
         }
-        match self.peers[i].as_mut().ok_or(Fault::Stale)?.io.poll_read(cx) {
+        match self.peers.get_mut(i).ok_or(Fault::Stale)?.io.poll_read(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => {
                 self.close_index(i, CloseCause::Io(e), observe);
@@ -1008,7 +966,7 @@ impl<'worker> Server<'worker> {
                 Poll::Ready(Ok(Progress::Activity))
             }
             Poll::Ready(Ok(ReadStep::Progress { complete, .. })) => {
-                let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
+                let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
                 if complete {
                     p.first = false;
                 }
@@ -1026,15 +984,21 @@ impl<'worker> Server<'worker> {
     fn peer(
         &mut self,
         cx: &mut Context<'_>,
-        i: usize,
+        i: PackedSlot,
         now: u64,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
         let native = Instant::now();
-        let p = self.peers[i].as_ref().ok_or(Fault::Stale)?;
+        let p = self.peers.get(i).ok_or(Fault::Stale)?;
         if p.first && native >= p.first_until
             || p.output_until.is_some_and(|d| native >= d)
             || p.input_until.is_some_and(|d| native >= d)
+            || self.notify.as_ref().is_some_and(|n| {
+                native >= n.until
+                    && p.streams
+                        .monitor()
+                        .is_some_and(MonitorState::delivery_pending)
+            })
         {
             self.close_index(i, CloseCause::Deadline, observe);
             return Poll::Ready(Ok(Progress::Activity));
@@ -1042,22 +1006,31 @@ impl<'worker> Server<'worker> {
         if self.shutdown.is_some()
             && p.output.is_empty()
             && p.io.queued_frames() == 0
-            && !self.pending.as_ref().is_some_and(|x| x.client == p.client)
-            && !self.notify.as_ref().is_some_and(|x| x.client == p.client)
+            && !self
+                .pending
+                .as_ref()
+                .is_some_and(|x| x.request.belongs_to(&p.client))
+            && !self
+                .notify
+                .as_ref()
+                .is_some_and(|x| x.request.belongs_to(&p.client))
         {
             self.close_index(i, CloseCause::Shutdown, observe);
             return Poll::Ready(Ok(Progress::Activity));
         }
-        match self.prepare(i, now, observe) {
-            Ok(true) => return Poll::Ready(Ok(Progress::Activity)),
-            Ok(false) => {}
+        let prepared = match self.prepare(i, now, observe) {
+            Ok(prepared) => prepared,
             Err(Error::Protocol(e)) => {
                 self.close_index(i, CloseCause::Protocol(e), observe);
                 return Poll::Ready(Ok(Progress::Activity));
             }
             Err(e) => return Poll::Ready(Err(e)),
+        };
+        // An invisible batch can free space even when prepare returns Idle.
+        if self.advance_notification(i)? || prepared {
+            return Poll::Ready(Ok(Progress::Activity));
         }
-        let first = self.peers[i].as_ref().ok_or(Fault::Stale)?.read_first;
+        let first = self.peers.get(i).ok_or(Fault::Stale)?.read_first;
         for direction in 0..2 {
             let reading = (direction == 0) == first;
             let progress = if reading {
@@ -1066,7 +1039,7 @@ impl<'worker> Server<'worker> {
                 self.write_peer(cx, i, observe)
             };
             if progress.is_ready() {
-                if let Some(p) = self.peers[i].as_mut() {
+                if let Some(p) = self.peers.get_mut(i) {
                     p.read_first = !reading;
                 }
                 return progress;
@@ -1080,8 +1053,7 @@ impl<'worker> Server<'worker> {
         listeners: &[Listener<'_>],
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Error>> {
-        if self.shutdown.is_some() || !self.accept.ready() || self.peers.iter().all(Option::is_some)
-        {
+        if self.shutdown.is_some() || !self.accept.ready() || self.peers.is_full() {
             return Poll::Pending;
         }
         for n in 0..listeners.len() {
@@ -1126,10 +1098,7 @@ impl<'worker> Server<'worker> {
         if self.shutdown == Some(ShutdownMode::Immediate) {
             self.close_all(observe);
         }
-        if self.shutdown.is_some()
-            && self.peers.iter().all(Option::is_none)
-            && self.pending.is_none()
-        {
+        if self.shutdown.is_some() && self.peers.is_empty() && self.pending.is_none() {
             drop(self.notify.take());
             return Poll::Ready(Ok(Progress::Stopped));
         }
@@ -1157,15 +1126,15 @@ impl<'worker> Server<'worker> {
                 },
                 2 => {
                     let mut progress = Poll::Pending;
-                    for k in 0..self.peers.len() {
-                        let i = (self.cursor + k) % self.peers.len();
-                        if self.peers[i].is_some() {
-                            let step = self.peer(cx, i, sample.now.as_micros(), observe);
-                            if step.is_ready() {
-                                self.cursor = (i + 1) % self.peers.len();
-                                progress = step;
-                                break;
-                            }
+                    let count = self.peers.len();
+                    for at in self.peers.positions_from(self.cursor) {
+                        let (slot, _) = self.peers.at(at).ok_or(Fault::Stale)?;
+                        let step = self.peer(cx, slot, sample.now.as_micros(), observe);
+                        if step.is_ready() {
+                            // A close moves the tail here; let that peer take the next turn.
+                            self.cursor = at + usize::from(self.peers.len() == count);
+                            progress = step;
+                            break;
                         }
                     }
                     progress
@@ -1173,24 +1142,12 @@ impl<'worker> Server<'worker> {
                 _ => self.accept(cx, listeners, observe),
             };
             if progress.is_ready() {
-                // Retry a capacity-refused original offer only after a peer
-                // actually advances/releases state. Watermark-only waits stay
-                // asleep on real IO/timers instead of rescanning forever.
-                if class == 2
-                    && let Some(notify) = self.notify.as_mut()
-                    && notify.cursor >= self.peers.len()
-                {
-                    let revision = notify.change.after().revision();
-                    if self.peers.iter().flatten().any(|p| matches!(&p.streams[self.limits.iterators], Some(Driver::Monitor { opened, offered, .. }) if *opened < revision && *offered < revision)) {
-                                notify.cursor = 0;
-                            }
-                }
                 self.class = (class + 1) % 4;
                 return progress;
             }
         }
         let mut target = until;
-        for p in self.peers.iter().flatten() {
+        for p in self.peers.values() {
             for due in p
                 .output_until
                 .into_iter()

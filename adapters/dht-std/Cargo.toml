@@ -22,8 +22,8 @@ gnunet-client-host.workspace = true
 gnunet-config = { workspace = true, optional = true }
 gnunet-core-client-host.workspace = true
 gnunet-crypto = { workspace = true, features = ["pow"] }
-gnunet-dht = { workspace = true, features = ["alloc"] }
-gnunet-hello.workspace = true
+gnunet-dht = { workspace = true, features = ["shared-frame"] }
+gnunet-hello = { workspace = true, features = ["alloc"] }
 gnunet-native.workspace = true
 gnunet-nse-client-host.workspace = true
 gnunet-peerstore-client-host.workspace = true
@@ -31,6 +31,7 @@ gnunet-pils = { workspace = true, features = ["alloc"] }
 gnunet-pils-host = { workspace = true, features = ["client"] }
 gnunet-program-host = { workspace = true, features = ["service-runtime"], optional = true }
 gnunet-resolver-broker = { workspace = true, optional = true }
+gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-service-runtime.workspace = true
 gnunet-service-startup = { workspace = true, optional = true }
 gnunet-transport-application-host.workspace = true

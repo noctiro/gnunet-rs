@@ -3,7 +3,7 @@
     clippy::panic_in_result_fn,
     reason = "Pool ownership tests assert exact bytes, generation refusal and unchanged errors."
 )]
-use gnunet_resolver_service_core::pool::{BlobSlot, BytePool};
+use gnunet_resolver_service_core::pool::{BlobSlot, BlobStorage, BytePool, ByteStorage};
 use gnunet_types::Error;
 #[test]
 fn one_full_dns_width_does_not_preallocate_that_width_for_every_metadata_slot() -> Result<(), Error>
@@ -88,5 +88,89 @@ fn foreign_pool_token_cannot_release_same_index_generation_in_another_pool() -> 
     let new = b.copy(b"b")?;
     assert_eq!(b.release(old), Err(Error::StaleGeneration));
     assert_eq!(b.get(new)?, b"b");
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn growable_slots_keep_original_pins_and_reject_foreign_ids() -> Result<(), Error> {
+    let mut a_slots = Vec::new();
+    let mut b_slots = Vec::new();
+    let mut a_bytes = [0; 64];
+    let mut b_bytes = [0; 64];
+    let mut a = BytePool::with_storage(
+        BlobStorage::growable(&mut a_slots, 32),
+        ByteStorage::fixed(&mut a_bytes),
+        1,
+    )?;
+    let mut b = BytePool::with_storage(
+        BlobStorage::growable(&mut b_slots, 32),
+        ByteStorage::fixed(&mut b_bytes),
+        1,
+    )?;
+    let old = a.copy(b"original")?;
+    let other = b.copy(b"foreign")?;
+    a.retain(old)?;
+    let mut additional = None;
+    for _ in 0..31 {
+        additional = Some(a.copy(b"x")?);
+    }
+    assert_eq!(a.copy(b"x"), Err(Error::Capacity));
+    assert_eq!(a.get(old)?, b"original");
+    assert_eq!(a.release(other), Err(Error::StaleGeneration));
+    assert_eq!(b.release(old), Err(Error::StaleGeneration));
+
+    let retired = additional.ok_or(Error::NotReady)?;
+    a.release(retired)?;
+    let replacement = a.copy(b"new")?;
+    assert_eq!(a.release(retired), Err(Error::StaleGeneration));
+    assert_eq!(a.get(replacement)?, b"new");
+    a.release(old)?;
+    assert_eq!(a.get(old)?, b"original");
+    Ok(())
+}
+
+#[test]
+fn sparse_snapshot_packs_live_pins_and_keeps_their_identity() -> Result<(), Error> {
+    let mut source_slots = [BlobSlot::EMPTY; 4];
+    let mut source_bytes = [0; 128];
+    #[cfg(feature = "alloc")]
+    let mut shadow_slots = Vec::new();
+    #[cfg(not(feature = "alloc"))]
+    let mut shadow_slots = [BlobSlot::EMPTY; 4];
+    #[cfg(feature = "alloc")]
+    let mut shadow_bytes = Vec::new();
+    #[cfg(not(feature = "alloc"))]
+    let mut shadow_bytes = [0; 128];
+    let mut source = BytePool::new(&mut source_slots, &mut source_bytes, 1)?;
+    let hole = source.copy(&[0xa5; 120])?;
+    let empty = source.allocate(0)?;
+    let pinned = source.copy(b"live")?;
+    source.retain(pinned)?;
+    source.release(hole)?;
+    {
+        #[cfg(feature = "alloc")]
+        let storage = ByteStorage::growable(&mut shadow_bytes, source.capacity());
+        #[cfg(feature = "alloc")]
+        let slots = BlobStorage::growable(&mut shadow_slots, source.slot_capacity());
+        #[cfg(not(feature = "alloc"))]
+        let storage = ByteStorage::fixed(&mut shadow_bytes);
+        #[cfg(not(feature = "alloc"))]
+        let slots = BlobStorage::fixed(&mut shadow_slots);
+        let mut shadow = BytePool::with_storage(slots, storage, 2)?;
+        shadow.copy_from(&source)?;
+        assert!(shadow == source);
+        assert_eq!(shadow.get(empty)?, b"");
+        assert_eq!(shadow.get(pinned)?, b"live");
+        assert_eq!(shadow.get(hole), Err(Error::StaleGeneration));
+        assert_eq!(shadow.unique_mut(pinned), Err(Error::Conflict));
+    }
+    assert_eq!(&shadow_bytes[..4], b"live");
+    #[cfg(feature = "alloc")]
+    assert_eq!(shadow_bytes.len(), 4);
+    #[cfg(feature = "alloc")]
+    assert_eq!(shadow_slots.len(), 3);
+    #[cfg(not(feature = "alloc"))]
+    assert_eq!(&shadow_bytes[4..], &[0; 124]);
     Ok(())
 }

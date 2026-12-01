@@ -65,10 +65,12 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
 
     pub(super) fn resolve_entry(&mut self, row: usize) -> Result<(EntryInput, EntryTarget), Error> {
         let local = self.current_peer().ok_or(Fault::NotReady)?;
-        let request = self.apps[row]
+        let Some(RoomInput::Entry(request)) = self.apps[row]
             .as_mut()
-            .and_then(|app| app.entry_input.as_mut())
-            .ok_or(Fault::Conflict)?;
+            .and_then(|app| app.room_input.as_mut())
+        else {
+            return Err(Fault::Conflict.into());
+        };
         let target = *request
             .target
             .get_or_insert_with(|| EntryTarget::resolve(request.door, local));
@@ -78,15 +80,15 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         &mut self,
         row: usize,
         index: usize,
-        public: Option<wire::PublicKey<'_>>,
+        public: Option<&PublicKey>,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
         let app = self.apps[row].as_ref().ok_or(Fault::Stale)?;
-        let request = app.open_input.ok_or(Fault::Conflict)?;
+        let request = app.open_input().ok_or(Fault::Conflict)?;
         let capabilities = self.core.room_capabilities(app.rooms[index].room)?;
         let refusal = if Instant::now() >= request.until {
             Some(Fault::Deadline)
-        } else if public.is_some_and(|p| app.public != Some(*p.as_bytes())) {
+        } else if public.is_some_and(|p| app.public.as_ref() != Some(p)) {
             Some(Fault::Conflict)
         } else if !capabilities.allows_open() {
             Some(Fault::Unsupported)
@@ -94,7 +96,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             None
         };
         if let Some(reason) = refusal {
-            self.fail_open_input(row, reason.into(), observe);
+            self.fail_room_input(row, reason.into(), observe);
             return Ok(true);
         }
         if app.rooms[index].pending_open.is_some() {
@@ -169,20 +171,20 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         &mut self,
         row: usize,
         index: usize,
-        public: Option<wire::PublicKey<'_>>,
+        public: Option<&PublicKey>,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
         let app = self.apps[row].as_ref().ok_or(Fault::Stale)?;
-        let request = app.entry_input.ok_or(Fault::Conflict)?;
+        let request = app.entry_input().ok_or(Fault::Conflict)?;
         let refusal = if Instant::now() >= request.until {
             Some(Fault::Deadline)
-        } else if public.is_some_and(|p| app.public != Some(*p.as_bytes())) {
+        } else if public.is_some_and(|p| app.public.as_ref() != Some(p)) {
             Some(Fault::Conflict)
         } else {
             None
         };
         if let Some(reason) = refusal {
-            self.fail_entry_input(row, reason.into(), observe);
+            self.fail_room_input(row, reason.into(), observe);
             return Ok(true);
         }
         if app.rooms[index].pending_entry.is_some() {
@@ -265,7 +267,8 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             info_queued: false,
             closing: false,
             remote_closed: false,
-            bootstrap: 0,
+            bootstrap: None,
+            history_reply: None,
             until,
         });
         self.track_cadet_admission(
@@ -475,9 +478,11 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                     AdmissionRoute::Open(_) => (RoomReply::Open, false),
                     AdmissionRoute::Entry(_) => (RoomReply::Entry, true),
                 };
+                let bootstrap = replay::start(&self.core, room)?;
                 self.room_reply_at(row, source, room, door, reply, Some(initial.until))?;
                 let lease = &mut self.apps[row].as_mut().ok_or(Fault::Stale)?.rooms[index];
                 lease.phase = LeasePhase::Active;
+                lease.bootstrap = bootstrap;
                 lease.counted = true;
                 self.statistics.opened(enter);
                 return Ok(true);

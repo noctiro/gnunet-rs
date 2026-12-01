@@ -12,7 +12,7 @@ use gnunet_exit::{
     nat::Entropy,
     policy::Policy,
 };
-use gnunet_exit_host::runtime::{Binding, Driver, Limits, Resolver};
+use gnunet_exit_host::runtime::{Binding, Driver, Event, Limits, Resolver};
 use gnunet_service_runtime::{
     clock::{RuntimeClock, SystemClock},
     credentials::UnixAccess,
@@ -64,14 +64,20 @@ impl Entropy for Random {
         Ok(())
     }
 }
-fn query(id: u16) -> Vec<u8> {
+const PLAIN_SECOND_QUESTION: &[u8] = b"\x05alpha\x04test\x00\x00\x1c\x00\x01";
+const COMPRESSED_SECOND_QUESTION: &[u8] = b"\xc0\x0c\x00\x1c\x00\x01";
+const RESPONSE_QUESTIONS: &[u8] = b"\x05AlPhA\x04TeSt\x00\x00\x01\x00\x01\xc0\x0c\x00\x1c\x00\x01";
+
+fn query(id: u16, second_question: &[u8]) -> Vec<u8> {
     let mut bytes = vec![0; 12];
     bytes[..2].copy_from_slice(&id.to_be_bytes());
     bytes[2] = 1;
-    bytes[5] = 1;
+    bytes[5] = 2;
     bytes.extend_from_slice(b"\x05alpha\x04test\x00\x00\x01\x00\x01");
+    bytes.extend_from_slice(second_question);
     bytes
 }
+
 async fn write(stream: &mut UnixStream, request: Request<'_>) -> Result<(), Failure> {
     let mut bytes = vec![0; request.encoded_len()?];
     request.encode(&mut bytes)?;
@@ -108,20 +114,27 @@ fn actual_packed_dns_queries_complete_before_one_outer_ack_and_close() -> Result
                 let responder = tokio::spawn(async move {
                     let mut replies = Vec::new();
                     let mut buffer = [0; 512];
-                    for _ in 0..2 {
+                    for second_question in [PLAIN_SECOND_QUESTION, COMPRESSED_SECOND_QUESTION] {
                         let (n, peer) = resolver.recv_from(&mut buffer).await?;
-                        let mut response = buffer[..n].to_vec();
-                        if n < 12 || response[2] & 0x80 != 0 {
+                        if buffer[..n].get(2..) != Some(&query(0, second_question)[2..]) {
                             return Err(std::io::Error::other("not an actual DNS query"));
                         }
+                        let mut response = buffer[..12].to_vec();
                         response[2] |= 0x80;
                         response[3] = 0x80;
-                        let mut wrong = response.clone();
-                        wrong[0] ^= 0x80;
-                        let bad = resolver.send_to(&wrong, peer).await?;
-                        let sent = resolver.send_to(&response, peer).await?;
-                        if bad != n || sent != n {
-                            return Err(std::io::Error::other("short DNS datagram"));
+                        response.extend_from_slice(RESPONSE_QUESTIONS);
+                        let mut wrong_id = response.clone();
+                        wrong_id[0] ^= 0x80;
+                        let mut wrong_question = response.clone();
+                        wrong_question[13] = b'x';
+                        let mut missing_questions = response[..12].to_vec();
+                        missing_questions[3] |= 3;
+                        missing_questions[5] = 0;
+                        for datagram in [&wrong_id, &wrong_question, &missing_questions, &response]
+                        {
+                            if resolver.send_to(datagram, peer).await? != datagram.len() {
+                                return Err(std::io::Error::other("short DNS datagram"));
+                            }
                         }
                         replies.push(response);
                     }
@@ -191,6 +204,7 @@ fn actual_packed_dns_queries_complete_before_one_outer_ack_and_close() -> Result
                         processing_receipts: 4,
                         output_frames: 4,
                         output_bytes: 4096,
+                        idle: 1_000_000,
                         ..CoreLimits::default()
                     },
                 )?;
@@ -215,15 +229,15 @@ fn actual_packed_dns_queries_complete_before_one_outer_ack_and_close() -> Result
                     Random(3),
                 )?;
                 let mut discarded = 0;
+                let mut close_failure = None;
                 macro_rules! poll_all {
                     ($cx:expr) => {{
-                        let a = driver.poll($cx, None, &mut |event| {
-                            if matches!(
-                                event,
-                                gnunet_exit_host::runtime::Event::DnsDiscarded { .. }
-                            ) {
-                                discarded += 1;
+                        let a = driver.poll($cx, None, &mut |event| match event {
+                            Event::DnsDiscarded { .. } => discarded += 1,
+                            Event::FlowClosed(closed) => {
+                                close_failure = Some(closed.failure);
                             }
+                            _ => {}
                         });
                         let report = driver.report();
                         if report.receive_done > 1
@@ -293,8 +307,11 @@ fn actual_packed_dns_queries_complete_before_one_outer_ack_and_close() -> Result
                     }
                 ));
                 let mut packed = Vec::new();
-                for id in [0x1201, 0x1202] {
-                    let q = query(id);
+                for (id, second_question) in [
+                    (0x1201, PLAIN_SECOND_QUESTION),
+                    (0x1202, COMPRESSED_SECOND_QUESTION),
+                ] {
+                    let q = query(id, second_question);
                     let m = PeerMessage::Dns {
                         reply: false,
                         packet: &q,
@@ -331,7 +348,7 @@ fn actual_packed_dns_queries_complete_before_one_outer_ack_and_close() -> Result
                                 }
                                 let packet = inner.payload();
                                 answers.push(u16::from_be_bytes([packet[0], packet[1]]));
-                                assert_eq!(&packet[12..], &query(0)[12..]);
+                                assert_eq!(&packet[12..], RESPONSE_QUESTIONS);
                                 assert_ne!(packet[2] & 0x80, 0);
                             }
                             write(
@@ -353,7 +370,10 @@ fn actual_packed_dns_queries_complete_before_one_outer_ack_and_close() -> Result
                 }
                 answers.sort_unstable();
                 assert_eq!(answers, [0x1201, 0x1202]);
-                assert!(discarded >= 2);
+                assert!(
+                    discarded >= 6,
+                    "each query must discard three unrelated replies"
+                );
                 assert_eq!(driver.report().dns_replies, 2);
                 // Finish the real outer receive_done write even if its resulting
                 // sender credit was already transferred by the production carrier.
@@ -369,6 +389,24 @@ fn actual_packed_dns_queries_complete_before_one_outer_ack_and_close() -> Result
                 }
                 let replies = responder.await??;
                 assert_eq!(replies.len(), 2);
+                assert!(matches!(
+                    Response::decode(&read_driven!())?,
+                    Response::ChannelDestroy {
+                        channel: CLIENT_CHANNEL_BOUNDARY
+                    }
+                ));
+                let failure = poll_fn(|cx| {
+                    let active = poll_all!(cx);
+                    if let Some(failure) = close_failure {
+                        return Poll::Ready(Ok::<_, Failure>(failure));
+                    }
+                    if active {
+                        cx.waker().wake_by_ref();
+                    }
+                    Poll::Pending
+                })
+                .await?;
+                assert_eq!(failure, Some(Fault::Deadline));
                 let stopped = driver.shutdown(|_| {});
                 assert!(stopped.failure.is_none());
                 assert!(stopped.quiescent);

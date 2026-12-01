@@ -6,7 +6,7 @@ use crate::statistics::{self, Response, Selector, Set, Statistic, WatchValue};
 use crate::statistics_owner::Brand;
 pub use crate::statistics_owner::Instance;
 use gnunet_types::{AbsoluteTime, Duration, Error, GenerationalId};
-use gnunet_wire::official::{Frame, message_type};
+use gnunet_wire::official::{Frame, HEADER_LEN, message_type};
 
 mod storage;
 #[cfg(all(feature = "alloc", target_has_atomic = "ptr"))]
@@ -585,7 +585,7 @@ impl<
             subsystem: &self.subsystem.as_ref()[..self.subsystem_len],
             name,
         };
-        Self::check_names(selector, 16)?;
+        Self::check_names(selector, Set::FIXED_SIZE)?;
         let mut current = self.head;
         for _ in 0..A {
             let Some(index) = current else {
@@ -649,7 +649,7 @@ impl<
     /// Admit one GET and reserve its eventual continuation before any state changes.
     pub fn get(&mut self, selector: Selector<'_>) -> Result<GetId<'owner>, Error> {
         self.open()?;
-        Self::check_names(selector, 4)?;
+        Self::check_names(selector, HEADER_LEN)?;
         if self.get_reservations >= T {
             return Err(Error::Capacity);
         }
@@ -714,7 +714,7 @@ impl<
     /// be reused only with a fresh generation; connection WIDs are never reused.
     pub fn watch(&mut self, selector: Selector<'_>) -> Result<WatchId<'owner>, Error> {
         self.open()?;
-        Self::check_names(selector, 4)?;
+        Self::check_names(selector, HEADER_LEN)?;
         let index = self
             .watches
             .iter()
@@ -885,6 +885,20 @@ impl<
         epoch: ConnectionEpoch<'owner>,
         output: &mut [u8],
     ) -> Result<Option<Outbound<'owner>>, Error> {
+        self.next_request_with(epoch, |_| Ok(output))
+    }
+    /// Encode and admit to storage supplied for the exact next frame size.
+    /// The supplier is called at most once, only when a frame can be encoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an epoch, capacity, or supplier error without admitting an
+    /// envelope, issuing a watch ID, or counting a mutation.
+    pub fn next_request_with<'output, E: From<Error>>(
+        &mut self,
+        epoch: ConnectionEpoch<'owner>,
+        output: impl FnOnce(usize) -> Result<&'output mut [u8], E>,
+    ) -> Result<Option<Outbound<'owner>>, E> {
         self.check_epoch(epoch)?;
         if self.is_closed()
             || self.current.is_some()
@@ -899,10 +913,11 @@ impl<
         );
         let (len, kind, index) = if let Some(index) = self.head {
             let action = self.actions[index].action.as_ref().ok_or(Error::Stale)?;
+            let names_len = action.names.byte_len();
             let selector = action.names.selector();
             match action.kind {
                 ActionKind::Get => (
-                    selector.encode_get(output)?,
+                    selector.encode_get(output(HEADER_LEN + names_len)?)?,
                     OutboundKind::Get(GetId(
                         GenerationalId {
                             index: index as u32,
@@ -935,7 +950,7 @@ impl<
                             flags,
                             value: action.value,
                         }
-                        .encode(output)?,
+                        .encode(output(Set::FIXED_SIZE + names_len)?)?,
                         OutboundKind::Mutation {
                             relative,
                             persistent: action.persistent,
@@ -945,7 +960,7 @@ impl<
                 }
                 ActionKind::Watch(id) => {
                     if self.wire_issued >= WW {
-                        return Err(Error::Capacity);
+                        return Err(Error::Capacity.into());
                     }
                     let wire_id = u32::try_from(self.wire_issued).map_err(|_| Error::Overflow)?;
                     let logical = if self.watch_index(id).is_ok() {
@@ -954,7 +969,7 @@ impl<
                         None
                     };
                     (
-                        selector.encode_watch(output)?,
+                        selector.encode_watch(output(HEADER_LEN + names_len)?)?,
                         OutboundKind::Watch { wire_id, logical },
                         Some(index),
                     )
@@ -962,7 +977,7 @@ impl<
             }
         } else if matches!(self.destroy, DestroyState::Draining { .. }) {
             (
-                statistics::encode_disconnect(output)?,
+                statistics::encode_disconnect(output(HEADER_LEN)?)?,
                 OutboundKind::Disconnect,
                 None,
             )
@@ -1739,6 +1754,31 @@ mod tests {
         assert_eq!(h.next_request(e, &mut output), Err(Error::Overflow));
         assert_eq!(output, [0xa5; 32]);
         assert_eq!(h.pending_actions(), 1);
+        Ok(())
+    }
+    #[test]
+    fn refused_frame_storage_leaves_the_original_get_unsubmitted() -> Result<(), Error> {
+        let mut instance = Instance::new();
+        let mut h = owner(&mut instance)?;
+        let get = h.get(selector())?;
+        let epoch = h.begin_connection(AbsoluteTime::from_micros(0))?;
+        let mut requested = None;
+        assert_eq!(
+            h.next_request_with(epoch, |size| {
+                requested = Some(size);
+                Err(Error::Capacity)
+            }),
+            Err(Error::Capacity)
+        );
+        assert_eq!(requested, Some(8));
+        assert!(h.owns_get(get));
+        assert_eq!(h.active_get(), None);
+        assert_eq!(h.transmit_count(), 0);
+
+        let mut frame = [0; 8];
+        let outbound = h.next_request(epoch, &mut frame)?.ok_or(Error::NotReady)?;
+        assert_eq!(outbound.kind, OutboundKind::Get(get));
+        assert_eq!(&frame, b"\0\x08\0\xa9s\0a\0");
         Ok(())
     }
     #[test]

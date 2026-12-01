@@ -47,20 +47,15 @@ fn content(size: u64) -> Content {
 fn build(root: &[u8], entries: &[(Uri<'_>, Vec<u8>)]) -> Result<Vec<u8>, Error> {
     let root =
         dir::PreparedMetadata::validate(root, &mut [], &mut md::NoCodec, md::Limits::default())?;
-    let mut arenas: Vec<_> = entries
+    let mut prefixes: Vec<_> = entries
         .iter()
-        .map(|(uri, md)| {
-            Ok(vec![
-                0;
-                uri.encoded_len().map_err(Error::Uri)? + 5 + md.len()
-            ])
-        })
+        .map(|(uri, _)| Ok(vec![0; dir::PreparedEntry::prefix_bytes(*uri)?]))
         .collect::<Result<_, Error>>()?;
     let mut records = Vec::new();
-    for ((uri, md), arena) in entries.iter().zip(&mut arenas) {
+    for ((uri, md), prefix) in entries.iter().zip(&mut prefixes) {
         let metadata =
             dir::PreparedMetadata::validate(md, &mut [], &mut md::NoCodec, md::Limits::default())?;
-        records.push(dir::PreparedEntry::prepare(*uri, metadata, arena)?);
+        records.push(dir::PreparedEntry::prepare(*uri, metadata, prefix)?);
     }
     let mut placements = vec![dir::Placement::default(); records.len()];
     let plan = dir::plan(
@@ -243,6 +238,81 @@ fn boundary_padding_and_long_records_are_real_not_synthetic_geometry() -> TestRe
 }
 
 #[test]
+fn split_record_reads_match_contiguous_wire_bytes() -> TestResult {
+    let block = dir::BLOCK_BYTES as usize;
+    let uri = content(0).uri();
+    let root_bytes = raw(&[dir::MIME_ITEM])?;
+    let member_bytes = raw(&[item(174, &vec![0xa5; 2 * block + 3])])?;
+    let root = dir::PreparedMetadata::validate(
+        &root_bytes,
+        &mut [],
+        &mut md::NoCodec,
+        md::Limits::default(),
+    )?;
+    let member = dir::PreparedMetadata::validate(
+        &member_bytes,
+        &mut [],
+        &mut md::NoCodec,
+        md::Limits::default(),
+    )?;
+    let width = dir::PreparedEntry::prefix_bytes(uri)?;
+    let mut prefix = vec![0x63; width - 1];
+    assert!(matches!(
+        dir::PreparedEntry::prepare(uri, member, &mut prefix),
+        Err(Error::Capacity)
+    ));
+    assert!(prefix.iter().all(|&byte| byte == 0x63));
+    prefix.resize(width, 0x63);
+    let entry = dir::PreparedEntry::prepare(uri, member, &mut prefix)?;
+    assert!(core::ptr::eq(
+        entry.wire_parts()[1],
+        member_bytes.as_slice()
+    ));
+    let entries = [entry];
+    let mut placements = [dir::Placement::default()];
+    let plan = dir::plan(
+        root,
+        &entries,
+        &mut placements,
+        dir::BuildOptions::default(),
+    )?;
+
+    let mut expected = dir::MAGIC.to_vec();
+    expected.extend_from_slice(&(root_bytes.len() as u32).to_be_bytes());
+    expected.extend_from_slice(&root_bytes);
+    expected.resize(block, 0);
+    let uri_bytes = uri.encoded_len()?;
+    expected.resize(block + uri_bytes, 0);
+    uri.encode(&mut expected[block..])?;
+    expected.push(0);
+    expected.extend_from_slice(&(member_bytes.len() as u32).to_be_bytes());
+    let body = expected.len();
+    expected.extend_from_slice(&member_bytes);
+
+    let mut whole = vec![0x63; expected.len() + 1];
+    assert_eq!(plan.write(&mut whole)?, expected.len());
+    assert_eq!(&whole[..expected.len()], expected.as_slice());
+    assert_eq!(whole[expected.len()], 0x63);
+    for offset in [
+        7,
+        12 + root_bytes.len() - 5,
+        block - 5,
+        body - 5,
+        2 * block - 5,
+        3 * block - 5,
+        expected.len() - 5,
+        expected.len(),
+    ] {
+        let mut range = [0x63; 19];
+        let n = plan.read_at(offset as u64, &mut range[..18])?;
+        assert_eq!(n, (expected.len() - offset).min(18));
+        assert_eq!(&range[..n], &expected[offset..offset + n]);
+        assert!(range[n..].iter().all(|&byte| byte == 0x63));
+    }
+    Ok(())
+}
+
+#[test]
 fn known_final_truncation_identifies_header_uri_length_and_metadata_without_oob() -> TestResult {
     let root = raw(&[])?;
     let data = build(&root, &[(content(2).uri(), raw(&[item(4, b"abc")])?)])?;
@@ -369,9 +439,12 @@ fn invalid_uri_resync_is_explicit_partial_and_padding_coordinates_are_absolute()
     let md = raw(&[])?;
     let prepared =
         dir::PreparedMetadata::validate(&md, &mut [], &mut md::NoCodec, md::Limits::default())?;
-    let mut record = vec![0; 1024];
-    let entry = dir::PreparedEntry::prepare(content(0).uri(), prepared, &mut record)?;
-    bytes.extend_from_slice(entry.bytes());
+    let uri = content(0).uri();
+    let mut prefix = vec![0; dir::PreparedEntry::prefix_bytes(uri)?];
+    let entry = dir::PreparedEntry::prepare(uri, prepared, &mut prefix)?;
+    for part in entry.wire_parts() {
+        bytes.extend_from_slice(part);
+    }
     assert!(collect(&bytes, 99, Policy::default()).is_err());
     let got = collect(
         &bytes,
@@ -469,11 +542,12 @@ fn builder_full_partial_metadata_omissions_and_final_output_are_atomic() -> Test
     let raw = raw(&[])?;
     let root =
         dir::PreparedMetadata::validate(&raw, &mut [], &mut md::NoCodec, md::Limits::default())?;
-    let mut record = [0; 512];
-    let entry = dir::PreparedEntry::prepare(content(0).uri(), root, &mut record)?;
+    let uri = content(0).uri();
+    let mut prefix = vec![0; dir::PreparedEntry::prefix_bytes(uri)?];
+    let entry = dir::PreparedEntry::prepare(uri, root, &mut prefix)?;
     let entries = [entry, entry];
     let mut slots = [dir::Placement::default(); 2];
-    let cap = 24 + entry.bytes().len() as u64;
+    let cap = 24 + entry.wire_bytes() as u64;
     assert!(matches!(
         dir::plan(
             root,
@@ -643,7 +717,6 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
             };
             content::Layout::new(size as u64).required_keys()
         ];
-        let mut index = vec![0; 32768];
         let mut encoded = vec![0; 32784];
         let mut encoder = content::FileEncoder::new(size as u64, &mut keys)?;
         while let Some(node) = encoder.next() {
@@ -654,7 +727,7 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
                     &mut encoded,
                 )?;
             } else {
-                encoder.emit_index(&mut index, &mut encoded)?;
+                encoder.emit_index(&mut encoded)?;
             }
         }
         let expected = encoder.content().ok_or(Error::Input)?;
@@ -667,7 +740,6 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
             expected.uri(),
             dir::InlineBuffers {
                 keys: &mut keys,
-                index: &mut index,
                 encoded: &mut encoded,
             },
             u128::MAX,
@@ -687,7 +759,6 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
                 corrupt.uri(),
                 dir::InlineBuffers {
                     keys: &mut keys,
-                    index: &mut index,
                     encoded: &mut encoded
                 },
                 u128::MAX
@@ -702,7 +773,6 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
                 corrupt.uri(),
                 dir::InlineBuffers {
                     keys: &mut keys,
-                    index: &mut index,
                     encoded: &mut encoded
                 },
                 u128::MAX
@@ -717,7 +787,6 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
                 corrupt.uri(),
                 dir::InlineBuffers {
                     keys: &mut keys,
-                    index: &mut index,
                     encoded: &mut encoded
                 },
                 u128::MAX
@@ -730,7 +799,6 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
                 expected.uri(),
                 dir::InlineBuffers {
                     keys: &mut keys,
-                    index: &mut index,
                     encoded: &mut encoded
                 },
                 0
@@ -743,7 +811,6 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
                 expected.uri(),
                 dir::InlineBuffers {
                     keys: &mut keys,
-                    index: &mut index,
                     encoded: &mut []
                 },
                 u128::MAX
@@ -757,7 +824,6 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
                     expected.uri(),
                     dir::InlineBuffers {
                         keys: &mut [],
-                        index: &mut index,
                         encoded: &mut encoded
                     },
                     u128::MAX
@@ -773,7 +839,6 @@ fn actual_inline_verification_encodes_every_node_and_never_trusts_length_alone()
                 Uri::Location(loc),
                 dir::InlineBuffers {
                     keys: &mut keys,
-                    index: &mut index,
                     encoded: &mut encoded
                 },
                 u128::MAX
@@ -807,7 +872,6 @@ fn nested_empty_directory_is_an_actual_inline_artifact_not_a_mime_proof() -> Tes
                 content(child.len() as u64).uri(),
                 dir::InlineBuffers {
                     keys: &mut [],
-                    index: &mut [],
                     encoded: &mut out
                 },
                 u128::MAX
@@ -822,7 +886,6 @@ fn nested_empty_directory_is_an_actual_inline_artifact_not_a_mime_proof() -> Tes
             expected.uri(),
             dir::InlineBuffers {
                 keys: &mut [],
-                index: &mut [],
                 encoded: &mut out,
             },
             u128::MAX,
@@ -835,7 +898,6 @@ fn nested_empty_directory_is_an_actual_inline_artifact_not_a_mime_proof() -> Tes
                 Uri::Namespace(unresolved),
                 dir::InlineBuffers {
                     keys: &mut [],
-                    index: &mut [],
                     encoded: &mut out
                 },
                 u128::MAX

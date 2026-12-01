@@ -17,27 +17,31 @@ use gnunet_service_runtime::connection::Connection;
 use gnunet_session_crypto::exchange::EcdheSecret;
 use gnunet_tcp_communicator_core::{
     session::{
-        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, Phase, Policy, Scope, Session, Time,
+        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, Phase, Policy, REPLAY_CAPACITY,
+        ReplaySlot, Scope, Session, Time,
     },
     wire,
 };
-use gnunet_tcp_communicator_host::{Capacity, Connect, HostError, ManagerCapacity};
+use gnunet_tcp_communicator_host::{
+    Capacity, Connect, HandshakeBounds, HostError, ManagerCapacity, NativeAdmission,
+};
 use gnunet_types::Error;
 use history::Communicator;
 use std::{
-    future::Future,
+    future::{Future, poll_fn},
     io,
     pin::Pin,
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    task::{Context, Waker},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    time::{Instant, timeout, timeout_at},
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 struct Random(u64);
@@ -54,8 +58,8 @@ struct Storage {
     scope: Scope,
     rx: Vec<u8>,
     tx: Vec<u8>,
-    plain: Vec<u8>,
     callbacks: [CompletionSlot; 1],
+    replay: [ReplaySlot; REPLAY_CAPACITY],
 }
 impl Storage {
     fn new() -> Self {
@@ -63,8 +67,8 @@ impl Storage {
             scope: Scope::new(),
             rx: vec![0; wire::MAX_RECORD],
             tx: vec![0; CIPHERTEXT_CAPACITY],
-            plain: vec![0; wire::MAX_RECORD],
             callbacks: [CompletionSlot::default()],
+            replay: [const { ReplaySlot::new() }; REPLAY_CAPACITY],
         }
     }
     fn core<'a>(
@@ -80,12 +84,12 @@ impl Storage {
             &mut self.scope,
             Identity::new(key, exchange)?,
             outbound.then(|| EddsaPrivateKey::from_seed([9; 32]).public_key()),
-            Buffers {
-                receive: &mut self.rx,
-                transmit: &mut self.tx,
-                plaintext: &mut self.plain,
-                completions: &mut self.callbacks,
-            },
+            Buffers::borrowed(
+                &mut self.rx,
+                &mut self.tx,
+                &mut self.callbacks,
+                &mut self.replay,
+            ),
             policy,
             time(),
             rng,
@@ -104,10 +108,10 @@ async fn services() -> io::Result<([Connection; 2], TcpStream, TcpStream)> {
         tr_server,
     ))
 }
-fn manager(
+fn manager<'a>(
     services: [Connection; 2],
     sessions: usize,
-) -> std::result::Result<Communicator<'static>, HostError> {
+) -> std::result::Result<Communicator<'a>, HostError> {
     Communicator::new(
         services,
         Capacity {
@@ -153,6 +157,199 @@ async fn command(m: &mut Communicator<'_>, rng: &mut Random) -> Result<()> {
         Ok::<_, HostError>(())
     })
     .await??;
+    Ok(())
+}
+
+#[derive(Default)]
+struct ConnectProbe {
+    polls: AtomicUsize,
+    permit: AtomicBool,
+    wake: Mutex<Option<Waker>>,
+}
+
+impl ConnectProbe {
+    fn future(probe: Arc<Self>) -> Connect<'static> {
+        Box::pin(poll_fn(move |cx| {
+            probe.polls.fetch_add(1, Ordering::Relaxed);
+            if probe.permit.load(Ordering::Acquire) {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionRefused.into()));
+            }
+            let Ok(mut wake) = probe.wake.lock() else {
+                return Poll::Ready(Err(io::Error::other("connect probe lock poisoned")));
+            };
+            *wake = Some(cx.waker().clone());
+            Poll::Pending
+        }))
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_native_wake_polls_only_the_original_ready_peer() -> Result<()> {
+    const SESSIONS: usize = 24;
+    let key = EddsaPrivateKey::from_seed([2; 32]);
+    let exchange = EcdheSecret::from_eddsa_seed([2; 32]);
+    let mut storage: Vec<_> = (0..SESSIONS).map(|_| Storage::new()).collect();
+    let mut rng = Random(910);
+    let (services, _ps, mut tr) = services().await?;
+    let mut manager = manager(services, SESSIONS)?;
+    let mut peers = Vec::new();
+    for storage in &mut storage {
+        let probe = Arc::new(ConnectProbe::default());
+        let id = manager
+            .admit_connecting(
+                storage.core(&key, &exchange, true, &mut rng)?,
+                ConnectProbe::future(Arc::clone(&probe)),
+                b"tcp-127.0.0.1:80",
+                1,
+            )
+            .map_err(|r| r.reason)?;
+        peers.push((id, probe));
+    }
+    let mut ports = history::MemoryHistory::new()?;
+    let mut cx = Context::from_waker(Waker::noop());
+    // Flush registration and let every original future register its native waker.
+    loop {
+        match manager.poll_step_owned(&mut cx, time(), &mut ports, &mut rng) {
+            Poll::Ready(Ok(_)) => {}
+            Poll::Ready(Err(error)) => return Err(error.into()),
+            Poll::Pending => break,
+        }
+    }
+    assert!(
+        peers
+            .iter()
+            .all(|(_, probe)| probe.polls.load(Ordering::Relaxed) == 1)
+    );
+    tr.write_all(&create(&key)).await?;
+    command(&mut manager, &mut rng).await?;
+    assert!(
+        peers
+            .iter()
+            .all(|(_, probe)| probe.polls.load(Ordering::Relaxed) == 1)
+    );
+
+    let (selected, probe) = &peers[SESSIONS / 2];
+    probe.permit.store(true, Ordering::Release);
+    let wake = probe
+        .wake
+        .lock()
+        .map_err(|_| Error::Conflict)?
+        .take()
+        .ok_or(Error::NotReady)?;
+    wake.wake_by_ref();
+    wake.wake();
+    let Poll::Ready(Err(failure)) = manager.poll_step_owned(&mut cx, time(), &mut ports, &mut rng)
+    else {
+        return Err("ready native future was not polled".into());
+    };
+    assert_eq!(failure.session.as_ref(), Some(selected));
+    assert!(
+        matches!(failure.cause, HostError::Peer(e) if e.kind() == io::ErrorKind::ConnectionRefused)
+    );
+    for (id, probe) in &peers {
+        assert_eq!(
+            probe.polls.load(Ordering::Relaxed),
+            1 + usize::from(id == selected)
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn handshake_deadlines_wake_the_original_peer_across_slot_reuse() -> Result<()> {
+    let key = EddsaPrivateKey::from_seed([2; 32]);
+    let exchange = EcdheSecret::from_eddsa_seed([2; 32]);
+    let [mut first, mut second, mut replacement] = std::array::from_fn(|_| Storage::new());
+    let mut rng = Random(36);
+    let (services, _ps, _tr) = services().await?;
+    let (first_io, mut first_remote) = stream::pair().await?;
+    let (second_io, mut second_remote) = stream::pair().await?;
+    let (replacement_io, mut replacement_remote) = stream::pair().await?;
+    let mut m = manager(services, 2)?;
+    let first_core = first.core(&key, &exchange, false, &mut rng)?;
+    let second_core = second.core(&key, &exchange, false, &mut rng)?;
+    // Socket EOF is driven by the OS, so use the real clock for its timeout.
+    let start = Instant::now();
+    let early = start + Duration::from_millis(100);
+    let late = start + Duration::from_secs(1);
+    let admission = |until, hard| -> Result<NativeAdmission<'static>> {
+        Ok(NativeAdmission {
+            address: b"tcp-127.0.0.1:80",
+            network: 1,
+            prefix: &[],
+            bounds: HandshakeBounds::new(until, hard)?,
+            now: time().now,
+        })
+    };
+    let first = m
+        .admit_prefixed(
+            first_core,
+            Connection::from_tcp(first_io),
+            admission(20, late)?,
+        )
+        .map_err(|r| r.reason)?;
+    let second = m
+        .admit_prefixed(
+            second_core,
+            Connection::from_tcp(second_io),
+            admission(30, early)?,
+        )
+        .map_err(|r| r.reason)?;
+
+    let failure = timeout(
+        Duration::from_secs(1),
+        poll_fn(|cx| m.poll_native_guard(cx).map_or(Poll::Pending, Poll::Ready)),
+    )
+    .await?;
+    assert_eq!(failure.session.as_ref(), Some(&second));
+    assert!(matches!(failure.cause, HostError::Core(Error::Deadline)));
+    assert!(Instant::now() >= early && Instant::now() < late);
+    assert_eq!(m.core(&first)?.phase(), Phase::Initial);
+    let mut byte = [0];
+    let cleanup = Duration::from_secs(1);
+    assert_eq!(timeout(cleanup, second_remote.read(&mut byte)).await??, 0);
+    timeout(cleanup, async {
+        while m.core(&second)?.phase() != Phase::Closed {
+            let _progress = m.step(time(), &mut rng).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await??;
+    drop(m.retire(&second)?);
+
+    // The reused slot has a later hard bound but an earlier protocol bound.
+    let replacement = m
+        .admit_prefixed(
+            replacement.core(&key, &exchange, false, &mut rng)?,
+            Connection::from_tcp(replacement_io),
+            admission(3, late + Duration::from_secs(1))?,
+        )
+        .map_err(|r| r.reason)?;
+    assert_eq!(m.core(&second).err(), Some(Error::Stale));
+    let mut history = history::MemoryHistory::new()?;
+    let failure = poll_fn(|cx| {
+        Poll::Ready(m.poll_step_owned(cx, Time { now: 3, ..time() }, &mut history, &mut rng))
+    })
+    .await;
+    let Poll::Ready(Err(failure)) = failure else {
+        return Err("replacement protocol deadline did not preempt I/O".into());
+    };
+    assert_eq!(failure.session.as_ref(), Some(&replacement));
+    assert!(matches!(failure.cause, HostError::Core(Error::Deadline)));
+    assert_eq!(
+        timeout(cleanup, replacement_remote.read(&mut byte)).await??,
+        0
+    );
+
+    let failure = timeout_at(
+        late + cleanup,
+        poll_fn(|cx| m.poll_native_guard(cx).map_or(Poll::Pending, Poll::Ready)),
+    )
+    .await?;
+    assert_eq!(failure.session.as_ref(), Some(&first));
+    assert!(matches!(failure.cause, HostError::Core(Error::Deadline)));
+    assert!(Instant::now() >= late);
+    assert_eq!(timeout(cleanup, first_remote.read(&mut byte)).await??, 0);
     Ok(())
 }
 #[tokio::test(flavor = "current_thread")]
@@ -357,6 +554,8 @@ async fn two_retained_real_connects_survive_canceled_wait_then_retire_without_id
     assert!(matches!(tr.try_read(&mut byte),Err(e)if e.kind()==io::ErrorKind::WouldBlock));
     assert!(matches!(ps.try_read(&mut byte),Err(e)if e.kind()==io::ErrorKind::WouldBlock));
     let old = ids[0].clone();
+    let mark = m.admission_mark();
+    assert!(!mark.precedes(&old));
     drop(m.retire(&old)?);
     assert!(matches!(m.core(&old), Err(Error::Stale)));
     let core = slots
@@ -368,6 +567,8 @@ async fn two_retained_real_connects_survive_canceled_wait_then_retire_without_id
         .admit(core, Connection::from_tcp(carrier), b"tcp-127.0.0.1:2", 1)
         .map_err(|r| r.reason)?;
     assert_ne!(old, next);
+    assert!(mark.precedes(&next));
+    assert_eq!(m.sessions_after(&mark)?.count(), 1);
     assert!(matches!(m.lost(&old), Err(Error::Stale)));
     m.lost(&next)?;
     while m.core(&next)?.phase() != Phase::Closed {
@@ -397,6 +598,8 @@ async fn two_retained_real_connects_survive_canceled_wait_then_retire_without_id
         .map_err(|r| r.reason)?;
     assert!(matches!(m.core(&foreign), Err(Error::Stale)));
     assert!(matches!(other.core(&old), Err(Error::Stale)));
+    assert!(!mark.precedes(&foreign));
+    assert!(matches!(other.sessions_after(&mark), Err(Error::Stale)));
     Ok(())
 }
 fn ps_record(rid: u32, peer: &EddsaPrivateKey, value: u64) -> Vec<u8> {
@@ -431,6 +634,163 @@ fn number(b: &[u8], at: usize) -> Result<u32> {
         b.get(at..at + 4).ok_or(Error::Truncated)?.try_into()?,
     ))
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_blocked_replay_retirement_keeps_other_originals_runnable() -> Result<()> {
+    use gnunet_session_crypto::elligator;
+    use gnunet_tcp_communicator_core::initial;
+
+    let bob = EddsaPrivateKey::from_seed([2; 32]);
+    let exchange = EcdheSecret::from_eddsa_seed([2; 32]);
+    let mut storage = [Storage::new(), Storage::new()];
+    let (services, mut peerstore, _transport) = services().await?;
+    let mut host = manager(services, storage.len())?.into_inner();
+    let mut ports = history::MemoryHistory::new()?;
+    let mut rng = Random(122);
+    let mut originals = Vec::new();
+    let mut wires = Vec::new();
+    let deadline = Duration::from_secs(2);
+    for (seed, backing) in [1, 3].into_iter().zip(&mut storage) {
+        let remote = EddsaPrivateKey::from_seed([seed; 32]);
+        let special = elligator::Secret::generate(
+            &mut rng,
+            NonZeroUsize::new(256).ok_or(Error::InvalidInput)?,
+        )?;
+        let (bytes, _) = initial::prepare(&remote, bob.public_key(), &special, 1, 1000, &[4; 32])?;
+        let (native, mut wire) = stream::pair().await?;
+        let id = host
+            .admit(
+                backing.core(&bob, &exchange, false, &mut rng)?,
+                Connection::from_tcp(native),
+                b"tcp-127.0.0.1:12",
+                1,
+            )
+            .map_err(|r| r.reason)?;
+        wire.write_all(&bytes).await?;
+        wires.push(wire);
+
+        let rid = timeout(deadline, async {
+            let query = frame(&mut peerstore);
+            tokio::pin!(query);
+            loop {
+                tokio::select! {
+                    message = &mut query => {
+                        let message = message?;
+                        assert_eq!(&message[2..4], &821u16.to_be_bytes());
+                        return number(&message, 36);
+                    }
+                    progress = host.step(time(), &mut ports, &mut rng) => {
+                        let _progress = progress?;
+                    }
+                }
+            }
+        })
+        .await??;
+        originals.push((id, rid));
+    }
+    let [(older, blocked), (younger, releasing)] = originals.as_slice() else {
+        return Err(Error::Conflict.into());
+    };
+    ports.block_retirement_until(*blocked, *releasing);
+    host.lost(older)?;
+    host.lost(younger)?;
+    timeout(deadline, async {
+        loop {
+            while host.retire_next()?.is_some() {}
+            if host.is_empty() {
+                return Ok::<_, Box<dyn std::error::Error>>(());
+            }
+            let _progress = host.step(time(), &mut ports, &mut rng).await?;
+        }
+    })
+    .await??;
+    assert!(ports.observed_retirement_pressure());
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn closed_session_with_original_store_debt_does_not_block_other_retirement() -> Result<()> {
+    use gnunet_session_crypto::elligator;
+    use gnunet_tcp_communicator_core::initial;
+
+    let alice = EddsaPrivateKey::from_seed([1; 32]);
+    let bob = EddsaPrivateKey::from_seed([2; 32]);
+    let ex = EcdheSecret::from_eddsa_seed([2; 32]);
+    let [mut older, mut younger] = std::array::from_fn(|_| Storage::new());
+    let mut rng = Random(105);
+    let (services, mut ps, _tr) = services().await?;
+    let (older_io, mut older_remote) = stream::pair().await?;
+    let (younger_io, _younger_remote) = stream::pair().await?;
+    let mut m = manager(services, 2)?;
+    let older = m
+        .admit(
+            older.core(&bob, &ex, false, &mut rng)?,
+            Connection::from_tcp(older_io),
+            b"tcp-127.0.0.1:12",
+            1,
+        )
+        .map_err(|r| r.reason)?;
+    let younger = m
+        .admit(
+            younger.core(&bob, &ex, false, &mut rng)?,
+            Connection::from_tcp(younger_io),
+            b"tcp-127.0.0.1:13",
+            1,
+        )
+        .map_err(|r| r.reason)?;
+    let special =
+        elligator::Secret::generate(&mut rng, NonZeroUsize::new(256).ok_or(Error::InvalidInput)?)?;
+    let (bytes, _) = initial::prepare(&alice, bob.public_key(), &special, 1, 1000, &[4; 32])?;
+    older_remote.write_all(&bytes).await?;
+    let deadline = Duration::from_secs(2);
+    let store = timeout(deadline, async {
+        let service = async {
+            let query = frame(&mut ps).await?;
+            assert_eq!(&query[2..4], &821u16.to_be_bytes());
+            ps.write_all(&result(823, number(&query, 36)?, 0)).await?;
+            let store = frame(&mut ps).await?;
+            assert_eq!(&store[2..4], &820u16.to_be_bytes());
+            number(&store, 44)
+        };
+        tokio::pin!(service);
+        loop {
+            tokio::select! {
+                result = &mut service => return result,
+                progress = m.step(time(), &mut rng) => { let _progress = progress?; }
+            }
+        }
+    })
+    .await??;
+
+    m.lost(&older)?;
+    m.lost(&younger)?;
+    timeout(deadline, async {
+        while m.core(&older)?.phase() != Phase::Closed || m.core(&younger)?.phase() != Phase::Closed
+        {
+            let _progress = m.step(time(), &mut rng).await?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })
+    .await??;
+    assert!(matches!(m.retire(&older), Err(Error::WouldBlock)));
+    assert_eq!(m.retire_next()?.ok_or(Error::NotReady)?.id, younger);
+    assert!(m.retire_next()?.is_none());
+
+    ps.write_all(&result(827, store, 1)).await?;
+    let retired = timeout(deadline, async {
+        loop {
+            if let Some(retired) = m.retire_next()? {
+                return Ok::<_, Box<dyn std::error::Error>>(retired);
+            }
+            let _progress = m.step(time(), &mut rng).await?;
+        }
+    })
+    .await??;
+    assert_eq!(retired.id, older);
+    assert!(m.is_empty());
+    Ok(())
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn same_peer_scan_store_barrier_survives_closed_owner_and_never_regresses_next_session()
 -> Result<()> {
@@ -1009,7 +1369,8 @@ async fn receive_limit_scenario() -> Result<()> {
 
     // Both the first unrepresentable envelope and the TCP wire maximum must
     // fail this peer's admission while the other peer owns an uncompleted flow.
-    for (failures, size) in [65535 - 88 + 1, 65535].into_iter().enumerate() {
+    let oversized = [65535 - 88 + 1, 65535];
+    for (failures, size) in oversized.into_iter().enumerate() {
         let n = directions[0].seal_box(&payload(size)?, &mut encrypted)?;
         tokio::try_join!(
             async {
@@ -1073,6 +1434,42 @@ async fn receive_limit_scenario() -> Result<()> {
     })
     .await?;
     assert_eq!(manager.core(&ids[1])?.backpressure(), 1);
+    assert_eq!(manager.core(&ids[0])?.phase(), Phase::Established);
+    assert_eq!(manager.core(&ids[0])?.diagnostics().receive_failures, 0);
+    let opened_bytes = healthy.len() + boundary.len() + oversized.iter().sum::<usize>();
+    let mut metrics = [
+        2,
+        0,
+        0,
+        u64::try_from(opened_bytes + 4 * wire::BOX_PREFIX)?,
+        4,
+        0,
+    ];
+    assert_eq!(manager.metrics().values(), &metrics);
+    manager.lost(&ids[0])?;
+    receive_until(&mut manager, &mut services, &mut rng, |manager, _| {
+        manager
+            .core(&ids[0])
+            .is_ok_and(|core| core.phase() == Phase::Closed)
+    })
+    .await?;
+    metrics[0] = 1;
+    assert_eq!(manager.metrics().values(), &metrics);
+    assert_eq!(manager.retire_next()?.ok_or(Error::NotReady)?.id, ids[0]);
+    assert!(matches!(manager.core(&ids[0]), Err(Error::Stale)));
+    assert_eq!(manager.metrics().values(), &metrics);
+
+    // The surviving peer's original flow keeps that slot after physical close.
+    manager.lost(&ids[1])?;
+    receive_until(&mut manager, &mut services, &mut rng, |manager, _| {
+        manager
+            .core(&ids[1])
+            .is_ok_and(|core| core.phase() == Phase::Detached)
+    })
+    .await?;
+    metrics[0] = 0;
+    assert_eq!(manager.metrics().values(), &metrics);
+    assert!(manager.retire_next()?.is_none());
     services.complete(0).await?;
     receive_until(&mut manager, &mut services, &mut rng, |manager, _| {
         manager
@@ -1080,16 +1477,23 @@ async fn receive_limit_scenario() -> Result<()> {
             .is_ok_and(|core| core.backpressure() == 0)
     })
     .await?;
-    for id in &ids {
-        assert_eq!(manager.core(id)?.phase(), Phase::Established);
-        assert_eq!(manager.core(id)?.diagnostics().receive_failures, 0);
-        manager.lost(id)?;
-    }
+    assert_eq!(manager.core(&ids[1])?.phase(), Phase::Closed);
+    assert_eq!(manager.core(&ids[1])?.diagnostics().receive_failures, 0);
     receive_until(&mut manager, &mut services, &mut rng, |manager, _| {
         manager.is_quiescent()
     })
     .await?;
-    assert_eq!(manager.len(), 2);
+    assert_eq!(manager.retire_next()?.ok_or(Error::NotReady)?.id, ids[1]);
+    assert!(manager.is_empty());
+    assert_eq!(manager.metrics().values(), &metrics);
+
+    manager.begin_identity_retirement();
+    let resources = manager
+        .into_inner()
+        .into_resources()
+        .map_err(|r| r.reason)?;
+    let resumed = resources.resume().map_err(|r| r.reason)?;
+    assert_eq!(resumed.metrics().values(), &metrics);
     Ok(())
 }
 

@@ -248,6 +248,30 @@ fn parser_backend_fallback_and_cstring_boundaries_are_explicit() {
     );
 }
 #[test]
+fn full_wire_name_decodes_expanded_utf8_in_one_workspace() {
+    use gnunet_dns::{MAX_NATIVE_NAME_BYTES, MAX_WIRE_NAME_LENGTH};
+
+    let mut workspace = Workspace::new();
+    let backend = Backend::new(&mut workspace, Limits::GNUNET, PROFILE);
+    let mut wire = Vec::new();
+    let widths = [63u8, 63, 63, 61];
+    for width in widths {
+        wire.push(width);
+        wire.extend_from_slice(b"xn--e28h");
+        wire.resize(wire.len() + usize::from(width - 8), b'a');
+    }
+    wire.push(0);
+    assert_eq!(wire.len(), MAX_WIRE_NAME_LENGTH);
+
+    let mut work = [0; MAX_NATIVE_NAME_BYTES];
+    let text = Name::from_wire(&wire)
+        .unwrap()
+        .native_text_in(&backend, &mut work)
+        .unwrap();
+    let expected = widths.map(|width| "😀".repeat(usize::from(width - 7)));
+    assert_eq!(text, expected.join(".").as_bytes());
+}
+#[test]
 fn maximum_workspace_is_fixed_and_contains_no_hidden_punycode_buffer() {
     assert_eq!(core::mem::size_of::<Workspace>(), 6352);
     let mut work = Workspace::new();

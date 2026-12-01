@@ -1,4 +1,5 @@
 use super::*;
+use gnunet_transport::dv_bridge::DirectQueue;
 use gnunet_types::MonoInstant;
 #[path = "runtime/admission.rs"]
 mod admission;
@@ -6,11 +7,29 @@ mod admission;
 mod cancellation;
 #[path = "runtime/forward.rs"]
 mod forward;
-#[path = "runtime/output_completion.rs"]
-mod output_completion;
+#[path = "runtime/metadata.rs"]
+mod metadata;
+mod neighbours;
+pub use neighbours::NeighbourRevision;
+use neighbours::Neighbours;
+#[path = "runtime/outputs.rs"]
+mod outputs;
+use outputs::Outputs;
+#[path = "runtime/probes.rs"]
+mod probes;
+#[path = "runtime/receipts.rs"]
+mod receipts;
+use receipts::Receipts;
+#[path = "runtime/routing.rs"]
+mod routing;
+pub use routing::{PathCandidate, PathRevision, Routing};
+#[path = "runtime/send.rs"]
+mod send;
+#[cfg(test)]
+mod test_queues;
 /// One bounded actual source, reusable material caches, original frame owners,
 /// PILS client and durable worker. No hidden task or per-neighbour MQ is created.
-/// `Source`/fixed plaintext loans live in caller storage, avoiding self-reference.
+/// The source lives in caller storage. Each receipt owns its plaintext buffer.
 #[must_use = "close native source and drain/join original durable worker explicitly"]
 pub struct Runtime<'id, 'source, 'pils, 'slots, 'out, J, const N: usize = 32> {
     instance: &'id Instance,
@@ -24,14 +43,13 @@ pub struct Runtime<'id, 'source, 'pils, 'slots, 'out, J, const N: usize = 32> {
     send: material::SendMaterials<'slots, 'source, 'id>,
     receive: material::ReceiveMaterials<'slots, 'source, 'id>,
     replay: replay::Replay<'slots, 'source, 'id>,
-    buffers: Vec<&'out mut [u8]>,
-    scratch: &'slots mut [u8],
-    neighbours: Vec<Neighbour<'id>>,
-    inputs: Vec<InputRow<'source, 'id, 'pils, 'out, J>>,
-    outputs: Vec<OutputRow<'source, 'id, 'pils, J>>,
+    buffers: ReceiveBuffers<'slots, 'out>,
+    neighbours: Neighbours<'id>,
+    inputs: Receipts<'id, InputRow<'source, 'id, 'pils, 'out, J>>,
+    outputs: Outputs<'source, 'id, 'pils, J>,
+    packet_bytes: PacketBytes,
     retiring: Vec<Retiring<OperationId<'pils>>>,
-    probes: Vec<ProbeTrack<'id>>,
-    probe_capacity: usize,
+    probes: Receipts<'id, probes::Track<'id>>,
     clock: Arc<dyn RuntimeClock>,
     clock_revision: u64,
     limits: Limits,
@@ -184,13 +202,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             || N == 0
             || storage.send.is_empty()
             || storage.receive.is_empty()
-            || storage.plaintext.is_empty()
-            || storage.scratch.len() < limits.frame_bytes
-            || storage.plaintext.iter().any(|s| s.len() < 4)
-            || !storage
-                .plaintext
-                .iter()
-                .any(|s| s.len() >= limits.frame_bytes - dv::BOX_PREFIX - dv::PAYLOAD_PREFIX)
+            || !storage.receive_buffers.matches(limits.frame_bytes)
         {
             return Err(Protocol::InvalidInput.into());
         }
@@ -212,12 +224,8 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         let source_hard = Instant::now()
             .checked_add(limits.source.min(source_remaining))
             .ok_or(Protocol::Overflow)?;
-        let probe_capacity = storage.probes.len();
-        let mut probes = Vec::new();
-        probes
-            .try_reserve_exact(probe_capacity)
-            .map_err(|_| Protocol::Capacity)?;
-        let routes = dv::routes::Routes::new(
+        let probes = Receipts::new(instance, storage.probes.len())?;
+        let routes = dv::routes::Routes::new_compact(
             route_instance,
             source.local(),
             storage.routes,
@@ -233,18 +241,9 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             storage.replay_nonces,
             limits.replay,
         )?;
-        let mut neighbours = Vec::new();
-        neighbours
-            .try_reserve_exact(limits.neighbours)
-            .map_err(|_| Protocol::Capacity)?;
-        let mut inputs = Vec::new();
-        inputs
-            .try_reserve_exact(limits.inputs)
-            .map_err(|_| Protocol::Capacity)?;
-        let mut outputs = Vec::new();
-        outputs
-            .try_reserve_exact(limits.outputs)
-            .map_err(|_| Protocol::Capacity)?;
+        let neighbours = Neighbours::new(instance, limits.neighbours)?;
+        let inputs = Receipts::new(instance, limits.inputs)?;
+        let outputs = Outputs::new(instance, limits.outputs)?;
         let mut retiring = Vec::new();
         retiring
             .try_reserve_exact(N)
@@ -261,14 +260,13 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             send,
             receive,
             replay,
-            buffers: storage.plaintext,
-            scratch: storage.scratch,
+            buffers: storage.receive_buffers,
             neighbours,
             inputs,
             outputs,
+            packet_bytes: PacketBytes::new(limits.bytes),
             retiring,
             probes,
-            probe_capacity,
             clock,
             clock_revision: sample.revision,
             limits,
@@ -288,12 +286,6 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         } else {
             self.input_scan.changed(self.inputs.len());
         }
-    }
-    fn token(&self) -> Result<Token<'id>, Protocol> {
-        Ok(Token {
-            domain: self.instance,
-            serial: self.instance.next()?,
-        })
     }
     fn now(&mut self) -> Result<u64, Error> {
         if Instant::now() >= self.source_hard {
@@ -324,15 +316,12 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         b.hard = b.hard.min(self.source_hard);
         Ok(b)
     }
-    fn material_lease(&self, now: u64) -> Result<MaterialLease, Protocol> {
-        MaterialLease::capture(
-            now,
-            Instant::now(),
-            self.guard.until(),
-            self.identity.expiration().as_micros(),
-            self.source_hard,
-            self.limits.material_lifetime,
-        )
+    fn material_window(&self) -> material::MaterialWindow {
+        material::MaterialWindow {
+            source: self.failure_source(),
+            identity_until: self.identity.expiration().as_micros(),
+            lifetime: self.limits.material_lifetime,
+        }
     }
     fn failure_source(&self) -> Budget {
         Budget {
@@ -347,7 +336,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         absolute: Option<u64>,
     ) -> FailureContext<'id> {
         self.inputs[index].failure(
-            &self.outputs,
+            self.outputs.as_slice(),
             self.failure_source(),
             self.identity.expiration(),
             native,
@@ -382,7 +371,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     }
     /// Original native input targets for bounded external forwarding policy.
     pub fn input_budget(&self, id: Token<'id>) -> Result<Budget, Error> {
-        let r = &self.inputs[self.input_index(id)?];
+        let r = &self.inputs[self.inputs.position(id)?];
         Ok(Budget {
             until: gnunet_wire::official::AbsoluteTime::from_micros(r.bounds.until),
             hard: r.bounds.hard,
@@ -398,66 +387,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     /// Read only a real retained local physical output fact. This never consumes
     /// the native bridge's original OutputFinished/Origin receipt.
     pub fn output_outcome(&self, id: Token<'id>) -> Result<Option<WriteOutcome>, Error> {
-        Ok(self.outputs[self.output_index(id)?].state.outcome())
-    }
-    /// Probe observation survives output-row recycling; no fresh deadline is
-    /// minted and sent never means receipt by a remote peer/application.
-    pub fn probe_status(&self, id: Token<'id>) -> Result<ProbeStatus, Error> {
-        let p = self
-            .probes
-            .iter()
-            .find(|p| p.token == id)
-            .ok_or(Protocol::Stale)?;
-        Ok(ProbeStatus {
-            budget: p.budget,
-            sent: p.sent,
-            retired: p.probe.is_none(),
-            outcome: p.outcome,
-        })
-    }
-    fn retire_probe_book(&mut self, id: Token<'id>) -> Result<(), Error> {
-        let p = self
-            .probes
-            .iter()
-            .position(|p| p.token == id)
-            .ok_or(Protocol::Stale)?;
-        if let Some(probe) = self.probes[p].probe {
-            // Keep the exact book identity when its original retirement refuses.
-            self.routes.retire_probe(probe)?;
-            self.probes[p].probe = None;
-            self.inputs_changed();
-        }
-        if let Ok(o) = self.output_index(id) {
-            self.outputs[o].probe = None;
-        }
-        Ok(())
-    }
-    /// End only this original probe/learning lease and cancel its still pending
-    /// output interest. Queued native frames still require real original settle.
-    pub fn retire_probe(&mut self, id: Token<'id>) -> Result<(), Error> {
-        let mut errors = cancellation::Errors::default();
-        errors.record(self.retire_probe_book(id));
-        if let Ok(o) = self.output_index(id)
-            && self.outputs[o].state.outcome().is_none()
-        {
-            errors.record(self.cancel_output_index(o, WriteOutcome::Unsent));
-        }
-        errors.finish(&mut self.cleanup)
-    }
-    /// Release a retired original probe metadata slot only AFTER its real
-    /// physical output has terminated. Never steal a bridge completion receipt.
-    pub fn release_probe(&mut self, id: Token<'id>) -> Result<(), Error> {
-        let i = self
-            .probes
-            .iter()
-            .position(|p| p.token == id)
-            .ok_or(Protocol::Stale)?;
-        if self.probes[i].probe.is_some() || self.probes[i].outcome.is_none() {
-            return Err(Protocol::NotReady.into());
-        }
-        self.probes.swap_remove(i);
-        self.inputs_changed();
-        Ok(())
+        Ok(self.outputs[self.outputs.position(id)?].state.outcome())
     }
     fn monotonic(&self) -> Result<MonoInstant, Protocol> {
         Ok(MonoInstant(
@@ -487,92 +417,50 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         }
         Ok(actual)
     }
-    fn input_index(&self, id: Token<'id>) -> Result<usize, Protocol> {
-        self.inputs
-            .iter()
-            .position(|r| r.token == id)
-            .ok_or(Protocol::Stale)
-    }
-    fn output_index(&self, id: Token<'id>) -> Result<usize, Protocol> {
-        self.outputs
-            .iter()
-            .position(|r| r.token == id)
-            .ok_or(Protocol::Stale)
-    }
-    fn eligible(&self, n: &Neighbour<'id>) -> bool {
-        self.neighbours.contains(n)
-    }
-    fn neighbour(&self, peer: PeerId) -> Option<&Neighbour<'id>> {
-        self.neighbours.iter().find(|n| n.peer == peer)
-    }
-    fn used(&self) -> usize {
-        retained_packet_bytes(&self.inputs, &self.outputs)
-    }
-    fn capacity(&self, n: usize, output: bool) -> Result<(), Protocol> {
-        if (output && self.outputs.len() >= self.limits.outputs)
-            || (!output && self.inputs.len() >= self.limits.inputs)
-            || self
-                .used()
-                .checked_add(n)
-                .is_none_or(|n| n > self.limits.bytes)
-        {
+    fn output_room(&self) -> Result<usize, Protocol> {
+        if self.outputs.is_full() {
             Err(Protocol::Capacity)
         } else {
-            Ok(())
+            Ok(self.packet_bytes.room())
         }
     }
-    /// Register only a real current direct queue from the caller's native port.
-    /// A same peer/number after detach receives a distinct private lease.
+    fn output_buffer(&self, length: usize) -> Result<FrameBuffer, Protocol> {
+        let room = self.output_room()?;
+        let spare = room.checked_sub(length).ok_or(Protocol::Capacity)?;
+        let prefix = gnunet_transport::communicator::SEND_PREFIX_LEN;
+        let headroom = if spare >= prefix { prefix } else { 0 };
+        let frame = FrameBuffer::zeroed(length, headroom)?;
+        if frame.retained_bytes() > room {
+            return Err(Protocol::Capacity);
+        }
+        Ok(frame)
+    }
+    /// Register a queue from the Engine's current validated view. The caller
+    /// must detach it on queue loss. A later registration gets a new Actor lease.
     pub fn attach(
         &mut self,
-        client: gnunet_transport::ClientId,
-        peer: PeerId,
-        queue: u32,
+        queue: DirectQueue,
         reverse_link: bool,
     ) -> Result<Neighbour<'id>, Error> {
         self.live()?;
         self.now()?;
-        if peer == self.source.local() {
+        if queue.peer() == self.source.local() {
             return Err(Protocol::InvalidInput.into());
         }
-        if self
-            .neighbours
-            .iter()
-            .any(|n| n.client == client && n.queue == queue)
-        {
-            return Err(Protocol::Conflict.into());
-        }
-        if self.neighbours.len() == self.limits.neighbours {
-            return Err(Protocol::Capacity.into());
-        }
-        let n = Neighbour {
-            token: self.token()?,
-            client,
-            peer,
-            queue,
-            reverse: reverse_link,
-        };
-        self.neighbours.push(n.clone());
+        let n = self.neighbours.attach(queue, reverse_link)?;
         self.inputs_changed();
         Ok(n)
     }
     /// Revoke this exact original queue lease and paths, cancel matching retained
     /// inputs/outputs. New same-peer queues do not inherit old callbacks.
     pub fn detach(&mut self, n: &Neighbour<'id>) -> Result<(), Error> {
-        let i = self
-            .neighbours
-            .iter()
-            .position(|a| a == n)
-            .ok_or(Protocol::Stale)?;
-        self.neighbours.swap_remove(i);
-        for p in 0..self.probes.len() {
-            if &self.probes[p].neighbour == n && self.probes[p].probe.is_some() {
-                let id = self.probes[p].token;
-                self.retire_probe(id)?;
-            }
+        if self.neighbours.detach(n)? {
+            self.routes.neighbour_lost(n.peer());
         }
-        if !self.neighbours.iter().any(|known| known.peer == n.peer) {
-            self.routes.neighbour_lost(n.peer);
+        for p in 0..self.probes.len() {
+            if self.probes[p].link == n.token && self.probes[p].route.is_some() {
+                self.retire_probe_at(p)?;
+            }
         }
         for i in 0..self.inputs.len() {
             if &self.inputs[i].neighbour == n {
@@ -596,24 +484,25 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         origin: J,
         bytes: &[u8],
     ) -> Result<Token<'id>, InputRefused<J>> {
-        self.receive_inner(n, origin, bytes, None)
+        self.receive_inner(n, origin, bytes.into(), None)
     }
     /// Actual bridge entry when original Engine/native admission predates this
-    /// actor call. Capacity retry keeps these SAME original two targets.
+    /// actor call. A fitting backing allocation moves only on acceptance. A
+    /// refused input keeps its original bytes and both supplied time bounds.
     pub fn receive_with_budget(
         &mut self,
         n: &Neighbour<'id>,
         origin: J,
-        bytes: &[u8],
+        frame: FrameInput<'_>,
         original: Budget,
     ) -> Result<Token<'id>, InputRefused<J>> {
-        self.receive_inner(n, origin, bytes, Some(original))
+        self.receive_inner(n, origin, frame, Some(original))
     }
     fn receive_inner(
         &mut self,
         n: &Neighbour<'id>,
         origin: J,
-        bytes: &[u8],
+        frame: FrameInput<'_>,
         original: Option<Budget>,
     ) -> Result<Token<'id>, InputRefused<J>> {
         let admission: Result<_, admission::Failure> = (|| {
@@ -623,15 +512,18 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                     .check_native()
                     .map_err(|_| admission::Failure::expired())?;
             }
-            if !self.eligible(n) {
+            if !self.has_neighbour(n) {
                 return Err(admission::Failure::rejected(Protocol::Stale));
             }
+            let bytes = frame.bytes();
             if bytes.len() > self.limits.frame_bytes {
                 return Err(admission::Failure::rejected(Protocol::TooLarge));
             }
-            self.capacity(bytes.len(), false)
-                .map_err(admission::Failure::deferred)?;
-            let state = match admission::inspect(bytes, self.source.local(), n.peer)? {
+            let room = self.packet_bytes.room();
+            if bytes.len() > room || self.inputs.is_full() {
+                return Err(admission::Failure::deferred(Protocol::Capacity));
+            }
+            let state = match admission::inspect(bytes, self.source.local(), n.peer())? {
                 admission::Shape::Learn => InputState::Learn,
                 admission::Shape::Box => InputState::Box,
             };
@@ -646,12 +538,11 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                 bounds.hard = bounds.hard.min(original.hard);
             }
             admission::check_bounds(&bounds, original, now)?;
-            let bytes = copy(bytes).map_err(admission::Failure::deferred)?;
-            // Exact reservations may still expose excess Vec capacity. Admit
-            // only its actual retained allocation, before accepting the origin.
-            self.capacity(bytes.capacity(), false)
+            self.inputs
+                .reserve()
                 .map_err(admission::Failure::deferred)?;
-            let token = self.token().map_err(admission::Failure::source)?;
+            let token = self.instance.token().map_err(admission::Failure::source)?;
+            let bytes = admission::retain(frame, room)?;
             Ok((state, bounds, bytes, token))
         })();
         match admission {
@@ -661,7 +552,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                     token,
                     neighbour: n.clone(),
                     origin: Some(origin),
-                    bytes,
+                    bytes: self.packet_bytes.retain(bytes),
                     received: std::time::Instant::now(),
                     bounds,
                     state,
@@ -678,7 +569,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     /// Register that caller has finished selecting LEARN forwards. A processed
     /// input remains retained until all its original selected outputs terminate.
     pub fn finish_learning(&mut self, id: Token<'id>) -> Result<(), Error> {
-        let i = self.input_index(id)?;
+        let i = self.inputs.position(id)?;
         if !matches!(self.inputs[i].state, InputState::LearnReady) {
             return Err(Protocol::NotReady.into());
         }
@@ -691,93 +582,145 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             && self.inputs[i].forwards == 0
             && matches!(self.inputs[i].state, InputState::LearnReady)
         {
-            self.inputs[i].state = InputState::Finished;
-            self.inputs[i].disposition = Disposition::Learned;
+            drop(self.inputs[i].finish(&mut self.packet_bytes, Disposition::Learned));
             self.inputs_changed();
         }
     }
-    /// Original actual grant, never an arbitrary parsed inner frame. Borrowing
-    /// this does not complete Engine admission or its original outer FC debt.
-    pub fn delivery(
-        &mut self,
-        id: Token<'id>,
-    ) -> Result<&box_admission::Granted<'source, 'id, 'out>, Error> {
+    fn delivery_index(&mut self, id: Token<'id>) -> Result<usize, Error> {
         let logical = self.now()?;
-        let i = self.input_index(id)?;
+        let i = self.inputs.position(id)?;
         self.inputs[i]
             .bounds
             .check(logical)
             .map_err(|_| Error::TaskBudgetExpired)?;
-        let checked = match &self.inputs[i].state {
-            InputState::Granted(g) => g.message().map(|_| ()).map_err(Error::Box),
-            _ => return Err(Protocol::NotReady.into()),
-        };
-        if let Err(error) = checked {
-            if matches!(&error, Error::Box(box_admission::Reason::Deadline)) {
-                return Err(Error::TaskBudgetExpired);
-            }
-            if matches!(&error, Error::Box(box_admission::Reason::Clock(_))) {
-                self.close();
-            }
-            return Err(error);
-        }
-        match &self.inputs[i].state {
-            InputState::Granted(g) => Ok(g),
-            _ => Err(Protocol::Conflict.into()),
-        }
+        Ok(i)
     }
-    /// Called only after the external actual Engine accepted this SAME grant's
-    /// immutable inner bytes. Consumes grant, recycles buffer, retains original
-    /// input attribution for the native FC owner; no private ACK is generated.
-    pub fn delivered(&mut self, id: Token<'id>) -> Result<(), Error> {
-        let i = self.input_index(id)?;
-        if !matches!(self.inputs[i].state, InputState::Granted(_)) {
-            return Err(Protocol::NotReady.into());
+    fn delivery_error(&mut self, reason: box_admission::Reason) -> Error {
+        if matches!(reason, box_admission::Reason::Deadline) {
+            return Error::TaskBudgetExpired;
         }
+        if matches!(reason, box_admission::Reason::Clock(_)) {
+            self.close();
+        }
+        Error::Box(reason)
+    }
+    /// Inspect the live private grant's original binding for route selection.
+    /// This does not complete Engine admission or native flow control.
+    pub fn delivery_binding(
+        &mut self,
+        id: Token<'id>,
+    ) -> Result<box_admission::Binding<'id>, Error> {
+        let i = self.delivery_index(id)?;
+        let InputState::Granted(grant) = &self.inputs[i].state else {
+            return Err(Protocol::NotReady.into());
+        };
+        let binding = grant.binding();
+        let checked = grant.message().map(|_| ());
+        checked.map_err(|reason| self.delivery_error(reason))?;
+        Ok(binding)
+    }
+    /// Offer the same grant to synchronous Engine admission. A refusal leaves
+    /// it live for retry. Success retires the grant and releases its byte charge;
+    /// the original ingress and native flow-control debt remain separate.
+    pub fn try_deliver<T, E>(
+        &mut self,
+        id: Token<'id>,
+        deliver: impl FnOnce(DeliveryInput<'_, 'id>) -> Result<T, E>,
+    ) -> Result<Result<T, E>, Error> {
+        let i = self.delivery_index(id)?;
+        let InputState::Granted(grant) = &mut self.inputs[i].state else {
+            return Err(Protocol::NotReady.into());
+        };
+        let binding = grant.binding();
+        let hard = grant.native_deadline();
+        let outcome = grant
+            .try_deliver(|frame| {
+                deliver(DeliveryInput {
+                    binding,
+                    hard,
+                    frame,
+                })
+            })
+            .map_err(|reason| self.delivery_error(reason))?;
+        if outcome.is_ok() {
+            self.complete_delivery(i)?;
+        }
+        Ok(outcome)
+    }
+    fn complete_delivery(&mut self, i: usize) -> Result<(), Error> {
         let InputState::Granted(g) =
             core::mem::replace(&mut self.inputs[i].state, InputState::Finished)
         else {
             return Err(Protocol::Conflict.into());
         };
-        let (buffer, _, _, _) = g.recycle().into_parts();
-        self.buffers.push(buffer);
         self.inputs[i].disposition = Disposition::Delivered;
         self.inputs_changed();
-        Ok(())
+        self.recycle_box(i, g.recycle()).map(|_| ())
     }
-    /// Borrow original immutable frame while source, deadline and selected queue
-    /// are still live. No local/remote write progress is implied.
-    pub fn output(&mut self, id: Token<'id>) -> Result<Output<'_, 'id>, Error> {
+    fn recycle_box(
+        &mut self,
+        i: usize,
+        recycled: box_admission::Recycled<'id, 'out>,
+    ) -> Result<Option<box_admission::Reason>, Error> {
+        let (buffer, _, reason, debt) = recycled.into_parts();
+        self.inputs[i].debt = debt;
+        self.buffers.recycle(buffer, &mut self.packet_bytes)?;
+        Ok(reason)
+    }
+    fn check_output(&mut self, id: Token<'id>) -> Result<usize, Error> {
         self.live()?;
         let logical = self.now()?;
-        let r = &self.outputs[self.output_index(id)?];
+        let index = self.outputs.position(id)?;
+        let r = &self.outputs[index];
         r.bounds
             .check(logical)
             .map_err(|_| Error::TaskBudgetExpired)?;
-        if !self.eligible(&r.neighbour)
-            || !matches!(r.state, OutputState::Ready)
-            || ordered_predecessor(&self.outputs, r)
-        {
+        if !self.has_neighbour(&r.neighbour) || self.outputs.has_predecessor(r) {
             return Err(Protocol::NotReady.into());
         }
-        Ok(Output {
-            token: id,
-            neighbour: &r.neighbour,
-            bytes: &r.bytes,
-            without_fc: r.without_fc,
-            hard: r.bounds.hard,
-            until: gnunet_wire::official::AbsoluteTime::from_micros(r.bounds.until),
-        })
+        Ok(index)
+    }
+    /// Stage the original frame in the external transport job. Success releases
+    /// the actor's payload and keeps its original bounds and completion metadata.
+    /// A refused callback may not detach the input allocation.
+    ///
+    /// # Errors
+    /// A preflight error does not run the callback. Its own refusal is returned
+    /// separately and leaves the packet available to stage again.
+    pub fn try_stage_output<T, E>(
+        &mut self,
+        id: Token<'id>,
+        stage: impl FnOnce(Output<'_, 'id>) -> Result<T, E>,
+    ) -> Result<Result<T, E>, Error> {
+        let i = self.check_output(id)?;
+        let room = self.packet_bytes.room();
+        let result = self.outputs[i].try_stage(&mut self.packet_bytes, stage);
+        if self.packet_bytes.room() > room {
+            self.inputs_changed();
+        }
+        result.map_err(Error::from)
+    }
+    /// Check the same staged lease before native admission, without borrowing
+    /// or reacquiring its payload from the external transport job.
+    ///
+    /// # Errors
+    /// Returns a source, deadline or original output state error.
+    pub fn check_staged_output(&mut self, id: Token<'id>) -> Result<(), Error> {
+        let i = self.check_output(id)?;
+        if !matches!(self.outputs[i].state, OutputState::Staged) {
+            return Err(Protocol::NotReady.into());
+        }
+        Ok(())
     }
     /// Actual native immutable-frame queue admission, separate from first byte.
-    /// Call synchronously after the real enqueue following output() preflight;
+    /// Call synchronously after the real enqueue following native preflight;
     /// no await/owner teardown may intervene. This completion samples no clock.
     pub fn queued(&mut self, id: Token<'id>) -> Result<(), Error> {
-        let i = self.output_index(id)?;
-        if !matches!(self.outputs[i].state, OutputState::Ready) || self.outputs[i].queued {
+        let i = self.outputs.position(id)?;
+        if !matches!(self.outputs[i].state, OutputState::Staged) || self.outputs[i].queued {
             return Err(Protocol::Conflict.into());
         }
-        if ordered_predecessor(&self.outputs, &self.outputs[i]) {
+        if self.outputs.has_predecessor(&self.outputs[i]) {
             return Err(Protocol::NotReady.into());
         }
         self.outputs[i].queued = true;
@@ -785,7 +728,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     }
     /// Actual positive byte write for this original frame. Never remote receipt.
     pub fn exposed(&mut self, id: Token<'id>) -> Result<(), Error> {
-        let i = self.output_index(id)?;
+        let i = self.outputs.position(id)?;
         if !self.outputs[i].queued || self.outputs[i].state.outcome().is_some() {
             return Err(Protocol::Conflict.into());
         }
@@ -795,7 +738,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     /// Original actual physical completion. A written probe starts its real RTT
     /// clock here. The original encoded frame is never resealed on partial retry.
     pub fn written(&mut self, id: Token<'id>) -> Result<(), Error> {
-        let i = self.output_index(id)?;
+        let i = self.outputs.position(id)?;
         if !self.outputs[i].queued || self.outputs[i].state.outcome().is_some() {
             return Err(Protocol::Conflict.into());
         }
@@ -803,35 +746,17 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         // Record the actual whole local write before fallible RTT, clock or
         // probe bookkeeping. No observation failure can revoke this callback.
         self.finish_output(i, WriteOutcome::Written);
-        let mut errors = cancellation::Errors::default();
-        if self
-            .probes
-            .iter()
-            .any(|p| p.token == id && Instant::now() >= p.budget.hard)
-        {
-            errors.record(self.retire_probe_book(id));
+        if self.outputs[i].is_probe() {
+            self.observe_probe_write(id)?;
         }
-        if let Some(probe) = self.outputs[i].probe {
-            let observation = self
-                .monotonic()
-                .and_then(|at| self.routes.probe_written(probe, at))
-                .map_err(Error::from);
-            if let Err(error) = observation {
-                // Expired RTT interest is independent of the written packet.
-                if !matches!(error, Error::Protocol(Protocol::Deadline)) {
-                    errors.record(Err(error));
-                }
-                errors.record(self.retire_probe_book(id));
-            }
-        }
-        errors.finish(&mut self.cleanup)
+        Ok(())
     }
     /// Caller reports that the original physical output owner actually ended,
     /// preserving unknown exposure. This includes source loss and an incomplete
     /// logical output whose actual chunks all ended; it does not assert that
     /// the shared source closed. Canceling a wait future must NOT call this.
     pub fn output_lost(&mut self, id: Token<'id>, exposed: Option<bool>) -> Result<(), Error> {
-        let i = self.output_index(id)?;
+        let i = self.outputs.position(id)?;
         if self.outputs[i].state.outcome().is_some() {
             return Err(Protocol::Stale.into());
         }
@@ -855,29 +780,29 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         // A child completion can release an input, a replay reservation or
         // shared plaintext capacity that an earlier row could not acquire.
         self.inputs_changed();
-        let id = self.outputs[i].token;
-        if let Some(p) = self.probes.iter_mut().find(|p| p.token == id) {
-            p.outcome = Some(outcome);
-            if outcome == WriteOutcome::Written {
-                p.sent = true;
+        self.packet_bytes.discard(&mut self.outputs[i].bytes);
+        self.outputs.finish(i, outcome);
+        match self.outputs[i].attribution {
+            OutputAttribution::Local { .. } => {}
+            OutputAttribution::Forwarded { parent, .. } => {
+                if let Ok(p) = self.inputs.position(parent)
+                    && self.inputs[p].child_finished(outcome)
+                {
+                    self.maybe_finish(p);
+                }
             }
-        }
-        self.outputs[i].state = OutputState::Finished(outcome);
-        if let Some(parent) = self.outputs[i].parent
-            && let Ok(p) = self.input_index(parent)
-            && self.inputs[p].child_finished(outcome)
-        {
-            self.maybe_finish(p)
+            OutputAttribution::Probe => self.record_probe_outcome(self.outputs[i].token, outcome),
         }
     }
     /// Take only terminated original input metadata; returned disk debt still
     /// belongs to Provider until its actual event/join, never a fake rollback.
     pub fn take_finished(&mut self, id: Token<'id>) -> Result<Finished<'id, J>, Error> {
-        let i = self.input_index(id)?;
+        let i = self.inputs.position(id)?;
         if !matches!(self.inputs[i].state, InputState::Finished) || self.inputs[i].forwards != 0 {
             return Err(Protocol::NotReady.into());
         }
-        let r = self.inputs.swap_remove(i);
+        let mut r = self.inputs.swap_remove(i);
+        self.packet_bytes.discard(&mut r.bytes);
         self.inputs_changed();
         Ok(Finished {
             origin: r.origin.ok_or(Protocol::Conflict)?,
@@ -886,7 +811,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         })
     }
     /// Synchronously hand off only this terminated output's external origin.
-    /// The original row, neighbour, outcome, bytes and bounds stay in this slot
+    /// The original row, neighbour, outcome and bounds stay in this slot
     /// until the handoff succeeds. A refusal must return the SAME origin; it is
     /// restored without changing row order, scan debt or any physical fact.
     /// The closure cannot reenter this Runtime or await native work.
@@ -895,8 +820,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         id: Token<'id>,
         handoff: impl FnOnce(Option<J>) -> Result<Option<J>, (E, Option<J>)>,
     ) -> Result<Result<OutputFinished<'id, J>, E>, Error> {
-        let i = self.output_index(id)?;
-        let result = output_completion::try_take(&mut self.outputs, i, handoff)?;
+        let result = self.outputs.try_take(id, handoff)?;
         if result.is_ok() {
             self.inputs_changed();
         }
@@ -915,108 +839,6 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             Err(never) => match never {},
         }
     }
-    /// Actually sign a fresh purpose37 probe to one eligible direct queue. Stamp
-    /// comes from caller's real reservation authority; raw u64 is NOT described
-    /// as durable evidence. Fresh challenge comes only from explicit entropy.
-    pub fn probe(
-        &mut self,
-        n: &Neighbour<'id>,
-        stamp: u64,
-        entropy: &mut impl Entropy,
-    ) -> Result<Token<'id>, Error> {
-        self.probe_inner(n, stamp, entropy, None)
-    }
-    /// Use the SAME original scheduler/worker budget; check native hard before
-    /// any clock sample, entropy, key operation or PILS request admission.
-    pub fn probe_with_budget(
-        &mut self,
-        n: &Neighbour<'id>,
-        stamp: u64,
-        entropy: &mut impl Entropy,
-        original: Budget,
-    ) -> Result<Token<'id>, Error> {
-        self.probe_inner(n, stamp, entropy, Some(original))
-    }
-    fn probe_inner(
-        &mut self,
-        n: &Neighbour<'id>,
-        stamp: u64,
-        entropy: &mut impl Entropy,
-        original: Option<Budget>,
-    ) -> Result<Token<'id>, Error> {
-        if let Some(original) = original {
-            original.check_native()?;
-        }
-        self.live()?;
-        if self.probes.len() == self.probe_capacity {
-            return Err(Protocol::Capacity.into());
-        }
-        if !self.eligible(n) {
-            return Err(Protocol::Stale.into());
-        }
-        self.capacity(dv::LEARN_PREFIX, true)?;
-        let logical = self.now()?;
-        let mut bounds = self.bound(logical)?;
-        if let Some(original) = original {
-            bounds.until = bounds.until.min(original.until.as_micros());
-            bounds.hard = bounds.hard.min(original.hard);
-        }
-        bounds.check(logical)?;
-        let target = self.admission_identity(logical)?;
-        let task = self.source.task(stamp, logical, bounds.until)?;
-        let mut challenge = [0; 32];
-        entropy
-            .fill(&mut challenge)
-            .map_err(|_| Protocol::Entropy)?;
-        let bytes = sized(dv::LEARN_PREFIX)?;
-        self.capacity(bytes.capacity(), true)?;
-        let token = self.token()?;
-        let probe = self
-            .routes
-            .begin_probe(challenge, stamp, self.monotonic()?)?;
-        let operation = match self.client.sign(
-            &dv::init_region(stamp, &challenge),
-            KeyTarget::Exact(target),
-        ) {
-            Ok(op) => op,
-            Err(e) => {
-                if let Err(cleanup) = self.routes.retire_probe(probe) {
-                    self.remember(cleanup.into());
-                }
-                return Err(e.into());
-            }
-        };
-        self.probes.push(ProbeTrack {
-            token,
-            neighbour: n.clone(),
-            probe: Some(probe),
-            budget: Budget {
-                until: gnunet_wire::official::AbsoluteTime::from_micros(bounds.until),
-                hard: bounds.hard,
-            },
-            sent: false,
-            outcome: None,
-        });
-        self.outputs.push(OutputRow {
-            token,
-            neighbour: n.clone(),
-            origin: None,
-            parent: None,
-            bounds,
-            state: OutputState::Probe {
-                task,
-                operation,
-                challenge,
-            },
-            bytes,
-            without_fc: true,
-            ordered_target: None,
-            exposed: false,
-            queued: false,
-            probe: Some(probe),
-        });
-        Ok(token)
-    }
     /// Actually admit purpose36 for this signature-verified original LEARN and
     /// chosen actual successor. Every fork has independent bounded original
     /// output/PILS ownership; immutable input remains held until all terminate.
@@ -1027,21 +849,21 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         reverse: bool,
     ) -> Result<Token<'id>, Error> {
         self.live()?;
-        if !self.eligible(next) {
+        if !self.has_neighbour(next) {
             return Err(Protocol::Stale.into());
         }
-        let i = self.input_index(input)?;
+        let i = self.inputs.position(input)?;
         if !matches!(self.inputs[i].state, InputState::LearnReady) || !self.inputs[i].planning {
             return Err(Protocol::NotReady.into());
         }
         let verified = dv::Learn::decode(&self.inputs[i].bytes)?
-            .verify(self.source.local(), self.inputs[i].neighbour.peer)?;
+            .verify(self.source.local(), self.inputs[i].neighbour.peer())?;
         let packet = verified.packet();
-        if next.peer == self.inputs[i].neighbour.peer || packet.hop_count() == dv::MAX_HOPS {
+        if next.peer() == self.inputs[i].neighbour.peer() || packet.hop_count() == dv::MAX_HOPS {
             return Err(Protocol::InvalidInput.into());
         }
         for h in 0..packet.hop_count() {
-            if packet.hop(h)?.peer == next.peer {
+            if packet.hop(h)?.peer == next.peer() {
                 return Err(Protocol::Malformed.into());
             }
         }
@@ -1056,7 +878,9 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         }
         let stamp = packet.stamp()?;
         let challenge = packet.challenge()?;
-        self.capacity(len, true)?;
+        if self.output_room()? < len {
+            return Err(Protocol::Capacity.into());
+        }
         let logical = self.now()?;
         self.inputs[i]
             .bounds
@@ -1066,22 +890,25 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         let task = self
             .source
             .task(stamp, logical, self.inputs[i].bounds.until)?;
-        let bytes = sized(len)?;
-        self.capacity(bytes.capacity(), true)?;
-        let token = self.token()?;
-        let operation = self.client.sign(
-            &dv::hop_region(self.inputs[i].neighbour.peer, next.peer, &challenge),
-            KeyTarget::Exact(target),
-        )?;
-        self.inputs[i].forwards = self.inputs[i]
+        self.outputs.reserve()?;
+        let bytes = self.output_buffer(len)?;
+        let token = self.instance.token()?;
+        let forwards = self.inputs[i]
             .forwards
             .checked_add(1)
             .ok_or(Protocol::Overflow)?;
+        let operation = self.client.sign(
+            &dv::hop_region(self.inputs[i].neighbour.peer(), next.peer(), &challenge),
+            KeyTarget::Exact(target),
+        )?;
+        self.inputs[i].forwards = forwards;
         self.outputs.push(OutputRow {
             token,
             neighbour: next.clone(),
-            origin: None,
-            parent: Some(input),
+            attribution: OutputAttribution::Forwarded {
+                parent: input,
+                without_fc: true,
+            },
             bounds: Bound {
                 until: self.inputs[i].bounds.until,
                 hard: self.inputs[i].bounds.hard,
@@ -1091,261 +918,18 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                 operation,
                 reverse,
             },
-            bytes,
-            without_fc: true,
-            ordered_target: None,
+            bytes: self.packet_bytes.retain(bytes),
             exposed: false,
             queued: false,
-            probe: None,
         });
         Ok(token)
     }
-    /// Whether this source still owns a certification job for this exact target.
-    /// Readonly metadata for fair admission selection; it samples no clock and
-    /// grants no source liveness, completed signature or native send admission.
-    pub fn send_material_pending(&self, target: PeerId) -> bool {
-        self.outputs.iter().any(|output| {
-            matches!(&output.state, OutputState::Seal { job, .. } if job.target() == target)
-        })
-    }
-    /// Real eligible-route selection -> fixed material lookup/PILS purpose30 ->
-    /// AEAD official BOX. Clear input is retained only until actual seal. No raw
-    /// LEARN/BOX nesting is accepted; partial writes never trigger another seal.
-    pub fn send(
-        &mut self,
-        target: PeerId,
-        origin: J,
-        message: &[u8],
-        stamp: u64,
-        entropy: &mut impl Entropy,
-    ) -> Result<Token<'id>, Refused<J>> {
-        self.send_inner(
-            SendOptions {
-                target,
-                stamp,
-                without_fc: false,
-                original: None,
-                policy: SendPolicy::Bidirectional,
-                route: None,
-            },
-            origin,
-            message,
-            entropy,
-        )
-    }
-    /// Preserve original actual CORE/Engine job targets across route/cache/PILS
-    /// waiting. Earlier waits never become a fresh actor-relative lifetime.
-    pub fn send_with_budget(
-        &mut self,
-        target: PeerId,
-        origin: J,
-        message: &[u8],
-        stamp: u64,
-        entropy: &mut impl Entropy,
-        original: Budget,
-    ) -> Result<Token<'id>, Refused<J>> {
-        self.send_inner(
-            SendOptions {
-                target,
-                stamp,
-                without_fc: false,
-                original: Some(original),
-                policy: SendPolicy::Bidirectional,
-                route: None,
-            },
-            origin,
-            message,
-            entropy,
-        )
-    }
-    /// Admit a real original Engine packet, preserving control flags, original
-    /// budgets, explicit evidence policy and optional exact eligible route.
-    pub fn send_with_options(
-        &mut self,
-        options: SendOptions<'id>,
-        origin: J,
-        message: &[u8],
-        entropy: &mut impl Entropy,
-    ) -> Result<Token<'id>, Refused<J>> {
-        self.send_inner(options, origin, message, entropy)
-    }
-    fn send_inner(
-        &mut self,
-        options: SendOptions<'id>,
-        origin: J,
-        message: &[u8],
-        entropy: &mut impl Entropy,
-    ) -> Result<Token<'id>, Refused<J>> {
-        let SendOptions {
-            target,
-            stamp,
-            without_fc,
-            original,
-            policy,
-            route: expected_route,
-        } = options;
-        let admission: Result<_, Error> = (|| {
-            self.live()?;
-            if let Some(original) = original {
-                original.check_native()?;
-            }
-            let frame = Frame::decode(message)?;
-            if matches!(
-                frame.header().message_type().value(),
-                dv::LEARN_TYPE | dv::BOX_TYPE
-            ) {
-                return Err(Protocol::Malformed.into());
-            }
-            let neighbours = &self.neighbours;
-            let now = self.monotonic()?;
-            let route = match expected_route {
-                Some(expected) => self
-                    .routes
-                    .select_id(expected, target, policy, now, |p| {
-                        neighbours.iter().any(|n| n.peer == p)
-                    })
-                    .map_err(|error| match error {
-                        Protocol::StaleGeneration => Protocol::Stale,
-                        other => other,
-                    })?,
-                None => self
-                    .routes
-                    .select(target, policy, now, |p| {
-                        neighbours.iter().any(|n| n.peer == p)
-                    })?
-                    .ok_or(Protocol::NotReady)?,
-            };
-            if route.path.is_empty() {
-                return Err(Protocol::Conflict.into());
-            }
-            let first = route.path[0];
-            let route_hard = Instant::from_std(self.anchor)
-                .checked_add(std::time::Duration::from_micros(route.until.0))
-                .ok_or(Protocol::Overflow)?
-                .min(self.source_hard);
-            if Instant::now() >= route_hard {
-                return Err(Protocol::Deadline.into());
-            }
-            let mut path = Vec::new();
-            path.try_reserve_exact(route.path.len() - 1)
-                .map_err(|_| Protocol::Capacity)?;
-            path.extend_from_slice(&route.path[1..]);
-            let n = self.neighbour(first).ok_or(Protocol::Stale)?.clone();
-            let size = dv::BOX_PREFIX
-                .checked_add(path.len() * 32)
-                .and_then(|v| v.checked_add(dv::PAYLOAD_PREFIX + message.len()))
-                .ok_or(Protocol::Overflow)?;
-            if size > self.limits.frame_bytes {
-                return Err(Protocol::TooLarge.into());
-            }
-            // Cache hits retain only the output allocation. A real miss
-            // charges its copied plaintext separately before job admission.
-            self.capacity(size, true)?;
-            let logical = self.now()?;
-            let mut bounds = self.bound(logical)?;
-            bounds.hard = bounds.hard.min(route_hard);
-            if let Some(original) = original {
-                bounds.until = bounds.until.min(original.until.as_micros());
-                bounds.hard = bounds.hard.min(original.hard);
-            }
-            bounds.check(logical)?;
-            let candidate = self.send.find(self.source, target, logical)?;
-            // One original certification per target may be in flight. A
-            // second command keeps its original Engine packet/budget until
-            // this job completes or retires; no output buffer or competing
-            // certificate is allocated for this zero-admission refusal.
-            if candidate.is_none() && self.send_material_pending(target) {
-                return Err(Protocol::WouldBlock.into());
-            }
-            let token = self.token()?;
-            let mut bytes = sized(size)?;
-            self.capacity(bytes.capacity(), true)?;
-            // Allocation can take time after lookup. Recheck the original
-            // epoch at actual use; expiration is a real miss, never a shorter
-            // packet lifetime or a replacement of its original budget.
-            bounds.check(logical)?;
-            let sealed = if let Some(hit) = candidate {
-                let task = self.source.task(hit.stamp(), logical, bounds.until)?;
-                self.send.seal(
-                    hit,
-                    task,
-                    logical,
-                    cache::Packet {
-                        route: &path,
-                        without_fc,
-                        message,
-                    },
-                    self.scratch,
-                    &mut bytes,
-                )?
-            } else {
-                None
-            };
-            let state = if sealed.is_some() {
-                OutputState::Ready
-            } else {
-                let lease = self.material_lease(logical)?;
-                let task = self.source.task(stamp, logical, lease.until)?;
-                self.capacity(
-                    bytes
-                        .capacity()
-                        .checked_add(message.len())
-                        .ok_or(Protocol::Overflow)?,
-                    true,
-                )?;
-                let message = Zeroizing::new(copy(message)?);
-                self.capacity(
-                    bytes
-                        .capacity()
-                        .checked_add(message.capacity())
-                        .ok_or(Protocol::Overflow)?,
-                    true,
-                )?;
-                let prepared = task.prepare_seal(target, logical, entropy)?;
-                lease.check(logical)?;
-                let job = SealJob::begin(
-                    prepared,
-                    &mut self.client,
-                    self.identity,
-                    logical,
-                    bounds.operation(),
-                )?;
-                OutputState::Seal {
-                    job: Box::new(job),
-                    lease,
-                    message,
-                    route: path,
-                }
-            };
-            Ok((token, n, bounds, state, bytes))
-        })();
-        match admission {
-            Err(error) => Err(Refused { origin, error }),
-            Ok((token, neighbour, bounds, state, bytes)) => {
-                self.outputs.push(OutputRow {
-                    token,
-                    neighbour,
-                    origin: Some(origin),
-                    parent: None,
-                    bounds,
-                    state,
-                    bytes,
-                    without_fc,
-                    ordered_target: (!without_fc).then_some(target),
-                    exposed: false,
-                    queued: false,
-                    probe: None,
-                });
-                Ok(token)
-            }
-        }
-    }
     fn accept_learn(&mut self, i: usize, now: MonoInstant) -> Result<Option<Step<'id>>, Error> {
         let verified = dv::Learn::decode(&self.inputs[i].bytes)?
-            .verify(self.source.local(), self.inputs[i].neighbour.peer)?;
+            .verify(self.source.local(), self.inputs[i].neighbour.peer())?;
         match self
             .routes
-            .accept(verified, self.inputs[i].neighbour.reverse, now)?
+            .accept(verified, self.inputs[i].neighbour.reverse_link(), now)?
         {
             dv::routes::Admission::Routes { changed, freshness } => {
                 self.inputs[i].state = InputState::LearnReady;
@@ -1406,7 +990,6 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                 self.instance,
                 self.source.local(),
                 now,
-                self.limits.outputs,
             )
             .map(|token| token.map(Step::OutputReady))
             .map_err(Error::from)
@@ -1417,7 +1000,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             if let Some(material) = candidate {
                 self.inputs[i].state = InputState::Material(material);
             } else {
-                let lease = self.material_lease(now)?;
+                let lease = self.material_window().lease(now)?;
                 let task = self.source.task(0, now, lease.until)?;
                 let job = ReceiveJob::begin(
                     task,
@@ -1439,42 +1022,20 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         now: u64,
     ) -> Result<Option<Step<'id>>, Error> {
         self.inputs[i].bounds.check(now)?;
-        if !self.receive.live(material, now)? {
-            self.inputs[i].state = InputState::Box;
-            return Ok(Some(Step::Activity));
-        }
-        let packet = dv::BoxPacket::decode(&self.inputs[i].bytes)?;
-        let used = packet
-            .ciphertext()
-            .len()
-            .checked_sub(dv::PAYLOAD_PREFIX)
-            .ok_or(Protocol::Truncated)?;
-        let Some(b) = self.buffers.iter().position(|b| b.len() >= used) else {
+        let input = &mut self.inputs[i];
+        let Some(slot) = self.buffers.reserve(input.bytes.len())? else {
             return Ok(None);
         };
-        // Bounds subscription is reserved BEFORE consuming the caller loan.
-        let bounds = box_admission::Bounds::new(self.clock.clone(), self.inputs[i].bounds.hard)
+        let bounds = box_admission::Bounds::new(self.clock.clone(), input.bounds.hard)
             .map_err(Error::Box)?;
-        let task = self.source.task(0, now, self.inputs[i].bounds.until)?;
-        let request = task.prepare_open(packet, now)?;
-        self.inputs[i].bounds.check(now)?;
-        let buffer = self.buffers.swap_remove(b);
-        let opened = match self
-            .receive
-            .open(material, request, now, self.scratch, buffer)
-        {
-            material::ReceiveUse::Opened(opened) => opened,
-            material::ReceiveUse::Miss(buffer) => {
-                self.buffers.push(buffer);
-                self.inputs[i].state = InputState::Box;
-                return Ok(Some(Step::Activity));
-            }
-            material::ReceiveUse::Failed { error, buffer } => {
-                self.buffers.push(buffer);
-                return Err(error.into());
-            }
+        let task = self.source.task(0, now, input.bounds.until)?;
+        input.bounds.check(now)?;
+        let Some(opener) = self.receive.active(material, now)? else {
+            input.state = InputState::Box;
+            return Ok(Some(Step::Activity));
         };
-        self.inputs[i].state = match box_admission::start(&mut self.provider, opened, bounds) {
+        let opened = slot.open(opener, task, now, &mut input.bytes, &mut self.packet_bytes)?;
+        input.state = match box_admission::start(&mut self.provider, opened, bounds) {
             box_admission::Start::Ready(r) => InputState::Ready(r),
             box_admission::Start::Waiting(w) => InputState::Waiting(w),
             box_admission::Start::Refused(r) => InputState::Refused(r),
@@ -1498,9 +1059,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                     Ok(Some(Step::Activity))
                 }
                 box_admission::Grant::Closed(recycled) => {
-                    let (buffer, _, reason, debt) = recycled.into_parts();
-                    self.buffers.push(buffer);
-                    self.inputs[i].debt = debt;
+                    let reason = self.recycle_box(i, recycled)?;
                     Err(Error::Box(
                         reason.unwrap_or(box_admission::Reason::Canceled),
                     ))
@@ -1517,9 +1076,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                     };
                     Ok(None)
                 } else {
-                    let (buffer, _, reason, debt) = r.recycle().into_parts();
-                    self.buffers.push(buffer);
-                    self.inputs[i].debt = debt;
+                    let reason = self.recycle_box(i, r.recycle())?;
                     Err(Error::Box(
                         reason.unwrap_or(box_admission::Reason::Canceled),
                     ))
@@ -1554,7 +1111,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             let material = match completed {
                 Ok(material) => material,
                 Err(error) => {
-                    self.inputs[i].planning = false;
+                    drop(self.inputs[i].finish(&mut self.packet_bytes, Disposition::Dropped));
                     return Ok(Step::Failed {
                         token,
                         error,
@@ -1568,7 +1125,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             {
                 Ok(id) => id,
                 Err(error) => {
-                    self.inputs[i].planning = false;
+                    drop(self.inputs[i].finish(&mut self.packet_bytes, Disposition::Dropped));
                     return Ok(Step::Failed {
                         token,
                         error: error.into(),
@@ -1588,7 +1145,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         }) {
             let token = self.outputs[i].token;
             let context = self.output_failure(i, Instant::now(), Some(logical));
-            let state = core::mem::replace(&mut self.outputs[i].state, OutputState::Ready);
+            let state = self.outputs.take_work(i);
             self.inputs_changed();
             let completed = (|| {
                 self.outputs[i].bounds.check(logical)?;
@@ -1624,11 +1181,11 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                         reverse,
                     } => {
                         task.check(logical)?;
-                        let parent = self.outputs[i].parent.ok_or(Protocol::Conflict)?;
-                        let p = self.input_index(parent)?;
+                        let parent = self.outputs[i].parent().ok_or(Protocol::Conflict)?;
+                        let p = self.inputs.position(parent)?;
                         self.inputs[p].bounds.check(logical)?;
                         let packet = dv::Learn::decode(&self.inputs[p].bytes)?
-                            .verify(self.source.local(), self.inputs[p].neighbour.peer)?
+                            .verify(self.source.local(), self.inputs[p].neighbour.peer())?
                             .packet();
                         let sig = signature(
                             result,
@@ -1638,8 +1195,8 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                             logical,
                         )?;
                         let region = dv::hop_region(
-                            self.inputs[p].neighbour.peer,
-                            self.outputs[i].neighbour.peer,
+                            self.inputs[p].neighbour.peer(),
+                            self.outputs[i].neighbour.peer(),
                             &packet.challenge()?,
                         );
                         EddsaPublicKey::from_bytes(self.source.local().0).verify(
@@ -1659,12 +1216,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                             &mut self.outputs[i].bytes,
                         )?;
                     }
-                    OutputState::Seal {
-                        job,
-                        lease,
-                        message,
-                        route,
-                    } => {
+                    OutputState::Seal { job, lease, route } => {
                         material::check_install(&self.outputs[i].bounds, lease, logical)?;
                         let material =
                             (*job).certify(result, logical, self.limits.material_messages)?;
@@ -1680,13 +1232,11 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                                 hit,
                                 task,
                                 logical,
-                                cache::Packet {
+                                cache::StagedBox {
                                     route: &route,
-                                    without_fc: self.outputs[i].without_fc,
-                                    message: &message,
+                                    without_fc: self.outputs[i].without_fc(),
+                                    bytes: &mut self.outputs[i].bytes,
                                 },
-                                self.scratch,
-                                &mut self.outputs[i].bytes,
                             )?
                             .ok_or(Protocol::NotReady)?;
                     }
@@ -1695,14 +1245,9 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                 Ok(())
             })();
             match completed {
-                Ok(()) => {
-                    self.outputs[i].state = OutputState::Ready;
-                    return Ok(Step::OutputReady(token));
-                }
+                Ok(()) => return Ok(Step::OutputReady(token)),
                 Err(error) => {
-                    if self.outputs[i].probe.is_some()
-                        && let Err(cleanup) = self.retire_probe_book(token)
-                    {
+                    if let Err(cleanup) = self.retire_output_probe(i) {
                         self.remember(cleanup)
                     }
                     self.finish_output(i, WriteOutcome::Unsent);
@@ -1739,8 +1284,9 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
                             if let store::Owner::Learn(source) = op.request().owner() {
                                 self.routes.source_lost(source)?;
                             }
-                            self.inputs[i].state = InputState::Finished;
-                            self.inputs[i].planning = false;
+                            drop(
+                                self.inputs[i].finish(&mut self.packet_bytes, Disposition::Dropped),
+                            );
                         }
                     }
                 }
@@ -1804,10 +1350,8 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         }
         let was_closed = self.closed;
         let mut errors = cancellation::Errors::default();
-        let state = core::mem::replace(&mut self.inputs[i].state, InputState::Finished);
+        let state = self.inputs[i].finish(&mut self.packet_bytes, Disposition::Dropped);
         self.inputs_changed();
-        self.inputs[i].planning = false;
-        self.inputs[i].disposition = Disposition::Dropped;
         match state {
             InputState::Decapsulating { job, .. } => {
                 let op = job.operation();
@@ -1839,31 +1383,23 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             }
             InputState::Waiting(w) => {
                 if let Some(recycled) = w.recycle(&mut self.provider) {
-                    let (buffer, _, _, debt) = recycled.into_parts();
-                    self.buffers.push(buffer);
-                    self.inputs[i].debt = debt;
+                    errors.record(self.recycle_box(i, recycled).map(|_| ()));
                 }
             }
             InputState::Ready(r) => {
-                let (buffer, _, _, debt) = r.recycle().into_parts();
-                self.buffers.push(buffer);
-                self.inputs[i].debt = debt;
+                errors.record(self.recycle_box(i, r.recycle()).map(|_| ()));
             }
             InputState::Refused(r) => {
-                let (buffer, _, _, debt) = r.recycle().into_parts();
-                self.buffers.push(buffer);
-                self.inputs[i].debt = debt;
+                errors.record(self.recycle_box(i, r.recycle()).map(|_| ()));
             }
             InputState::Granted(g) => {
-                let (buffer, _, _, debt) = g.recycle().into_parts();
-                self.buffers.push(buffer);
-                self.inputs[i].debt = debt;
+                errors.record(self.recycle_box(i, g.recycle()).map(|_| ()));
             }
             _ => {}
         }
         let parent = self.inputs[i].token;
         for o in 0..self.outputs.len() {
-            if self.outputs[o].parent == Some(parent)
+            if self.outputs[o].parent() == Some(parent)
                 && !matches!(self.outputs[o].state, OutputState::Finished(_))
             {
                 let outcome = if self.outputs[o].queued {
@@ -1894,7 +1430,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         let mut errors = cancellation::Errors::default();
         // No terminal result is used as a temporary take hole. This complete
         // synchronous transition always stores its real final phase below.
-        let state = core::mem::replace(&mut self.outputs[i].state, OutputState::Ready);
+        let state = self.outputs.take_work(i);
         self.inputs_changed();
         let operation = match state {
             OutputState::Probe { operation, .. } | OutputState::Forward { operation, .. } => {
@@ -1906,9 +1442,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         if let Some(op) = operation {
             errors.record(self.retain_cancel(op, self.outputs[i].bounds.hard));
         }
-        if self.outputs[i].probe.is_some() {
-            errors.record(self.retire_probe_book(self.outputs[i].token));
-        }
+        errors.record(self.retire_output_probe(i));
         if self.outputs[i].queued {
             self.outputs[i].state = OutputState::AwaitPhysical;
         } else {
@@ -1922,10 +1456,10 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     /// Cancel original processing interest only. Native/disk admitted work keeps
     /// its original ownership and is actually drained or physically closed.
     pub fn cancel(&mut self, id: Token<'id>) -> Result<(), Error> {
-        if let Ok(i) = self.input_index(id) {
+        if let Ok(i) = self.inputs.position(id) {
             self.cancel_input_index(i)
         } else {
-            let i = self.output_index(id)?;
+            let i = self.outputs.position(id)?;
             self.cancel_output_index(
                 i,
                 if self.outputs[i].queued {
@@ -1956,10 +1490,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     pub fn close(&mut self) {
         self.stop_native();
         for i in 0..self.probes.len() {
-            let id = self.probes[i].token;
-            if self.probes[i].probe.is_some()
-                && let Err(error) = self.retire_probe_book(id)
-            {
+            if let Err(error) = self.retire_probe_lease(i) {
                 self.remember(error)
             }
         }
@@ -1989,10 +1520,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             self.remember(e.into())
         }
         self.provider.request_stop();
-        self.scratch.zeroize();
-        for b in &mut self.buffers {
-            b.zeroize()
-        }
+        self.buffers.close();
         self.input_scan.stop();
     }
     /// First independent cleanup error is retained, not substituted for the
@@ -2049,123 +1577,16 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             && self.outputs.is_empty()
             && self.retiring.is_empty()
     }
-    /// Borrow actual route metadata; it adds no Engine membership or CORE peer.
-    pub fn route(
-        &mut self,
-        target: PeerId,
-        confirmed: bool,
-    ) -> Result<Option<dv::routes::Route<'id, '_>>, Error> {
-        self.live()?;
-        self.now()?;
-        let now = self.monotonic()?;
-        let neighbours = &self.neighbours;
-        Ok(self.routes.best(target, confirmed, now, |p| {
-            neighbours.iter().any(|n| n.peer == p)
-        })?)
-    }
-    /// Retained candidate targets only; send_path still checks actual current
-    /// eligible route/source/expiry before any Engine membership is installed.
-    pub fn route_targets(&self) -> impl Iterator<Item = PeerId> + '_ {
-        self.routes.targets()
-    }
-    /// Actual usable path, including current signature-verified bidirectional
-    /// inverse routes. Passive freshness and unknown RTT remain unchanged.
-    pub fn send_path(&mut self, target: PeerId) -> Result<Option<SendPath<'id>>, Error> {
-        self.send_path_with_policy(target, SendPolicy::Bidirectional)
-    }
-    /// Select using explicit evidence requirements. The resulting native target
-    /// is fixed to its original route/source expiry, never another clock epoch.
-    pub fn send_path_with_policy(
-        &mut self,
-        target: PeerId,
-        policy: SendPolicy,
-    ) -> Result<Option<SendPath<'id>>, Error> {
-        self.live()?;
-        self.now()?;
-        let now = self.monotonic()?;
-        let neighbours = &self.neighbours;
-        let Some(route) = self.routes.select(target, policy, now, |p| {
-            neighbours.iter().any(|n| n.peer == p)
-        })?
-        else {
-            return Ok(None);
-        };
-        let hops = route.path.len().checked_sub(1).ok_or(Protocol::Malformed)?;
-        let overhead = dv::BOX_PREFIX
-            .checked_add(dv::PAYLOAD_PREFIX)
-            .and_then(|v| v.checked_add(hops * 32))
-            .ok_or(Protocol::Overflow)?;
-        let max_plaintext = self
-            .limits
-            .frame_bytes
-            .checked_sub(overhead)
-            .filter(|n| *n >= 4)
-            .ok_or(Protocol::TooLarge)?;
-        let hard = Instant::from_std(self.anchor)
-            .checked_add(std::time::Duration::from_micros(route.until.0))
-            .ok_or(Protocol::Overflow)?
-            .min(self.source_hard);
-        if Instant::now() >= hard {
-            return Ok(None);
-        }
-        Ok(Some(SendPath {
-            policy,
-            life: RouteLife {
-                route: route.id,
-                hard,
-                freshness: route.freshness,
-            },
-            max_plaintext,
-            rtt: route.rtt,
-        }))
-    }
-    /// Convert original route expiration to fixed native time for a bridge with
-    /// an independent Engine monotonic epoch. No bare integer epoch cast occurs.
-    pub fn route_life(
-        &mut self,
-        target: PeerId,
-        confirmed: bool,
-    ) -> Result<Option<RouteLife<'id>>, Error> {
-        self.live()?;
-        self.now()?;
-        let now = self.monotonic()?;
-        let neighbours = &self.neighbours;
-        let Some(route) = self.routes.best(target, confirmed, now, |p| {
-            neighbours.iter().any(|n| n.peer == p)
-        })?
-        else {
-            return Ok(None);
-        };
-        let hard = Instant::from_std(self.anchor)
-            .checked_add(std::time::Duration::from_micros(route.until.0))
-            .ok_or(Protocol::Overflow)?;
-        Ok(Some(RouteLife {
-            route: route.id,
-            hard,
-            freshness: route.freshness,
-        }))
-    }
-    /// Convenience bounded remaining lifetime. The actual bridge should retain
-    /// route_life's fixed native target and call remaining at Engine admission.
-    pub fn route_remaining(
-        &mut self,
-        target: PeerId,
-        confirmed: bool,
-    ) -> Result<Option<Duration>, Error> {
-        self.route_life(target, confirmed)?
-            .map(|r| r.remaining().map_err(Error::from))
-            .transpose()
-    }
     fn arm(&mut self, cx: &mut Context<'_>) {
         let mut hard = self
             .source_hard
             .min(Instant::now() + std::time::Duration::from_millis(50));
-        for r in &self.inputs {
+        for r in self.inputs.iter() {
             if !matches!(r.state, InputState::Finished) {
                 hard = hard.min(r.bounds.hard)
             }
         }
-        for r in &self.outputs {
+        for r in self.outputs.iter() {
             if !matches!(
                 r.state,
                 OutputState::Finished(_) | OutputState::AwaitPhysical
@@ -2176,8 +1597,8 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         for r in &self.retiring {
             hard = hard.min(r.hard)
         }
-        for p in &self.probes {
-            if p.probe.is_some() {
+        for p in self.probes.iter() {
+            if p.route.is_some() {
                 hard = hard.min(p.budget.hard)
             }
         }
@@ -2202,9 +1623,8 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             return Ok(Some(Step::Stopped));
         }
         for p in 0..self.probes.len() {
-            if self.probes[p].probe.is_some() && native >= self.probes[p].budget.hard {
-                let id = self.probes[p].token;
-                self.retire_probe(id)?;
+            if self.probes[p].route.is_some() && native >= self.probes[p].budget.hard {
+                self.retire_probe_at(p)?;
                 return Ok(Some(Step::Activity));
             }
         }
@@ -2306,10 +1726,9 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
             }
         };
         for p in 0..self.probes.len() {
-            if self.probes[p].probe.is_some() && logical >= self.probes[p].budget.until.as_micros()
+            if self.probes[p].route.is_some() && logical >= self.probes[p].budget.until.as_micros()
             {
-                let id = self.probes[p].token;
-                if let Err(error) = self.retire_probe(id) {
+                if let Err(error) = self.retire_probe_at(p) {
                     return Poll::Ready(Err(error));
                 }
                 return Poll::Ready(Ok(Step::Activity));
@@ -2392,9 +1811,8 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         };
         match self.routes.expired_probe(now) {
             Ok(Some(probe)) => {
-                if let Some(track) = self.probes.iter().find(|p| p.probe == Some(probe)) {
-                    let id = track.token;
-                    if let Err(error) = self.retire_probe(id) {
+                if let Some(index) = self.probes.iter().position(|p| p.route == Some(probe)) {
+                    if let Err(error) = self.retire_probe_at(index) {
                         return Poll::Ready(Err(error));
                     }
                 } else if let Err(error) = self.routes.retire_probe(probe) {
@@ -2522,7 +1940,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     /// Original external physical output still requiring retirement. This view
     /// samples no clock and works during source/clock failure cleanup.
     pub fn retirement(&self, id: Token<'id>) -> Result<Retirement<'_, 'id>, Error> {
-        let r = &self.outputs[self.output_index(id)?];
+        let r = &self.outputs[self.outputs.position(id)?];
         if !matches!(r.state, OutputState::AwaitPhysical) {
             return Err(Protocol::NotReady.into());
         }
@@ -2534,13 +1952,26 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         })
     }
     /// Registered direct-queue metadata, not inferred peer authentication.
-    pub fn neighbours(&self) -> impl Iterator<Item = &Neighbour<'id>> {
+    pub fn neighbours(&self) -> impl ExactSizeIterator<Item = &Neighbour<'id>> {
         self.neighbours.iter()
+    }
+    /// Local membership observation. Equal keys describe the same leases.
+    pub fn neighbour_revision(&self) -> NeighbourRevision<'id> {
+        self.neighbours.revision()
+    }
+    /// Whether the exact lease remains registered. Samples no clock.
+    pub fn has_neighbour(&self, neighbour: &Neighbour<'id>) -> bool {
+        self.neighbours.contains(neighbour)
+    }
+    /// First registered queue for this peer in traversal order. This is local
+    /// selection metadata; actual forwarding still checks the lease and budget.
+    pub fn neighbour_for(&self, peer: PeerId) -> Option<&Neighbour<'id>> {
+        self.neighbours.first(peer)
     }
     /// Borrow exact original external input attribution before delivery. No
     /// ownership transfer, mutation, source retag or FC completion occurs.
     pub fn input_origin(&self, id: Token<'id>) -> Result<&J, Error> {
-        self.inputs[self.input_index(id)?]
+        self.inputs[self.inputs.position(id)?]
             .origin
             .as_ref()
             .ok_or_else(|| Protocol::Conflict.into())
@@ -2548,32 +1979,34 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     /// Borrow the exact original output attribution without sampling any clock.
     /// This grants no send/write fact and preserves non-Clone ownership in row.
     pub fn output_origin(&self, id: Token<'id>) -> Result<Option<&J>, Error> {
-        Ok(self.outputs[self.output_index(id)?].origin.as_ref())
+        Ok(self.outputs[self.outputs.position(id)?].origin())
     }
     /// Original accepted physical queue attribution; this does not authorize a
     /// current same-peer queue after the original lease is detached.
     pub fn input_neighbour(&self, id: Token<'id>) -> Result<&Neighbour<'id>, Error> {
-        Ok(&self.inputs[self.input_index(id)?].neighbour)
+        Ok(&self.inputs[self.inputs.position(id)?].neighbour)
     }
     /// Recheck the original immutable authenticated LEARN for explicit bounded
     /// caller forwarding policy. No raw PID/source string can construct this.
     pub fn learn(&mut self, id: Token<'id>) -> Result<dv::VerifiedLearn<'_>, Error> {
         let logical = self.now()?;
-        let r = &self.inputs[self.input_index(id)?];
+        let r = &self.inputs[self.inputs.position(id)?];
         r.bounds
             .check(logical)
             .map_err(|_| Error::TaskBudgetExpired)?;
         if !matches!(r.state, InputState::LearnReady) {
             return Err(Protocol::NotReady.into());
         }
-        Ok(dv::Learn::decode(&r.bytes)?.verify(self.source.local(), r.neighbour.peer)?)
+        Ok(dv::Learn::decode(&r.bytes)?.verify(self.source.local(), r.neighbour.peer())?)
     }
     /// True only after original external queued outputs have real physical
     /// completions too; closing PILS does not close the caller's transport MQ.
     /// Exact actual local readiness. Clock failure/closure does not erase it or
     /// require reconstructing a fresh canonical sample for original cleanup.
     pub fn input_state(&self, token: Token<'id>) -> Result<InputProgress, Protocol> {
-        Ok(Self::input_progress(&self.inputs[self.input_index(token)?]))
+        Ok(Self::input_progress(
+            &self.inputs[self.inputs.position(token)?],
+        ))
     }
     fn input_progress(row: &InputRow<'source, 'id, 'pils, 'out, J>) -> InputProgress {
         match &row.state {
@@ -2609,7 +2042,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     }
     /// Exact actual readiness, never a synthetic queue/write acknowledgement.
     pub fn output_state(&self, token: Token<'id>) -> Result<OutputProgress, Protocol> {
-        Ok(self.outputs[self.output_index(token)?].progress())
+        Ok(self.outputs[self.outputs.position(token)?].progress())
     }
     /// Iterate original output identities and their current metadata states in
     /// one bounded pass. This shares output_state() classification, samples no
@@ -2618,6 +2051,13 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         self.outputs
             .iter()
             .map(|output| (output.token, output.progress()))
+    }
+    /// Select retirement or completion work before a ready output.
+    /// The caller keeps the cursor between calls; a successful selection advances
+    /// it past the selected row. Ready outputs must have no live predecessor.
+    /// The cursor is a scan hint and grants no admission.
+    pub fn next_output(&self, cursor: &mut usize) -> Option<(Token<'id>, OutputProgress)> {
+        self.outputs.next(cursor)
     }
     /// Actual retained original input tokens, also after closure. Enumeration
     /// grants no success; take_finished still checks the original terminal state.
@@ -2629,15 +2069,12 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
     /// Controls, forwarded packets and other targets remain independently ready.
     ///
     /// This is a bounded metadata scan, not a clock/source/native-write receipt.
-    /// The caller still performs output() preflight. A predecessor remains a
+    /// Staging still performs its own preflight. A predecessor remains a
     /// barrier through queueing, partial writes and physical cancellation until
     /// its actual Written/Lost/Unsent terminal outcome; retiring its metadata is
     /// not required. Original tokens, rather than Vec positions, own the order.
     pub fn admissible_output_tokens(&self) -> impl Iterator<Item = Token<'id>> + '_ {
-        self.outputs
-            .iter()
-            .filter(|output| admissible_output(&self.outputs, output))
-            .map(|output| output.token)
+        self.outputs.admissible()
     }
     /// Actual retained output tokens, including AwaitPhysical after closure.
     /// Physical debt must still settle before take_output_finished succeeds.
@@ -2657,7 +2094,7 @@ impl<'id, 'source, 'pils, 'slots, 'out, J, const N: usize>
         if !self.closed {
             return Err(Protocol::NotReady.into());
         }
-        Ok(core::mem::take(&mut self.buffers))
+        Ok(self.buffers.take_borrowed())
     }
     /// Drive original physical/disk owners. Canceling only this future cancels
     /// no operation and loses no original cursor/receipt.

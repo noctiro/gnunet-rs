@@ -11,6 +11,7 @@ gnunet-cadet-host.workspace = true
 gnunet-tun-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-dns.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-crypto.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

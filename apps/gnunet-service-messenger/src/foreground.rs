@@ -74,6 +74,10 @@ fn observe(reports: &Reporter, event: Event) {
         Event::PeerRefused { reason } => reports.debug("messenger.event", format_args!(
             "messenger original peer channel refused: {reason}"
         )),
+        Event::RoomBlocked { room, reason } => reports.warning(
+            "messenger.room.blocked",
+            format_args!("messenger room slot={} generation={} blocked: {reason}", room.index(), room.generation()),
+        ),
         Event::SignAdmitted { operation } => reports.debug("messenger.event", format_args!(
             "messenger PILS original operation={operation} locally admitted, not complete"
         )),

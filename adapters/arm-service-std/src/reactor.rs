@@ -6,8 +6,9 @@ mod clients;
 mod drive;
 mod timers;
 
+use self::clients::Sessions;
 use crate::{
-    framed::{self, FramedConnection, Received},
+    framed,
     listeners::ManagedListeners,
     process::{
         self, ChildRegistry, LaunchError, OriginalChild, ProcessLimits, Reaped, SpawnResult,
@@ -19,14 +20,8 @@ use gnunet_arm_service_core::{
     ChildId, ClientId, NativeEffect, NativeTicket, Owner, OwnerId, Phase, ServiceId, SpawnOutcome,
     TimerAction, TimerEffect, TimerId,
 };
-use gnunet_service_runtime::{
-    BoundListeners,
-    service::{PeerAddress, ServiceOptions},
-};
-use gnunet_service_runtime::{
-    accepted::{AcceptError, AcceptState, SocketEvent},
-    connection::Connection,
-};
+use gnunet_resources::{try_reserve_bounded_deque, validate_array_capacity};
+use gnunet_service_runtime::{BoundListeners, accepted::AcceptState, service::ServiceOptions};
 use std::{
     collections::VecDeque,
     fmt,
@@ -37,6 +32,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::{Instant, Sleep};
+
+// Reuse the initial allocation for small bursts of startup or IPC work.
+const RETAINED_IDLE_ROWS: usize = 4;
+
 /// Host/resource failure. Native authority and leased tickets remain owned.
 #[derive(Debug)]
 pub enum Error {
@@ -52,7 +51,7 @@ pub enum Error {
     Clock(io::Error),
     /// Explicit host metadata or transport capacity is exhausted.
     Capacity,
-    /// Actual shared spawn call refused the explicit finite child/resource profile; no child exists.
+    /// Host backing or the native child quota refused admission; no child exists.
     AdmissionCapacity,
     /// Registry/owner/original native capability do not agree.
     Mapping,
@@ -111,9 +110,9 @@ impl Clock for SystemClock {
 pub struct Limits {
     /// Simultaneously retained control streams.
     pub clients: usize,
-    /// Maximum registry/native mapping entries, at least Registry::services().len().
+    /// Maximum registry entries and tracked children, at least the registry length.
     pub services: usize,
-    /// Maximum complete official input frame, at most65535.
+    /// Maximum complete official input frame, at most 65,535 bytes.
     pub frame_bytes: usize,
     /// Durable remaining TX bytes per client.
     pub tx_bytes: usize,
@@ -174,7 +173,7 @@ pub struct Counters {
     pub reaped: u64,
     /// Actual original IDLE timer registrations dispatched into the owner.
     pub timer_callbacks: u64,
-    /// Diagnostic observations omitted because caller storage is full.
+    /// Diagnostic observations omitted because the queue was full or could not grow.
     pub diagnostics_omitted: u64,
 }
 /// Bounded nonfatal diagnostic, corresponding to source logging sites.
@@ -209,11 +208,6 @@ pub enum Diagnostic {
     /// self-stop requester's persisted descriptor remains in external State.
     Peer(framed::Error),
 }
-struct Session<'scope> {
-    id: ClientId<'scope>,
-    io: FramedConnection,
-    send_first: bool,
-}
 struct Child<'scope> {
     core: ChildId<'scope>,
     original: OriginalChild,
@@ -246,13 +240,10 @@ pub struct State<'scope, 'registry> {
     registry: Option<&'registry Registry>,
     control: Option<BoundListeners>,
     control_accept: AcceptState,
-    sessions: Vec<Session<'scope>>,
-    next_session: usize,
+    sessions: Sessions<'scope>,
     next_ordinary: usize,
     next_child: usize,
-    persisted: Vec<Connection>,
     children: Vec<Child<'scope>>,
-    services: Vec<ServiceId<'scope>>,
     pending_native: Option<Native<'scope>>,
     #[cfg(windows)]
     pending_account: Option<process::AccountPreparation>,
@@ -275,8 +266,8 @@ pub struct State<'scope, 'registry> {
     counters: Counters,
 }
 impl<'scope, 'registry> State<'scope, 'registry> {
-    /// Reserve complete metadata before connecting any core client. Control
-    /// listener ownership is transferred once; created-path guards stay here.
+    /// Validate the limits and take ownership of the control listeners and their
+    /// created-path guards. Client and child backing grows before admission.
     pub fn new(control: BoundListeners, limits: Limits) -> Result<Self, Error> {
         if limits.clients == 0
             || limits.services == 0
@@ -288,38 +279,17 @@ impl<'scope, 'registry> State<'scope, 'registry> {
         {
             return Err(Error::Capacity);
         }
-        let mut sessions = Vec::new();
-        sessions
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Error::Capacity)?;
-        let mut persisted = Vec::new();
-        persisted
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Error::Capacity)?;
-        let mut children = Vec::new();
-        children
-            .try_reserve_exact(limits.services)
-            .map_err(|_| Error::Capacity)?;
-        let mut services = Vec::new();
-        services
-            .try_reserve_exact(limits.services)
-            .map_err(|_| Error::Capacity)?;
-        let mut diagnostics = VecDeque::new();
-        diagnostics
-            .try_reserve_exact(limits.diagnostics)
-            .map_err(|_| Error::Capacity)?;
+        validate_array_capacity::<Child<'scope>>(limits.services).map_err(|_| Error::Capacity)?;
+        validate_array_capacity::<Diagnostic>(limits.diagnostics).map_err(|_| Error::Capacity)?;
         Ok(Self {
             owner: None,
             registry: None,
             control: Some(control),
             control_accept: AcceptState::default(),
-            sessions,
-            next_session: 0,
+            sessions: Sessions::new(limits.clients)?,
             next_ordinary: 0,
             next_child: 0,
-            persisted,
-            children,
-            services,
+            children: Vec::new(),
             pending_native: None,
             #[cfg(windows)]
             pending_account: None,
@@ -337,7 +307,7 @@ impl<'scope, 'registry> State<'scope, 'registry> {
             shutdown_requested: false,
             shutdown_sending: false,
             initialized: false,
-            diagnostics,
+            diagnostics: VecDeque::new(),
             limits,
             counters: Counters::default(),
         })
@@ -360,13 +330,12 @@ impl<'scope, 'registry> State<'scope, 'registry> {
     pub fn retire_io(&mut self) -> RetiredIo {
         self.retired = true;
         let report = RetiredIo {
-            clients: self.sessions.len(),
-            persisted: self.persisted.len(),
+            clients: self.client_count(),
+            persisted: self.persisted_count(),
             control: self.control.is_some(),
         };
         drop(self.control.take());
         self.sessions.clear();
-        self.persisted.clear();
         self.timer = None;
         self.pending_timer = None;
         #[cfg(windows)]
@@ -403,7 +372,11 @@ impl<'scope, 'registry> State<'scope, 'registry> {
     }
     /// Consume one bounded source diagnostic.
     pub fn take_diagnostic(&mut self) -> Option<Diagnostic> {
-        self.diagnostics.pop_front()
+        let diagnostic = self.diagnostics.pop_front();
+        if self.diagnostics.is_empty() && self.diagnostics.capacity() > RETAINED_IDLE_ROWS {
+            self.diagnostics = VecDeque::new();
+        }
+        diagnostic
     }
     /// Read the immutable registered service for an actual original child.
     /// Cleanup uses this after a wait error; a bare/reused PID grants no match.
@@ -417,17 +390,17 @@ impl<'scope, 'registry> State<'scope, 'registry> {
     pub fn children(&self) -> impl Iterator<Item = &OriginalChild> {
         self.children.iter().map(|c| &c.original)
     }
-    /// Persisted requester sockets retained after generic cleanup, closing only
-    /// when this external State is explicitly dropped (foreground process exit).
+    /// Persisted requester sockets retained after generic cleanup, closing when
+    /// this external State is explicitly retired or dropped.
     pub fn persisted_count(&self) -> usize {
-        self.persisted.len()
+        self.sessions.persisted_count()
     }
     /// Number of active control sessions, excluding persisted retired sockets.
     pub fn client_count(&self) -> usize {
         self.sessions.len()
     }
     fn diagnostic(&mut self, d: Diagnostic) {
-        if self.diagnostics.len() < self.limits.diagnostics {
+        if try_reserve_bounded_deque(&mut self.diagnostics, self.limits.diagnostics, 1).is_ok() {
             self.diagnostics.push_back(d);
         } else {
             self.counters.diagnostics_omitted = self.counters.diagnostics_omitted.saturating_add(1);
@@ -511,6 +484,8 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         } else {
             state.owner = Some(owner.identity());
         }
+        // Check the borrowed registry once. All native admissions through this
+        // exclusive driver borrow publish their mapping before returning.
         if children.children().any(|original| {
             !state
                 .children
@@ -542,22 +517,9 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
                 if info.name != service.name || info.binary != service.binary {
                     return Err(Error::Mapping);
                 }
-                if let Some(original) = state.services.get(index) {
-                    if *original != id {
-                        return Err(Error::Mapping);
-                    }
-                } else {
-                    state.services.push(id);
-                }
             }
             managed.attach(owner)?;
             state.initialized = true;
-        } else {
-            for (index, id) in state.services.iter().copied().enumerate() {
-                if !owner.owns_service(id) || index >= registry.services().len() {
-                    return Err(Error::Mapping);
-                }
-            }
         }
         Ok(Self {
             owner,
@@ -594,7 +556,13 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         &self,
         index: usize,
     ) -> Result<gnunet_arm_service_core::ServiceInfo<'spec>, Error> {
-        let id = *self.state.services.get(index).ok_or(Error::Mapping)?;
+        if index >= self.registry.services().len() {
+            return Err(Error::Mapping);
+        }
+        let id = self
+            .owner
+            .service(index)
+            .ok_or(gnunet_arm_service_core::Error::Stale)?;
         self.owner.info(id).map_err(Error::from)
     }
     /// Current startup/shutdown phase; no native readiness is inferred.
@@ -603,7 +571,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
     }
     /// Number of active control sessions, excluding persisted retired sockets.
     pub fn client_count(&self) -> usize {
-        self.state.sessions.len()
+        self.state.client_count()
     }
     fn utc(&mut self) -> Result<u64, Error> {
         self.clock.utc().map_err(Error::Clock)

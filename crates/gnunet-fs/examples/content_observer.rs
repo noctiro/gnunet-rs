@@ -90,9 +90,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                         BlockKey { key, query }
                     })
                     .collect();
-                let mut scratch = vec![0; bytes.len()];
                 let mut output = vec![0; bytes.len() + TAG_BYTES];
-                match content::encode_index(&children, &mut scratch, &mut output) {
+                match content::encode_index(&children, &mut output) {
                     Ok(block) => format!(
                         "OK {} {} {}",
                         hex(&block.key().key)?,

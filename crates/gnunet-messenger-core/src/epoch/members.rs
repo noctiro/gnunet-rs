@@ -1,25 +1,36 @@
 //! Epoch snapshots share the same order and capacity rules on both backings.
 
-use crate::{Error, Hash, Slot, epoch::EpochMutation, state::RoomRow};
+use crate::{
+    ContactKey, Error, Hash, Slot,
+    archive::ArchivedEpochs,
+    epoch::EpochMutation,
+    room_tables::EpochCell,
+    slots::bounded::BoundedTable,
+    state::{EpochRow, RoomRow},
+    storage::RetainedBudget,
+};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-use core::{mem, ops::Range};
+use core::{mem, num::NonZeroU64, ops::Range};
 use gnunet_types::Error as Fault;
+
+mod view;
+pub(crate) use view::{CONTACT_BYTES, EpochParent, MemberSet};
 
 /// One caller-owned cell for a contact generation in an epoch snapshot.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub struct EpochMemberCell(Slot);
+pub struct EpochMemberCell(ContactKey);
 
 impl EpochMemberCell {
     /// An unused cell ready for room storage.
     pub const fn empty() -> Self {
-        Self(Slot {
-            index: 0,
-            generation: 0,
+        Self(ContactKey {
+            index: usize::MAX,
+            generation: NonZeroU64::MIN,
         })
     }
 
-    pub(crate) const fn contact(self) -> Slot {
+    pub(crate) const fn contact(self) -> ContactKey {
         self.0
     }
 }
@@ -70,21 +81,21 @@ impl Snapshot {
     }
 
     #[cfg(all(test, feature = "alloc"))]
-    pub fn from_contacts(contacts: impl IntoIterator<Item = Slot>) -> Self {
+    pub fn from_contacts(contacts: impl IntoIterator<Item = ContactKey>) -> Self {
         Self(Members::Owned(
             contacts.into_iter().map(EpochMemberCell).collect(),
         ))
     }
 
     #[cfg(all(test, feature = "alloc"))]
-    pub fn add_contact(&mut self, contact: Slot) {
+    pub fn add_contact(&mut self, contact: ContactKey) {
         if let Members::Owned(members) = &mut self.0 {
             members.push(EpochMemberCell(contact));
         }
     }
 
     #[cfg(all(test, feature = "alloc"))]
-    pub fn remove_contact(&mut self, contact: Slot) {
+    pub fn remove_contact(&mut self, contact: ContactKey) {
         if let Members::Owned(members) = &mut self.0 {
             members.retain(|member| member.contact() != contact);
         }
@@ -110,6 +121,51 @@ struct FixedMembers<'id> {
 impl Drop for FixedMembers<'_> {
     fn drop(&mut self) {
         self.cells[..self.used].fill(EpochMemberCell::empty());
+    }
+}
+
+/// Prepared membership is charged before either backing installs its snapshot.
+pub(crate) struct PreparedSnapshot<'arena>(PreparedMembers<'arena>);
+
+enum PreparedMembers<'arena> {
+    Ready(Snapshot),
+    Fixed(PendingMembers<'arena>),
+}
+
+impl PreparedSnapshot<'_> {
+    pub fn bytes(&self) -> Result<usize, Error> {
+        match &self.0 {
+            PreparedMembers::Ready(snapshot) => snapshot.owned_bytes(),
+            PreparedMembers::Fixed(_) => Ok(0),
+        }
+    }
+
+    pub fn commit(self) -> Snapshot {
+        match self.0 {
+            PreparedMembers::Ready(snapshot) => snapshot,
+            PreparedMembers::Fixed(pending) => pending.commit(),
+        }
+    }
+}
+
+/// A written arena tail. Dropping it clears the uncommitted cells.
+struct PendingMembers<'arena> {
+    used: &'arena mut usize,
+    cells: &'arena mut [EpochMemberCell],
+}
+
+impl PendingMembers<'_> {
+    pub fn commit(mut self) -> Snapshot {
+        let start = *self.used;
+        let end = start + mem::take(&mut self.cells).len();
+        *self.used = end;
+        Snapshot(Members::Fixed(start..end))
+    }
+}
+
+impl Drop for PendingMembers<'_> {
+    fn drop(&mut self) {
+        self.cells.fill(EpochMemberCell::empty());
     }
 }
 
@@ -144,18 +200,6 @@ impl<'id> MemberArena<'id> {
         }
     }
 
-    pub fn reserve(&self, limit: usize, budget: usize) -> Result<Snapshot, Error> {
-        #[cfg(not(feature = "alloc"))]
-        let _ = (limit, budget);
-        match &self.0 {
-            #[cfg(feature = "alloc")]
-            MemberStorage::Owned => Ok(Snapshot(Members::Owned(Snapshot::reserve_owned(
-                limit, budget,
-            )?))),
-            MemberStorage::Fixed(_) => Ok(Snapshot::default()),
-        }
-    }
-
     fn committed(&self) -> &[EpochMemberCell] {
         match &self.0 {
             #[cfg(feature = "alloc")]
@@ -168,23 +212,56 @@ impl<'id> MemberArena<'id> {
         snapshot.cells(self.committed())
     }
 
+    pub(crate) fn compact(
+        &mut self,
+        epochs: &mut BoundedTable<'_, EpochRow, EpochCell>,
+    ) -> Result<(), Error> {
+        let fixed = match &mut self.0 {
+            #[cfg(feature = "alloc")]
+            MemberStorage::Owned => return Ok(()),
+            MemberStorage::Fixed(fixed) => fixed,
+        };
+        let mut read = 0;
+        let mut write = 0;
+        while let Some(span) = epochs
+            .iter_mut()
+            .filter_map(|(_, epoch)| match &mut epoch.members.as_mut()?.0 {
+                Members::Fixed(span) if span.start >= read => Some(span),
+                _ => None,
+            })
+            .min_by_key(|span| span.start)
+        {
+            if span.start >= span.end || span.end > fixed.used {
+                return Err(Fault::Conflict.into());
+            }
+            read = span.end;
+            let end = write + span.len();
+            fixed.cells.copy_within(span.clone(), write);
+            *span = write..end;
+            write = end;
+        }
+        fixed.cells[write..fixed.used].fill(EpochMemberCell::empty());
+        fixed.used = write;
+        Ok(())
+    }
+
     pub fn restore(
         &mut self,
         count: usize,
         limit: usize,
         budget: usize,
-        mut read: impl FnMut() -> Result<Slot, Error>,
+        mut read: impl FnMut() -> Result<ContactKey, Error>,
     ) -> Result<Snapshot, Error> {
         if count > limit {
             return Err(Fault::Capacity.into());
+        }
+        if count == 0 {
+            return Ok(Snapshot::default());
         }
         #[cfg(not(feature = "alloc"))]
         let _ = budget;
         match &mut self.0 {
             MemberStorage::Fixed(fixed) => {
-                if count == 0 {
-                    return Ok(Snapshot::default());
-                }
                 let start = fixed.used;
                 let end = start.checked_add(count).ok_or(Fault::Overflow)?;
                 let output = fixed.cells.get_mut(start..end).ok_or(Fault::Capacity)?;
@@ -205,7 +282,7 @@ impl<'id> MemberArena<'id> {
             }
             #[cfg(feature = "alloc")]
             MemberStorage::Owned => {
-                let mut output = Snapshot::reserve_owned(limit, budget)?;
+                let mut output = Snapshot::reserve_owned(count, budget)?;
                 for _ in 0..count {
                     let next = EpochMemberCell(read()?);
                     if output.contains(&next) {
@@ -218,18 +295,17 @@ impl<'id> MemberArena<'id> {
         }
     }
 
-    fn finish(
+    pub(crate) fn prepare(
         &mut self,
-        snapshot: &mut Snapshot,
-        parents: [Option<&Snapshot>; 2],
+        parents: [EpochParent<'_>; 2],
         mutation: EpochMutation,
         limit: usize,
-    ) -> Result<(), Error> {
-        match &mut self.0 {
+        budget: usize,
+    ) -> Result<PreparedSnapshot<'_>, Error> {
+        #[cfg(not(feature = "alloc"))]
+        let _ = budget;
+        let prepared = match &mut self.0 {
             MemberStorage::Fixed(fixed) => {
-                if !matches!(snapshot.0, Members::Empty) {
-                    return Err(Fault::Conflict.into());
-                }
                 let start = fixed.used;
                 let (previous, remaining) = fixed.cells.split_at_mut(start);
                 let plan = Plan::new(parents, previous, mutation, limit)?;
@@ -237,33 +313,35 @@ impl<'id> MemberArena<'id> {
                 for (cell, member) in output.iter_mut().zip(plan.contacts()) {
                     *cell = member;
                 }
-                if plan.size != 0 {
-                    let end = start + plan.size;
-                    fixed.used = end;
-                    *snapshot = Snapshot(Members::Fixed(start..end));
+                if output.is_empty() {
+                    PreparedMembers::Ready(Snapshot::default())
+                } else {
+                    PreparedMembers::Fixed(PendingMembers {
+                        used: &mut fixed.used,
+                        cells: output,
+                    })
                 }
             }
             #[cfg(feature = "alloc")]
             MemberStorage::Owned => {
                 let plan = Plan::new(parents, &[], mutation, limit)?;
-                let Members::Owned(output) = &mut snapshot.0 else {
-                    return Err(Fault::Conflict.into());
-                };
-                if plan.size > output.capacity() {
-                    return Err(Fault::Capacity.into());
+                if plan.size == 0 {
+                    PreparedMembers::Ready(Snapshot::default())
+                } else {
+                    let mut output = Snapshot::reserve_owned(plan.size, budget)?;
+                    output.extend(plan.contacts());
+                    PreparedMembers::Ready(Snapshot(Members::Owned(output)))
                 }
-                output.clear();
-                output.extend(plan.contacts());
             }
-        }
-        Ok(())
+        };
+        Ok(PreparedSnapshot(prepared))
     }
 }
 
 #[derive(Clone, Copy)]
 struct Plan<'a> {
-    first: &'a [EpochMemberCell],
-    second: &'a [EpochMemberCell],
+    first: MemberSet<'a>,
+    second: MemberSet<'a>,
     added: Option<EpochMemberCell>,
     removed: Option<EpochMemberCell>,
     size: usize,
@@ -271,13 +349,13 @@ struct Plan<'a> {
 
 impl<'a> Plan<'a> {
     fn new(
-        parents: [Option<&'a Snapshot>; 2],
+        parents: [EpochParent<'a>; 2],
         fixed: &'a [EpochMemberCell],
         mutation: EpochMutation,
         limit: usize,
     ) -> Result<Self, Error> {
-        let [first, second] = parents.map(|parent| parent.map_or(&[][..], |p| p.cells(fixed)));
-        let contains = |contact| first.contains(&contact) || second.contains(&contact);
+        let [first, second] = parents.map(|parent| parent.members(fixed));
+        let contains = |contact| first.contains(contact) || second.contains(contact);
         let (added, removed) = match mutation {
             EpochMutation::Join(contact) if !contains(EpochMemberCell(contact)) => {
                 (Some(EpochMemberCell(contact)), None)
@@ -288,8 +366,8 @@ impl<'a> Plan<'a> {
             _ => (None, None),
         };
         let inherited = second
-            .iter()
-            .filter(|member| !first.contains(member))
+            .cells()
+            .filter(|member| !first.contains(*member))
             .count();
         let before_leave = first
             .len()
@@ -310,93 +388,116 @@ impl<'a> Plan<'a> {
 
     fn contacts(self) -> impl Iterator<Item = EpochMemberCell> + 'a {
         self.first
-            .iter()
-            .copied()
+            .cells()
             .chain(
                 self.second
-                    .iter()
-                    .copied()
-                    .filter(move |m| !self.first.contains(m)),
+                    .cells()
+                    .filter(move |m| !self.first.contains(*m)),
             )
             .chain(self.added)
             .filter(move |m| Some(*m) != self.removed)
     }
 }
 
-impl RoomRow<'_> {
-    fn parent_slots(&self, parents: [[u8; 64]; 2]) -> Result<[Option<Slot>; 2], Error> {
-        let parent = |hash| -> Result<Option<Slot>, Error> {
-            if hash == [0; 64] {
-                return Ok(None);
-            }
-            let slot = self.find_epoch(&hash).ok_or(Fault::NotReady)?;
-            if !self.epochs.get(slot)?.complete {
-                return Err(Fault::NotReady.into());
-            }
-            Ok(Some(slot))
-        };
-        let [first, second] = parents;
-        Ok([parent(first)?, parent(second)?])
+impl BoundedTable<'_, EpochRow, EpochCell> {
+    pub(crate) fn find_hash(&self, hash: &Hash) -> Option<Slot> {
+        self.iter()
+            .find_map(|(at, epoch)| (epoch.hash == *hash).then_some(at))
     }
 
-    pub(crate) fn finish_epoch_snapshot(
-        &mut self,
+    pub(crate) fn completed_parents<'a>(
+        &'a self,
         parents: [Hash; 2],
-        mutation: EpochMutation,
-        snapshot: &mut Snapshot,
-        limit: usize,
-    ) -> Result<(), Error> {
-        let [first, second] = self.parent_slots(parents)?;
-        let parents = [
-            first
-                .map(|p| self.epochs.get(p).map(|e| &e.members))
-                .transpose()?,
-            second
-                .map(|p| self.epochs.get(p).map(|e| &e.members))
-                .transpose()?,
-        ];
-        self.member_arena.finish(snapshot, parents, mutation, limit)
+        archived: ArchivedEpochs<'a>,
+    ) -> Result<[EpochParent<'a>; 2], Error> {
+        let [first, second] = parents;
+        Ok([
+            self.member_parent(&first, archived)?,
+            self.member_parent(&second, archived)?,
+        ])
     }
 
-    pub fn complete_epoch_members(&mut self, slot: Slot, limit: usize) -> Result<(), Error> {
+    pub(crate) fn member_parent<'a>(
+        &'a self,
+        hash: &Hash,
+        archived: ArchivedEpochs<'a>,
+    ) -> Result<EpochParent<'a>, Error> {
+        if *hash == [0; 64] {
+            return Ok(EpochParent::Root);
+        }
+        if let Some(at) = self.find_hash(hash) {
+            let snapshot = self.get(at)?.members.as_ref().ok_or(Fault::NotReady)?;
+            return Ok(EpochParent::Working(snapshot));
+        }
+        Ok(EpochParent::Committed(
+            archived.find(hash)?.ok_or(Fault::NotReady)?.members,
+        ))
+    }
+
+    pub(crate) fn next_completable(
+        &self,
+        archived: ArchivedEpochs<'_>,
+    ) -> Result<Option<Slot>, Error> {
+        for (slot, epoch) in self.iter().filter(|(_, epoch)| !epoch.is_complete()) {
+            match self.completed_parents(epoch.parents, archived) {
+                Ok(_) => return Ok(Some(slot)),
+                Err(Error::Protocol(Fault::NotReady)) => (),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl RoomRow<'_> {
+    pub fn complete_epoch_members(
+        &mut self,
+        slot: Slot,
+        limit: usize,
+        budget: &mut RetainedBudget<'_>,
+        archived: ArchivedEpochs<'_>,
+    ) -> Result<(), Error> {
         let epoch = self.epochs.get(slot)?;
-        if epoch.complete {
+        if epoch.is_complete() {
             return Err(Fault::Conflict.into());
         }
-        let (parents, mutation) = (epoch.parents, epoch.mutation);
-        let mut snapshot = mem::take(&mut self.epochs.get_mut(slot)?.members);
-        let result = self.finish_epoch_snapshot(parents, mutation, &mut snapshot, limit);
+        let snapshot = self.member_arena.prepare(
+            self.epochs.completed_parents(epoch.parents, archived)?,
+            epoch.mutation,
+            limit,
+            budget.remaining(),
+        )?;
         let epoch = self.epochs.get_mut(slot)?;
-        epoch.members = snapshot;
-        result?;
-        epoch.complete = true;
+        budget.charge(snapshot.bytes()?)?;
+        epoch.members = Some(snapshot.commit());
         Ok(())
     }
 
-    pub fn validate_epoch_members(
+    pub(crate) fn completed_member_set<'a>(
+        &'a self,
+        hash: &Hash,
+        archived: ArchivedEpochs<'a>,
+    ) -> Result<MemberSet<'a>, Error> {
+        Ok(self
+            .epochs
+            .member_parent(hash, archived)?
+            .members(self.member_arena.committed()))
+    }
+
+    pub(crate) fn validate_epoch_members(
         &self,
-        epoch: &crate::state::EpochRow,
+        parents: [Hash; 2],
+        mutation: EpochMutation,
+        members: MemberSet<'_>,
         limit: usize,
+        archived: ArchivedEpochs<'_>,
     ) -> Result<(), Error> {
-        let [first, second] = self
-            .parent_slots(epoch.parents)
+        let parents = self
+            .epochs
+            .completed_parents(parents, archived)
             .map_err(|_| Fault::Malformed)?;
-        let parents = [
-            first
-                .map(|p| self.epochs.get(p).map(|e| &e.members))
-                .transpose()?,
-            second
-                .map(|p| self.epochs.get(p).map(|e| &e.members))
-                .transpose()?,
-        ];
-        let plan = Plan::new(
-            parents,
-            self.member_arena.committed(),
-            epoch.mutation,
-            limit,
-        )?;
-        let members = self.member_arena.cells(&epoch.members);
-        if members.len() != plan.size || !plan.contacts().all(|c| members.contains(&c)) {
+        let plan = Plan::new(parents, self.member_arena.committed(), mutation, limit)?;
+        if members.len() != plan.size || !plan.contacts().eq(members.cells()) {
             return Err(Fault::Authentication.into());
         }
         Ok(())
@@ -415,40 +516,40 @@ mod tests {
     fn rejected_epoch_does_not_consume_members_needed_by_a_later_snapshot() -> Result<(), Error> {
         let mut cells = [EpochMemberCell::empty(); 4];
         let mut arena = MemberArena::fixed(&mut cells);
-        let a = Slot {
+        let a = ContactKey {
             index: 0,
-            generation: 1,
+            generation: NonZeroU64::MIN,
         };
-        let b = Slot {
+        let b = ContactKey {
             index: 0,
-            generation: 2,
+            generation: NonZeroU64::MIN.saturating_add(1),
         };
-        let c = Slot {
+        let c = ContactKey {
             index: 1,
-            generation: 1,
+            generation: NonZeroU64::MIN,
         };
         let first = arena.restore(1, 2, 0, || Ok(a))?;
         let mut input = [b, a].into_iter();
         let second = arena.restore(2, 2, 0, || input.next().ok_or(Fault::Conflict.into()))?;
-        let mut pending = arena.reserve(2, 0)?;
-        assert_eq!(
-            arena.finish(
-                &mut pending,
-                [Some(&first), Some(&second)],
+        assert!(matches!(
+            arena.prepare(
+                [EpochParent::Working(&first), EpochParent::Working(&second)],
                 EpochMutation::Merge,
-                2
+                2,
+                0,
             ),
-            Err(Fault::Capacity.into())
-        );
-        assert!(arena.cells(&pending).is_empty());
+            Err(Error::Protocol(Fault::Capacity))
+        ));
         // The union was within the session limit, but there was only one
         // free cell. A LEAVE shrinks the result enough for that same space.
-        arena.finish(
-            &mut pending,
-            [Some(&first), Some(&second)],
-            EpochMutation::Leave(b),
-            2,
-        )?;
+        let pending = arena
+            .prepare(
+                [EpochParent::Working(&first), EpochParent::Working(&second)],
+                EpochMutation::Leave(b),
+                2,
+                0,
+            )?
+            .commit();
         assert!(
             arena
                 .cells(&pending)
@@ -470,8 +571,9 @@ mod tests {
                 .all(|member| *member == EpochMemberCell::empty())
         );
         let mut reused = MemberArena::fixed(cells);
-        let mut root = reused.reserve(2, 0)?;
-        reused.finish(&mut root, [None; 2], EpochMutation::Join(c), 2)?;
+        let root = reused
+            .prepare([EpochParent::Root; 2], EpochMutation::Join(c), 2, 0)?
+            .commit();
         assert!(
             reused
                 .cells(&root)

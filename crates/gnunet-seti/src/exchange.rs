@@ -1,9 +1,24 @@
 //! Actual GNUnet Bloom reduction, fragment assembly and original output effects.
+use crate::membership::ReportIndex;
 use crate::*;
+use core::num::NonZeroUsize;
 use gnunet_block::{BlockType, bloom::BloomGroup};
 use gnunet_crypto::Entropy;
 use gnunet_types::Error;
 use gnunet_wire::official::seti as wire;
+
+struct PeerOutput<'a> {
+    message: PeerMessage<'a>,
+    action: Action,
+    next: NextPeer,
+}
+
+struct ClientOutput<'a> {
+    operation: Reference,
+    message: Response<'a>,
+    action: Action,
+}
+
 /// Exact integer k choice from ceil(log2(remote/local)), clamped safely at one.
 /// Length uses the official sender's byte formula with an integer approximation
 /// to 1/ln(2), avoiding floating conversion UB at zero/extreme cardinalities.
@@ -36,13 +51,7 @@ pub fn bloom_parameters(local: u32, remote: u32) -> Result<(usize, u32), Error> 
 }
 impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
     pub(super) fn fail(&mut self, index: usize, reason: Error) {
-        if let Some(o) = self.operations[index].state.as_mut() {
-            o.phase = Phase::Failed;
-            o.failure = Some(reason);
-            o.next = NextPeer::None;
-            o.build = false;
-            o.close = !o.peer_dead;
-        }
+        self.operations[index].abort(Abort::Fail(reason));
     }
     /// Advance one actual BF construction with explicit entropy. This is bounded
     /// CPU work only; no queue/write/peer-delivery success is generated here.
@@ -66,7 +75,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         }
         let (bytes, k) = bloom_parameters(o.count, o.remote)?;
         if bytes > self.limits.bloom_bytes
-            || bytes > self.operations[r.index].bloom.len()
+            || bytes > self.operations[r.index].bloom.limit()
             || k > self.limits.hash_rounds
             || o.rounds >= self.limits.exchanges
         {
@@ -93,27 +102,23 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         };
         let profile = self.limits.native;
         let slot = &mut self.operations[r.index];
-        let mut filter = BloomGroup::new(
-            &mut slot.bloom[..bytes],
-            BlockType::SETI_TEST,
-            k,
-            None,
-            salt,
-            profile,
-        )?;
-        for (i, e) in self.elements.iter().enumerate() {
-            if bit(slot.active, i) {
-                let e = e.state.ok_or(Error::StaleGeneration)?;
-                filter.test_and_set(&e.hash);
+        let storage = match slot.bloom.initialize_zeroed(bytes) {
+            Ok(storage) => storage,
+            Err(error) => {
+                self.fail(r.index, error);
+                return Err(error);
             }
+        };
+        let mut filter =
+            BloomGroup::borrow_existing(storage, BlockType::SETI_TEST, k, salt, profile)?;
+        for index in slot.membership.active() {
+            filter.test_and_set(self.elements.hash(index)?);
         }
         let o = slot.state.as_mut().ok_or(Error::StaleGeneration)?;
         o.salt = salt;
         o.k = k;
-        o.bloom = bytes;
         o.tx = 0;
-        o.rx = 0;
-        o.rx_total = 0;
+        o.incoming_bloom = None;
         o.rounds += 1;
         o.build = false;
         o.next = NextPeer::Bloom;
@@ -123,7 +128,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         let o = self.operations[index].state.ok_or(Error::StaleGeneration)?;
         let slot = &mut self.operations[index];
         let filter = BloomGroup::borrow_existing(
-            &mut slot.bloom[..o.bloom],
+            slot.bloom.as_mut_slice(),
             BlockType::SETI_TEST,
             o.k,
             o.salt,
@@ -131,22 +136,20 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         )?;
         let mut count = o.count;
         let mut sum = o.xor;
-        for (i, e) in self.elements.iter().enumerate() {
-            if bit(slot.active, i) {
-                let e = e.state.ok_or(Error::StaleGeneration)?;
-                if !filter.contains(&e.hash) {
-                    set_bit(slot.active, i, false);
-                    count = count.checked_sub(1).ok_or(Error::StaleGeneration)?;
-                    xor(&mut sum, &e.hash)
-                }
+        slot.membership.retain_active(|index| {
+            let hash = self.elements.hash(index)?;
+            if filter.contains(hash) {
+                return Ok(true);
             }
-        }
+            count = count.checked_sub(1).ok_or(Error::StaleGeneration)?;
+            xor(&mut sum, hash);
+            Ok(false)
+        })?;
+        slot.bloom.clear();
         let o = slot.state.as_mut().ok_or(Error::StaleGeneration)?;
         o.count = count;
         o.xor = sum;
-        o.rx = 0;
-        o.rx_total = 0;
-        o.bloom = 0;
+        o.incoming_bloom = None;
         if count == 0 || (count == o.remote && sum == o.remote_xor) {
             o.phase = Phase::SendingDone;
             o.build = false
@@ -177,14 +180,8 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                 if old.phase != Phase::AwaitRequest || old.listener.is_none() {
                     return Err(Error::Conflict);
                 }
-                let len = context.map_or(0, <[u8]>::len);
-                if len > self.operations[r.index].context.len() {
-                    return Err(Error::Capacity);
-                }
                 let accept = self.next_accept.checked_add(1).ok_or(Error::Overflow)?;
-                if let Some(c) = context {
-                    self.operations[r.index].context[..len].copy_from_slice(c)
-                }
+                self.operations[r.index].store_context(context)?;
                 self.next_accept = accept;
                 let o = self.operations[r.index]
                     .state
@@ -192,7 +189,6 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                     .ok_or(Error::StaleGeneration)?;
                 o.phase = Phase::AwaitAccept;
                 o.accept_id = accept;
-                o.context = len;
                 o.remote = element_count;
                 o.remote_known = true;
                 o.deadline = u64::MAX;
@@ -233,45 +229,46 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                     return Err(Error::Conflict);
                 }
                 let total = usize::try_from(total_length).map_err(|_| Error::TooLarge)?;
-                if total == 0
-                    || total > self.limits.bloom_bytes
-                    || total > self.operations[r.index].bloom.len()
+                let incoming = NonZeroUsize::new(total).ok_or(Error::InvalidInput)?;
+                let slot = &mut self.operations[r.index];
+                if total > self.limits.bloom_bytes
+                    || total > slot.bloom.limit()
                     || bits_per_element == 0
                     || bits_per_element > self.limits.hash_rounds
                     || data.is_empty()
                 {
                     return Err(Error::InvalidInput);
                 }
-                if old.rx_total == 0 && old.remote_known && element_count > old.remote {
-                    return Err(Error::InvalidInput);
-                }
-                if old.rx_total != 0
-                    && (old.rx_total != total
+                if let Some(expected) = old.incoming_bloom {
+                    if expected != incoming
                         || old.k != bits_per_element
                         || old.salt != mutator
                         || old.remote != element_count
-                        || old.remote_xor != element_xor)
-                {
-                    return Err(Error::Conflict);
+                        || old.remote_xor != element_xor
+                    {
+                        return Err(Error::Conflict);
+                    }
+                } else {
+                    if old.remote_known && element_count > old.remote {
+                        return Err(Error::InvalidInput);
+                    }
+                    if !slot.bloom.as_slice().is_empty() {
+                        return Err(Error::Conflict);
+                    }
                 }
-                let offset = if old.rx_total == 0 { 0 } else { old.rx };
+                let offset = slot.bloom.as_slice().len();
                 let end = offset.checked_add(data.len()).ok_or(Error::Overflow)?;
                 if end > total {
                     return Err(Error::Malformed);
                 }
-                self.operations[r.index].bloom[offset..end].copy_from_slice(data);
-                let o = self.operations[r.index]
-                    .state
-                    .as_mut()
-                    .ok_or(Error::StaleGeneration)?;
+                slot.bloom.append(data, total)?;
+                let o = slot.state.as_mut().ok_or(Error::StaleGeneration)?;
                 o.remote = element_count;
                 o.remote_known = true;
                 o.remote_xor = element_xor;
                 o.salt = mutator;
                 o.k = bits_per_element;
-                o.bloom = total;
-                o.rx_total = total;
-                o.rx = end;
+                o.incoming_bloom = Some(incoming);
                 if end == total {
                     self.reduce(r.index)?
                 }
@@ -288,7 +285,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                 if old.phase != Phase::Bloom && !empty_early {
                     return Err(Error::Conflict);
                 }
-                if old.rx_total != 0
+                if old.incoming_bloom.is_some()
                     || old.pending_peer.is_some()
                     || old.next != NextPeer::None
                     || old.build
@@ -299,7 +296,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                     if element_xor != [0; 64] {
                         return Err(Error::Conflict);
                     }
-                    self.operations[r.index].active.fill(0);
+                    self.operations[r.index].membership.clear_active();
                     if let Some(o) = self.operations[r.index].state.as_mut() {
                         o.count = 0;
                         o.xor = [0; 64]
@@ -364,9 +361,12 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             .input = Some(InputState { serial, ready });
         Ok(Delivery { source, serial })
     }
-    fn result_element(&self, index: usize, o: OperationState) -> Option<usize> {
-        let full = o.mode == ResultMode::Intersection;
-        if full
+    fn result_element(&self, index: usize, o: &OperationState) -> Option<ReportIndex> {
+        if matches!(o.phase, Phase::Failed | Phase::Canceled) {
+            return None;
+        }
+        let membership = &self.operations[index].membership;
+        if membership.mode() == ResultMode::Intersection
             && !matches!(
                 o.phase,
                 Phase::SendingDone | Phase::ReceivedDone | Phase::AwaitClose | Phase::Finished
@@ -374,33 +374,14 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         {
             return None;
         }
-        if matches!(o.phase, Phase::Failed | Phase::Canceled) {
-            return None;
-        }
-        (0..self.elements.len()).find(|i| {
-            bit(self.operations[index].members, *i)
-                && !bit(self.operations[index].reported, *i)
-                && (if full {
-                    bit(self.operations[index].active, *i)
-                } else {
-                    !bit(self.operations[index].active, *i)
-                })
-        })
+        membership.next_result()
     }
-    fn results_finished(&self, index: usize, o: OperationState) -> bool {
-        self.result_element(index, o).is_none() && o.pending_client.is_none()
+    fn results_finished(&self, index: usize, o: &OperationState) -> bool {
+        o.pending_client.is_none() && self.result_element(index, o).is_none()
     }
-    /// Prepare one immutable peer frame. The caller's bounded final allocation
-    /// must exist before this commits its original effect; no I/O occurs here.
-    pub fn prepare_peer<'a>(
-        &mut self,
-        operation: Operation<'id>,
-        out: &'a mut [u8],
-    ) -> Result<Option<Prepared<'a, 'id>>, Error> {
-        let r = self.op_ref(operation)?;
-        let mut o = self.operations[r.index]
-            .state
-            .ok_or(Error::StaleGeneration)?;
+    fn peer_output(&self, r: Reference) -> Result<Option<PeerOutput<'_>>, Error> {
+        let slot = &self.operations[r.index];
+        let o = slot.state.as_ref().ok_or(Error::StaleGeneration)?;
         if o.peer_dead
             || o.pending_peer.is_some()
             || matches!(
@@ -410,20 +391,18 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         {
             return Ok(None);
         }
-        if o.phase == Phase::SendingDone && self.results_finished(r.index, o) {
-            o.next = NextPeer::Done
-        }
-        let (context, data) = (
-            &self.operations[r.index].context[..o.context],
-            &self.operations[r.index].bloom[..o.bloom],
-        );
-        let (message, action) = match o.next {
+        let next = if o.phase == Phase::SendingDone && self.results_finished(r.index, o) {
+            NextPeer::Done
+        } else {
+            o.next
+        };
+        let (message, action) = match next {
             NextPeer::None => return Ok(None),
             NextPeer::Request => (
                 PeerMessage::OperationRequest {
                     element_count: o.count,
                     app_id: [0; 64],
-                    context: (!context.is_empty()).then_some(context),
+                    context: slot.context(),
                 },
                 Action::Request,
             ),
@@ -434,7 +413,8 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                 Action::Count,
             ),
             NextPeer::Bloom => {
-                let left = o.bloom.checked_sub(o.tx).ok_or(Error::StaleGeneration)?;
+                let data = slot.bloom.as_slice();
+                let left = data.len().checked_sub(o.tx).ok_or(Error::StaleGeneration)?;
                 let len = left.min(wire::BLOOM_FRAME_MAX - wire::BLOOM_PREFIX);
                 if len == 0 {
                     return Err(Error::StaleGeneration);
@@ -444,7 +424,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                         element_count: o.count,
                         element_xor: o.xor,
                         mutator: o.salt,
-                        total_length: u32::try_from(o.bloom).map_err(|_| Error::TooLarge)?,
+                        total_length: u32::try_from(data.len()).map_err(|_| Error::TooLarge)?,
                         bits_per_element: o.k,
                         data: &data[o.tx..o.tx + len],
                     },
@@ -462,13 +442,45 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                 Action::Done,
             ),
         };
-        let len = message.encoded_len()?;
-        if out.len() < len {
-            return Err(Error::Capacity);
-        }
+        Ok(Some(PeerOutput {
+            message,
+            action,
+            next,
+        }))
+    }
+    /// Required final inner frame length, without advancing the exchange.
+    ///
+    /// # Errors
+    /// Returns an error for a stale operation or an invalid frame size.
+    pub fn next_peer_output_len(&self, operation: Operation<'id>) -> Result<Option<usize>, Error> {
+        self.peer_output(self.op_ref(operation)?)?
+            .map(|output| output.message.encoded_len())
+            .transpose()
+    }
+    /// Prepare one immutable peer frame. The caller's bounded final allocation
+    /// must exist before this commits its original effect; no I/O occurs here.
+    pub fn prepare_peer<'a>(
+        &mut self,
+        operation: Operation<'id>,
+        out: &'a mut [u8],
+    ) -> Result<Option<Prepared<'a, 'id>>, Error> {
+        let r = self.op_ref(operation)?;
+        let Some(PeerOutput {
+            message,
+            action,
+            next,
+        }) = self.peer_output(r)?
+        else {
+            return Ok(None);
+        };
+        let source = self.source(
+            r,
+            self.operations[r.index]
+                .state
+                .ok_or(Error::StaleGeneration)?,
+        )?;
+        let len = message.encode(out)?;
         let serial = self.serial()?;
-        message.encode(out)?;
-        let source = self.source(r, o)?;
         let effect = Effect {
             operation,
             serial,
@@ -478,7 +490,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             .state
             .as_mut()
             .ok_or(Error::StaleGeneration)?;
-        state.next = o.next;
+        state.next = next;
         state.pending_peer = Some(EffectMeta {
             operation: r,
             serial,
@@ -491,7 +503,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             bytes: &out[..len],
         }))
     }
-    fn client_action(&self, index: usize, c: Reference, o: OperationState) -> Option<Action> {
+    fn client_action(&self, index: usize, c: Reference, o: &OperationState) -> Option<Action> {
         if o.pending_client.is_some() {
             return None;
         }
@@ -510,29 +522,20 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         if o.client != Some(c) || o.terminal || o.phase == Phase::Canceled {
             return None;
         }
-        if let Some(index) = self.result_element(index, o) {
-            return Some(Action::Element { index });
+        if let Some(report) = self.result_element(index, o) {
+            return Some(Action::Element(report));
         }
         if o.phase == Phase::Failed {
             return Some(Action::Terminal {
                 status: wire::FAILURE,
             });
         }
-        if matches!(o.phase, Phase::ReceivedDone | Phase::Finished)
-            && self.results_finished(index, o)
-        {
+        if matches!(o.phase, Phase::ReceivedDone | Phase::Finished) {
             return Some(Action::Terminal { status: wire::DONE });
         }
         None
     }
-    /// Prepare one original local result/suggestion. Independent operation cursors
-    /// share the MQ's one immutable output budget, without per-result payload Vecs.
-    pub fn prepare_client<'a>(
-        &mut self,
-        client: Client<'id>,
-        out: &'a mut [u8],
-    ) -> Result<Option<Prepared<'a, 'id>>, Error> {
-        let c = self.client_ref(client)?;
+    fn client_output(&self, c: Reference) -> Result<Option<ClientOutput<'_>>, Error> {
         if self.clients[c.index]
             .state
             .is_some_and(|s| s.pending.is_some())
@@ -541,35 +544,30 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         }
         for n in 0..self.operations.len() {
             let index = (self.client_cursor + n) % self.operations.len();
-            let Some(o) = self.operations[index].state else {
+            let slot = &self.operations[index];
+            let Some(o) = slot.state.as_ref() else {
                 continue;
             };
             let Some(action) = self.client_action(index, c, o) else {
                 continue;
             };
-            let r = Reference {
-                index,
-                serial: o.serial,
-            };
-            let response = match action {
+            let message = match action {
                 Action::Suggestion => Response::Request {
                     accept_id: o.accept_id,
                     peer: o.peer,
-                    context: (o.context != 0)
-                        .then_some(&self.operations[index].context[..o.context]),
+                    context: slot.context(),
                 },
-                Action::Element { index } => {
-                    let e = self.elements[index].state.ok_or(Error::StaleGeneration)?;
+                Action::Element(report) => {
+                    let element = self.elements.get(slot.membership.row_for_report(report))?;
                     Response::Result {
                         current_size: u64::from(o.count),
                         request_id: o.request_id,
-                        status: if o.mode == ResultMode::Intersection {
-                            wire::ADD_LOCAL
-                        } else {
-                            wire::DEL_LOCAL
+                        status: match slot.membership.mode() {
+                            ResultMode::Intersection => wire::ADD_LOCAL,
+                            ResultMode::Removed => wire::DEL_LOCAL,
                         },
-                        element_type: e.element_type,
-                        data: &self.elements[index].bytes[..e.len],
+                        element_type: element.element_type,
+                        data: element.data,
                     }
                 }
                 Action::Terminal { status } => Response::Result {
@@ -581,41 +579,75 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                 },
                 _ => return Err(Error::StaleGeneration),
             };
-            let len = response.encoded_len_with_layout(self.limits.result_layout)?;
-            if out.len() < len {
-                return Err(Error::Capacity);
-            }
-            let serial = self.serial()?;
-            response.encode_with_layout(out, self.limits.result_layout)?;
-            let pending = EffectMeta {
-                operation: r,
-                serial,
+            return Ok(Some(ClientOutput {
+                operation: Reference {
+                    index,
+                    serial: o.serial,
+                },
+                message,
                 action,
-                exposed: false,
-                queued: false,
-            };
-            self.operations[index]
-                .state
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .pending_client = Some(pending);
-            self.clients[c.index]
-                .state
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .pending = Some(pending);
-            self.client_cursor = (index + 1) % self.operations.len();
-            let effect = Effect {
-                operation: self.op(r),
-                serial,
-                destination: Destination::Client(client),
-            };
-            return Ok(Some(Prepared {
-                effect,
-                bytes: &out[..len],
             }));
         }
         Ok(None)
+    }
+    /// Required final IPC frame length, without advancing result selection.
+    ///
+    /// # Errors
+    /// Returns an error for a stale client or an invalid frame size.
+    pub fn next_client_output_len(&self, client: Client<'id>) -> Result<Option<usize>, Error> {
+        self.client_output(self.client_ref(client)?)?
+            .map(|output| {
+                output
+                    .message
+                    .encoded_len_with_layout(self.limits.result_layout)
+            })
+            .transpose()
+    }
+    /// Prepare one original local result/suggestion. Independent operation cursors
+    /// share the MQ's one immutable output budget, without per-result payload Vecs.
+    pub fn prepare_client<'a>(
+        &mut self,
+        client: Client<'id>,
+        out: &'a mut [u8],
+    ) -> Result<Option<Prepared<'a, 'id>>, Error> {
+        let c = self.client_ref(client)?;
+        let Some(ClientOutput {
+            operation,
+            message,
+            action,
+        }) = self.client_output(c)?
+        else {
+            return Ok(None);
+        };
+        let len = message.encode_with_layout(out, self.limits.result_layout)?;
+        let serial = self.serial()?;
+        let pending = EffectMeta {
+            operation,
+            serial,
+            action,
+            exposed: false,
+            queued: false,
+        };
+        self.operations[operation.index]
+            .state
+            .as_mut()
+            .ok_or(Error::StaleGeneration)?
+            .pending_client = Some(pending);
+        self.clients[c.index]
+            .state
+            .as_mut()
+            .ok_or(Error::StaleGeneration)?
+            .pending = Some(pending);
+        self.client_cursor = (operation.index + 1) % self.operations.len();
+        let effect = Effect {
+            operation: self.op(operation),
+            serial,
+            destination: Destination::Client(client),
+        };
+        Ok(Some(Prepared {
+            effect,
+            bytes: &out[..len],
+        }))
     }
     fn effect_ref(&self, effect: Effect<'id>) -> Result<(Reference, EffectMeta), Error> {
         let r = self.op_ref(effect.operation)?;
@@ -831,6 +863,9 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                 if !canceled {
                     match pending.action {
                         Action::Request | Action::Count => {
+                            if matches!(pending.action, Action::Request) {
+                                self.operations[r.index].clear_context();
+                            }
                             o.phase = Phase::CountSent;
                             o.next = NextPeer::None
                         }
@@ -838,7 +873,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                             o.tx = o.tx.checked_add(length).ok_or(Error::Overflow)?;
                             if last {
                                 o.next = NextPeer::None;
-                                o.bloom = 0;
+                                self.operations[r.index].bloom.clear();
                                 o.tx = 0;
                                 o.phase = Phase::Bloom
                             }
@@ -860,9 +895,12 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                     .pending = None;
                 o.pending_client = None;
                 match pending.action {
-                    Action::Suggestion => o.suggestion_sent = true,
-                    Action::Element { index } => {
-                        set_bit(self.operations[r.index].reported, index, true)
+                    Action::Suggestion => {
+                        self.operations[r.index].clear_context();
+                        o.suggestion_sent = true;
+                    }
+                    Action::Element(report) => {
+                        self.operations[r.index].membership.mark_reported(report);
                     }
                     Action::Terminal { status } => {
                         o.terminal = true;
@@ -926,7 +964,10 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             o.phase = Phase::Failed;
             o.failure = Some(reason)
         }
-        self.operations[r.index].state = Some(o);
+        let slot = &mut self.operations[r.index];
+        slot.bloom.clear();
+        slot.clear_context();
+        slot.state = Some(o);
         Ok(loss)
     }
     /// Actual local MQ stopped. Cancel its logical set/listener/operation effects
@@ -960,52 +1001,12 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
                 }
                 if o.client == Some(c) {
                     o.client = None;
-                    o.phase = Phase::Canceled;
-                    o.next = NextPeer::None;
-                    o.build = false;
-                    o.close = !o.peer_dead;
+                    slot.abort(Abort::Cancel);
                     loss.operations += 1
                 }
             }
         }
         self.clients[c.index].state = None;
         Ok(loss)
-    }
-}
-
-impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
-    /// Whether an actual local result/suggestion can now be prepared, without
-    /// allocating output or committing a new effect. This is not queue credit.
-    pub fn client_output_ready(&self, client: Client<'id>) -> Result<bool, Error> {
-        let c = self.client_ref(client)?;
-        if self.clients[c.index]
-            .state
-            .is_some_and(|s| s.pending.is_some())
-        {
-            return Ok(false);
-        }
-        Ok(self.operations.iter().enumerate().any(|(i, slot)| {
-            slot.state
-                .is_some_and(|o| self.client_action(i, c, o).is_some())
-        }))
-    }
-    /// Whether an actual peer frame can now be prepared, without allocating a
-    /// maximum-size buffer or changing its immutable output/effect ownership.
-    pub fn peer_output_ready(&self, operation: Operation<'id>) -> Result<bool, Error> {
-        let r = self.op_ref(operation)?;
-        let o = self.operations[r.index]
-            .state
-            .ok_or(Error::StaleGeneration)?;
-        if o.peer_dead
-            || o.pending_peer.is_some()
-            || matches!(
-                o.phase,
-                Phase::Failed | Phase::Canceled | Phase::Finished | Phase::ReceivedDone
-            )
-        {
-            return Ok(false);
-        }
-        Ok(o.next != NextPeer::None
-            || (o.phase == Phase::SendingDone && self.results_finished(r.index, o)))
     }
 }

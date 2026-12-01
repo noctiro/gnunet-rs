@@ -20,7 +20,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
     fn mark_exposed(&mut self, observe: &mut impl FnMut(Event<'id, 'cadet>)) -> Result<(), Error> {
         if let Some(p) = self.native.as_ref()
             && let Action::Data {
-                link,
+                flow,
                 effect,
                 retired,
             } = p.action
@@ -28,7 +28,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             if retired {
                 // Keep actual positive-prefix facts while the original pure
                 // source is retained for held input; never revive a lost source.
-                if self.links[link].as_ref().and_then(Link::peer).is_some() {
+                if self.links.get(flow).and_then(Link::peer).is_some() {
                     self.server.engine_mut().exposed(effect)?;
                 }
                 observe(Event::RetiredWrite {
@@ -52,22 +52,23 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             self.native = Some(p);
             return Err(Fault::StaleGeneration.into());
         }
+        let link = p.action.flow().and_then(|flow| self.links.flow_index(flow));
         match p.action {
-            Action::Open(i) => {
-                if let Some(a) = self.links[i].as_mut().and_then(|l| l.attachment.as_mut())
+            Action::Open(_) => {
+                if let Some(a) = link.and_then(|i| self.links[i].attachment_mut())
                     && let AttachmentState::Opening { progress, .. } = &mut a.state
-                    && let OpeningProgress::WritingCreate { until } = *progress
+                    && let OpeningProgress::WritingCreate(timer) = *progress
                 {
-                    *progress = OpeningProgress::WaitingForCredit { until };
+                    *progress = OpeningProgress::WaitingForCredit(timer);
                 }
             }
             Action::Data {
-                link,
+                flow,
                 effect,
                 retired,
             } => {
                 if retired {
-                    if self.links[link].as_ref().and_then(Link::peer).is_some() {
+                    if self.links.get(flow).and_then(Link::peer).is_some() {
                         self.server.engine_mut().exposed(effect)?;
                     }
                     observe(Event::RetiredWrite {
@@ -86,10 +87,14 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
                 }
             }
             Action::Ack(_) => {}
-            Action::Destroy(i) => {
+            Action::Destroy(_) => {
+                let i = link.ok_or(Fault::StaleGeneration)?;
                 self.lost_link(i, Fault::Closed, observe)?;
             }
             Action::Auxiliary => {}
+        }
+        if let Some(i) = link {
+            self.reconsider(i)?;
         }
         Ok(())
     }
@@ -99,11 +104,9 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         reason: Fault,
         observe: &mut impl FnMut(Event<'id, 'cadet>),
     ) -> Result<(), Error> {
-        let Some(l) = self.links.get_mut(i).and_then(Option::as_mut) else {
-            return Err(Fault::StaleGeneration.into());
-        };
-        l.input = None;
-        match l.attachment.take().map(|a| a.state) {
+        let flow = self.links[i].flow();
+        self.links.clear_input(i)?;
+        match self.links.detach(i)?.map(|a| a.state) {
             Some(AttachmentState::Bound(peer)) => {
                 let loss = self.server.engine_mut().peer_lost(peer, reason)?;
                 observe(Event::PeerLost(loss));
@@ -111,37 +114,45 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             Some(AttachmentState::Opening { open, .. }) => {
                 self.server.engine_mut().open_failed(open, reason)?;
             }
-            None => self.server.engine_mut().close_flow(l.flow, reason)?,
+            None => self.server.engine_mut().close_flow(flow, reason)?,
         }
         if let Some(p) = self.native.as_mut()
-            && let Action::Data { link, retired, .. } = &mut p.action
-            && *link == i
+            && let Action::Data {
+                flow: pending,
+                retired,
+                ..
+            } = &mut p.action
+            && *pending == flow
         {
             *retired = true;
         }
+        self.reconsider(i)?;
         Ok(())
     }
     fn remote_closed(&mut self, i: usize) -> Result<(), Error> {
-        let l = self.links[i].as_ref().ok_or(Fault::StaleGeneration)?;
-        let flow = l.flow;
+        let l = &mut self.links[i];
+        let flow = l.flow();
         let discard = self.stopping.is_some()
             || l.peer().is_none()
             || self.server.engine().flow_info(flow)?.phase == core::Phase::Closing;
         self.server.engine_mut().peer_ended(flow)?;
-        let l = self.links[i].as_mut().ok_or(Fault::StaleGeneration)?;
-        l.attachment
-            .as_mut()
+        l.attachment_mut()
             .ok_or(Fault::StaleGeneration)?
             .remote_closed = true;
         if discard {
-            l.input = None;
+            self.links.clear_input(i)?;
         }
         if let Some(p) = self.native.as_mut()
-            && let Action::Data { link, retired, .. } = &mut p.action
-            && *link == i
+            && let Action::Data {
+                flow: pending,
+                retired,
+                ..
+            } = &mut p.action
+            && *pending == flow
         {
             *retired = true;
         }
+        self.links.schedule(i, Work::Review);
         Ok(())
     }
     pub(super) fn backend_lost(
@@ -161,10 +172,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         }
         // The native owner detached its original MQ before minting this report.
         for i in 0..self.links.len() {
-            if self.links[i]
-                .as_ref()
-                .is_some_and(|l| l.attachment.is_some())
-            {
+            if self.links[i].attachment().is_some() {
                 self.lost_link(i, reason, observe)?;
             }
         }
@@ -212,34 +220,35 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             cadet::Step::Connected(epoch) => observe(Event::BackendConnected(epoch)),
             cadet::Step::Written(w) => self.written(w.transmit, observe)?,
             cadet::Step::Credit { channel, .. } => {
-                if self.find(channel).is_none() {
-                    return Err(Fault::StaleGeneration.into());
-                }
+                let i = self
+                    .links
+                    .channel_index(channel)
+                    .ok_or(Fault::StaleGeneration)?;
+                self.links.notify(i);
             }
             cadet::Step::Data(frame) => {
-                let Some(i) = self.find(frame.channel()) else {
+                let Some(i) = self.links.channel_index(frame.channel()) else {
                     return Err(Fault::StaleGeneration.into());
                 };
-                let l = self.links[i].as_mut().ok_or(Fault::StaleGeneration)?;
+                let l = &self.links[i];
                 if l.remote_closed()
                     || self.stopping.is_some()
-                    || self.server.engine().flow_info(l.flow)?.phase == core::Phase::Closing
+                    || self.server.engine().flow_info(l.flow())?.phase == core::Phase::Closing
                 {
-                    l.input = None;
+                    self.links.clear_input(i)?;
                     return Ok(true);
                 }
-                if l.input.is_some() {
-                    return Err(Fault::Conflict.into());
-                }
-                l.input = Some(Input {
-                    frame,
-                    offset: 0,
-                    processing: None,
-                    until: Self::deadline(self.limits.input_timeout)?,
-                });
+                self.links.admit_input(
+                    i,
+                    Input {
+                        frame,
+                        offset: 0,
+                        processing: None,
+                    },
+                )?;
             }
             cadet::Step::Destroyed(channel) => {
-                if let Some(i) = self.find(channel) {
+                if let Some(i) = self.links.channel_index(channel) {
                     self.remote_closed(i)?;
                 }
             }
@@ -278,17 +287,14 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         &mut self,
         i: usize,
         observe: &mut impl FnMut(Event<'id, 'cadet>),
-    ) -> Result<bool, Error> {
-        let l = self.links[i].as_ref().ok_or(Fault::StaleGeneration)?;
+    ) -> Result<(), Error> {
+        let l = &mut self.links[i];
         if l.discovery.is_some() {
-            return Ok(false);
+            return Ok(());
         }
-        let d = self.server.engine_mut().discovery_request(l.flow)?;
-        self.links[i]
-            .as_mut()
-            .ok_or(Fault::StaleGeneration)?
-            .discovery = Some(Discovery {
-            request: d,
+        let d = self.server.engine_mut().discovery_request(l.flow())?;
+        l.discovery = Some(Discovery {
+            token: d.discovery,
             queued: false,
         });
         match self.limits.discovery {
@@ -309,13 +315,10 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
                 self.server.engine_mut().discovery_queued(d.discovery)?;
                 if let Some(p) = selected {
                     self.server.engine_mut().select_exit(d.discovery, p.peer)?;
-                    self.links[i]
-                        .as_mut()
-                        .ok_or(Fault::StaleGeneration)?
-                        .selected_route = Some(PeerRoute {
+                    l.select(PeerRoute {
                         identity: p.peer,
                         af: p.af,
-                    });
+                    })?;
                     self.report.configured = self.report.configured.saturating_add(1);
                 } else {
                     self.server
@@ -323,46 +326,37 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
                         .discovery_failed(d.discovery, Fault::Unavailable)?;
                 }
                 self.server.engine_mut().retire_discovery(d.discovery)?;
-                self.links[i]
-                    .as_mut()
-                    .ok_or(Fault::StaleGeneration)?
-                    .discovery = None;
+                l.discovery = None;
+                self.reconsider(i)?;
             }
         }
-        Ok(true)
+        Ok(())
     }
     fn open_link(&mut self, i: usize) -> Result<bool, Error> {
         if self.native.is_some() || self.cadet.epoch().is_none() {
             return Ok(false);
         }
-        let l = self.links[i].as_ref().ok_or(Fault::StaleGeneration)?;
-        if l.attachment.is_some() {
+        let l = &self.links[i];
+        if l.attachment().is_some() {
             return Ok(false);
         }
-        let until = Self::deadline(self.limits.cadet_send_timeout)?;
-        let request = self.server.engine_mut().open_request(l.flow)?;
-        let route = PeerRoute::for_open(l.selected_route, request.peer, self.profiles)?;
+        let flow = l.flow();
+        let selected = l.selected();
+        self.links.reserve_open()?;
+        let request = self.server.engine_mut().open_request(flow)?;
+        let route = PeerRoute::for_open(selected, request.peer, self.profiles)?;
         self.server.engine_mut().can_queue_open(request.open)?;
         match self.cadet.open(route.identity, request.port) {
             Ok(channel) => {
                 let tx = self.cadet.pending_transmit().ok_or(Fault::NotReady)?;
                 self.server.engine_mut().open_queued(request.open)?;
-                let l = self.links[i].as_mut().ok_or(Fault::StaleGeneration)?;
-                l.selected_route = None;
-                l.attachment = Some(Attachment {
-                    channel,
-                    state: AttachmentState::Opening {
-                        open: request.open,
-                        route,
-                        progress: OpeningProgress::WritingCreate { until },
-                    },
-                    remote_closed: false,
-                });
-                self.pending(tx, Action::Open(i))?;
+                self.links.attach(i, channel, request.open, route)?;
+                self.pending(tx, Action::Open(flow))?;
                 Ok(true)
             }
             Err(cadet::Error::Protocol(Fault::WouldBlock | Fault::NotReady)) => {
                 self.server.engine_mut().reject_open(request.open)?;
+                self.links.schedule(i, Work::Transmit);
                 Ok(false)
             }
             Err(e) => {
@@ -373,22 +367,21 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             }
         }
     }
-    fn bind_link(&mut self, i: usize) -> Result<bool, Error> {
-        let l = self.links[i].as_mut().ok_or(Fault::StaleGeneration)?;
-        let Some(a) = l.attachment.as_mut().filter(|a| !a.remote_closed) else {
-            return Ok(false);
+    fn bind_link(&mut self, i: usize) -> Result<(), Error> {
+        let Some(a) = self.links[i].attachment().filter(|a| !a.remote_closed) else {
+            return Ok(());
         };
         let AttachmentState::Opening {
             open,
             route,
-            progress: OpeningProgress::WaitingForCredit { .. },
+            progress: OpeningProgress::WaitingForCredit(_),
         } = &a.state
         else {
-            return Ok(false);
+            return Ok(());
         };
-        let info = self.cadet.channel_info(a.channel)?;
+        let info = self.cadet.channel_info(a.channel())?;
         if info.closing || info.send_credit == 0 {
-            return Ok(false);
+            return Ok(());
         }
         // This current actual service source granted real credit for this exact
         // requested endpoint. No plaintext/CID field or queued CREATE binds it.
@@ -396,37 +389,38 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             .server
             .engine_mut()
             .bind_peer(*open, info.peer, route.af)?;
-        a.state = AttachmentState::Bound(peer);
-        Ok(true)
+        self.links.bind(i, peer)?;
+        self.links.schedule(i, Work::Transmit);
+        Ok(())
     }
     fn send_link(&mut self, i: usize) -> Result<bool, Error> {
         if self.native.is_some() {
             return Ok(false);
         }
-        let l = self.links[i].as_ref().ok_or(Fault::StaleGeneration)?;
-        let Some(Attachment {
-            channel,
-            state: AttachmentState::Bound(peer),
-            remote_closed: false,
-        }) = l.attachment.as_ref()
-        else {
+        let l = &self.links[i];
+        let Some(attachment) = l.attachment().filter(|a| !a.remote_closed) else {
             return Ok(false);
         };
-        if self.cadet.channel_info(*channel)?.send_credit == 0 {
+        let AttachmentState::Bound(peer) = attachment.state else {
+            return Ok(false);
+        };
+        let channel = attachment.channel();
+        let flow = l.flow();
+        if self.cadet.channel_info(channel)?.send_credit == 0 {
             return Ok(false);
         }
-        let Some(prepared) = self.server.engine_mut().prepare_peer(*peer)? else {
+        let Some(prepared) = self.server.engine_mut().prepare_peer(peer)? else {
             return Ok(false);
         };
         let effect = prepared.effect;
-        let result = self.cadet.send(*channel, 0, prepared.bytes);
+        let result = self.cadet.send(channel, 0, prepared.bytes);
         match result {
             Ok(tx) => {
                 self.server.engine_mut().queued(effect)?;
                 self.pending(
                     tx,
                     Action::Data {
-                        link: i,
+                        flow,
                         effect,
                         retired: false,
                     },
@@ -435,6 +429,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             }
             Err(cadet::Error::Protocol(Fault::WouldBlock | Fault::NotReady)) => {
                 self.server.engine_mut().reject_prepared(effect)?;
+                self.links.schedule(i, Work::Transmit);
                 Ok(false)
             }
             Err(e) => {
@@ -444,83 +439,105 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             }
         }
     }
-    fn close_link(&mut self, i: usize) -> Result<bool, Error> {
-        if self.native.is_some() {
-            return Ok(false);
+    fn destroy_link(&mut self, i: usize) -> Result<bool, Error> {
+        let link = &self.links[i];
+        let channel = link.attachment().ok_or(Fault::StaleGeneration)?.channel();
+        let flow = link.flow();
+        let tx = self.cadet.destroy(channel)?;
+        self.pending(tx, Action::Destroy(flow))?;
+        Ok(true)
+    }
+    fn expire_open(&mut self, i: usize) -> Result<(), Error> {
+        self.links.expire_open(i)?;
+        self.fail_flow(i, Fault::Deadline)
+    }
+    fn review_link(
+        &mut self,
+        i: usize,
+        now: Instant,
+        observe: &mut impl FnMut(Event<'id, 'cadet>),
+    ) -> Result<(), Error> {
+        let link = &self.links[i];
+        let flow = link.flow();
+        let phase = self.server.engine().flow_info(flow)?.phase;
+        if self.stopping.is_some() && phase != core::Phase::Closing {
+            return self.fail_flow(i, Fault::Closed);
         }
-        let l = self.links[i].as_ref().ok_or(Fault::StaleGeneration)?;
-        if let Some(a) = &l.attachment {
-            let tx = self.cadet.destroy(a.channel)?;
-            self.pending(tx, Action::Destroy(i))?;
-            Ok(true)
-        } else if let Some(d) = l.discovery {
-            if !d.queued {
-                self.server
-                    .engine_mut()
-                    .retire_discovery(d.request.discovery)?;
-                self.links[i]
-                    .as_mut()
-                    .ok_or(Fault::StaleGeneration)?
-                    .discovery = None;
-                Ok(true)
-            } else {
-                Ok(false)
+        if self.links.open_due(i, now) {
+            return self.expire_open(i);
+        }
+        if link.remote_closed() {
+            if phase == core::Phase::Closing {
+                self.links.clear_input(i)?;
             }
-        } else {
-            Ok(false)
+            if !self.links[i].has_input()
+                && !self
+                    .native
+                    .as_ref()
+                    .is_some_and(|p| p.action.flow() == Some(flow))
+            {
+                self.lost_link(i, Fault::Closed, observe)?;
+            }
+            return Ok(());
         }
+        match phase {
+            core::Phase::Discovering => {
+                self.offer_discovery(i, observe)?;
+            }
+            core::Phase::Opening => {
+                self.bind_link(i)?;
+            }
+            core::Phase::NeedOpen | core::Phase::Ready => self.links.schedule(i, Work::Transmit),
+            core::Phase::Closing => {
+                if link.attachment().is_some() {
+                    self.links.schedule(i, Work::Transmit);
+                } else if let Some(discovery) = link.discovery {
+                    if !discovery.queued {
+                        self.server.engine_mut().retire_discovery(discovery.token)?;
+                        self.links[i].discovery = None;
+                        self.reconsider(i)?;
+                    }
+                } else {
+                    self.reconsider(i)?;
+                }
+            }
+        }
+        Ok(())
     }
     pub(super) fn work(
         &mut self,
         observe: &mut impl FnMut(Event<'id, 'cadet>),
     ) -> Result<bool, Error> {
-        for _ in 0..self.links.len() {
-            let i = self.cursor;
-            self.cursor = (self.cursor + 1) % self.links.len();
-            let Some(l) = self.links[i].as_mut() else {
-                continue;
-            };
-            let phase = self.server.engine().flow_info(l.flow)?.phase;
-            if self.stopping.is_some() && phase != core::Phase::Closing {
-                self.fail_flow(i, Fault::Closed)?;
-                return Ok(true);
+        self.collect_closures()?;
+        let mut activity = false;
+        if self.links.has_openings() || self.links.has_work(Work::Review) {
+            let now = Instant::now();
+            if let Some(i) = self.links.expired_open(now)? {
+                self.expire_open(i)?;
+                activity = true;
             }
-            if let Some(a) = l.attachment.as_mut()
-                && a.state
-                    .open_deadline()
-                    .is_some_and(|at| Instant::now() >= at)
-                && let AttachmentState::Opening { progress, .. } = &mut a.state
-            {
-                *progress = OpeningProgress::Expired;
-                self.fail_flow(i, Fault::Deadline)?;
-                return Ok(true);
-            }
-            if l.remote_closed() {
-                if phase == core::Phase::Closing {
-                    self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = None;
-                }
-                if self.links[i].as_ref().is_some_and(|l| l.input.is_some())
-                    || self
-                        .native
-                        .as_ref()
-                        .is_some_and(|p| p.action.link() == Some(i))
-                {
-                    continue;
-                }
-                self.lost_link(i, Fault::Closed, observe)?;
-                return Ok(true);
-            }
-            let progressed = match phase {
-                core::Phase::Discovering => self.offer_discovery(i, observe)?,
-                core::Phase::NeedOpen => self.open_link(i)?,
-                core::Phase::Opening => self.bind_link(i)?,
-                core::Phase::Ready => self.send_link(i)?,
-                core::Phase::Closing => self.close_link(i)?,
-            };
-            if progressed {
-                return Ok(true);
+            if let Some(i) = self.links.take_work(Work::Review) {
+                self.review_link(i, now, observe)?;
+                activity = true;
             }
         }
-        Ok(false)
+        if self.native.is_none()
+            && self.cadet.epoch().is_some()
+            && let Some(i) = self.links.take_work(Work::Transmit)
+        {
+            let link = &self.links[i];
+            let sent = match self.server.engine().flow_info(link.flow())?.phase {
+                core::Phase::NeedOpen => self.open_link(i)?,
+                core::Phase::Ready => self.send_link(i)?,
+                core::Phase::Closing => self.destroy_link(i)?,
+                _ => return Err(Fault::Conflict.into()),
+            };
+            // A candidate that had no data or credit cannot block another flow.
+            // An original MQ refusal instead waits for the next native event.
+            activity |= sent
+                || (self.links.has_work(Work::Transmit)
+                    && !self.links.is_queued_for(i, Work::Transmit));
+        }
+        Ok(activity)
     }
 }

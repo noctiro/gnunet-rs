@@ -118,7 +118,8 @@ before invoking caller wake code so reentrant retirement cannot join itself.
 Wakes are coalesced to one notifier and one pending wake per registration.
 
 Each poll attempts at most one native packet operation. Input is copied from
-one complete receive-ring loan, which is always released. Oversized packets
+one complete receive-ring loan into the reusable host slot. The native ring entry
+is released before the host lends its slot to the caller. Oversized packets
 are discarded and reported as rejected input. The packet bound is 65535 bytes.
 
 A full send ring admits no bytes. The original immutable packet and deadline

@@ -24,8 +24,8 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UdpSocket,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
     time::Instant,
 };
 type E = Box<dyn std::error::Error>;
@@ -47,6 +47,14 @@ fn clock_utc() -> Result<AbsoluteTime, gnunet_types::Error> {
 fn budget_utc() -> Result<AbsoluteTime, gnunet_types::Error> {
     Ok(AbsoluteTime::from_micros(1_000_000_000))
 }
+static DISPATCH_UTC_FAIL: AtomicBool = AtomicBool::new(false);
+fn dispatch_utc() -> Result<AbsoluteTime, gnunet_types::Error> {
+    if DISPATCH_UTC_FAIL.load(Ordering::Relaxed) {
+        Err(gnunet_types::Error::TimeUncertain)
+    } else {
+        budget_utc()
+    }
+}
 fn request(id: u32) -> Result<Vec<u8>, gnunet_types::Error> {
     let name = format!("n{id}.example");
     let r = Request::forward(WireId::from_native(id), Family::V4, name.as_bytes())?;
@@ -54,7 +62,7 @@ fn request(id: u32) -> Result<Vec<u8>, gnunet_types::Error> {
     r.encode(gnunet_resolver_host::startup::native_family()?, &mut bytes)?;
     Ok(bytes)
 }
-async fn frame(s: &mut UnixStream) -> Result<Vec<u8>, E> {
+async fn frame(s: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, E> {
     let mut header = [0; 4];
     s.read_exact(&mut header).await?;
     let len = u16::from_be_bytes([header[0], header[1]]) as usize;
@@ -139,6 +147,70 @@ async fn driven<I: Idna, F: Future>(
     })
     .await
 }
+
+#[test]
+fn retained_tcp_frame_survives_dispatch_clock_refusals_and_queued_output_wakes() -> Result<(), E> {
+    rt()?.block_on(async {
+        use gnunet_resolver_host::{HostError, Progress};
+        use gnunet_types::{Duration as Retry, Error};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut client = TcpStream::connect(listener.local_addr()?).await?;
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        setup!(host, dispatch_utc);
+        host.add_dns_endpoint(udp.local_addr()?)?;
+        host.set_dns_retry(Retry(100_000_000))?;
+        let accepted = poll_fn(|cx| Listener::Tcp(&listener).poll_canonical_connection(cx)).await?;
+        assert!(host.admit(accepted, |_| {})?);
+
+        // Park the socket before sending its only request.
+        let until = Instant::now() + Duration::from_millis(5);
+        assert_eq!(
+            host.drive(&[], Some(until), |_| {}).await?,
+            Progress::WaitDeadline
+        );
+        DISPATCH_UTC_FAIL.store(true, Ordering::Relaxed);
+        client.write_all(&request(7)?).await?;
+        for _ in 0..2 {
+            let until = Instant::now() + Duration::from_secs(1);
+            assert!(matches!(
+                host.drive(&[], Some(until), |_| {}).await,
+                Err(HostError::Clock(Error::TimeUncertain))
+            ));
+        }
+        assert_eq!(host.report().requests, 0);
+        assert_eq!(host.pending_lookups(), 0);
+
+        DISPATCH_UTC_FAIL.store(false, Ordering::Relaxed);
+        let mut query = [0; 512];
+        let (n, peer) = driven(&mut host, &[], udp.recv_from(&mut query)).await??;
+        let until = Instant::now() + Duration::from_millis(5);
+        assert_eq!(
+            host.drive(&[], Some(until), |_| {}).await?,
+            Progress::WaitDeadline
+        );
+        assert_eq!(host.report().requests, 1);
+        assert_eq!(host.pending_tx_bytes(), 0);
+        // Only UDP will wake the host. The previously idle client needs a TX
+        // turn when its original lookup's output enters the empty queue.
+        udp.send_to(&answer(&query[..n]), peer).await?;
+        driven(&mut host, &[], async {
+            let address = frame(&mut client).await?;
+            assert_eq!(&address[4..8], &7u32.to_ne_bytes());
+            assert_eq!(&address[8..], &[192, 0, 2, 9]);
+            let end = frame(&mut client).await?;
+            assert_eq!(&end[4..], &7u32.to_ne_bytes());
+            Ok::<_, E>(())
+        })
+        .await??;
+        assert_eq!(host.report().requests, 1);
+        assert_eq!(host.report().udp_sends, 1);
+        assert_eq!(host.pending_lookups(), 0);
+        host.shutdown(ShutdownMode::Immediate)?;
+        Ok(())
+    })
+}
+
 #[test]
 fn eof_cleans_more_than_one_effect_budget_without_external_wakeup() -> Result<(), E> {
     rt()?.block_on(async {

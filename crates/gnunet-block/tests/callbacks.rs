@@ -1,8 +1,8 @@
 //! Exercise the actual safe public plugin callback interface and owned lifetime.
 use gnunet_block::{
-    BlockType, GroupState, Hash, ReplyEvaluation, ReturnValue,
+    BlockType, GroupState, Hash, Reply, ReplyEvaluation, ReturnValue,
     bloom::{BloomGroup, NativeEndian},
-    callbacks::{CallbackContext, PluginFunctions, Reply},
+    callbacks::{CallbackContext, PluginFunctions},
     plugins::{Clock, Context, GroupSizing, KeyResult, Plugin, Work},
     pow,
 };
@@ -100,7 +100,7 @@ impl PluginFunctions for Extension<'_> {
             return Ok(ReplyEvaluation::Irrelevant);
         }
         Ok(
-            if gnunet_block::bloom::test_and_set(group, &hash512(request.block)) {
+            if gnunet_block::bloom::test_and_set(group, &hash512(request.block())) {
                 ReplyEvaluation::Duplicate
             } else {
                 ReplyEvaluation::More
@@ -153,14 +153,14 @@ fn custom_plugin_callbacks_preserve_inputs_first_match_and_owning_drop() -> Resu
     let mut hello = [];
     let mut memory = [];
     let mut work = Work {
-        hello: &mut hello,
+        hello: gnunet_hello::Scratch::Fixed(&mut hello),
         hello_limits: gnunet_hello::Limits {
             maximum_input_bytes: 0,
             maximum_address_bytes: 0,
             maximum_addresses: 0,
         },
         hello_profile: gnunet_hello::SignatureProfile::Gnunet029,
-        pow: &mut memory,
+        pow: gnunet_block::revocation::Scratch::Fixed(&mut memory),
     };
     let mut now = || 123;
     assert_eq!(
@@ -176,11 +176,7 @@ fn custom_plugin_callbacks_preserve_inputs_first_match_and_owning_drop() -> Resu
         .create_group(kind, 8, Some(&[0; 4]), 0, &mut bytes)?
         .ok_or(Error::NotReady)?;
     assert_eq!(group.block_type(), kind);
-    let request = Reply {
-        query: &q,
-        xquery: Some(b"exact\0"),
-        block: b"reply",
-    };
+    let request = Reply::new(&q, Some(b"exact\0"), b"reply");
     assert_eq!(
         ctx.check_reply(kind, Some(&mut group), request, &mut work, &mut now)?,
         ReplyEvaluation::More

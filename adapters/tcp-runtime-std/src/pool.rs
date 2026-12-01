@@ -1,13 +1,15 @@
+mod backing;
+use self::backing::Backing;
 use crate::NativeConnect;
 use gnunet_crypto::{EddsaPublicKey, Entropy};
 use gnunet_service_runtime::connection::Connection;
 use gnunet_tcp_communicator_core::{
-    registry::{Instance, Pending, Registry, Slot},
-    session::{Buffers, Effect, Identity, Phase, Policy, ResultKind, Scope, Session, Time},
+    registry::{Instance, Pending, Registry},
+    session::{Effect, Identity, Phase, Policy, ResultKind, Scope, Session, Time},
 };
 use gnunet_tcp_communicator_host::{
-    Capacity, Clock, Communicator, CreateId, CreateRequest, HandshakeBounds, HostError,
-    ManagerCapacity, NativeAdmission, OwnedFailure, Progress, SessionId,
+    AdmissionMark, Capacity, Clock, Communicator, CreateId, CreateRequest, HandshakeBounds,
+    HostError, ManagerCapacity, NativeAdmission, OwnedFailure, Progress, RetiredSession, SessionId,
 };
 use gnunet_types::Error;
 use std::{
@@ -40,8 +42,8 @@ impl std::fmt::Display for AdmissionError {
     }
 }
 impl std::error::Error for AdmissionError {}
-/// Caller-owned backing is borrowed once, then returned from every closed
-/// Session. Active capacity stays fixed; there is no total-generation budget.
+/// Borrow the identity and registry scope for one generation. The pool
+/// provides storage for up to the configured number of active sessions.
 pub struct Setup<'a, Services = [Connection; 2]> {
     /// Actual connected PEERSTORE and TRANSPORT MQs, in that order.
     pub services: Services,
@@ -49,11 +51,6 @@ pub struct Setup<'a, Services = [Connection; 2]> {
     pub identity: Identity<'a>,
     /// One original registry scope; old tokens prevent resetting this scope.
     pub scope: &'a mut Scope,
-    /// Fixed parent plus physical-generation metadata; length is checked twice
-    /// the physical Session limit. This does not allocate additional payloads.
-    pub slots: &'a mut [Slot],
-    /// Once-allocated unique backing for each active slot.
-    pub buffers: Vec<Buffers<'a>>,
     /// Original official crypto/timer defaults or explicit caller policy.
     pub policy: Policy,
     /// Physical IPC bounds.
@@ -71,7 +68,7 @@ pub struct Reversal<'pool> {
     id: Instance<'pool>,
     peer: EddsaPublicKey,
     remote: Ipv4Addr,
-    first_session: u64,
+    admission_mark: AdmissionMark,
 }
 impl<'pool> Reversal<'pool> {
     /// Exact original registry allocation.
@@ -87,10 +84,6 @@ impl<'pool> Reversal<'pool> {
         self.remote
     }
 }
-struct Active {
-    id: SessionId,
-    sequence: u64,
-}
 /// Actual manager progress or release of one original closed generation.
 #[derive(Debug)]
 pub enum PoolProgress {
@@ -104,8 +97,7 @@ pub enum PoolProgress {
 pub struct Pool<'a> {
     manager: Communicator<'a>,
     registry: Registry<'a>,
-    free: Vec<Buffers<'a>>,
-    active: Vec<Active>,
+    backing: Backing<'a>,
     identity: Identity<'a>,
     policy: Policy,
     socket_policy: gnunet_service_runtime::network::SocketPolicy,
@@ -114,19 +106,16 @@ pub struct Pool<'a> {
     epoch: Option<crate::epoch::Epoch>,
     touched: bool,
     retiring: bool,
-    next_session: u64,
 }
 impl<'a> Pool<'a> {
-    /// Consume genuinely connected service owners and one fixed caller backing
-    /// set. Failed setup closes these newly transferred physical resources.
+    /// Consume genuinely connected service owners. Failed setup closes these
+    /// newly transferred physical resources.
     pub fn new(setup: Setup<'a>) -> Result<Self, HostError> {
         let manager = Communicator::new(setup.services, setup.ipc, setup.capacity)?;
         Self::from_manager(Setup {
             services: manager,
             identity: setup.identity,
             scope: setup.scope,
-            slots: setup.slots,
-            buffers: setup.buffers,
             policy: setup.policy,
             ipc: setup.ipc,
             capacity: setup.capacity,
@@ -150,8 +139,6 @@ impl<'a> Pool<'a> {
             services: manager,
             identity: setup.identity,
             scope: setup.scope,
-            slots: setup.slots,
-            buffers: setup.buffers,
             policy: setup.policy,
             ipc: setup.ipc,
             capacity: setup.capacity,
@@ -163,27 +150,21 @@ impl<'a> Pool<'a> {
             services,
             identity,
             scope,
-            slots,
-            buffers,
             policy,
-            ipc: _,
+            ipc,
             capacity,
             disable_v6,
         } = setup;
         let metadata = capacity.sessions.checked_mul(2).ok_or(Error::Capacity)?;
-        if capacity.sessions == 0 || slots.len() != metadata || buffers.len() != capacity.sessions {
+        if capacity.sessions == 0 {
             return Err(Error::InvalidInput.into());
         }
-        let mut active = Vec::new();
-        active
-            .try_reserve_exact(capacity.sessions)
-            .map_err(|_| Error::Capacity)?;
+        let backing = Backing::new(policy.max_backpressure, ipc.callbacks)?;
         let manager = services;
         Ok(Self {
             manager,
-            registry: Registry::new(scope, slots, disable_v6),
-            free: buffers,
-            active,
+            registry: Registry::owned(scope, metadata, disable_v6)?,
+            backing,
             identity,
             policy,
             socket_policy: Default::default(),
@@ -192,7 +173,6 @@ impl<'a> Pool<'a> {
             epoch: None,
             touched: false,
             retiring: false,
-            next_session: 0,
         })
     }
     pub(crate) fn with_socket_policy(
@@ -286,8 +266,7 @@ impl<'a> Pool<'a> {
         let Self {
             manager,
             registry,
-            free,
-            active,
+            backing,
             identity,
             policy,
             socket_policy,
@@ -296,7 +275,6 @@ impl<'a> Pool<'a> {
             epoch: _,
             touched,
             retiring,
-            next_session,
         } = self;
         match manager.into_resources() {
             Ok(resources) => Ok((resources, crate::epoch::Quiescent { epoch })),
@@ -305,8 +283,7 @@ impl<'a> Pool<'a> {
                 value: Self {
                     manager: rejected.value,
                     registry,
-                    free,
-                    active,
+                    backing,
                     identity,
                     policy,
                     socket_policy,
@@ -315,7 +292,6 @@ impl<'a> Pool<'a> {
                     epoch: Some(epoch),
                     touched,
                     retiring,
-                    next_session,
                 },
             }),
         }
@@ -328,17 +304,17 @@ impl<'a> Pool<'a> {
     /// Number of original live physical generations, never authenticated peers.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.active.len()
+        self.manager.len()
     }
     /// Whether no original session generation remains.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.active.is_empty()
+        self.manager.is_empty()
     }
-    /// Available original backing sets, independent of queue or wire credit.
+    /// Remaining physical session slots, independent of queue or wire credit.
     #[must_use]
     pub fn available(&self) -> usize {
-        self.free.len()
+        self.capacity - self.len()
     }
     /// Inspect actual phase/crypto state for this original manager token.
     pub fn core(&self, id: &SessionId) -> Result<&Session<'a>, Error> {
@@ -409,10 +385,7 @@ impl<'a> Pool<'a> {
         if self.retiring {
             return Err(Error::Closed);
         }
-        if self.free.is_empty()
-            || self.active.len() == self.capacity
-            || self.next_session == u64::MAX
-        {
+        if self.available() == 0 {
             Err(Error::Capacity)
         } else {
             Ok(())
@@ -433,8 +406,8 @@ impl<'a> Pool<'a> {
             core.acknowledge(ticket, ResultKind::Success, time, entropy)?;
         }
         self.registry.retire(&core)?;
-        self.free
-            .push((*core).into_buffers().map_err(|r| r.reason)?);
+        self.backing
+            .recycle((*core).into_buffers().map_err(|r| r.reason)?);
         Ok(())
     }
     /// Reserve one original port-zero intent without opening a socket or
@@ -465,7 +438,7 @@ impl<'a> Pool<'a> {
             id,
             peer,
             remote: *remote.ip(),
-            first_session: self.next_session,
+            admission_mark: self.manager.admission_mark(),
         })
     }
     /// The only submission gate: this same original intent must still be Planned.
@@ -503,7 +476,7 @@ impl<'a> Pool<'a> {
             .reversal_admitted(original.id, receipt.admitted_at())?;
         // A Session that predates this actual NAT admission cannot stand in for
         // a new authentication event, even if the intent waited for NAT credit.
-        original.first_session = self.next_session;
+        original.admission_mark = self.manager.admission_mark();
         Ok(())
     }
     /// Inspect the exact original pending generation, without granting submission.
@@ -523,12 +496,7 @@ impl<'a> Pool<'a> {
         id: &SessionId,
         now: u64,
     ) -> Result<(), Error> {
-        let active = self
-            .active
-            .iter()
-            .find(|active| &active.id == id)
-            .ok_or(Error::Stale)?;
-        if active.sequence <= original.first_session {
+        if !original.admission_mark.precedes(id) {
             return Err(Error::Stale);
         }
         self.registry
@@ -538,10 +506,8 @@ impl<'a> Pool<'a> {
     /// Established through its original replay/challenge checks. Other prototypes and other same-IP peers are skipped.
     pub fn complete_reversal(&mut self, original: &Reversal<'a>, now: u64) -> Result<bool, Error> {
         self.registry.reversal_current(original.id)?;
-        for active in &self.active {
-            let core = self.manager.core(&active.id)?;
-            if active.sequence <= original.first_session
-                || core.phase() != Phase::Established
+        for core in self.manager.sessions_after(&original.admission_mark)? {
+            if core.phase() != Phase::Established
                 || core.authenticated_target() != Some(original.peer)
             {
                 continue;
@@ -554,6 +520,43 @@ impl<'a> Pool<'a> {
         }
         Ok(false)
     }
+    fn prepare_session<T>(
+        &mut self,
+        instance: Instance<'a>,
+        native: T,
+        time: Time,
+        entropy: &mut impl Entropy,
+    ) -> Result<(Box<Session<'a>>, T), AdmissionError> {
+        let admission = self.registry.session(instance)?;
+        let buffers = match self.backing.acquire() {
+            Ok(buffers) => buffers,
+            Err(error) => {
+                drop(native);
+                self.registry
+                    .cancel(admission)
+                    .map_err(|rejected| rejected.reason)?;
+                return Err(error.into());
+            }
+        };
+        match Session::managed(
+            admission,
+            self.identity,
+            buffers,
+            self.policy,
+            time,
+            entropy,
+        ) {
+            Ok(core) => Ok((Box::new(core), native)),
+            Err(rejected) => {
+                drop(native);
+                let (admission, buffers) = rejected.value;
+                self.registry.cancel(admission).map_err(|r| r.reason)?;
+                self.backing.recycle(buffers);
+                Err(rejected.reason.into())
+            }
+        }
+    }
+
     fn admit_registered(
         &mut self,
         instance: Instance<'a>,
@@ -563,31 +566,8 @@ impl<'a> Pool<'a> {
         time: Time,
         entropy: &mut impl Entropy,
     ) -> Result<SessionId, AdmissionError> {
-        let sequence = self.next_session.checked_add(1).ok_or(Error::Capacity)?;
         let (prefix, bounds) = ingress;
-        let admission = self.registry.session(instance)?;
-        let Some(buffers) = self.free.pop() else {
-            drop(connection);
-            self.registry.cancel(admission).map_err(|r| r.reason)?;
-            return Err(Error::Capacity.into());
-        };
-        let mut core = match Session::managed(
-            admission,
-            self.identity,
-            buffers,
-            self.policy,
-            time,
-            entropy,
-        ) {
-            Ok(core) => Box::new(core),
-            Err(rejected) => {
-                drop(connection);
-                let (admission, buffers) = rejected.value;
-                self.registry.cancel(admission).map_err(|r| r.reason)?;
-                self.free.push(buffers);
-                return Err(rejected.reason.into());
-            }
-        };
+        let (mut core, connection) = self.prepare_session(instance, connection, time, entropy)?;
         if let Some(bounds) = bounds
             && let Err(error) = core
                 .limit_initial_deadline(bounds.until())
@@ -614,14 +594,7 @@ impl<'a> Pool<'a> {
                 .admit(core, connection, address, network(address)),
         };
         match admitted {
-            Ok(id) => {
-                self.next_session = sequence;
-                self.active.push(Active {
-                    id: id.clone(),
-                    sequence,
-                });
-                Ok(id)
-            }
+            Ok(id) => Ok(id),
             Err(rejected) => {
                 let (core, connection) = rejected.value;
                 drop(connection);
@@ -710,7 +683,6 @@ impl<'a> Pool<'a> {
     ) -> Result<SessionId, AdmissionError> {
         self.touched = true;
         self.check_room()?;
-        let sequence = self.next_session.checked_add(1).ok_or(Error::Capacity)?;
         let (instance, pending) = self.registry.outbound(peer, address)?;
         if pending != Pending::Connect {
             self.registry.failed(instance)?;
@@ -726,37 +698,12 @@ impl<'a> Pool<'a> {
             }
         };
         self.registry.connected(instance)?;
-        let admission = self.registry.session(instance)?;
-        let buffers = self.free.pop().ok_or(Error::Capacity)?;
-        let core = match Session::managed(
-            admission,
-            self.identity,
-            buffers,
-            self.policy,
-            time,
-            entropy,
-        ) {
-            Ok(core) => Box::new(core),
-            Err(rejected) => {
-                drop(connecting);
-                let (admission, buffers) = rejected.value;
-                self.registry.cancel(admission).map_err(|r| r.reason)?;
-                self.free.push(buffers);
-                return Err(rejected.reason.into());
-            }
-        };
+        let (core, connecting) = self.prepare_session(instance, connecting, time, entropy)?;
         match self
             .manager
             .admit_connecting(core, connecting, address, network(address))
         {
-            Ok(id) => {
-                self.next_session = sequence;
-                self.active.push(Active {
-                    id: id.clone(),
-                    sequence,
-                });
-                Ok(id)
-            }
+            Ok(id) => Ok(id),
             Err(rejected) => {
                 let (core, connecting) = rejected.value;
                 drop(connecting);
@@ -770,9 +717,7 @@ impl<'a> Pool<'a> {
     pub fn retire_epoch(&mut self, time: Time) -> Result<(), HostError> {
         self.retiring = true;
         self.registry.cancel_reversals();
-        for original in &self.active {
-            self.manager.lost(&original.id)?;
-        }
+        self.manager.mark_all_lost();
         self.manager.begin_shutdown(time)
     }
     /// Retire peer work while listener/NAT addresses keep the same service owner.
@@ -780,9 +725,7 @@ impl<'a> Pool<'a> {
         self.retiring = true;
         self.registry.cancel_reversals();
         self.manager.begin_identity_retirement();
-        for original in &self.active {
-            self.manager.lost(&original.id)?;
-        }
+        self.manager.mark_all_lost();
         Ok(())
     }
     /// Begin authenticated graceful close using the original manager and clock.
@@ -806,48 +749,19 @@ impl<'a> Pool<'a> {
     pub fn history_recovery_required(&self) -> bool {
         self.manager.peerstore_recovery_required()
     }
-    /// Drive existing original connections and recycle only completely closed
-    /// generations. Fresh single-poll futures preserve the same fairness state.
     fn recycle(&mut self) -> Result<Option<SessionId>, OwnedFailure> {
-        for index in 0..self.active.len() {
-            let id = &self.active[index].id;
-            if self
-                .manager
-                .core(id)
-                .is_ok_and(|c| c.phase() == Phase::Closed)
-            {
-                let core = match self.manager.retire(id) {
-                    Ok(c) => c,
-                    Err(Error::WouldBlock) => continue,
-                    Err(e) => {
-                        return Err(OwnedFailure {
-                            session: Some(id.clone()),
-                            cause: e.into(),
-                        });
-                    }
-                };
-                if let Err(error) = self.registry.retire(&core) {
-                    return Err(OwnedFailure {
-                        session: Some(id.clone()),
-                        cause: error.into(),
-                    });
-                }
-                let buffers = match (*core).into_buffers() {
-                    Ok(b) => b,
-                    Err(r) => {
-                        return Err(OwnedFailure {
-                            session: Some(id.clone()),
-                            cause: r.reason.into(),
-                        });
-                    }
-                };
-                self.free.push(buffers);
-                let old = self.active.remove(index).id;
-                self.yield_due = true;
-                return Ok(Some(old));
-            }
-        }
-        Ok(None)
+        let Some(RetiredSession { id, core }) = self.manager.retire_next()? else {
+            return Ok(None);
+        };
+        let failure = |reason: Error| OwnedFailure {
+            session: Some(id.clone()),
+            cause: reason.into(),
+        };
+        self.registry.retire(&core).map_err(failure)?;
+        let buffers = (*core).into_buffers().map_err(|r| failure(r.reason))?;
+        self.backing.recycle(buffers);
+        self.yield_due = true;
+        Ok(Some(id))
     }
     fn budget(&mut self, cx: &mut Context<'_>) -> bool {
         self.touched = true;

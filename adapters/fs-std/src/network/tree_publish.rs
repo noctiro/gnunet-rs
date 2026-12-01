@@ -34,17 +34,17 @@ pub struct TreeLimits {
     pub max_path_bytes: usize,
     /// Name bytes retained across the entire live DFS stack.
     pub max_retained_name_bytes: usize,
-    /// One complete metadata artifact and one prepared directory record.
+    /// Maximum size of one metadata artifact.
     pub max_metadata_bytes: usize,
-    /// Maximum one URI/metadata record arena.
+    /// Maximum wire size of one directory record, including metadata.
     pub max_record_bytes: usize,
-    /// Metadata and record arenas retained across the live DFS stack.
+    /// Maximum metadata bytes across the live traversal stack.
     pub max_retained_metadata_bytes: usize,
-    /// Maximum record arenas across all live ancestor frames.
+    /// Maximum sum of record size bounds across the live traversal stack.
     pub max_retained_record_bytes: usize,
-    /// Total planned metadata and record arenas across all directories.
+    /// Maximum total metadata work across all directories.
     pub max_total_metadata_bytes: u64,
-    /// Maximum sum of all prepared record arena bounds.
+    /// Maximum total record size budget across all directories.
     pub max_total_record_bytes: u64,
     /// Total regular-file plaintext and generated directory artifact bytes.
     pub max_file_bytes: u64,

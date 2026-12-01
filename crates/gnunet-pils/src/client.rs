@@ -1,24 +1,34 @@
-//! Allocation-free typed PILS client decisions over official IPC1831..1838.
+//! Typed PILS client decisions over official IPC1831..1838.
 //!
-//! The host owns MQ creation, immutable partial-write copies, clock samples and
+//! The host owns MQ creation, immutable partial-write storage, clock samples and
 //! retry timers. It must preserve frame order, call `written` after full writes,
 //! and retire an MQ after protocol/announcement validation errors. Output is
 //! never a processing/durability acknowledgement. No local token enters the wire.
 mod owner;
+use crate::EncodedStorage;
 #[cfg(feature = "alloc")]
 pub use crate::storage::HeapBytes;
 pub use crate::storage::{ByteStorage, InlineBytes};
-/// Optional native storage profile, with bounded metadata and exact-length
+/// Allocator-backed storage profile, with bounded metadata and exact-length
 /// heap requests/HELLO cache. It shares the same sans-I/O owner and wire rules.
 #[cfg(feature = "alloc")]
-pub type HeapClient<'a, const O: usize = 32> = Client<'a, O, 65535, 65535, HeapBytes, HeapBytes>;
+pub type HeapClient<'a, const O: usize = 32> =
+    Client<'a, O, MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE, HeapBytes, HeapBytes>;
+/// Allocator-backed owner that shares immutable requests with the physical writer.
+#[cfg(feature = "shared-frame")]
+pub type SharedClient<'a, const O: usize = 32> =
+    Client<'a, O, MAX_MESSAGE_SIZE, MAX_MESSAGE_SIZE, SharedFrame, HeapBytes>;
 use crate::{ActiveIdentity, HelloLimits, MasterKey, Profile};
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature, hash512};
-use gnunet_hello::{Hello, HelloBuilder, SignatureCoverage};
+use gnunet_hello::{
+    AddressSet, BlockHeader, HelloBuilder, Scratch, SignatureCoverage, SignatureProfile,
+};
 use gnunet_types::Error;
+#[cfg(feature = "shared-frame")]
+use gnunet_wire::official::SharedFrame;
 use gnunet_wire::official::{
-    AbsoluteTime, Frame, SignaturePurpose, message_type as mt,
-    pils::{PeerUpdate, Request, Response},
+    AbsoluteTime, Frame, MAX_MESSAGE_SIZE, SignaturePurpose, message_type as mt,
+    pils::{self, PEER_UPDATE_PREFIX, PeerUpdate, Request, Response},
 };
 use owner::Brand;
 pub use owner::{Epoch, Instance, OperationId, TransmitId};
@@ -84,6 +94,38 @@ impl<'a> Identity<'a> {
     #[must_use]
     pub const fn revision(self) -> u64 {
         self.revision
+    }
+}
+/// The exact public HELLO frame and matching verified identity from a current PILS MQ.
+/// Holding this view prevents the source client from changing its announcement or
+/// retiring its MQ. Expiration was checked at receipt; consumers enforce their own
+/// limits and use-time policy. Address authentication depends on the signature profile.
+#[derive(Clone, Copy, Debug)]
+pub struct Announcement<'source, 'id> {
+    identity: &'source Identity<'id>,
+    frame: &'source [u8],
+    profile: SignatureProfile,
+}
+impl<'source, 'id> Announcement<'source, 'id> {
+    /// Verified identity of these exact bytes, including its original MQ and revision.
+    #[must_use]
+    pub const fn identity(self) -> &'source Identity<'id> {
+        self.identity
+    }
+    /// Signature profile used to check the HELLO; it determines address coverage.
+    #[must_use]
+    pub const fn signature_profile(self) -> SignatureProfile {
+        self.profile
+    }
+    /// Complete original `PILS_PEER_ID` wire frame.
+    #[must_use]
+    pub const fn frame(self) -> &'source [u8] {
+        self.frame
+    }
+    /// Exact encoded HELLO block, preserving the received address order.
+    #[must_use]
+    pub fn block(self) -> &'source [u8] {
+        &self.frame[PEER_UPDATE_PREFIX..]
     }
 }
 /// Explicit key intent. Crypto requests may be queued while disconnected.
@@ -214,7 +256,7 @@ pub enum Inbound<'a> {
     /// A structurally valid unknown, duplicate or canceled response was dropped.
     Ignored,
 }
-/// Immutable frame copied to the host's original output storage.
+/// Write lease for a complete immutable frame admitted to the host's output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Outbound<'a> {
     /// Original logical operation.
@@ -239,9 +281,9 @@ pub struct Written<'a> {
 /// What the host can know about a FEED lost with its original MQ.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FeedDisposition {
-    /// No frame was copied to a host output lease.
+    /// No host output lease was issued for this frame.
     NotSubmitted,
-    /// A copied output lease was lost; application is unknown.
+    /// The issued output lease was lost; application is unknown.
     SubmissionUnknown,
 }
 /// One non-replayed FEED retired by a connection loss.
@@ -268,12 +310,11 @@ impl<'a, const O: usize> LossReport<'a, O> {
         self.retained
     }
 }
-struct Operation<'a, R: ByteStorage> {
+struct Operation<'a, R> {
     id: OperationId<'a>,
     wire: Option<u32>,
     kind: OperationKind,
     request: R,
-    len: usize,
     expected: Option<EddsaPublicKey>,
     written: Option<Epoch<'a>>,
 }
@@ -307,7 +348,7 @@ pub struct Client<
     const O: usize = 8,
     const F: usize = 2048,
     const H: usize = 4096,
-    R: ByteStorage = InlineBytes<F>,
+    R: EncodedStorage = InlineBytes<F>,
     A: ByteStorage = InlineBytes<H>,
 > {
     brand: Brand<'a>,
@@ -326,12 +367,11 @@ pub struct Client<
     identity: Option<Identity<'a>>,
     last_peer: Option<EddsaPublicKey>,
     announcement: A,
-    announcement_len: usize,
     master: Option<MasterKey>,
     local: Option<ActiveIdentity>,
     local_status: LocalKeyStatus,
 }
-impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: ByteStorage>
+impl<'a, const O: usize, const F: usize, const H: usize, R: EncodedStorage, A: ByteStorage>
     Client<'a, O, F, H, R, A>
 {
     /// Construct without I/O. Initial connection is immediately ready. A
@@ -341,7 +381,7 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         profile: Profile,
         limits: HelloLimits,
     ) -> Result<Self, Error> {
-        if F < 40 || F > u16::MAX as usize || H < 176 || H > u16::MAX as usize {
+        if F < 40 || F > MAX_MESSAGE_SIZE || H < 176 || H > MAX_MESSAGE_SIZE {
             return Err(Error::Capacity);
         }
         Ok(Self {
@@ -361,7 +401,6 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
             identity: None,
             last_peer: None,
             announcement: A::zeroed(0)?,
-            announcement_len: 0,
             master: None,
             local: None,
             local_status: LocalKeyStatus::Disabled,
@@ -554,8 +593,7 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         if request_len > F {
             return Err(Error::Capacity);
         }
-        let mut request = R::zeroed(request_len)?;
-        let len = encode(wire, &mut request)?;
+        let request = R::encode(request_len, |out| encode(wire, out))?;
         let id = OperationId {
             serial,
             brand: self.brand,
@@ -565,7 +603,6 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
             wire,
             kind,
             request,
-            len,
             expected,
             written: None,
         });
@@ -580,14 +617,15 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
     pub const fn hello_limits(&self) -> HelloLimits {
         self.limits
     }
-    /// Actual dynamic request/announcement capacities. Inline backing is already
-    /// covered by the fixed Client layout, and is not charged again here.
+    /// Heap byte capacities of the request and announcement buffers held here.
+    /// Inline backing is part of the client layout. A host queue holding a
+    /// shared reference accounts for the same buffer separately.
     pub fn retained_storage_bytes(&self) -> Result<usize, Error> {
         self.operations.iter().flatten().try_fold(
             self.announcement.retained_storage_bytes(),
             |bytes, operation| {
                 bytes
-                    .checked_add(operation.request.retained_storage_bytes())
+                    .checked_add(operation.request.retained_bytes())
                     .ok_or(Error::Overflow)
             },
         )
@@ -653,36 +691,37 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
             .encode(out)
         })
     }
-    /// Queue unsigned builder addresses on this live MQ. Scratch is public.
+    /// Encode the canonical address set directly into an owned unsigned request.
     /// Full write completes only local submission; no FEED result exists.
+    ///
+    /// # Errors
+    /// Refuses a stale MQ, an oversized block or an exhausted request queue.
     pub fn feed_addresses(
         &mut self,
         epoch: Epoch<'a>,
-        builder: &HelloBuilder<'_>,
+        addresses: AddressSet<'_>,
         now: AbsoluteTime,
-        scratch: &mut [u8],
     ) -> Result<OperationId<'a>, Error> {
         self.check_epoch(epoch)?;
-        let hello = builder.with_signature(
-            EddsaPublicKey::from_bytes([0; 32]),
-            EddsaSignature::from_bytes([0; 64]),
-            now,
-        );
-        let n = hello.encode_block(scratch)?;
+        let hello = addresses.with_header(BlockHeader {
+            peer: EddsaPublicKey::from_bytes([0; 32]),
+            signature: EddsaSignature::from_bytes([0; 64]),
+            expiration: now,
+        });
+        let block_len = hello.block_len()?;
+        let len = pils::feed_request_len(block_len)?;
         self.admit(
             OperationKind::Feed,
             KeyTarget::ServiceCurrent,
-            n.checked_add(8).ok_or(Error::Overflow)?,
+            len,
             |_, out| {
-                Request::Feed {
-                    block: &scratch[..n],
-                }
-                .encode(out)
+                hello.encode_block(pils::prepare_feed(block_len, out)?)?;
+                Ok(len)
             },
         )
     }
     /// Suppress exactly this pending operation and future replay. An already
-    /// copied frame remains owned by its original TransmitId: finish it or close
+    /// admitted frame remains owned by its original TransmitId: finish it or close
     /// that MQ, never splice a partial frame or claim remote cancellation.
     pub fn cancel(&mut self, operation: OperationId<'a>) -> Result<(), Error> {
         self.open()?;
@@ -697,10 +736,10 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         self.operations[index] = None;
         Ok(())
     }
-    /// Whether this original operation has neither a logical result owner nor
-    /// a copied transmit lease left in this client. Canceling a logical request
-    /// alone does not retire an already copied/partial original frame. This can
-    /// also be queried after close, which retires all original client work.
+    /// Whether this operation has neither a logical result owner nor a transmit
+    /// lease left in this client. Canceling a request does not retire an admitted
+    /// original frame. This can also be queried after close, which retires all
+    /// original client work.
     pub fn operation_quiescent(&self, operation: OperationId<'a>) -> Result<bool, Error> {
         if operation.brand != self.brand {
             return Err(Error::Stale);
@@ -717,9 +756,7 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
     pub fn pending(&self) -> usize {
         self.operations.iter().flatten().count()
     }
-    /// Exact length of the next unleased original frame. Host may reserve queue
-    /// metadata and allocate its final immutable body before taking that lease.
-    pub fn next_request_len(&self, epoch: Epoch<'a>) -> Result<Option<usize>, Error> {
+    fn next_unleased(&self, epoch: Epoch<'a>) -> Result<Option<&Operation<'a, R>>, Error> {
         self.check_epoch(epoch)?;
         if self.lease.is_some() {
             return Ok(None);
@@ -729,8 +766,11 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
             .iter()
             .flatten()
             .filter(|o| o.written != Some(epoch))
-            .min_by_key(|o| o.id.serial)
-            .map(|o| o.len))
+            .min_by_key(|o| o.id.serial))
+    }
+    /// Exact length of the next unleased original frame for output preflight.
+    pub fn next_request_len(&self, epoch: Epoch<'a>) -> Result<Option<usize>, Error> {
+        Ok(self.next_unleased(epoch)?.map(|o| o.request.bytes().len()))
     }
     /// Copy one next FIFO frame atomically. One byte lease may remain live;
     /// subsequent requests wait until written or original MQ loss. Caller output
@@ -740,20 +780,23 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         epoch: Epoch<'a>,
         out: &mut [u8],
     ) -> Result<Option<Outbound<'a>>, Error> {
-        self.check_epoch(epoch)?;
-        if self.lease.is_some() {
-            return Ok(None);
-        }
-        let Some(op) = self
-            .operations
-            .iter()
-            .flatten()
-            .filter(|o| o.written != Some(epoch))
-            .min_by_key(|o| o.id.serial)
-        else {
+        self.admit_next(epoch, out.len(), |_, request| {
+            let bytes = request.bytes();
+            out[..bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        })
+    }
+    fn admit_next(
+        &mut self,
+        epoch: Epoch<'a>,
+        output_capacity: usize,
+        admit: impl FnOnce(OperationId<'a>, &R) -> Result<(), Error>,
+    ) -> Result<Option<Outbound<'a>>, Error> {
+        let Some(op) = self.next_unleased(epoch)? else {
             return Ok(None);
         };
-        if out.len() < op.len {
+        let len = op.request.bytes().len();
+        if len > output_capacity {
             return Err(Error::Capacity);
         }
         let serial = self.next_transmit.checked_add(1).ok_or(Error::Overflow)?;
@@ -761,14 +804,14 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         let result = Outbound {
             operation: op.id,
             transmit: token,
-            len: op.len,
+            len,
             kind: op.kind,
         };
-        out[..op.len].copy_from_slice(&op.request[..op.len]);
+        admit(op.id, &op.request)?;
         self.lease = Some(Lease {
             token,
-            operation: op.id,
-            kind: op.kind,
+            operation: result.operation,
+            kind: result.kind,
         });
         self.next_transmit = serial;
         Ok(Some(result))
@@ -810,11 +853,20 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
     pub const fn identity(&self) -> Option<Identity<'a>> {
         self.identity
     }
+    /// Borrow the verified announcement only while its original MQ remains current.
+    #[must_use]
+    pub fn announcement(&self) -> Option<Announcement<'_, 'a>> {
+        Some(Announcement {
+            identity: self.identity.as_ref()?,
+            frame: self.last_announcement(),
+            profile: self.profile.hello(),
+        })
+    }
     /// Last accepted public announcement, retained across MQ loss as cache data.
-    /// It is not current identity authority; identity() becomes None on loss.
+    /// Use [`Self::announcement`] when the original MQ must still be current.
     #[must_use]
     pub fn last_announcement(&self) -> &[u8] {
-        &self.announcement[..self.announcement_len]
+        &self.announcement
     }
     /// Actual local-key status, published atomically with identity updates.
     #[must_use]
@@ -885,17 +937,15 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         epoch: Epoch<'a>,
         update: PeerUpdate<'_>,
         bytes: &[u8],
-        scratch: &mut [u8],
+        mut scratch: Scratch<'_>,
         now: AbsoluteTime,
     ) -> Result<Inbound<'a>, Error> {
         if bytes.len() > H {
             return Err(Error::Capacity);
         }
-        let hello = Hello::parse_block(update.block, scratch, self.limits)?;
-        let verified = hello.verify_at(self.profile.hello(), now)?;
-        if hello.address_hash(self.profile.hello()) != update.hash {
-            return Err(Error::Authentication);
-        }
+        let hello = scratch.parse_block(update.block, self.limits)?;
+        let verified =
+            hello.verify_at_matching_address_hash(self.profile.hello(), now, &update.hash)?;
         let revision = self.next_revision.checked_add(1).ok_or(Error::Overflow)?;
         let identity = Identity {
             epoch,
@@ -913,14 +963,13 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         };
         let identity_changed = self.last_peer != Some(identity.peer);
         let mut announcement = A::zeroed(bytes.len())?;
-        announcement[..bytes.len()].copy_from_slice(bytes);
+        announcement.copy_from_slice(bytes);
         self.identity = Some(identity);
         self.last_peer = Some(identity.peer);
         self.next_revision = revision;
         self.local = local;
         self.local_status = status;
         self.announcement = announcement;
-        self.announcement_len = bytes.len();
         self.backoff = 0;
         Ok(Inbound::Identity {
             identity,
@@ -936,6 +985,22 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         epoch: Epoch<'a>,
         frame: &mut [u8],
         scratch: &mut [u8],
+        now: AbsoluteTime,
+    ) -> Result<Inbound<'a>, Error> {
+        self.receive_with_scratch(epoch, frame, Scratch::Fixed(scratch), now)
+    }
+    /// Receive with an explicit HELLO storage policy. A growable workspace can
+    /// borrow canonical addresses during verification and normalize only unordered input.
+    /// Input erasure and MQ ordering are the same as in [`Self::receive`].
+    ///
+    /// # Errors
+    /// Refuses a stale epoch, malformed or invalid announcement, exhausted storage,
+    /// or a response that does not match its original written request.
+    pub fn receive_with_scratch(
+        &mut self,
+        epoch: Epoch<'a>,
+        frame: &mut [u8],
+        scratch: Scratch<'_>,
         now: AbsoluteTime,
     ) -> Result<Inbound<'a>, Error> {
         let guard = EraseFrame(frame);
@@ -991,7 +1056,7 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
                 } else if op.expected.is_some_and(|p| p != peer) {
                     failed(Failure::KeyChanged)
                 } else {
-                    let region = &op.request[8..op.len];
+                    let region = &op.request.bytes()[8..];
                     let purpose = SignaturePurpose::decode(&region[..8])?;
                     if peer.verify(purpose.purpose(), region, &signature).is_err() {
                         failed(Failure::InvalidSignature)
@@ -1045,8 +1110,9 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         Ok(Inbound::Complete(result))
     }
     /// Permanently close this original owner and return all still-admitted IDs.
-    /// Request payloads and local secret owners are erased; no completion or
-    /// server cancellation is invented. Repeated close yields no new IDs.
+    /// Drops retained requests and local secrets. Shared request bytes are
+    /// erased when the host also drops its reference. Repeated close returns
+    /// no new IDs.
     pub fn close(&mut self) -> [Option<OperationId<'a>>; O] {
         let retired = core::array::from_fn(|i| self.operations[i].as_ref().map(|o| o.id));
         self.operations.iter_mut().for_each(|s| *s = None);
@@ -1056,6 +1122,28 @@ impl<'a, const O: usize, const F: usize, const H: usize, R: ByteStorage, A: Byte
         self.disable_local_key();
         self.retry = Retry::Closed;
         retired
+    }
+}
+
+#[cfg(feature = "shared-frame")]
+impl<'a, const O: usize, const F: usize, const H: usize, A: ByteStorage>
+    Client<'a, O, F, H, SharedFrame, A>
+{
+    /// Offer the next FIFO frame to the host writer using its original allocation.
+    /// Returns `None` when no frame is ready or a transmit lease is outstanding.
+    /// On acceptance, the host owns the frame reference and partial-write cursor
+    /// until a full write or MQ loss. Cancellation leaves that reference valid.
+    ///
+    /// # Errors
+    /// A stale epoch, exhausted transmit IDs, or a callback error leaves the
+    /// queue and transmit lease in this client unchanged. On error, the callback
+    /// must leave the frame out of its queue and release the offered reference.
+    pub fn admit_next_shared(
+        &mut self,
+        epoch: Epoch<'a>,
+        admit: impl FnOnce(OperationId<'a>, SharedFrame) -> Result<(), Error>,
+    ) -> Result<Option<Outbound<'a>>, Error> {
+        self.admit_next(epoch, F, |operation, frame| admit(operation, frame.clone()))
     }
 }
 

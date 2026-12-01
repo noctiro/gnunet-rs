@@ -56,7 +56,7 @@ impl Trace {
         })
     }
     fn drain(&mut self) -> Result<(), Error> {
-        while let Some(notification) = self.state.notification().copied() {
+        while let Some(notification) = self.state.notification() {
             let mut frame = [0; 24];
             notification.encode(&mut frame)?;
             message(
@@ -393,6 +393,77 @@ fn disconnect_releases_only_its_owner_and_generations_protect_replacements() -> 
 }
 
 #[test]
+fn canceling_interleaved_notifications_preserves_fifo_and_reuses_capacity() -> Result<(), Error> {
+    fn exercise<const R: usize, const N: usize, const C: usize, const W: usize, const E: usize>(
+        mut state: Statistics<R, N, C, W, E>,
+    ) -> Result<(), Error> {
+        let a = state.connect()?;
+        let b = state.connect()?;
+        let c = state.connect()?;
+        for client in [b, a, c] {
+            assert_eq!(state.watch(client, A)?, 0);
+        }
+        assert_eq!(state.set(c, set(A, SET_PERSISTENT, 1))?.notifications, 3);
+        assert_eq!(
+            state.consume_notification().map(|notice| notice.client),
+            Some(c)
+        );
+        assert_eq!(state.set(c, set(A, 0, 2))?.notifications, 3);
+        state.disconnect(a)?;
+        assert_eq!(state.notification_count_queued(), 3);
+        assert_eq!(
+            state.notification(),
+            Some(Notification {
+                client: b,
+                wid: 0,
+                value: 1,
+                persistent: true,
+            })
+        );
+
+        let replacement = state.connect()?;
+        assert_eq!(a.resource_id().index, replacement.resource_id().index);
+        assert_eq!(state.watch(replacement, A)?, 0);
+        assert_eq!(state.disconnect(a), Err(Error::StaleGeneration));
+        assert_eq!(state.set(c, set(A, SET_PERSISTENT, 3))?.notifications, 3);
+        assert_eq!(state.notification_count_queued(), 7);
+        assert_eq!(state.set(c, set(A, 0, 4)), Err(Error::Capacity));
+        state.disconnect(b)?;
+
+        let notices: Vec<_> = std::iter::from_fn(|| state.consume_notification())
+            .map(|notice| (notice.client, notice.wid, notice.value, notice.persistent))
+            .collect();
+        assert_eq!(
+            notices,
+            [
+                (c, 0, 2, false),
+                (replacement, 0, 2, false),
+                (replacement, 0, 3, true),
+                (c, 0, 3, true),
+            ]
+        );
+        assert_eq!(state.watch_count(), 2);
+        assert_eq!(state.set(c, set(A, 0, 3))?.notifications, 0);
+        assert_eq!(state.notification(), None);
+        Ok(())
+    }
+
+    exercise(Statistics::<1, 4, 3, 3, 7>::new())?;
+    #[cfg(feature = "alloc")]
+    exercise(gnunet_statistics::AllocatedStatistics::with_limits(
+        gnunet_statistics::ResourceLimits {
+            max_rows: 1,
+            max_name_bytes: 4,
+            max_clients: 3,
+            max_watches: 3,
+            max_events: 7,
+            max_retained_bytes: 4096,
+        },
+    )?)?;
+    Ok(())
+}
+
+#[test]
 fn get_wildcards_are_independent_and_list_order_tracks_c_move_to_front() -> Result<(), Error> {
     let mut state: Statistics<4, 8, 1, 0, 0> = Statistics::new();
     let client = state.connect()?;
@@ -450,6 +521,95 @@ fn get_wildcards_are_independent_and_list_order_tracks_c_move_to_front() -> Resu
             )?
             .next(),
         Some(Reply::End)
+    );
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn indexed_get_preserves_subsystem_order_and_freezes_the_original_value() -> Result<(), Error> {
+    use gnunet_client::statistics::Response;
+    use gnunet_statistics::{AllocatedStatistics, ResourceLimits};
+
+    let key = |subsystem: &'static [u8], name: &'static [u8]| Selector { subsystem, name };
+    let mut state = AllocatedStatistics::with_limits(ResourceLimits {
+        max_rows: 8,
+        max_name_bytes: 32,
+        max_clients: 1,
+        max_watches: 1,
+        max_events: 1,
+        max_retained_bytes: 4096,
+    })?;
+    let client = state.connect()?;
+    let original = key(b"b", b"m");
+    state.set(client, set(original, SET_PERSISTENT, 11))?;
+    state.set(client, set(key(b"d", b"m"), 0, 21))?;
+    state.set(client, set(key(b"b", b"a"), 0, 12))?;
+    assert_eq!(state.watch(client, key(b"b", b"z"))?, 0);
+    state.set(client, set(key(b"c", b"m"), 0, 31))?;
+
+    let retained = state.retained_bytes()?;
+    let snapshot = state.snapshot(client, key(b"b", b""))?;
+    assert!(state.retained_bytes()? <= retained + 3 * 16);
+    assert_eq!(state.set(client, set(original, 0, 13))?.uid, 0);
+    let mut frame = [0; 64];
+    for (selector, uid, value, persistent) in [
+        (key(b"b", b"z"), 3, 0, false),
+        (key(b"b", b"a"), 2, 12, false),
+        (original, 0, 11, true),
+    ] {
+        let len = state.snapshot_reply(snapshot, &mut frame)?;
+        let Response::Value(frozen) = Response::decode(&frame[..len])? else {
+            return Err(Error::NotFound);
+        };
+        assert_eq!(
+            (
+                frozen.selector,
+                frozen.uid(),
+                frozen.value,
+                frozen.persistent()
+            ),
+            (selector, uid, value, persistent)
+        );
+        assert!(!state.consume_snapshot_reply(snapshot)?);
+    }
+    let len = state.snapshot_reply(snapshot, &mut frame)?;
+    assert_eq!(Response::decode(&frame[..len])?, Response::End);
+    assert!(state.consume_snapshot_reply(snapshot)?);
+    assert_eq!(state.retained_bytes()?, retained);
+
+    for (selector, expected) in [
+        (ALL, &[4, 1, 0, 3, 2][..]),
+        (key(b"b", b""), &[0, 3, 2][..]),
+        (key(b"", b"m"), &[4, 1, 0][..]),
+        (key(b"b", b"missing"), &[][..]),
+        (key(b"z", b""), &[][..]),
+    ] {
+        let snapshot = state.snapshot(client, selector)?;
+        let mut observed = Vec::new();
+        loop {
+            let len = state.snapshot_reply(snapshot, &mut frame)?;
+            match Response::decode(&frame[..len])? {
+                Response::Value(row) => {
+                    observed.push(row.uid());
+                    assert!(!state.consume_snapshot_reply(snapshot)?);
+                }
+                Response::End => {
+                    assert!(state.consume_snapshot_reply(snapshot)?);
+                    break;
+                }
+            }
+        }
+        assert_eq!(observed, expected);
+    }
+    let abandoned = state.snapshot(client, ALL)?;
+    state.disconnect(client)?;
+    assert_eq!(state.retained_bytes()?, retained);
+    let replacement = state.connect()?;
+    assert_eq!(replacement.resource_id().index, client.resource_id().index);
+    assert_eq!(
+        state.snapshot_reply(abandoned, &mut frame),
+        Err(Error::StaleGeneration)
     );
     Ok(())
 }

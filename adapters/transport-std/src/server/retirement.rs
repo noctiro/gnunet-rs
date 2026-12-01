@@ -110,7 +110,7 @@ impl Server {
     }
     pub(super) fn close_observed(
         &mut self,
-        index: usize,
+        index: ClientSlot,
         cause: RetirementCause,
     ) -> Result<(), Error> {
         let original = self.native_retirement.is_none().then(|| {
@@ -135,9 +135,9 @@ impl Server {
                 cause,
                 transfer,
                 observed: Instant::now(),
-                lease: client.lease,
-                input: client.input,
-                output: client.output,
+                lease: client.lease(),
+                input: client.input(),
+                output: client.output(),
                 input_type: client.io.frame().and_then(|frame| {
                     gnunet_wire::official::Frame::decode(frame)
                         .ok()

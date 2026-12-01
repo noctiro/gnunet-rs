@@ -2,10 +2,12 @@
 use crate::Result;
 use gnunet_config::Configuration;
 use gnunet_node_host::{
-    MachineInputs, NatHelperPrograms, Node, Paths, PeerTransport, ResolverInputs, Settings,
-    SystemDns, TcpBind, Timing, UdpBind, Upstreams,
+    NatHelperPrograms, Node, Paths, PeerTransport, ResolverInputs, Settings, TcpBind, Timing,
+    UdpBind,
 };
-use std::{ffi::OsString, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
+use std::{ffi::OsString, path::PathBuf, str::FromStr, time::Duration};
+
+mod dns;
 
 pub(super) struct Options {
     paths: Paths,
@@ -38,8 +40,7 @@ impl Options {
         let mut udp6 = None;
         let mut startup_ms = None;
         let mut drain_ms = None;
-        let mut dns = Vec::new();
-        let mut system_dns = false;
+        let mut dns = dns::Selection::Default;
         let mut nat_helpers_directory = None;
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -77,17 +78,9 @@ impl Options {
                     set(&mut startup_ms, parse::<u32>(value()?, flag)?, flag)?
                 }
                 "--drain-timeout-ms" => set(&mut drain_ms, parse::<u32>(value()?, flag)?, flag)?,
-                "--dns-server" => {
-                    let endpoint: SocketAddr = parse(value()?, flag)?;
-                    if !dns.contains(&endpoint) {
-                        if dns.len() >= Upstreams::MAX_ENDPOINTS {
-                            return Err("too many distinct DNS servers".into());
-                        }
-                        dns.push(endpoint);
-                    }
-                }
-                "--system-dns" if !system_dns => system_dns = true,
-                "--system-dns" => return Err("duplicate --system-dns".into()),
+                "--dns-server" => dns.add_server(parse(value()?, flag)?)?,
+                "--system-dns" => dns.use_system()?,
+                "--no-dns" => dns.disable()?,
                 "--nat-helpers-directory" => {
                     set(&mut nat_helpers_directory, absolute(value()?, flag)?, flag)?;
                 }
@@ -113,17 +106,7 @@ impl Options {
                 },
             }
         };
-        let resolver = if system_dns {
-            if !dns.is_empty() {
-                return Err("--system-dns excludes --dns-server".into());
-            }
-            ResolverInputs::System(system_resolver()?)
-        } else {
-            ResolverInputs::Datagram(MachineInputs {
-                dns_endpoints: Upstreams::new(dns)?.into_endpoints(),
-                ..MachineInputs::default()
-            })
-        };
+        let resolver = dns.into_inputs()?;
         let nat_helpers = nat_helpers_directory
             .map(|directory| {
                 let suffix = std::env::consts::EXE_SUFFIX;
@@ -173,23 +156,6 @@ impl Options {
     }
 }
 
-fn system_resolver() -> std::io::Result<SystemDns> {
-    #[cfg(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd"
-    ))]
-    {
-        SystemDns::for_worker(std::env::current_exe()?)
-    }
-    #[cfg(not(any(
-        all(target_os = "linux", not(target_env = "ohos")),
-        target_os = "freebsd"
-    )))]
-    {
-        SystemDns::new()
-    }
-}
-
 fn absolute(value: OsString, flag: &str) -> Result<PathBuf> {
     let path = PathBuf::from(value);
     if !path.is_absolute() {
@@ -216,6 +182,8 @@ fn set<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gnunet_node_host::SystemDns;
+    use std::net::SocketAddr;
 
     fn args(extra: &[&str]) -> impl Iterator<Item = OsString> {
         let base = std::env::temp_dir();
@@ -268,6 +236,31 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert the effective resolver policy at the command boundary"
+    )]
+    fn selects_default_system_policy_and_allows_disabling_dns() -> Result<()> {
+        let default = Options::parse(args(&["--outbound-tcp"]))?;
+        let system = Options::parse(args(&["--outbound-tcp", "--system-dns"]));
+        assert_eq!(
+            matches!(default.resolver, ResolverInputs::System(_)),
+            SystemDns::SUPPORTED
+        );
+        if SystemDns::SUPPORTED {
+            assert!(matches!(system?.resolver, ResolverInputs::System(_)));
+        } else {
+            assert!(system.is_err());
+            assert!(matches!(default.resolver, ResolverInputs::Datagram(inputs)
+                if inputs.dns_endpoints.is_empty()));
+        }
+        let disabled = Options::parse(args(&["--outbound-tcp", "--no-dns"]))?;
+        assert!(matches!(disabled.resolver, ResolverInputs::Datagram(inputs)
+            if inputs.dns_endpoints.is_empty()));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_ambiguous_or_incomplete_roles_before_startup() {
         for invalid in [
             &["--outbound-tcp", "--tcp-bind", "127.0.0.1:0"][..],
@@ -294,6 +287,11 @@ mod tests {
                 "127.0.0.1:53",
             ][..],
             &["--outbound-tcp", "--system-dns", "--system-dns"][..],
+            &["--outbound-tcp", "--no-dns", "--no-dns"][..],
+            &["--outbound-tcp", "--system-dns", "--no-dns"][..],
+            &["--outbound-tcp", "--no-dns", "--system-dns"][..],
+            &["--outbound-tcp", "--no-dns", "--dns-server", "127.0.0.1:53"][..],
+            &["--outbound-tcp", "--dns-server", "127.0.0.1:53", "--no-dns"][..],
             &["--outbound-tcp", "--startup-timeout-ms", "0"][..],
         ] {
             assert!(Options::parse(args(invalid)).is_err());

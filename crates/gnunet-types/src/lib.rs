@@ -4,6 +4,8 @@
 use core::fmt;
 
 pub mod monotime;
+pub mod slot_heap;
+pub mod slot_vacancies;
 mod time;
 /// Canonical absolute/relative units, distinct from native monotonic coordinates.
 pub use time::{AbsoluteTime, RelativeTime};

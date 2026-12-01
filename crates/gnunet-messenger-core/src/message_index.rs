@@ -78,18 +78,42 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> MessageIndex<S> {
         &mut self,
         hash: &Hash,
         hash_of: impl Fn(Slot) -> Result<&'node Hash, Error>,
-    ) -> Result<Vacant<'_>, Error> {
+    ) -> Result<Vacant<'_, S>, Error> {
+        self.vacant_in(hash, hash_of, None)
+    }
+
+    pub(crate) fn vacant_in<'node>(
+        &mut self,
+        hash: &Hash,
+        hash_of: impl Fn(Slot) -> Result<&'node Hash, Error>,
+        storage: Option<S>,
+    ) -> Result<Vacant<'_, S>, Error> {
         let Err(at) = self.locate(hash, hash_of)? else {
             return Err(Fault::Conflict.into());
         };
-        let tail = self
-            .storage
-            .as_mut()
-            .get_mut(at..=self.len)
-            .ok_or(Fault::Capacity)?;
+        let capacity = storage
+            .as_ref()
+            .map_or(self.capacity(), |cells| cells.as_ref().len());
+        if self.len >= capacity {
+            return Err(Fault::Capacity.into());
+        }
+        let expanded = storage.map(|storage| self.copy_to(storage)).transpose()?;
         Ok(Vacant {
-            tail,
-            len: &mut self.len,
+            index: self,
+            at,
+            expanded,
+        })
+    }
+
+    pub(crate) fn copy_to(&self, mut storage: S) -> Result<Self, Error> {
+        let cells = storage
+            .as_mut()
+            .get_mut(..self.len)
+            .ok_or(Fault::Capacity)?;
+        cells.copy_from_slice(self);
+        Ok(Self {
+            storage,
+            len: self.len,
         })
     }
 
@@ -108,16 +132,21 @@ impl<S: AsRef<[Slot]> + AsMut<[Slot]>> MessageIndex<S> {
     }
 }
 
-pub(crate) struct Vacant<'index> {
-    tail: &'index mut [Slot],
-    len: &'index mut usize,
+pub(crate) struct Vacant<'index, S> {
+    index: &'index mut MessageIndex<S>,
+    at: usize,
+    expanded: Option<MessageIndex<S>>,
 }
 
-impl Vacant<'_> {
+impl<S: AsMut<[Slot]>> Vacant<'_, S> {
     pub(crate) fn insert(self, slot: Slot) {
-        self.tail.rotate_right(1);
-        self.tail[0] = slot;
-        *self.len += 1;
+        if let Some(expanded) = self.expanded {
+            *self.index = expanded;
+        }
+        let tail = &mut self.index.storage.as_mut()[self.at..=self.index.len];
+        tail.rotate_right(1);
+        tail[0] = slot;
+        self.index.len += 1;
     }
 }
 
@@ -140,7 +169,7 @@ mod tests {
             slot if slot == second => Ok(&hashes[1]),
             _ => Err(Fault::StaleGeneration.into()),
         };
-        let _ = index.vacant(&hashes[0], hash_of)?;
+        drop(index.vacant(&hashes[0], hash_of)?);
         if !index.is_empty() {
             return Err(Fault::Conflict.into());
         }

@@ -74,6 +74,23 @@ fn original_neighbour_shape_failure_rejects_input_without_source_scope() -> Resu
 }
 
 #[test]
+fn packet_budget_counts_prefix_and_reuses_only_a_fitting_allocation() -> Result<(), Error> {
+    let message = dv::initiate(PeerId([2; 32]), 7, &[3; 32], &[0; 64]);
+    let mut input = FrameBuffer::copy_from(&message, 88)?;
+    let pointer = input.as_ptr();
+    let capacity = input.retained_bytes();
+    let refused = retain(input.input(), message.len() - 1)
+        .err()
+        .ok_or(Protocol::Conflict)?;
+    check(refused.disposition == InputRefusalDisposition::Deferred && input.as_ptr() == pointer)?;
+    let tight = retain(input.input(), message.len()).map_err(|failure| failure.error)?;
+    check(tight.bytes() == message && tight.as_ptr() != pointer && input.bytes() == message)?;
+    check(tight.retained_bytes() == message.len() && input.retained_bytes() == capacity)?;
+    let moved = retain(input.input(), capacity).map_err(|failure| failure.error)?;
+    check(moved.bytes() == message && moved.as_ptr() == pointer && input.retained_bytes() == 0)
+}
+
+#[test]
 fn equal_numeric_causes_keep_their_actual_stage_disposition_and_owner() -> Result<(), Error> {
     let dropped = Rc::new(Cell::new(0));
     for (serial, failure, disposition, cause) in [

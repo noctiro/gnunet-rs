@@ -53,8 +53,14 @@ metadata filename and native inode identity cannot be accepted as a data file. R
 file, including legitimate data names ending in `.new` or `.lock`; metadata and
 temporary names are reserved. The stable fence inode is never renamed.
 
-Physical framing uses runtime `framing::Framed<()>`. Outgoing Engine-owned Vecs
-move directly into secure immutable frame storage; no second body copy is made. TRANSPORT reclaims its logical remaining-wire budget after every write. This is not an exact RSS bound: a written prefix, caller Vec capacity, RX storage,
+Physical framing uses runtime `framing::Framed<()>`. A large CORE SEND can transfer
+its receive allocation after queue admission. A whole direct send writes the
+communicator header into that allocation and moves it to the native output FIFO.
+Direct communicator input can also transfer to CORE without copying the payload.
+Each recipient queues the visible CORE frame with independent write progress;
+retained storage includes the original allocation.
+TRANSPORT reclaims its remaining wire budget after every write. This is not an
+exact RSS bound: a written prefix, caller Vec capacity, RX storage,
 FIFO metadata and an original pending effect can still retain allocations. FIFO metadata growth is fallible, unlike the old preallocated packed byte buffer. The Server retains the exact popped effect and returns its allocation error for
 explicit caller policy. Queue-budget exhaustion retains the existing slow-client
 close policy; it is distinct from metadata Capacity. Matching close/shutdown wipes
@@ -204,19 +210,26 @@ TransferSettled with its exact local outcome, and SourceRetired. Historical
 FLOW consumption is retained and corrected by the loss/FLOW exchange; no
 old snapshot is rewritten and no received-data or delivery credit is invented.
 
+Each native connection owns its original DV deadlines. The guard checks the
+earliest pending deadline first, breaking ties by connection order and then
+work admission order. The schedule skips settled work without consuming its
+Engine outcome. Native lease, input and output bounds use their own index;
+when several have elapsed, original connection order decides retirement.
+Closing a connection removes both kinds of bounds and invalidates its socket
+wakers before its slot is reused.
+
 `NativeObserver::ready` returns `NativeAdmission::Admit`, `Deferred` or `Retiring`. Only the observer's Admit permits the original native enqueue. Deferred
 retains the same immutable frame and targets for other permitted control work;
 Retiring yields immediately to the same parent's retirement transaction before
 further native IO. The observer-free port returns Deferred.
 
 An asynchronous authenticated-address STORE keeps its original domain-output
-FIFO barrier, but no longer suspends every existing physical communicator. The host continues bounded native write/read rotation and consumes only eligible
-registered-communicator maintenance messages through the Engine's no-pump port. CORE/application/monitor business heads and new listener admission stay behind
-that barrier. Maintenance output capacity is preflighted before consuming the
-same original frame; it cannot become an unbounded second business queue. Original input/timer results remain retained independently. `Retiring` admission
-immediately yields back to the Bridge cancellation transaction before old-source
-IO; `Deferred` only waits. This does not claim to remove every bidirectional
-application credit dependency or to qualify a normal multi-node result.
+FIFO barrier. The host drives ready socket directions and consumes eligible
+communicator maintenance messages through the Engine's no-pump port.
+CORE, application and monitor business heads and new listener admission stay
+behind the barrier. Retained heads can resume without another socket wake.
+Maintenance checks output capacity before consuming the original frame. Input
+and timer results remain retained independently.
 
 Accepted application MQs need no INIT or first-frame declaration. A completely
 idle connection remains bounded by the original finite source lease and client

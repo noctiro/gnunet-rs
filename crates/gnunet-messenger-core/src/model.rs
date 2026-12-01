@@ -25,7 +25,7 @@ fn limits() -> Limits {
 pub(super) fn structural_core<'id>(instance: &'id mut Instance) -> Result<Core<'id>, Error> {
     let limits = limits();
     let rooms = RoomDirectory::owned(limits.rooms)?;
-    let contacts = ContactTable::new(limits.contacts)?;
+    let contacts = ContactTable::owned(limits.contacts);
     let events = EventQueue::new(limits.events)?;
     let used = rooms.bytes()? + contacts.bytes()? + events.bytes()?;
     Ok(Core {
@@ -47,6 +47,57 @@ pub(super) fn structural_core<'id>(instance: &'id mut Instance) -> Result<Core<'
         own_signers: SignerTable::new(),
     })
 }
+
+pub(super) fn insert_contact_fixture(core: &mut Core<'_>, row: ContactRow) -> Result<ContactKey, Error> {
+    let mut budget = crate::storage::RetainedBudget::new(&mut core.used, core.limits.total_bytes);
+    let admission = core.contacts.prepare_admission(budget.remaining())?;
+    budget.charge(admission.bytes())?;
+    Ok(admission.insert(row))
+}
+
+pub(super) fn insert_session_fixture(
+    core: &mut Core<'_>,
+    room: Slot,
+    session: SessionRow,
+) -> Result<Slot, Error> {
+    let mut budget = crate::storage::RetainedBudget::new(&mut core.used, core.limits.total_bytes);
+    core.rooms
+        .get_mut(room)?
+        .sessions
+        .admit(session, &mut budget)
+}
+
+pub(super) fn member_auth_fixture(
+    core: &mut Core<'_>,
+    room: Slot,
+    public: PublicKey,
+) -> Result<Authentication, Error> {
+    let contact = insert_contact_fixture(
+        core,
+        ContactRow {
+            key: public,
+            name: None,
+            anonymous_context: None,
+            local: false,
+            canonical: true,
+        },
+    )?;
+    let mut member = session(1, 1)?;
+    member.contact = contact;
+    member.public = public;
+    member.hpke = [0; 36];
+    member.first_bound = [0; 64];
+    member.last_bound = [0; 64];
+    let auth = owner(&member);
+    let session = insert_session_fixture(core, room, member)?;
+    core.rooms.get_mut(room)?.lineage = 1;
+    Ok(Authentication {
+        owner: Some(auth),
+        session: Some(session),
+        public,
+        peer: None,
+    })
+}
 fn mock_source<'id>(brand: Brand<'id>) -> Source<'id> {
     let slot = Slot {
         index: 0,
@@ -58,27 +109,27 @@ fn mock_source<'id>(brand: Brand<'id>) -> Source<'id> {
         slot,
     }
 }
-const MOCK_CONTACT: Slot = Slot {
+const MOCK_CONTACT: ContactKey = ContactKey {
     index: 0,
-    generation: 1,
+    generation: core::num::NonZeroU64::MIN,
 };
-pub(super) fn session(lineage: u64, generation: u64) -> SessionRow {
-    SessionRow {
+pub(super) fn session(lineage: u64, generation: u64) -> Result<SessionRow, Error> {
+    Ok(SessionRow {
         contact: MOCK_CONTACT,
         id: [2; 32],
         public: [3; 36],
         hpke: [4; 36],
-        lineage,
-        generation,
+        entry_hpke: [0; 36],
+        key: crate::state::SessionKey::from_parts(lineage, generation)?,
         known_from: 1,
         phase: SessionPhase::Active,
         archived: false,
         historical_phase: SessionPhase::Active,
         first_bound: [1; 64],
         last_bound: [2; 64],
-        successor: None,
+        transition: None,
         completed_at: None,
-    }
+    })
 }
 pub(super) fn node<'id>(
     brand: Brand<'id>,
@@ -115,8 +166,7 @@ pub(super) fn node<'id>(
         auth: Some(Authentication {
             owner: Some(Owner {
                 contact: MOCK_CONTACT,
-                lineage,
-                generation,
+                session: crate::state::SessionKey::from_parts(lineage, generation)?,
             }),
             session: None,
             public: [3; 36],
@@ -135,7 +185,7 @@ pub(super) fn node<'id>(
         semantic_kind: Kind::TEXT,
         timestamp: 10,
         sequence,
-        queued: false,
+        work: Default::default(),
         requested: false,
         delete_at: None,
         deleted_by: None,
@@ -172,8 +222,8 @@ fn frontier_keeps_predecessor_and_epoch_on_the_same_branch() -> Result<(), Error
     let concurrent = room.insert_node(concurrent)?;
     room.update_frontier(first, Mode::Client)?;
     room.update_frontier(concurrent, Mode::Client)?;
-    assert_eq!(room.queues.frontier.len(), 2);
-    assert!(room.queues.frontier.contains(&[1; 64]));
+    assert_eq!(room.history.frontier().len(), 2);
+    assert!(room.history.frontier().contains(&[1; 64]));
     assert_eq!(room.last_message, [2; 64]);
     assert_eq!(room.current_epoch, [22; 64]);
     Ok(())
@@ -199,38 +249,40 @@ fn bounded_original_state_model() -> Result<(), Error> {
     let tail = room.insert_node(node(brand, 2, 1, 1, 1, 2)?)?;
     assert!(!room.graph_complete(tail, None)?);
     assert!(room.graph_complete(root, None)?);
-    room.nodes.get_mut(root)?.complete = true;
+    room.history.get_mut(root)?.complete = true;
     assert!(room.graph_complete(tail, None)?);
-    room.nodes.get_mut(tail)?.complete = true;
+    room.history.get_mut(tail)?.complete = true;
     // Ownership flows only along an actual successor lineage, never because
     // another session happens to have the same public mock key/contact.
-    assert!(owns(&session(1, 2), room.nodes.get(root)?));
-    assert!(!owns(&session(2, 2), room.nodes.get(root)?));
+    assert!(owns(&session(1, 2)?, room.history.get(root)?));
+    assert!(!owns(&session(2, 2)?, room.history.get(root)?));
     let mut future = node(brand, 3, 2, 1, 2, 3)?;
-    assert!(!owns(&session(1, 1), &future));
+    assert!(!owns(&session(1, 1)?, &future));
     future.sequence = 0;
-    assert!(!known(&session(1, 2), &future));
+    assert!(!known(&session(1, 2)?, &future));
     // A deleted original preserves author/links and does not block descendants.
-    room.nodes.get_mut(tail)?.complete = false;
-    room.queue_node(tail)?;
+    room.history.get_mut(tail)?.complete = false;
+    room.history.enqueue(tail)?;
     assert!(room.erase_message(&mut FrameStore::default(), tail, Some([4; 64]))? > 0);
-    room.queue_node(tail)?;
-    assert!(room.take_ready()? == Some(tail));
-    assert!(room.take_ready()?.is_none());
-    assert!(room.nodes.get(tail)?.frame.is_none());
-    assert!(room.nodes.get(tail)?.auth.is_some());
+    room.history.enqueue(tail)?;
+    assert!(room.history.dequeue()? == Some(tail));
+    assert!(room.history.dequeue()?.is_none());
+    assert!(room.history.get(tail)?.frame.is_none());
+    assert!(room.history.get(tail)?.auth.is_some());
     assert!(room.graph_complete(tail, None)?);
-    let mut closing = session(1, 2);
+    let mut closing = session(1, 2)?;
     closing.phase = SessionPhase::Closing;
-    let s = room.sessions.insert(closing).map_err(|(e, _)| e)?;
+    let s = room.sessions.prepare_admission(usize::MAX)?.insert(closing);
     room.sequence = 3;
     room.schedule_completion(s)?;
+    let mut charged = 0;
+    let mut budget = crate::storage::RetainedBudget::new(&mut charged, usize::MAX);
     for _ in 0..8 {
-        let _completion = room.completion_step(None)?;
+        let _completion = room.complete_session_step(None, &mut budget)?;
     }
     assert_eq!(room.sessions.get(s)?.phase, SessionPhase::Completed);
-    room.subscriptions
-        .insert(Subscription {
+    room.subscriptions.admit(
+        Subscription {
             contact: MOCK_CONTACT,
             discourse: [5; 32],
             lineage: 1,
@@ -240,8 +292,9 @@ fn bounded_original_state_model() -> Result<(), Error> {
             duration: 10,
             renew_at: None,
             renew_operation: None,
-        })
-        .map_err(|(e, _)| e)?;
+        },
+        &mut budget,
+    )?;
     assert!(room.subscription_covers(1, &[5; 32], 10));
     assert!(room.subscription_covers(1, &[5; 32], 20));
     assert!(!room.subscription_covers(1, &[5; 32], 21));
@@ -401,23 +454,16 @@ fn bounded_original_state_model() -> Result<(), Error> {
     assert!(core.service_client(source).is_err());
     let mut old_public = public;
     old_public[35] = 0x43;
-    let mut current = session(1, 2);
+    let mut current = session(1, 2)?;
     current.public = public;
-    let current = core
-        .rooms
-        .get_mut(room.slot)?
-        .sessions
-        .insert(current)
-        .map_err(|(e, _)| e)?;
-    let mut previous = session(1, 1);
+    insert_session_fixture(&mut core, room.slot, current)?;
+    let mut previous = session(1, 1)?;
     previous.public = old_public;
     previous.phase = SessionPhase::Closing;
-    previous.successor = Some(current);
-    core.rooms
-        .get_mut(room.slot)?
-        .sessions
-        .insert(previous)
-        .map_err(|(e, _)| e)?;
+    previous.transition = Some(crate::state::SessionTransition {
+        anchor: [2; 64],
+    });
+    insert_session_fixture(&mut core, room.slot, previous)?;
     // An actual KEY successor retains ID2; its predecessor is history, not a
     // different current principal that can block the new public key's reopen.
     core.bind_service_client(source, public, [2; 32])?;
@@ -428,15 +474,11 @@ fn bounded_original_state_model() -> Result<(), Error> {
             .is_err()
     );
     assert_eq!(core.service_client(source)?, (public, [2; 32]));
-    let mut completed = session(2, 1);
+    let mut completed = session(2, 1)?;
     completed.id = [3; 32];
     completed.public = old_public;
     completed.phase = SessionPhase::Completed;
-    core.rooms
-        .get_mut(room.slot)?
-        .sessions
-        .insert(completed)
-        .map_err(|(e, _)| e)?;
+    insert_session_fixture(&mut core, room.slot, completed)?;
     core.propose_service_client_id(source, [3; 32])?;
     assert_eq!(core.service_client(source)?, (public, [2; 32]));
     core.release_service_client(conflicting)?;

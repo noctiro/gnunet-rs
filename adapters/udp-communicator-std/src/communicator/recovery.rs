@@ -97,7 +97,7 @@ impl EffectMeta {
         let bytes = frame.bytes();
         let message_type = Frame::decode(bytes)?.header().message_type().value();
         let callback = if message_type == mt::TRANSPORT_SEND_MSG_ACK.value() {
-            if bytes.len() != 52 {
+            if bytes.len() != transport::SEND_RESULT_BYTES {
                 return Err(Error::Malformed);
             }
             let success = match i32::from_be_bytes(array(bytes, 4)?) {
@@ -413,24 +413,24 @@ impl<'id> Communicator<'id> {
         // Native datagrams are still unexposed at this point. Cancellation
         // consumes the original immutable packet and burns its prepared nonce;
         // it never rolls back Sender state or fabricates an old MQ callback.
-        for (index, completion) in self.completions.iter().enumerate() {
-            let Some(completion) = completion else {
-                continue;
-            };
-            let (target, packet) = self.sockets[index].pending().ok_or(Error::Stale)?;
-            if packet.operation() != completion.operation || target != completion.target {
+        for (slot, completion) in self.completions.iter() {
+            let endpoint = self.completion_endpoint(completion)?;
+            let (target, packet) = self
+                .sockets
+                .get(endpoint.socket())
+                .filter(|socket| socket.pending_completion() == Some(slot))
+                .and_then(|socket| socket.pending())
+                .ok_or(Error::Stale)?;
+            if packet.operation() != completion.operation || target != endpoint.target() {
                 return Err(Error::Stale);
             }
-            let callback = EffectMeta::from_frame(&completion.failure, 1)?
-                .callback
-                .ok_or(Error::Stale)?;
             self.loss.push(Retired::NativePending {
                 operation: completion.operation,
-                peer: completion.peer,
+                peer: completion.callback.peer,
                 target,
                 bytes: packet.bytes().len(),
-                qid: callback.qid,
-                mid: callback.mid,
+                qid: completion.callback.qid,
+                mid: completion.callback.mid,
             })?;
         }
         if let Some(state) = &self.discovery {
@@ -449,21 +449,20 @@ impl<'id> Communicator<'id> {
         self.io.retire();
         self.publication_source.retire();
         self.transport_attached = false;
+        self.endpoints.detach_queues()?;
         self.registered = false;
         self.restoring = false;
         self.restore_cursor = 0;
         self.pending_mq = None;
         self.effects.clear();
         self.effect_bytes = 0;
-        for (index, completion) in self.completions.iter_mut().enumerate() {
-            if completion.take().is_some() {
-                drop(self.sockets[index].cancel_send());
-            }
+        while let Some(slot) = self.completions.last_slot() {
+            drop(self.cancel_completion(slot)?);
         }
         if let Some(state) = &mut self.discovery {
             state.pending = [None, None];
         }
-        for socket in self.sockets.iter_mut().take(self.defaults) {
+        for socket in self.sockets.defaults_mut() {
             socket.cancel_discovery();
         }
         self.transport_lost_burst();
@@ -476,103 +475,55 @@ impl<'id> Communicator<'id> {
         self.loss_observed = false;
         Ok(())
     }
-    pub(super) fn drop_detached_endpoint(&mut self, index: usize) -> Result<Activity, Failure> {
-        let mut endpoint = self.endpoints[index].take().ok_or(Error::Stale)?;
-        endpoint.sender.close();
-        let socket = endpoint.socket;
-        if socket >= self.defaults
-            && !self
-                .endpoints
-                .iter()
-                .flatten()
-                .any(|other| other.socket == socket)
-        {
-            self.sockets[socket].close();
+    pub(super) fn expire_detached(&mut self) -> Result<Option<Activity>, Failure> {
+        if let Some(slot) = self.endpoints.expired_from(0) {
+            self.remove_endpoint(slot)?;
+            return Ok(Some(Activity::Retired));
         }
-        Ok(Activity::Retired)
+        self.expire_peer()
     }
-    pub(super) fn expire_detached(&mut self, now: u64) -> Result<Option<Activity>, Failure> {
-        let lifetime = self.configuration.transmit.acknowledgement_timeout_us;
-        if let Some(index) = self.endpoints.iter().position(|entry| {
-            entry.as_ref().is_some_and(|endpoint| {
-                endpoint.retiring || now.saturating_sub(endpoint.last_ack) >= lifetime
-            })
-        }) {
-            return self.drop_detached_endpoint(index).map(Some);
-        }
-        for index in 0..self.peers.len() {
-            let expired = self.peers[index].as_ref().is_some_and(|peer| {
-                now.saturating_sub(peer.last_rx) >= lifetime
-                    && !self
-                        .endpoints
-                        .iter()
-                        .flatten()
-                        .any(|endpoint| endpoint.peer == peer.id)
-            });
-            if expired {
-                let mut peer = self.peers[index].take().ok_or(Error::Stale)?;
-                peer.receiver.close();
-                self.index.retain(|entry| entry.peer != index);
-                return Ok(Some(Activity::Retired));
-            }
-        }
-        Ok(None)
-    }
-    pub(super) fn restore_endpoint(&mut self, now: u64) -> Result<Option<Activity>, Failure> {
+
+    pub(super) fn restore_endpoint(&mut self) -> Result<Option<Activity>, Failure> {
         if !self.registered {
             return Ok(None);
         }
-        let lifetime = self.configuration.transmit.acknowledgement_timeout_us;
         // Expiration keeps the original target. Previously announced queues
         // require normal DOWN; not-yet-announced endpoints need no new MQ frame.
-        if let Some(index) = self.endpoints.iter().position(|entry| {
-            entry.as_ref().is_some_and(|endpoint| {
-                endpoint.retiring || now.saturating_sub(endpoint.last_ack) >= lifetime
-            })
-        }) {
-            return self.retire_endpoint(index);
+        if let Some(slot) = self.endpoints.expired_from(0) {
+            return self.retire_endpoint(slot, None);
         }
-        if self.restore_cursor == self.endpoints.len() {
+        let source = self.publication_source.generation;
+        let next = self
+            .endpoints
+            .ordered_from(self.restore_cursor)
+            .find(|(_, endpoint)| endpoint.queues().source != source);
+        let Some((index, endpoint)) = next else {
             if self.written_effect >= self.restore_fence {
                 self.restoring = false;
                 return Ok(Some(Activity::Restored));
             }
             return Ok(None);
-        }
-        let index = self.restore_cursor;
-        let Some(endpoint) = self.endpoints[index].as_ref() else {
-            self.restore_cursor += 1;
-            return Ok(Some(Activity::Restoring));
         };
-        if endpoint.source_generation == self.publication_source.generation {
-            self.restore_cursor += 1;
-            return Ok(Some(Activity::Restoring));
-        }
-        let needs_box = endpoint.boxed.is_some() || endpoint.sender.available() != 0;
+        let needs_box = endpoint.queues().boxed.is_some() || endpoint.sender.available() != 0;
         let count = 1 + usize::from(needs_box);
+        let address = transport::QueueAddress::new(endpoint.target())?;
         let bytes = count
-            .checked_mul(65 + endpoint.address.len())
+            .checked_mul(address.setup_size())
             .ok_or(Error::Overflow)?;
         if !self.room(count, bytes) {
             return Ok(None);
         }
-        let kx = self.next_queue;
-        let next = kx
-            .checked_add(u32::try_from(count).map_err(|_| Error::Overflow)?)
-            .ok_or(Error::Overflow)?;
-        let queue = Self::queue_for(endpoint, kx, u64::MAX, false)?;
-        let initial = frozen(65 + endpoint.address.len(), |out| {
-            queue.setup(endpoint.address.as_bytes(), out)
+        let plan = self.endpoints.reserve_restore(index, source, needs_box)?;
+        let queues = plan.queues();
+        let endpoint = self.endpoints.get(index).ok_or(Error::Stale)?;
+        let queue = endpoint.queue(queues.kx, u64::MAX, false)?;
+        let initial = frozen(address.setup_size(), |out| {
+            queue.setup(address.bytes(), out)
         })?;
-        let boxed = if needs_box {
-            let queue = Self::queue_for(
-                endpoint,
-                kx.checked_add(1).ok_or(Error::Overflow)?,
-                endpoint.sender.available(),
-                true,
-            )?;
-            Some(frozen(65 + endpoint.address.len(), |out| {
-                queue.setup(endpoint.address.as_bytes(), out)
+        let boxed = if let Some(id) = queues.boxed {
+            let queue = endpoint.queue(id, endpoint.sender.available(), true)?;
+            Some(frozen(address.setup_size(), |out| {
+                queue.setup(address.bytes(), out)
             })?)
         } else {
             None
@@ -583,13 +534,9 @@ impl<'id> Communicator<'id> {
         if let Some(frame) = boxed {
             self.push(frame, Origin::Effect)?;
         }
-        let endpoint = self.endpoints[index].as_mut().ok_or(Error::Stale)?;
-        endpoint.source_generation = self.publication_source.generation;
-        endpoint.kx = kx;
-        endpoint.boxed = (count == 2).then_some(kx + 1);
-        self.next_queue = next;
+        self.endpoints.install_queues(plan)?;
         self.restore_fence = self.next_effect;
-        self.restore_cursor += 1;
+        self.restore_cursor = index.after();
         Ok(Some(Activity::Restoring))
     }
 }

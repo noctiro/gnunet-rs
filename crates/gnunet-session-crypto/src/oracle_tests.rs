@@ -4,7 +4,12 @@
     reason = "Cryptographic standard/vector tests compare exact bytes and rejection erasure."
 )]
 use crate::test_support::hex;
-use crate::{Prk, aead, exchange::*, session};
+use crate::{
+    Prk,
+    aead::{self, Payload},
+    exchange::*,
+    session,
+};
 use gnunet_types::Error;
 use std::boxed::Box;
 #[test]
@@ -50,19 +55,16 @@ fn kem_and_cake_chain_and_aead_tamper_are_distinct() -> Result<(), Error> {
     let m = session::record_material(&traffic, 0x0102030405060708)?;
     let mut bytes = *b"native GNUnet bytes";
     let original = bytes;
-    let tag = m.seal(b"exact-ad", &mut bytes)?;
+    let tag = m.seal(b"exact-ad", Payload::in_place(&mut bytes))?;
     assert_ne!(bytes, original);
-    m.open(b"exact-ad", &mut bytes, &tag)?;
+    m.open(b"exact-ad", Payload::in_place(&mut bytes), &tag)?;
     assert_eq!(bytes, original);
-    let tag = m.seal(b"exact-ad", &mut bytes)?;
+    let tag = m.seal(b"exact-ad", Payload::in_place(&mut bytes))?;
     assert_eq!(
-        m.open(b"wrong-ad", &mut bytes, &tag),
+        m.open(b"wrong-ad", Payload::in_place(&mut bytes), &tag),
         Err(Error::Authentication)
     );
     assert!(bytes.iter().all(|b| *b == 0));
-    let mut old = [0; 1];
-    crate::kdf::hkdf_gnunet(b"s", b"i", &[], &mut old)?;
-    crate::kdf::hkdf256(b"s", b"i", b"", &mut old)?;
     let prk = Prk::from_bytes([1; 32]);
     let mut excessive = [0xa5; 8161];
     assert_eq!(prk.expand(&[], &mut excessive), Err(Error::InvalidInput));
@@ -369,7 +371,7 @@ fn normal_c_library_vectors() -> Result<(), Box<dyn std::error::Error>> {
                 )?);
                 let chosen = if v[6] == "r" { &rats } else { &iats };
                 let material = session::record_material(chosen, seq)?;
-                add(material.key.as_ref());
+                add(material.test_key());
                 add(material.nonce());
                 let mut mask = [0; 8];
                 session::sequence_protection(chosen, &mut mask)?;
@@ -597,7 +599,7 @@ fn record_sequence_xor_and_tcp_partial_stream_positions_match_source_rules() -> 
     let zero = session::record_material(&secret, 0)?;
     for seq in [1, 255, 256, 65535, 1 << 32, u64::MAX] {
         let material = session::record_material(&secret, seq)?;
-        assert_eq!(zero.key.as_ref(), material.key.as_ref());
+        assert_eq!(zero.test_key(), material.test_key());
         assert_eq!(&zero.nonce()[..16], &material.nonce()[..16]);
         for i in 0..8 {
             assert_eq!(
@@ -634,10 +636,20 @@ fn record_sequence_xor_and_tcp_partial_stream_positions_match_source_rules() -> 
 fn cake_records_authenticate_sequence_and_payload_and_counter_preflight_is_exact()
 -> Result<(), Error> {
     let p = Prk::from_bytes([0xa3; 32]);
+    let prepared = session::RecordKeys::derive(&p)?;
     for seq in [0, 1, 255, 256, 1 << 32, u64::MAX] {
         let mut data = *b"official empty AAD";
         let plain = data;
-        let (tag, number) = session::seal_record(&p, seq, &mut data)?;
+        let mut reference = plain;
+        let original_tag =
+            session::record_material(&p, seq)?.seal(&[], Payload::in_place(&mut reference))?;
+        let (tag, number) = prepared.seal(seq, Payload::in_place(&mut data))?;
+        assert_eq!((data, tag), (reference, original_tag));
+        assert_eq!(
+            number,
+            session::protect_sequence(&p, &tag, &seq.to_be_bytes())?
+        );
+        assert_eq!(prepared.sequence_number(&tag, &number), seq);
         let ct = data;
         assert_eq!(session::open_record(&p, &tag, &number, &mut data)?, seq);
         assert_eq!(data, plain);

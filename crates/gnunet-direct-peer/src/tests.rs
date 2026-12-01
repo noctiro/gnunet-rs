@@ -1,13 +1,13 @@
 use super::*;
 use core::num::{NonZeroU16, NonZeroU64};
 use gnunet_core::{session::Identity, wire::WordOrder};
-use gnunet_crypto::hash512;
+use gnunet_crypto::{fingerprint::Buffer, hash512};
 use gnunet_transport::{PeerId, direct_discovery as discovery, dv, p2p::Fragment};
 use gnunet_types::RelativeTime;
 
 extern crate std;
 
-const WIDE_APPLICATION_BYTES: usize = 62_540;
+const WIDE_APPLICATION_BYTES: usize = MAX_RECORD_BYTES - RECORD_PREFIX;
 const WIDE_BOX_BYTES: usize = 1536;
 const TRANSPORT_BYTES: usize =
     MAX_RECORD_BYTES + dv::BOX_PREFIX + dv::PAYLOAD_PREFIX + dv::MAX_HOPS * 32;
@@ -30,6 +30,7 @@ const PAYLOAD: [u8; 192] = {
     bytes[3] = 42;
     bytes
 };
+const DIRECT_MESSAGE: [u8; 6] = [0, 6, 0, 42, 7, 9];
 
 const HELLO_ADDRESS: &[u8] = b"tcp://192.0.2.1:2086\0";
 const HELLO_LEN: usize = 112 + HELLO_ADDRESS.len();
@@ -49,8 +50,20 @@ struct Discovered {
 
 struct Route {
     id: NonZeroU64,
-    wire: [u8; dv::LEARN_PREFIX],
+    wire: Buffer<[u8; dv::LEARN_PREFIX]>,
     receipt: RoutingReceipt,
+}
+
+impl Route {
+    fn new(
+        id: NonZeroU64,
+        wire: [u8; dv::LEARN_PREFIX],
+        receipt: RoutingReceipt,
+    ) -> Result<Self, Error> {
+        let mut wire = Buffer::new(wire);
+        wire.retain(dv::LEARN_PREFIX)?;
+        Ok(Self { id, wire, receipt })
+    }
 }
 
 #[derive(Default)]
@@ -60,6 +73,8 @@ struct App {
     wide_offer: Option<&'static [u8]>,
     delivered: bool,
     wide_deliveries: usize,
+    direct_deliveries: usize,
+    direct_buffer: usize,
     sent: Option<Result<(), Error>>,
     hello: Option<[u8; HELLO_LEN]>,
     discovered: Option<Discovered>,
@@ -90,6 +105,10 @@ impl Application for App {
         self.delivered = message == PAYLOAD;
         if message == WIDE_PAYLOAD {
             self.wide_deliveries += 1;
+        }
+        if message == DIRECT_MESSAGE {
+            self.direct_deliveries += 1;
+            self.direct_buffer = message.as_ptr().addr();
         }
     }
 
@@ -124,12 +143,12 @@ impl Application for App {
 
     fn routing_offer(&mut self, _: MonoInstant) -> Result<Option<RoutingOffer<'_>>, Error> {
         self.route
-            .as_ref()
+            .as_mut()
             .map(|route| {
                 Ok(RoutingOffer {
                     id: route.id,
                     receipt: route.receipt,
-                    frame: RoutingFrame::decode(&route.wire)?,
+                    frame: route.wire.view().ok_or(Error::Conflict)?,
                 })
             })
             .transpose()
@@ -184,11 +203,9 @@ impl Entropy for TestEntropy {
 struct Arena {
     scope: Scope,
     output: [u8; 512],
-    plain: [u8; 512],
     pending: [u8; 512],
     fragments: [u8; 512 * direct::DEFAULT_REASSEMBLIES],
     coverage: [u8; 64 * direct::DEFAULT_REASSEMBLIES],
-    fragment_box: [u8; 128],
     discovery_retained: [u8; HELLO_LIMITS.maximum_address_bytes],
     discovery_scratch: [u8; HELLO_LIMITS.maximum_address_bytes],
 }
@@ -198,11 +215,9 @@ impl Arena {
         Self {
             scope: Scope::new(),
             output: [0; 512],
-            plain: [0; 512],
             pending: [0; 512],
             fragments: [0; 512 * direct::DEFAULT_REASSEMBLIES],
             coverage: [0; 64 * direct::DEFAULT_REASSEMBLIES],
-            fragment_box: [0; 128],
             discovery_retained: [0; HELLO_LIMITS.maximum_address_bytes],
             discovery_scratch: [0; HELLO_LIMITS.maximum_address_bytes],
         }
@@ -235,16 +250,12 @@ impl Arena {
             },
             Buffers {
                 outbound: &mut self.output,
-                plaintext: &mut self.plain,
                 pending_input: &mut self.pending,
-                fragments: direct::FragmentBuffers {
-                    receive: direct::FragmentLane::partition(
-                        512,
-                        &mut self.fragments,
-                        &mut self.coverage,
-                    )?,
-                    transmit: &mut self.fragment_box,
-                },
+                reassembly: direct::FragmentLane::partition(
+                    512,
+                    &mut self.fragments,
+                    &mut self.coverage,
+                )?,
                 discovery: DiscoveryBuffers {
                     retained: &mut self.discovery_retained,
                     scratch: &mut self.discovery_scratch,
@@ -270,7 +281,7 @@ fn exchange(
         receiver,
         stamp,
         entropy,
-        |outgoing| match outgoing {
+        |outgoing, _| match outgoing {
             Outgoing::Buffered(_) => Ok(()),
             Outgoing::ObserveNative { .. } => Err(Error::Conflict),
         },
@@ -282,7 +293,7 @@ fn exchange_with(
     receiver: &mut Peer<'_, '_, App, 512>,
     stamp: NonZeroU64,
     entropy: &mut TestEntropy,
-    admit: impl FnOnce(Outgoing<'_>) -> Result<(), Error>,
+    admit: impl FnOnce(Outgoing<'_>, &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut context = TransportContext {
         sample: Sample {
@@ -296,15 +307,11 @@ fn exchange_with(
     let mut length = 0;
     let previous = sender.application.sent;
     sender.poll_send(&mut context, |outgoing| {
-        admit(outgoing)?;
         let frame = match outgoing {
             Outgoing::Buffered(frame) | Outgoing::ObserveNative { message: frame, .. } => frame,
         };
-        wire.get_mut(..frame.len())
-            .ok_or(Error::Capacity)?
-            .copy_from_slice(frame);
-        length = frame.len();
-        Ok(())
+        length = frame.encode(&mut wire)?;
+        admit(outgoing, &wire[..length])
     })?;
     if length != 0 {
         if let Ok(fragment) = Fragment::decode(&wire[..length])
@@ -314,7 +321,7 @@ fn exchange_with(
             return Err(Error::Conflict);
         }
         sender.outgoing_complete(Ok(()));
-        let _delivery = receiver.receive(sender.local, &wire[..length], &mut context)?;
+        let _delivery = receiver.receive(sender.local, &mut wire[..length], &mut context)?;
     }
     Ok(())
 }
@@ -385,6 +392,95 @@ fn fragmented_carrier_confirms_core_delivers_and_expires_blocked_output() -> Res
 }
 
 #[test]
+fn direct_core_uses_the_box_and_retains_only_a_blocked_original() -> Result<(), Error> {
+    fn emit(
+        sender: &mut Peer<'_, '_, App, 512>,
+        context: &mut TransportContext<'_, TestEntropy>,
+        wire: &mut [u8],
+    ) -> Result<usize, Error> {
+        sender
+            .core
+            .submit_progress(|record| {
+                let sent = sender.link.send_payload(
+                    context.sample.elapsed,
+                    record,
+                    context.entropy,
+                    |box_input| box_input.encode(wire),
+                )?;
+                match sent {
+                    direct::SendProgress::Complete(size) => Ok(Submission::Complete(size)),
+                    direct::SendProgress::Partial(_) => Err(Error::Conflict),
+                }
+            })?
+            .ok_or(Error::NotReady)
+    }
+
+    let a_signer = EddsaPrivateKey::from_seed([21; 32]);
+    let b_signer = EddsaPrivateKey::from_seed([55; 32]);
+    let a_identity = Identity::from_seed([21; 32]);
+    let b_identity = Identity::from_seed([55; 32]);
+    let mut a_storage = Arena::new();
+    let mut b_storage = Arena::new();
+    let retained_body = b_storage.pending[RECORD_PREFIX..].as_ptr().addr();
+    let mut a = a_storage.peer(&a_signer, &a_identity, b_signer.public_key(), false)?;
+    let mut b = b_storage.peer(&b_signer, &b_identity, a_signer.public_key(), false)?;
+    a.add_queue(a.local, b.local, Role::Outbound)?;
+    b.add_queue(b.local, a.local, Role::Inbound)?;
+    let mut entropy = TestEntropy(2718);
+    for turn in 1..64 {
+        let stamp = NonZeroU64::new(turn * 1_000).ok_or(Error::InvalidInput)?;
+        exchange(&mut a, &mut b, stamp, &mut entropy)?;
+        exchange(&mut b, &mut a, stamp, &mut entropy)?;
+    }
+
+    let now = 64_000;
+    let mut context = TransportContext {
+        sample: Sample {
+            absolute: AbsoluteTime::from_micros(now),
+            elapsed: MonoInstant(now),
+        },
+        signed: NonZeroU64::new(now).ok_or(Error::InvalidInput)?,
+        entropy: &mut entropy,
+    };
+    let mut wire = [0; RECORD_PREFIX + DIRECT_MESSAGE.len()];
+    let box_body = wire[RECORD_PREFIX..].as_ptr().addr();
+    a.core.send(now, &DIRECT_MESSAGE)?;
+    let size = emit(&mut a, &mut context, &mut wire)?;
+    if b.receive(a.local, &mut wire[..size], &mut context)? != Delivery::Consumed
+        || b.application.direct_deliveries != 1
+        || b.application.direct_buffer != box_body
+        || b.link_observation().flow.inbound_held != 0
+    {
+        return Err(Error::Conflict);
+    }
+
+    b.core.send(now, &DIRECT_MESSAGE)?;
+    a.core.send(now, &DIRECT_MESSAGE)?;
+    let size = emit(&mut a, &mut context, &mut wire)?;
+    let original = wire;
+    if b.receive(a.local, &mut wire[..size], &mut context)? != Delivery::Consumed
+        || wire != original
+        || b.application.direct_deliveries != 1
+        || b.link_observation().flow.inbound_held != size as u64
+        || b.receive(a.local, &mut wire[..size], &mut context)? != Delivery::Dropped
+    {
+        return Err(Error::Conflict);
+    }
+    emit(&mut b, &mut context, &mut wire)?;
+    b.drive_core(&mut context)?;
+    if b.application.direct_deliveries != 2
+        || b.application.direct_buffer != retained_body
+        || b.link_observation().flow.inbound_held != 0
+        || b.input.scratch().ok_or(Error::NotReady)?[..size]
+            .iter()
+            .any(|byte| *byte != 0)
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+#[test]
 fn wide_core_original_crosses_bounded_direct_fragments() -> Result<(), Error> {
     const SMALL: usize = 4096;
     const RUN_TIME: u64 = 2_000_000;
@@ -395,9 +491,9 @@ fn wide_core_original_crosses_bounded_direct_fragments() -> Result<(), Error> {
     let b_identity = Identity::from_seed([55; 32]);
     let mut a_scope = Scope::new();
     let mut b_scope = Scope::new();
-    let mut a_memory = std::vec![0; 3 * MAX_RECORD_BYTES - RECORD_PREFIX
+    let mut a_memory = std::vec![0; 2 * MAX_RECORD_BYTES
         + TRANSPORT_BYTES + TRANSPORT_BYTES.div_ceil(8) + 3 * (SMALL + SMALL / 8)
-        + WIDE_BOX_BYTES + 2 * HELLO_LIMITS.maximum_address_bytes];
+        + 2 * HELLO_LIMITS.maximum_address_bytes];
     let mut b_memory = std::vec![0; a_memory.len()];
 
     fn peer<'key, 'buf>(
@@ -409,13 +505,11 @@ fn wide_core_original_crosses_bounded_direct_fragments() -> Result<(), Error> {
         wide_offer: Option<&'static [u8]>,
     ) -> Result<Peer<'key, 'buf, App, 512>, Error> {
         let (outbound, memory) = memory.split_at_mut(MAX_RECORD_BYTES);
-        let (plaintext, memory) = memory.split_at_mut(MAX_RECORD_BYTES - RECORD_PREFIX);
         let (pending_input, memory) = memory.split_at_mut(MAX_RECORD_BYTES);
         let (wide, memory) = memory.split_at_mut(TRANSPORT_BYTES);
         let (wide_coverage, memory) = memory.split_at_mut(TRANSPORT_BYTES.div_ceil(8));
         let (small, memory) = memory.split_at_mut(SMALL * 3);
         let (small_coverage, memory) = memory.split_at_mut(SMALL / 8 * 3);
-        let (transmit, memory) = memory.split_at_mut(WIDE_BOX_BYTES);
         let (retained, scratch) = memory.split_at_mut(HELLO_LIMITS.maximum_address_bytes);
         let [first, second, third] = direct::FragmentLane::partition(SMALL, small, small_coverage)?;
         Peer::new(
@@ -439,17 +533,13 @@ fn wide_core_original_crosses_bounded_direct_fragments() -> Result<(), Error> {
             },
             Buffers {
                 outbound,
-                plaintext,
                 pending_input,
-                fragments: direct::FragmentBuffers {
-                    receive: [
-                        first,
-                        second,
-                        third,
-                        direct::FragmentLane::new(wide, wide_coverage)?,
-                    ],
-                    transmit,
-                },
+                reassembly: [
+                    first,
+                    second,
+                    third,
+                    direct::FragmentLane::new(wide, wide_coverage)?,
+                ],
                 discovery: DiscoveryBuffers {
                     retained,
                     scratch,
@@ -482,15 +572,47 @@ fn wide_core_original_crosses_bounded_direct_fragments() -> Result<(), Error> {
     a.add_queue(a.local, b.local, Role::Outbound)?;
     b.add_queue(b.local, a.local, Role::Inbound)?;
     let mut entropy = TestEntropy(2718);
+    let mut final_box = [0; WIDE_BOX_BYTES];
+    let mut final_len = 0;
     for turn in 1..100 {
         let stamp = NonZeroU64::new(turn * 1000).ok_or(Error::InvalidInput)?;
-        exchange(&mut a, &mut b, stamp, &mut entropy)?;
+        exchange_with(&mut a, &mut b, stamp, &mut entropy, |outgoing, bytes| {
+            let Outgoing::Buffered(_) = outgoing else {
+                return Err(Error::Conflict);
+            };
+            if let Ok(frame) = Fragment::decode(bytes)
+                && usize::from(frame.total) == MAX_RECORD_BYTES
+                && usize::from(frame.offset) + frame.body.len() == MAX_RECORD_BYTES
+            {
+                final_len = bytes.len();
+                final_box[..final_len].copy_from_slice(bytes);
+            }
+            Ok(())
+        })?;
         exchange(&mut b, &mut a, stamp, &mut entropy)?;
     }
     if !a.established() || !b.established() || b.application.wide_deliveries != 1 {
         return Err(Error::NotReady);
     }
     if a.application.sent != Some(Ok(())) {
+        return Err(Error::Conflict);
+    }
+    let mut context = TransportContext {
+        sample: Sample {
+            absolute: AbsoluteTime::from_micros(100_000),
+            elapsed: MonoInstant(100_000),
+        },
+        signed: NonZeroU64::new(100_000).ok_or(Error::InvalidInput)?,
+        entropy: &mut entropy,
+    };
+    let admitted = b.link_observation().flow.inbound_used;
+    // The completed frame's lane still contains the authenticated wire bytes
+    // and can compare a late fragment without offering a second delivery.
+    if final_len == 0
+        || b.receive(a.local, &mut final_box[..final_len], &mut context)? != Delivery::Consumed
+        || b.application.wide_deliveries != 1
+        || b.link_observation().flow.inbound_used != admitted
+    {
         return Err(Error::Conflict);
     }
     check_core_budget(&mut a, &mut b, &mut entropy)
@@ -526,7 +648,7 @@ fn check_core_budget(
         let mut oversized = std::vec![0; MAX_RECORD_BYTES + 1];
         let total = u16::try_from(oversized.len()).map_err(|_| Error::TooLarge)?;
         gnunet_core::wire::header(&mut oversized, usize::from(total), 83)?;
-        if b.receive(a.local, &oversized, &mut context)? != Delivery::Dropped {
+        if b.receive(a.local, &mut oversized, &mut context)? != Delivery::Dropped {
             return Err(Error::Conflict);
         }
         let mut encoded = [0; WIDE_BOX_BYTES];
@@ -545,7 +667,7 @@ fn check_core_budget(
             } else {
                 Delivery::Consumed
             };
-            if b.receive(a.local, &encoded[..size], &mut context)? != expected {
+            if b.receive(a.local, &mut encoded[..size], &mut context)? != expected {
                 return Err(Error::Conflict);
             }
         }
@@ -559,7 +681,7 @@ fn check_core_budget(
             mac: [3; 16],
         }
         .encode(&[PeerId([4; 32]); dv::MAX_HOPS], &oversized, &mut dv_box)?;
-        if b.receive(a.local, &dv_box[..size], &mut context)? != Delivery::Consumed
+        if b.receive(a.local, &mut dv_box[..size], &mut context)? != Delivery::Consumed
             || b.application.route_received_bytes != TRANSPORT_BYTES
         {
             return Err(Error::Conflict);
@@ -737,11 +859,7 @@ fn routed_original_retries_final_span_and_reports_distinct_receipts() -> Result<
         &nonce,
         signature.as_bytes(),
     );
-    a.application.route = Some(Route {
-        id: original,
-        wire: learn,
-        receipt: RoutingReceipt::NativeWrite,
-    });
+    a.application.route = Some(Route::new(original, learn, RoutingReceipt::NativeWrite)?);
     a.application.offer = true;
     let mut saw_partial = false;
     let mut refused = [0; 128];
@@ -751,44 +869,47 @@ fn routed_original_retries_final_span_and_reports_distinct_receipts() -> Result<
         elapsed += 10_000;
         let stamp = NonZeroU64::new(elapsed).ok_or(Error::InvalidInput)?;
         let previous = a.application.route_admitted;
-        let result = exchange_with(
-            &mut a,
-            &mut b,
-            stamp,
-            &mut entropy,
-            |outgoing| match outgoing {
-                Outgoing::Buffered(wire) => {
-                    if let Ok(fragment) = Fragment::decode(wire)
-                        && usize::from(fragment.total) == learn.len()
-                    {
-                        if usize::from(fragment.offset) + fragment.body.len() == learn.len() {
+        let result =
+            exchange_with(
+                &mut a,
+                &mut b,
+                stamp,
+                &mut entropy,
+                |outgoing, wire| match outgoing {
+                    Outgoing::Buffered(_) => {
+                        if let Ok(fragment) = Fragment::decode(wire)
+                            && usize::from(fragment.total) == learn.len()
+                        {
+                            if usize::from(fragment.offset) + fragment.body.len() == learn.len() {
+                                return Err(Error::Conflict);
+                            }
+                            saw_partial = true;
+                        }
+                        Ok(())
+                    }
+                    Outgoing::ObserveNative { id, .. } => {
+                        let span = Fragment::decode(wire)?;
+                        if id != original
+                            || usize::from(span.offset) + span.body.len() != learn.len()
+                        {
                             return Err(Error::Conflict);
                         }
-                        saw_partial = true;
+                        final_attempts += 1;
+                        if final_attempts == 1 {
+                            refused_len = wire.len();
+                            refused
+                                .get_mut(..refused_len)
+                                .ok_or(Error::Capacity)?
+                                .copy_from_slice(wire);
+                            return Err(Error::WouldBlock);
+                        }
+                        if wire != &refused[..refused_len] {
+                            return Err(Error::Conflict);
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                Outgoing::ObserveNative { message, id } => {
-                    let span = Fragment::decode(message)?;
-                    if id != original || usize::from(span.offset) + span.body.len() != learn.len() {
-                        return Err(Error::Conflict);
-                    }
-                    final_attempts += 1;
-                    if final_attempts == 1 {
-                        refused_len = message.len();
-                        refused
-                            .get_mut(..refused_len)
-                            .ok_or(Error::Capacity)?
-                            .copy_from_slice(message);
-                        return Err(Error::WouldBlock);
-                    }
-                    if message != &refused[..refused_len] {
-                        return Err(Error::Conflict);
-                    }
-                    Ok(())
-                }
-            },
-        );
+                },
+            );
         if result == Err(Error::WouldBlock) {
             if a.application.route_admitted != previous {
                 return Err(Error::Conflict);
@@ -820,11 +941,7 @@ fn routed_original_retries_final_span_and_reports_distinct_receipts() -> Result<
         return Err(Error::Conflict);
     }
 
-    a.application.route = Some(Route {
-        id: cancelled,
-        wire: learn,
-        receipt: RoutingReceipt::NativeWrite,
-    });
+    a.application.route = Some(Route::new(cancelled, learn, RoutingReceipt::NativeWrite)?);
     a.application.route_admitted = None;
     for _ in 0..16 {
         elapsed += 10_000;

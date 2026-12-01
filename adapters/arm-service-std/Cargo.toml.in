@@ -13,10 +13,11 @@ service=["dep:gnunet-program-host"]
 gnunet-program-host={path="@REPOSITORY@/adapters/program-std",default-features=false,optional=true,features=["service-runtime"]}
 gnunet-service-startup={path="@REPOSITORY@/adapters/service-startup",default-features=false}
 gnunet-config={path="@REPOSITORY@/adapters/config-std",default-features=false}
-gnunet-arm-service-core={path="@REPOSITORY@/crates/gnunet-arm-service-core",default-features=false}
+gnunet-arm-service-core={path="@REPOSITORY@/crates/gnunet-arm-service-core",default-features=false,features=["alloc"]}
 gnunet-arm-core={path="@REPOSITORY@/crates/gnunet-arm-core",default-features=false}
 gnunet-service-runtime={path="@REPOSITORY@/adapters/service-runtime",default-features=false}
 gnunet-native={path="@REPOSITORY@/adapters/native-std",default-features=false}
+gnunet-resources={path="@REPOSITORY@/crates/gnunet-resources",default-features=false,features=["alloc"]}
 tokio={version="1.54.1",default-features=false,features=["rt","net","time","io-util","signal"]}
 socket2={version="0.6.5",default-features=false}
 [target.'cfg(unix)'.dependencies]

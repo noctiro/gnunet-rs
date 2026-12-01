@@ -233,8 +233,7 @@ impl Authorization {
         let hard = gate.hard;
         let write = async {
             let mut identity = StoreInstance::new();
-            let mut wire = vec![0; 65535];
-            let mut slots = [Slot::new(&mut wire)];
+            let mut slots = [Slot::new()];
             let mut reservations = [ReservationSlot::default(); 1];
             let store = crate::fs::service::datastore_client(
                 &mut identity,

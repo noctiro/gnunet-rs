@@ -51,7 +51,11 @@ limits and one absolute deadline from `source.clock()`. Call `drive()` until an
 accepted event or terminal result. Received blocks remain encrypted; pass them
 to the content reader to authenticate/decrypt their file tree.
 
-The existing generic channel owns native connection selection and framing. Partial reads/writes survive dropped drive futures and observation timeouts. Cancellation closes the dedicated MQ; a partially written index mutation
+The shared channel owns native connection selection and framing. Accepted
+large replies transfer their original receive buffer into the event. Small
+replies use reusable receive storage and reserve an owned copy before acceptance.
+Partial reads and writes survive dropped drive futures and observation
+timeouts. Cancellation closes the dedicated MQ; a partially written index mutation
 retains its uncertain outcome. Search reconnection keeps the original query,
 deadline and bounded local deduplication set. A newly accepted query-bound
 block resets the delay for a future reconnect. The default RecentWindow policy
@@ -65,9 +69,11 @@ do not assert durable datastore publication.
 root-bound file tree and writes through AsyncWrite. It can read/populate a
 verified local block cache. One source-clock deadline covers blocks, reconnects,
 writer backpressure and flush. Queries reuse a dedicated MQ with a caller-selected
-rotation bound; delayed replies are routed by their ciphertext query. Caller
-control remains observable during pending source reads, destination writes and
-flushes. Continue retains the original future and its partial cursor. Cancel
+rotation bound; delayed replies are routed by their ciphertext query.
+The sibling window takes ownership of large replies in place and releases each
+block after its last matching leaf is read. Caller control remains observable
+during pending source reads, destination writes and flushes. Continue retains
+the original future and its partial cursor. Cancel
 stops further polling and can leave an accepted prefix or unfinished flush;
 reported progress counts only complete chunk deliveries.
 
@@ -458,8 +464,12 @@ as network text. Publication event format 5 and automatic-sharing format
 `FSASHR03` bind the revised local source fingerprints; superseded formats refuse.
 
 The recursive publisher opens children through no-follow native calls,
-refuses symlinks/special files, and publishes files and directories in postorder. Directory MIME and protocol basename metadata reference only acknowledged CHKs. One frame allocation is reused across dedicated per-object DATASTORE clients;
-the live DFS stack retains bounded names/metadata/record arenas, never payloads. Whole-tree byte, depth and entry budgets apply before admitting work. Completed
+refuses symlinks/special files, and publishes files and directories in postorder.
+Directory MIME and protocol basename metadata reference only acknowledged CHKs.
+The publisher reuses encoding buffers across dedicated per-object DATASTORE
+clients. The live stack retains bounded names and metadata. A shared directory
+workspace holds URI prefixes and placement slots; limits charge complete wire records.
+Whole-tree byte, depth and entry budgets apply before admitting work. Completed
 object events let a caller explicitly journal receipts. Failures retain the exact
 current ACK prefix, prior complete objects and original cause without rollback.
 
@@ -617,8 +627,8 @@ Pause requires original operations to settle without an unresolved request. Canc
 remote effects. Drop changes only live ownership; it does not claim settlement. Completion requires fresh payload proof and the entire original accepted prefix. It confirms DATASTORE replies, not remote replication or continued availability. `status` loads structural historical facts only. Every command takes the exclusive
 local writer lock; active callers use the run callback for cooperative control.
 
-Recursive preparation shares source enumeration, bounded metadata/record arenas
-and directory packing with immediate tree publication. Objects and their weighted
+Recursive preparation shares source enumeration, record size accounting and
+directory packing with immediate tree publication. Objects and their weighted
 PUT ranges are postorder. Every resume authenticates each complete file and
 strictly parses each directory, matching every raw filename, child CHK and
 directory claim exactly once to the saved object graph. Root geometry or a list
@@ -692,7 +702,10 @@ rather than the pinned C unequal-query merge bug. A local miss emits no END.
 
 The native host retains one original DATASTORE lookup until settlement,
 even after its requesting FS peer closes. Stale replies cannot authorize a new
-client in a reused slot. `server::ports::Datastore` drives the existing official
+client in a reused slot. Native socket storage grows as clients connect, and the
+server polls ready sockets. Buffered requests wait in separate queues for the
+index and signer; a socket with queued output waits for that output to drain.
+`server::ports::Datastore` drives the existing official
 client; `PilsSigner` obtains the observed peer and verifies the actual
 purpose5 signature. A client-scoped close drains its original signer operation
 without disabling other clients. Unknown index mutation or worker failure is
@@ -703,9 +716,9 @@ or the official Unix filesystem-ID/inode fast path. Windows uses the full hash
 path without truncating its native file identity. It persists bounded
 filename metadata in its own Rust WAL-backed directory, retaining the existing path
 for duplicate file IDs. On-demand type6 records contain the exact file hash and
-NBO offset; resolution reads one source block through its original file
-descriptor and re-encodes/checks its ciphertext query. It does not buffer a whole
-file or invent on-demand IBLOCKs. Index registration, listing and removal run on
+NBO offset. The worker reserves the encoded block's length, reads from the
+original descriptor into that buffer, then encrypts in place and checks the
+ciphertext query. Index registration, listing and removal run on
 one bounded worker. Lists retain one entry at a time while excluding mutations;
 periodic orphan cleanup is also bounded. Shutdown settles original index jobs
 and joins the worker before reporting quiescence. `Index::directory_sync` exposes
@@ -729,11 +742,13 @@ seen hashes remain in place. An actual DATA_END on the fresh sweep establishes
 local exhaustion.
 
 `server::PeerRouter` is an explicit independent network composition port. Its
-result-delivery gate allows IO/timers/cancellation to keep progressing behind a
-slow local output. A received frame keeps its original route until native
-delivery or owner cancellation, including across provider errors. Failed ports
-require explicit recovery. `NoPeers` represents zero connected peers and returns
-no synthetic network result or success. `server::cadet::Router` implements direct
+delivery gate allows I/O, timers and cancellation to progress behind slow local
+output. Each provider attempt has an increasing local correlation value.
+The server resolves it through the original query slot and rejects values from
+retired attempts, including after a slot is reused. A retained frame stays
+eligible for delivery after the provider reports `Ended` or fails, until the
+frame settles or its query retires. Failed ports require explicit recovery.
+`NoPeers` represents zero connected peers. `server::cadet::Router` implements direct
 non-anonymous D/I retrieval through an explicitly supplied native CADET client. Each bounded route owns its channel; replies match that channel, peer,
 port, block type and ciphertext hash. The router preserves received positives
 behind consumer backpressure, records query writes separately, and never
@@ -825,12 +840,17 @@ distinct from local DATASTORE anonymity.
 
 `server::dht::Router` connects non-anonymous UBLOCK searches to the actual
 native DHT client after local lookup. It preserves the original query/GetId,
-type9, public DEMULTIPLEX_EVERYWHERE option, replication5 and initial known
-hashes. Every candidate must pass the shared UBLOCK envelope verifier and the
-normal Server's original-route validation before client output. One retained
-native response backpressures reads while original STOP/FIFO writing continues. MQ replacement keeps active read identities and bounds. Cancel drops only its
-callback/held result; STOP writing or old-MQ retirement settles its debt. The same original native hard also bounds STOP debt, using MQ retirement
-when necessary. No peer END, negative reply or DHT storage ACK is invented.
+type 9, DEMULTIPLEX_EVERYWHERE option, replication 5 and known hashes. The client
+matches the result key to its original GET; the router verifies the UBLOCK
+envelope against that key before offering it to the original Server route.
+One retained response backpressures reads while STOP and other writes continue.
+
+The association table grows on admission. Separate indexes select the next
+canonical deadline, native deadline and STOP fence without walking idle routes.
+MQ replacement keeps active read identities and their original bounds. Cancel
+drops the held result; STOP writing or old MQ retirement settles the remaining
+debt. The same original native deadline bounds that debt. No peer END, negative
+reply or DHT storage ACK is invented.
 
 The same bounded Pair implementation composes non-anonymous CADET versus DHT,
 then non-anonymous versus positive-anonymity GAP. Each query keeps its original
@@ -838,8 +858,8 @@ anonymity; failures remain independent. Native input, bytes, routes and duplicat
 history are bounded.
 
 `server::dht::publication` periodically selects zero-anonymity UBLOCK
-rows through one explicit DATASTORE source. Its 16-byte caller request buffer
-is separate from bounded native response storage. Each selected original key,
+rows through one explicit DATASTORE source. Each selection request uses an
+owned frame separate from bounded native response storage. Each selected key,
 payload and expiration reaches PUT with replication5 and
 DEMULTIPLEX_EVERYWHERE through the same DHT client/reader used by lookup. UID
 selection and DATA_END govern the next pass; an empty pass waits five
@@ -966,8 +986,9 @@ TIFF-based RAW identifies CR2 from its extended header, DNG from
 in the primary directory. Shared packed RAW compression uses the IFD0 Make.
 The PackBits value identifies Samsung SRW when IFD0 names Samsung and the
 selected image declares a color filter array. A qualified Samsung sensor
-directory accepts SHORT or LONG compression tags. NX1100, NX300 and NX500
-also allow odd offsets for direct SubIFDs after sensor and strip validation.
+directory accepts SHORT or LONG compression tags. Direct Samsung SubIFDs
+can use odd offsets. Only a directory with valid sensor geometry and a strip
+within the file qualifies at an odd offset.
 Nikon CFA sensor directories
 use their Nikon MakerNote to identify additional NEF and NRW layouts.
 For an uncompressed or packed Nikon sensor, a bounded old-style JPEG thumbnail
@@ -979,6 +1000,11 @@ Mamiya ZD MEF uses the original camera identity and a full-size uncompressed
 PRONOM format marker and reads the embedded TIFF within its owning field.
 Leaf MOS reads bounded `PKTS` records for digital-back identity, ISO and
 JPEG preview metadata.
+The headerless RAW probe emits `image/x-dcraw`, camera identity and dimensions
+without decoding the raster. Minolta RD-175 MDC uses the file extent and the
+sequence of image and reserved rows in its footer (1534×986). Kodak C330 YRGB
+uses a supported extent and six fixed reads of repeated row trailers and
+neighboring image bytes (1216×912).
 Sony SR2, SRF and ARW can also use Sony-specific evidence in the owning
 TIFF directories. Prioritized traversal selects full-size RAW
 geometry while preserving IFD0 as the source for EXIF links, GPS, IPTC and
@@ -992,7 +1018,24 @@ camera fields through directories bounded by the declared EXIF field extent.
 Canon, Nikon types 1 and 2, and classic Olympus resolve value offsets from the
 parent TIFF header. Fujifilm, modern Olympus and OM System use note-relative
 offsets. Nikon type 3 uses an embedded TIFF header. Each directory supplies
-the byte order used to decode its fields.
+the byte order used to decode its fields. Nikon type 3 can derive a fallback
+ISO speed from its bounded ISOInfo field when no direct speed is available.
+Nikon ColorBalance versions `0100`, `0102` and `0103`, and the fixed-point
+Coolpix and versioned NRW records, supply as-shot gains independently of the
+EXIF white-balance mode. Encrypted ColorBalance layouts `0204`–`0217`,
+`0219`, `0221`–`0224` and `0800` on the Nikon Z 6 use unique serial and
+shutter-count fields from the same complete MakerNote directory. Only the
+gain bytes are unmasked. Unknown layouts or unusable keys leave other
+metadata available. The output retains both green gains when they differ.
+The D850 `0227` layout reads four 32-bit RGGB gains without the separate
+red/blue ratio record.
+Nikon 1 ColorBalance layouts `0400`–`0404` use the same bounded gain reader.
+The `0400` layout stores fixed-point red and blue gains with a common green
+reference. An earlier red/blue rational record provides a fallback.
+Nikon LensData `0101`, `0201`–`0204` and `0800`–`0802` fill missing actual
+focal length. Masked records use the serial and shutter count from the same
+note. Z records use a little-endian focal length even in a big-endian note
+and can fall back to their legacy lens block.
 Pentax `AOC` directories use parent TIFF offsets. `PENTAX` directories use
 note-relative offsets. Both use the MakerNote marker for byte order.
 Panasonic and compatible Leica directories use the parent TIFF byte order
@@ -1007,12 +1050,14 @@ settings, or the Olympus-compatible `MINOL` and `CAMER` layout. Model-dependent
 packed settings use the IFD0 Model associated with their MakerNote source.
 Sanyo classic notes supply image quality, macro and flash settings. Casio
 classic and QVC Type 2 notes provide camera settings, with Concord DCI notes
-using the Type 2 layout. Samsung Type 2 supplies inline ISO and 35 mm equivalent
-focal length in either byte order. Qualified NX, WB2000 and EX2F notes supply
-aperture, exposure time and exposure compensation through note-relative
-offsets bounded to the value area after the directory. Aperture and exposure
-time use the first value of a single or paired rational field. The model
-profile specifies the focal-length units and recognized placeholder values.
+using the Type 2 layout. Samsung Type 2 fills missing EXIF capture fields in
+either byte order. Qualified NX, Galaxy NX, WB2000, EX1 and EX2F notes use
+note-relative offsets in the value area after the directory.
+Capture measurements use the first rational of a single or paired field. The
+model profile specifies the RAW version encoding, focal-length units and
+recognized placeholder values. NX3000, NX3300 and NX mini share a note
+layout, while only NX3000 stores the equivalent focal length in whole
+millimetres. Unknown models can supply ISO; they have no qualified focal unit.
 Epson R-D1 notes supply image quality and camera software. Kodak DCS
 profiles read shooting settings from their separately linked IFD0 directory.
 A Kodak P712, P850 or P880 MakerNote supplies aperture, exposure time and ISO
@@ -1024,23 +1069,35 @@ using the camera model, linked Kodak shooting directory and 8-bit CFA image
 directory. Dimensions come from the selected image directory.
 
 IPTC IIM packets share one parser and emit keywords, city, sublocation and
-country in the GNU metadata registry. The decoder accepts the IIM Appendix C
-graphic designations, including NATS, national ISO 646 variants, ISO 8859
-sets, ECMA Cyrillic, CSN 369103 and JIS X 0208. Additional repertoires include
-ISO-IR 42 JIS C 6226-1978, 154 Latin supplementary graphics, 155 box drawing,
-156 ISO 6937 supplementary graphics, 166 Thai,
-168 revised JIS X 0208, 197 and 209 Sámi, 204–206 Latin sets with the euro
-sign, 226 Latin 10 and 228, 229 and 233 for JIS X 0213,
+country in the GNU metadata registry. Supported ISO 2022 designations include
+NATS, national ISO 646 variants, ISO 8859 sets, ECMA Cyrillic, CSN 369103 and
+JIS X 0208. Additional repertoires include ISO-IR 19 and 88 Greek, 42 JIS C
+6226-1978, 47 Viewdata, 48–51 INIS, 89 Arabic, 91–96 Japanese OCR, 98 E-13B,
+102 and 103 Teletex, 123 Canadian supplementary graphics, 150 Greek and 151
+Cuban Spanish telematic graphics, 152 residual ISO 6937 graphics, 153 Cyrillic,
+154 Latin supplementary graphics, 155 box drawing, 156 ISO 6937 combining
+graphics, 165 Chinese communication graphics, 166 Thai, 168 revised JIS X
+0208, 197 and 209 Sámi, 198 Hebrew with direction marks, 204–206 Latin
+sets with the euro sign, 226 Latin 10 and 228, 229 and 233 for JIS X 0213,
 along with GB 2312-1980, JIS X 0212, KS C 5601-1987 and the seven registered
-CNS 11643-1992 planes. An ISO 6937 accent must combine with a permitted base
-or space to complete one character.
+CNS 11643-1992 planes. ISO 6937 and Teletex accents require a permitted base
+from their respective repertoires, or a space for a registered spacing
+accent. A Teletex underline requires a following graphic; plain text
+preserves that graphic without the underline style.
+ISO-IR 165 includes the narrow Latin and Pinyin rows. Each of its 22
+background patterns in row 6 occupies a blank cell in plain text.
 Each dataset starts from the declared ISO 2022 designation and invocation
 state. Code-structure announcements constrain width, graphic areas, and
 locking and single shifts, including the three ECMA-43 levels.
 The ISO-IR 26 newspaper controls project line breaks, erase words and
 characters, and apply one-character super shifts to an unambiguous alternate
 set. Typographic instruction payloads are consumed within the dataset.
-The ISO-IR 77 projection supports cursor and page movement, character and
+ISO-IR 106 Teletex controls move the cursor and start new pages. Single
+shifts invoke a designated 94-position set in GL for one graphic. ISO-IR
+107 requires opposite partial-line shifts to pair on the same line and
+validates basic T.61 spacing, page and rendition parameters. Plain text
+keeps the characters without physical presentation styling.
+The ISO 6429 projection supports cursor and page movement, character and
 line editing, and tab stops. Select Presentation Directions sets the page's
 orientation and line progression. Select Character Path changes progression
 along a line. Screen-relative cursor motion follows physical axes, and
@@ -1051,11 +1108,25 @@ page. Aligned stops position the text at either edge, its centre or a graphic
 resolved from the invoked character set. A bounded field collects the text
 before placement. Repetition and cancellation act on the preceding coded
 graphic before it changes the page. Page motion preserves the active row and
-column, and form feed selects
-the next page's home row. Text is serialized in page order with form-feed
-separators. Each coded character occupies one position, including a JIS X 0213
-character represented by two Unicode scalars. The field byte budget bounds
-text, gaps and separators, and input and output size bound editing work.
+column, and form feed selects the next page's home row. Explicit line and page
+boundaries constrain cursor motion. Carriage return and Next Line select the
+line home or the declared line limit according to the implicit movement
+direction. At the line edge, an implicit advance leaves the cursor in place.
+A dataset that requires device metrics or a missing page extent is omitted.
+IIM carries a character-set declaration rather than a presentation device
+profile; FS publishes logical text metadata.
+Text is serialized in page order with form-feed separators. Each coded
+character occupies one position, including a JIS X 0213 character represented
+by two Unicode scalars. The field byte budget bounds text, gaps and separators,
+and input and output size bound editing work. Command and character strings
+consume their payload without emitting it, and end with the selected C1
+form of String Terminator. Start of String requires the revised C1
+designation. Its payload can contain NUL, which does not terminate the
+length-delimited IIM field. ISO 6429 control sequences and single shifts
+accept the corresponding graphic positions after conversion to eight-bit
+text. In seven-bit text, Shift Out and Shift In within a control string,
+control sequence or before a single shift's operand affect the subsequent
+graphic invocation and leave the enclosing control's interpretation intact.
 Directed and reversed strings preserve logical character order through
 Unicode directional isolates. The decoder validates nested scopes and
 rebuilds balanced isolates from the characters that survive editing. These
@@ -1230,6 +1301,20 @@ content-only publication instead. The one-shot result states the number
 of metadata objects and keyword tasks, not network-wide search reachability.
 `auto_prepare::Prepared::directory_sync` reports the actual group-directory
 barrier separately from synchronized metadata files and each task's own WAL.
+`Prepared::keywords` retains each original WAL lock and its URI binding. A
+`ParkedTask` releases decoded plan, history and record buffers until activation.
+Activation checks the retained record digests and replays the history.
+A fresh journal open also validates the manifest's plan. Activation does not
+reopen the path, recover a tail or submit a network request. Groups run one
+loaded plan at a time. Automatic sharing checks every restored task and
+metadata binding before publishing and retains the locks through the group commit.
+`Prepared::metadata` lists the synchronized files in content postorder with
+their exact lengths and SHA-512 digests. The content walker archives original
+metadata as it completes each object; active directory frames own the bytes
+they still need. After the source checks, keyword preparation reopens one
+archive at a time and verifies its identity and digest before embedding those
+bytes. `RootMetadata::RetainWire` also returns the root bytes for namespace
+publication.
 
 `--state NEWDIR` selects a new private task group; the default is a new private
 OS temporary directory. This directory is retained, including on success, and

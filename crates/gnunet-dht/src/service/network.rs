@@ -1,43 +1,50 @@
 //! Bounded original-source R5N business owner. The native underlay must admit
 //! authenticated peer sources and retain complete frames before `admitted`.
 //! This module creates no listener, session, key, worker, scheduler or ACK.
-use super::{Brand, ClientId, LocalOwner, Output, Reply, ValidatedBlock, Validity};
-use crate::routing::{self, Candidate, PeerBloom};
-use alloc::{borrow::Cow, collections::VecDeque, vec::Vec};
-use gnunet_block::ReplyEvaluation;
-use gnunet_crypto::{EddsaPublicKey, EddsaSignature, Entropy, hash512};
+use super::{
+    Brand, ClientId, Destination, LocalOwner, Output, Reply, ValidatedBlock, ValidatedReply,
+    Validity,
+    output::{Observation, Stage},
+    payloads::PreparedPayload,
+    replies::BlockNotice,
+};
+use crate::routing::{self, PeerBloom, Selection, roster::Roster};
+use alloc::vec::Vec;
+use gnunet_block::{BlockType, Reply as BlockReply, ReplyEvaluation};
+use gnunet_crypto::{EddsaPublicKey, Entropy, hash512};
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime, Frame,
-    dht::{self, GetMessage, Path, PutMessage, ResultMessage, RouteOptions, ipc},
+    dht::{GetMessage, Path, PutMessage, ResultMessage, RouteOptions, ipc},
     message_type as mt,
 };
 mod types;
+use types::RoutingIdentity;
 pub use types::*;
-use types::{PeerRow, PutBlocked, Retry, Route, UnroutedPut};
+mod client;
+use client::Retry;
 mod filter;
 pub use super::TypeCapability;
-pub use filter::{Filter, NetworkBlocks};
+pub use filter::{Filter, KeyedValidity, NetworkBlocks};
 mod frames;
-use frames::{Block, MonitorFanout, Pending};
-
-// Carry both selected path segments and the exact boundary as one unit.
-// Only the segment extended by the actual sender is allocated; the other
-// segment keeps borrowing the immutable original message bytes.
-struct IncomingPath<'a> {
-    options: RouteOptions,
-    truncated: Option<[u8; 32]>,
-    put: Cow<'a, [u8]>,
-    get: Cow<'a, [u8]>,
-}
-impl IncomingPath<'_> {
-    fn put(&self) -> Result<Path<'_>, Error> {
-        Path::new(self.put.as_ref())
-    }
-    fn get(&self) -> Result<Path<'_>, Error> {
-        Path::new(self.get.as_ref())
-    }
-}
+use frames::{Block, Pending, PutBatch, ResultFrame, Staged};
+mod incoming;
+mod jobs;
+use jobs::{Charge, Class, Jobs, Terminal};
+mod lookup;
+use lookup::GetQuery;
+mod monitors;
+use monitors::{Fanouts, MonitorFanout};
+mod peers;
+use peers::Peers;
+mod puts;
+use puts::Puts;
+mod queue;
+use queue::serial_index;
+mod routes;
+use routes::ReverseRoutes;
+mod schedule;
+use schedule::Retries;
 
 enum BlockOrigin<'a> {
     PeerPut {
@@ -51,41 +58,26 @@ enum BlockOrigin<'a> {
     LocalHello,
 }
 
-struct CacheReplies<'id> {
-    outputs: Vec<Pending<'id>>,
-    filter: Filter,
-    complete: bool,
+struct PreparedFanout<'id> {
+    jobs: Vec<Staged<'id>>,
+    payload: PreparedPayload,
 }
 /// Same original local owner plus bounded peers, retries and reverse routes.
 /// Native queue/physical debts remain with the original native owner after a
 /// complete handoff. An empty queue here does not certify native quiescence.
 pub struct NetworkOwner<'id> {
     local: LocalOwner<'id>,
-    identity: [u8; 32],
     limits: Limits,
     policy: Policy,
     serial: u64,
-    peers: Vec<PeerRow<'id>>,
-    // Original admission order; repeated requests merge without renewing age.
-    routes: VecDeque<Route<'id>>,
-    // Increasing original Job serials. Ordered insertion and stable removals
-    // maintain this index independently of transmission preference classes.
-    pending: Vec<Pending<'id>>,
-    pending_bytes: usize,
-    monitor_fanouts: Vec<MonitorFanout<'id>>,
-    monitor_frames: usize,
-    monitor_bytes: usize,
-    monitor_first: bool,
-    retries: Vec<Retry<'id>>,
-    // Original serial order: new intents append after checked allocation;
-    // removals preserve order and retry restores the same original index.
-    unrouted: Vec<UnroutedPut<'id>>,
-    put_bytes: usize,
-    put_stats: PutStats,
-    put_failure: Option<PutFailure<'id>>,
-    put_cursor: usize,
+    peers: Peers<'id>,
+    routes: ReverseRoutes<'id>,
+    pending: Jobs<'id>,
+    monitor_fanouts: Fanouts<'id>,
+    // Query admission order is also the tie-break among eligible retries.
+    retries: Retries<Retry<'id>, u64>,
+    unrouted: Puts<'id>,
     put_first: bool,
-    route_revision: u64,
     closed: bool,
 }
 impl<'id> NetworkOwner<'id> {
@@ -100,35 +92,24 @@ impl<'id> NetworkOwner<'id> {
         if local.closed {
             return Err(Error::Closed);
         }
-        let mut routes = VecDeque::new();
-        routes
-            .try_reserve_exact(limits.routes)
-            .map_err(|_| Error::Capacity)?;
+        let routes = ReverseRoutes::new(limits.routes)?;
+        let identity = RoutingIdentity::new(identity);
+        let peers = Peers::new(identity, local.brand, limits.peers, limits.bucket_size)?;
         local
             .cache
-            .set_routing_scope(&identity, limits.cache_path_bytes);
+            .set_routing_scope(peers.local().key(), limits.cache_path_bytes);
         Ok(Self {
-            peers: super::reserved(limits.peers)?,
+            peers,
             routes,
-            pending: super::reserved(limits.output_frames)?,
-            monitor_fanouts: super::reserved(limits.monitor_fanouts.min(64))?,
-            monitor_frames: 0,
-            monitor_bytes: 0,
-            monitor_first: true,
-            retries: super::reserved(local.limits.queries)?,
-            unrouted: super::reserved(limits.unrouted_puts.min(64))?,
-            put_bytes: 0,
-            put_stats: PutStats::default(),
-            put_failure: None,
-            put_cursor: 0,
+            pending: Jobs::new(limits)?,
+            monitor_fanouts: Fanouts::new(limits)?,
+            retries: Retries::new(local.limits.queries)?,
+            unrouted: Puts::new(limits.unrouted_puts)?,
             put_first: true,
-            route_revision: 0,
             local,
-            identity,
             limits,
             policy,
             serial: 0,
-            pending_bytes: 0,
             closed: false,
         })
     }
@@ -140,23 +121,20 @@ impl<'id> NetworkOwner<'id> {
     /// and must bind each new tracked operation to a matching actual carrier.
     pub fn update_identity(&mut self, identity: [u8; 32]) -> Result<bool, Error> {
         self.open()?;
-        if identity == self.identity {
+        if &identity == self.peers.local().public() {
             return Ok(false);
         }
         // The host must first retire any actual peer already claiming the new
         // local identity. Refuse before changing jobs, paths or retry state.
-        if self.peers.iter().any(|peer| peer.identity == identity) {
+        if self.peers.contains_identity(&identity) {
             return Err(Error::Conflict);
         }
-        let revision = self.route_revision.checked_add(1).ok_or(Error::Overflow)?;
-        for pending in &mut self.pending {
-            pending.retiring = true;
-        }
+        self.pending.retire_matching(|_| true);
         self.prune_unissued();
-        self.local.cache.rotate_identity(&identity);
-        self.local.own_hello = None;
-        self.identity = identity;
-        self.route_revision = revision;
+        let identity = RoutingIdentity::new(identity);
+        self.local.cache.rotate_identity(identity.key());
+        self.local.replace_own_hello(None);
+        self.peers.rotate(identity);
         self.wake_puts();
         Ok(true)
     }
@@ -164,38 +142,30 @@ impl<'id> NetworkOwner<'id> {
     /// its old source token; a matching public identity does not revive it.
     pub fn connect_peer(&mut self, identity: [u8; 32]) -> Result<Peer<'id>, Error> {
         self.open()?;
-        if identity == self.identity || self.peers.iter().any(|p| p.identity == identity) {
+        if &identity == self.peers.local().public() || self.peers.contains_identity(&identity) {
             return Err(Error::Conflict);
         }
-        if self.peers.len() == self.limits.peers {
+        if self.peers.is_full() {
             return Err(Error::Capacity);
         }
         let serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
-        let revision = self.route_revision.checked_add(1).ok_or(Error::Overflow)?;
         let token = Peer {
             brand: self.local.brand,
             serial,
         };
-        self.peers.push(PeerRow { token, identity });
+        self.peers.insert(token, identity)?;
         self.serial = serial;
-        self.route_revision = revision;
         self.wake_puts();
         Ok(token)
     }
     /// Permanently retire this exact source. Issued signatures keep tombstones
     /// until their actual original native operation terminates.
     pub fn disconnect_peer(&mut self, peer: Peer<'id>) -> Result<(), Error> {
-        self.peer(peer)?;
-        let revision = self.route_revision.checked_add(1).ok_or(Error::Overflow)?;
-        self.peers.retain(|p| p.token != peer);
-        self.routes.retain(|r| r.peer != peer);
-        for output in &mut self.pending {
-            if output.peer == peer {
-                output.retiring = true;
-            }
-        }
+        let index = self.peers.index(peer)?;
+        self.peers.remove(index);
+        self.routes.detach(peer);
+        self.pending.retire_matching(|job| job.peer == peer);
         self.prune_unissued();
-        self.route_revision = revision;
         self.wake_puts();
         Ok(())
     }
@@ -206,146 +176,30 @@ impl<'id> NetworkOwner<'id> {
     }
     /// Stop only this original client's queries and unadmitted retry frames.
     pub fn disconnect_client(&mut self, client: ClientId<'id>) -> Result<(), Error> {
+        let queries = self.local.queries.len();
         self.local.disconnect(client)?;
         self.prune_monitor_targets();
-        self.prune_queries();
+        self.prune_ended_queries(queries);
         Ok(())
     }
-    /// Transfer a real original-client local frame; not a native write receipt.
-    pub fn take_output(&mut self) -> Option<Output<'id>> {
-        // Fairly transfer a real retained frame. A full native client queue
-        // leaves that same Output with the caller, never a new destination.
-        if self.monitor_first
-            && let Some(frame) = self.take_monitor_output()
-        {
-            self.monitor_first = false;
-            return Some(frame);
-        }
-        if let Some(frame) = self.local.take_output() {
-            self.monitor_first = true;
-            return Some(frame);
-        }
-        let frame = self.take_monitor_output();
-        if frame.is_some() {
-            self.monitor_first = false;
-        }
-        frame
+    /// Transfer the next local response or observation. The host alternates
+    /// original recipient admissions with the ready peer monitor lane.
+    pub fn take_local_output(&mut self) -> Option<Output<'id>> {
+        self.local.take_output()
     }
-    fn take_monitor_output(&mut self) -> Option<Output<'id>> {
-        let index = self.monitor_fanouts.iter().position(|f| f.ready)?;
-        let group = &mut self.monitor_fanouts[index];
-        let frame = group.frames.remove(0);
-        self.monitor_frames -= 1;
-        self.monitor_bytes -= frame.bytes.capacity();
-        if group.frames.is_empty() {
-            self.monitor_fanouts.remove(index);
-        }
-        Some(frame)
+    /// Transfer the next original peer GET or PUT observation whose forwarding
+    /// disposition is known. A transfer is not a native write receipt.
+    pub fn take_ready_monitor(&mut self) -> Option<Output<'id>> {
+        self.monitor_fanouts.take_ready()
+    }
+    /// Revoke removed monitor selections from a handed-off output group.
+    /// Returns whether the group still has any recipients. Call after each
+    /// successful MONITOR_STOP, before another notice or selector is admitted.
+    pub fn retain_monitor_recipients(&self, destination: &mut Destination<'id>) -> bool {
+        destination.retain_monitors(&self.local.monitors)
     }
     fn prune_monitor_targets(&mut self) {
-        // Disconnect/cancel never transfers a held observation to a replacement
-        // MQ. Original full ClientIds are compared against current selectors.
-        let local = &self.local;
-        for fanout in &mut self.monitor_fanouts {
-            let (event, kind, key) = (fanout.event, fanout.kind, fanout.key);
-            fanout.frames.retain(|frame| {
-                local.monitors.iter().any(|monitor| {
-                    monitor.client == frame.client && local.matches(monitor, event, kind, &key)
-                })
-            });
-        }
-        self.monitor_fanouts.retain(|f| !f.frames.is_empty());
-        self.monitor_frames = self.monitor_fanouts.iter().map(|f| f.frames.len()).sum();
-        self.monitor_bytes = self
-            .monitor_fanouts
-            .iter()
-            .flat_map(|f| &f.frames)
-            .map(|frame| frame.bytes.capacity())
-            .sum();
-    }
-    fn monitor_budget(&self, stage: &[Output<'id>], bytes: usize) -> Result<(), Error> {
-        if self.monitor_fanouts.len() == self.limits.monitor_fanouts {
-            return Err(Error::Capacity);
-        }
-        let count = self
-            .monitor_frames
-            .checked_add(stage.len())
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::Overflow)?;
-        let used = stage
-            .iter()
-            .try_fold(self.monitor_bytes, |n, frame| {
-                n.checked_add(frame.bytes.capacity()).ok_or(Error::Overflow)
-            })?
-            .checked_add(bytes)
-            .ok_or(Error::Overflow)?;
-        if count > self.limits.monitor_frames || used > self.limits.monitor_bytes {
-            return Err(Error::Capacity);
-        }
-        Ok(())
-    }
-    fn monitor_frame(&self, stage: &mut Vec<Output<'id>>, bytes: usize) -> Result<Vec<u8>, Error> {
-        self.monitor_budget(stage, bytes)?;
-        stage.try_reserve(1).map_err(|_| Error::Capacity)?;
-        let frame = super::bytes(bytes)?;
-        self.monitor_budget(stage, frame.capacity())?;
-        Ok(frame)
-    }
-    fn prepare_monitor(
-        &mut self,
-        jobs: &mut [Pending<'id>],
-        frames: Vec<Output<'id>>,
-        event: u8,
-        kind: u32,
-        key: [u8; 64],
-        options: u32,
-    ) -> Result<Option<MonitorFanout<'id>>, Error> {
-        if frames.is_empty() {
-            return Ok(None);
-        }
-        self.monitor_fanouts
-            .try_reserve(1)
-            .map_err(|_| Error::Capacity)?;
-        let original = jobs.first().map(|job| job.job);
-        let mut fanout = MonitorFanout {
-            original,
-            remaining: jobs.len(),
-            ready: false,
-            event,
-            kind,
-            key,
-            options,
-            frames,
-        };
-        for job in jobs {
-            job.monitor = original;
-        }
-        if original.is_none() {
-            fanout.conclude(true);
-        }
-        Ok(Some(fanout))
-    }
-    fn commit_monitor(&mut self, fanout: Option<MonitorFanout<'id>>) {
-        if let Some(fanout) = fanout {
-            self.monitor_frames += fanout.frames.len();
-            self.monitor_bytes += fanout
-                .frames
-                .iter()
-                .map(|f| f.bytes.capacity())
-                .sum::<usize>();
-            self.monitor_fanouts.push(fanout);
-        }
-    }
-    fn monitor_terminal(
-        fanouts: &mut [MonitorFanout<'id>],
-        original: Option<Job<'id>>,
-        admitted: bool,
-    ) {
-        if let Some(original) = original
-            && let Some(fanout) = fanouts.iter_mut().find(|f| f.original == Some(original))
-        {
-            fanout.terminal(admitted);
-        }
+        self.monitor_fanouts.retain_recipients(&self.local.monitors);
     }
     /// Ordinary local/cache diagnostic snapshot.
     #[must_use]
@@ -355,26 +209,32 @@ impl<'id> NetworkOwner<'id> {
     /// Network-state snapshot; no remote processing is inferred.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
+        let pending = self.pending.usage();
+        let monitor = self.monitor_fanouts.usage();
+        let puts = self.put_stats();
         Snapshot {
             peers: self.peers.len(),
             routes: self.routes.len(),
-            jobs: self.pending.len(),
-            bytes: self.pending_bytes,
+            jobs: pending.frames,
+            bytes: pending.bytes,
             cache_path_bytes: self.local.cache.path_bytes(),
             monitor_fanouts: self.monitor_fanouts.len(),
-            monitor_frames: self.monitor_frames,
-            monitor_bytes: self.monitor_bytes,
-            unrouted_puts: self.unrouted.len(),
-            unrouted_put_bytes: self.put_bytes,
-            issued: self.pending.iter().filter(|p| p.issued).count(),
+            monitor_frames: monitor.frames,
+            monitor_bytes: monitor.bytes,
+            unrouted_puts: puts.retained,
+            unrouted_put_bytes: puts.payload_bytes,
+            issued: self.pending.issued(),
             closed: self.closed,
         }
     }
     /// Inspect genuine original jobs without allocating. A containing native
     /// owner records each new job's hard target using the native anchor captured
     /// before the business step that created it; later peeks never renew it.
-    pub fn jobs(&self) -> impl Iterator<Item = JobInfo<'id>> + '_ {
-        self.pending.iter().map(Self::pending_info)
+    /// New jobs append in original serial order; retirement preserves that order.
+    pub fn jobs(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = JobInfo<'id>> + ExactSizeIterator + Clone + '_ {
+        self.pending.rows().iter().map(Self::pending_info)
     }
     /// Whether this exact original job remains owned, including issued signing
     /// tombstones. Foreign instances and retired jobs return false. This is a
@@ -390,15 +250,15 @@ impl<'id> NetworkOwner<'id> {
     pub fn job_info(&self, job: Job<'id>) -> Option<JobInfo<'id>> {
         self.job_index(job)
             .ok()
-            .map(|index| Self::pending_info(&self.pending[index]))
+            .map(|index| Self::pending_info(&self.pending.rows()[index]))
     }
     fn pending_info(p: &Pending<'id>) -> JobInfo<'id> {
         JobInfo {
             job: p.job,
             peer: p.peer,
             until: p.until,
-            issued: p.issued,
-            retiring: p.retiring,
+            issued: p.state.issued(),
+            retiring: p.state.retiring(),
             put: p.put,
         }
     }
@@ -408,361 +268,6 @@ impl<'id> NetworkOwner<'id> {
         // A genuine new routing estimate may change an unsubmitted fanout's
         // capacity requirement; it never changes its original retention bound.
         self.wake_puts();
-    }
-    /// Inspect accepted PUTs without native admission. Diagnostic inspection
-    /// cannot reconstruct intent, client, signing or native-send capabilities.
-    pub fn unrouted_puts(&self) -> impl Iterator<Item = PutInfo<'id>> + '_ {
-        self.unrouted.iter().map(UnroutedPut::info)
-    }
-    /// Test membership of the complete original intent, including its brand.
-    /// The internal serial index never reconstructs authority from diagnostics.
-    #[must_use]
-    pub fn owns_unrouted_put(&self, put: PutId<'id>) -> bool {
-        self.put_index(put).is_some()
-    }
-    fn put_index(&self, put: PutId<'id>) -> Option<usize> {
-        if put.brand != self.local.brand {
-            return None;
-        }
-        let index = self
-            .unrouted
-            .binary_search_by_key(&put.serial, |row| row.id.serial)
-            .ok()?;
-        (self.unrouted[index].id == put).then_some(index)
-    }
-    /// Actual cumulative/local queued PUT facts; no remote replication claim.
-    pub fn put_stats(&self) -> PutStats {
-        PutStats {
-            retained: self.unrouted.len(),
-            payload_bytes: self.put_bytes,
-            ..self.put_stats
-        }
-    }
-    /// Native-hard retirement of this exact still-unsubmitted intent. All its
-    /// unadmitted frames retire; already issued signatures retain original
-    /// tombstones until the actual provider returns. No native/remote success
-    /// or wire cancellation is manufactured by this clock-free method.
-    pub fn expire_unrouted_put(&mut self, put: PutId<'id>) -> Result<PutInfo<'id>, Error> {
-        self.open()?;
-        if put.brand != self.local.brand {
-            return Err(Error::InvalidInput);
-        }
-        let i = self.put_index(put).ok_or(Error::Stale)?;
-        let info = self.unrouted[i].info();
-        self.remove_put(i, true);
-        Ok(info)
-    }
-    /// Consume the bounded original semantic BLOCK rejection observation.
-    /// Repeated polling cannot recreate it or authorize retry of that intent.
-    pub fn take_unrouted_failure(&mut self) -> Option<PutFailure<'id>> {
-        self.put_failure.take()
-    }
-    fn wake_puts(&mut self) {
-        for put in &mut self.unrouted {
-            put.at = 0;
-            put.blocked = None;
-        }
-    }
-    fn put_pressure(&self) -> PutBlocked {
-        PutBlocked {
-            frames: self.pending.len(),
-            bytes: self.pending_bytes,
-            revision: self.route_revision,
-        }
-    }
-    fn put_ready(&self, put: &UnroutedPut<'id>) -> bool {
-        self.put_failure.is_none()
-            && put.blocked != Some(self.put_pressure())
-            && !self.pending.iter().any(|p| p.put == Some(put.id))
-    }
-    fn remove_put(&mut self, index: usize, expired: bool) {
-        let original = self.unrouted.remove(index);
-        self.put_bytes -= original.payload.capacity();
-        if expired {
-            self.put_stats.expired = self.put_stats.expired.saturating_add(1);
-        }
-        for pending in &mut self.pending {
-            if pending.put == Some(original.id) {
-                pending.retiring = true;
-            }
-        }
-        self.prune_unissued();
-    }
-    fn prepare_put(
-        &mut self,
-        client: ClientId<'id>,
-        put: ipc::Put<'_>,
-        now: u64,
-    ) -> Result<UnroutedPut<'id>, Error> {
-        if self.unrouted.len() == self.limits.unrouted_puts
-            || self
-                .put_bytes
-                .checked_add(put.payload.len())
-                .is_none_or(|n| n > self.limits.unrouted_put_bytes)
-        {
-            return Err(Error::Capacity);
-        }
-        let until = finite_add(now, self.limits.unrouted_put_lifetime_micros)?
-            .min(put.expiration.as_micros());
-        let at = finite_add(now, self.limits.unrouted_put_retry_micros)?.min(until);
-        self.unrouted.try_reserve(1).map_err(|_| Error::Capacity)?;
-        let payload = copy(put.payload)?;
-        if self
-            .put_bytes
-            .checked_add(payload.capacity())
-            .is_none_or(|n| n > self.limits.unrouted_put_bytes)
-        {
-            return Err(Error::Capacity);
-        }
-        let serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
-        self.serial = serial;
-        Ok(UnroutedPut {
-            id: PutId {
-                brand: self.local.brand,
-                serial,
-            },
-            client,
-            accepted: now,
-            until,
-            expiration: put.expiration.as_micros(),
-            at,
-            blocked: None,
-            key: *put.key,
-            kind: put.block_type,
-            options: RouteOptions::from_bits(put.options as u16),
-            replication: put.replication,
-            payload,
-        })
-    }
-    fn retry_put(
-        &mut self,
-        now: u64,
-        blocks: &mut impl NetworkBlocks,
-        entropy: &mut impl Entropy,
-    ) -> Result<bool, Error> {
-        if self.unrouted.is_empty() {
-            return Ok(false);
-        }
-        let index = (0..self.unrouted.len())
-            .map(|offset| (self.put_cursor + offset) % self.unrouted.len())
-            .find(|&i| self.unrouted[i].at <= now && self.put_ready(&self.unrouted[i]));
-        let Some(index) = index else {
-            return Ok(false);
-        };
-        // Temporarily own the one original payload while staging. The removed
-        // metadata slot remains allocated, so restoration is infallible on all
-        // faults and no second full payload copy is made for retry.
-        let mut original = self.unrouted.remove(index);
-        // Time-sensitive HELLO/GNS/etc blocks are checked again using the same
-        // installed registry before a genuinely new, still-unsubmitted attempt.
-        let validation = match blocks.type_capability(original.kind) {
-            Ok(TypeCapability::Absent) => Ok(None),
-            Ok(TypeCapability::Installed) => blocks
-                .validate(original.kind, &original.key, &original.payload, now)
-                .map(Some),
-            Err(error) => Err(error),
-        };
-        match validation {
-            Ok(None | Some(Validity::Valid)) => {}
-            Ok(Some(validity @ (Validity::Invalid | Validity::Unsupported))) => {
-                let reason = if validity == Validity::Unsupported {
-                    Error::Unsupported
-                } else {
-                    Error::Authentication
-                };
-                self.put_bytes -= original.payload.capacity();
-                self.put_stats.rejected = self.put_stats.rejected.saturating_add(1);
-                self.put_failure = Some(PutFailure {
-                    info: original.info(),
-                    reason,
-                });
-                return Ok(true);
-            }
-            Err(error) => {
-                self.unrouted.insert(index, original);
-                return Err(error);
-            }
-        }
-        let prepared = (|| -> Result<(Vec<Pending<'id>>, Option<PutBlocked>, u64), Error> {
-            let next = finite_add(now, self.limits.unrouted_put_retry_micros)?.min(original.until);
-            match self.plan_put(
-                original.kind,
-                original.options,
-                origin_replication(original.replication),
-                0,
-                original.expiration,
-                &original.key,
-                &original.payload,
-                None,
-                Path::empty(),
-                PeerBloom::empty(),
-                now,
-                entropy,
-            )? {
-                PutPlan::Blocked => Ok((Vec::new(), Some(self.put_pressure()), next)),
-                PutPlan::Ready(mut outputs) => {
-                    for output in &mut outputs {
-                        output.put = Some(original.id);
-                        output.until = output.until.min(original.until);
-                    }
-                    self.reserve_outputs(&outputs)?;
-                    Ok((outputs, None, next))
-                }
-            }
-        })();
-        match prepared {
-            Ok((outputs, blocked, next)) => {
-                original.at = next;
-                original.blocked = blocked;
-                self.unrouted.insert(index, original);
-                self.put_cursor = (index + 1) % self.unrouted.len();
-                self.commit_outputs(outputs);
-                Ok(blocked.is_none())
-            }
-            Err(error) => {
-                self.unrouted.insert(index, original);
-                Err(error)
-            }
-        }
-    }
-    /// Process one original local IPC frame and stage real GET/PUT work. Every
-    /// fallible outbound reservation precedes the local business transition.
-    pub fn ingest_client(
-        &mut self,
-        client: ClientId<'id>,
-        input: &[u8],
-        now: u64,
-        blocks: &mut impl NetworkBlocks,
-        entropy: &mut impl Entropy,
-    ) -> Result<super::Outcome<'id>, Error> {
-        self.open()?;
-        self.local.client(client)?;
-        let request = ipc::Request::decode(input)?;
-        if let ipc::Request::Put(put) = request
-            && put.block_type == 0
-        {
-            return Err(Error::InvalidInput);
-        }
-        if let ipc::Request::Get(get) = request
-            && self
-                .local
-                .queries
-                .iter()
-                .any(|q| q.client == client && q.key == *get.key && q.id == get.id)
-        {
-            return self.local.ingest_request(
-                client,
-                request,
-                now,
-                blocks,
-                super::PutPlacement::DeliverOnly,
-            );
-        }
-        let next_retry = if matches!(request, ipc::Request::Get(_)) {
-            finite_add(now, self.limits.retry_micros)?
-        } else {
-            0
-        };
-        let mut outputs = Vec::new();
-        let mut put_intent = None;
-        let mut put_blocked = false;
-        let placement = if let ipc::Request::Put(put) = request
-            && put.expiration.as_micros() >= now
-            && self.demultiplex(RouteOptions::from_bits(put.options as u16), put.key, None)
-        {
-            super::PutPlacement::Cache
-        } else {
-            super::PutPlacement::DeliverOnly
-        };
-        match request {
-            ipc::Request::Get(get) => {
-                let group = self.group(get.block_type, None, blocks, entropy)?;
-                outputs = self.forward_get(
-                    get.block_type,
-                    RouteOptions::from_bits(get.options as u16),
-                    origin_replication(get.replication),
-                    0,
-                    get.key,
-                    get.extended_query,
-                    &group,
-                    PeerBloom::empty(),
-                    now,
-                    entropy,
-                    Charge::default(),
-                )?;
-            }
-            ipc::Request::Put(put) if put.expiration.as_micros() > now => {
-                // All payload/metadata capacity is reserved before local.ingest
-                // can accept this frame or expose related local query/monitor output.
-                // The official PUT protocol itself has no service ACK.
-                put_intent = Some(self.prepare_put(client, put, now)?);
-                let options = RouteOptions::from_bits(put.options as u16);
-                match self.plan_put(
-                    put.block_type,
-                    options,
-                    origin_replication(put.replication),
-                    0,
-                    put.expiration.as_micros(),
-                    put.key,
-                    put.payload,
-                    None,
-                    Path::empty(),
-                    PeerBloom::empty(),
-                    now,
-                    entropy,
-                )? {
-                    PutPlan::Ready(stage) => outputs = stage,
-                    PutPlan::Blocked => put_blocked = true,
-                }
-            }
-            _ => {}
-        }
-        self.reserve_outputs(&outputs)?;
-        let outcome = self
-            .local
-            .ingest_request(client, request, now, blocks, placement)?;
-        if let super::Outcome::Get(query) | super::Outcome::Duplicate(query) = outcome {
-            if self.local.queries.iter().any(|q| q.token == query) {
-                for output in &mut outputs {
-                    output.query = Some(query);
-                }
-                if !self.retries.iter().any(|r| r.query == query) {
-                    self.retries.push(Retry {
-                        client,
-                        query,
-                        at: next_retry,
-                    });
-                }
-            } else {
-                outputs.clear();
-            }
-        }
-        if let Some(mut put) = put_intent {
-            if matches!(
-                outcome,
-                super::Outcome::Cached | super::Outcome::UncachedPut | super::Outcome::OpaquePut
-            ) {
-                for output in &mut outputs {
-                    output.put = Some(put.id);
-                    output.until = output.until.min(put.until);
-                }
-                if put_blocked {
-                    put.blocked = Some(self.put_pressure());
-                }
-                self.put_bytes += put.payload.capacity();
-                self.put_stats.accepted = self.put_stats.accepted.saturating_add(1);
-                self.unrouted.push(put);
-            } else {
-                // A rejected/expired local PUT cannot acquire forwarding work.
-                outputs.clear();
-            }
-        }
-        self.commit_outputs(outputs);
-        if matches!(request, ipc::Request::MonitorStop(_)) {
-            self.prune_monitor_targets();
-        }
-        self.prune_queries();
-        Ok(outcome)
     }
     /// Consume one complete official peer frame on the original admitted source.
     /// BLOCK validation and tracked path verification precede route/cache effects.
@@ -783,8 +288,8 @@ impl<'id> NetworkOwner<'id> {
             _ => Err(Error::Unsupported),
         }
     }
-    /// Native-free time progression. Retry is an actual new read attempt on the
-    /// same original local query; expired/canceled pending work is never renewed.
+    /// Advance canonical deadlines and attempt eligible local retries. A GET
+    /// keeps its query and a PUT keeps its intent's fixed retention bound.
     pub fn tick(
         &mut self,
         now: u64,
@@ -792,22 +297,16 @@ impl<'id> NetworkOwner<'id> {
         entropy: &mut impl Entropy,
     ) -> Result<(), Error> {
         self.local.tick(now)?;
-        self.routes.retain(|r| r.until > now);
-        for pending in &mut self.pending {
-            if pending.until <= now {
-                pending.retiring = true;
-            }
-        }
-        self.prune_unissued();
-        self.prune_queries();
+        self.routes.expire(now);
+        let fanouts = &mut self.monitor_fanouts;
+        self.pending
+            .expire(now, &mut self.local.payloads, |monitor| {
+                fanouts.settle(monitor, Terminal::Retired);
+            });
         if self.closed {
             return Ok(());
         }
-        for i in (0..self.unrouted.len()).rev() {
-            if self.unrouted[i].until <= now {
-                self.remove_put(i, true);
-            }
-        }
+        self.unrouted.expire(now, &mut self.local.payloads);
         for offset in 0..2 {
             let put = (offset == 0) == self.put_first;
             let progressed = if put {
@@ -820,82 +319,19 @@ impl<'id> NetworkOwner<'id> {
                 break;
             }
         }
+        self.pending.reclaim_rows();
         Ok(())
-    }
-    fn retry_get(
-        &mut self,
-        now: u64,
-        blocks: &mut impl NetworkBlocks,
-        entropy: &mut impl Entropy,
-    ) -> Result<bool, Error> {
-        // A slow original peer/signing job may hold one query's retry. Other
-        // due queries can still use their own original peers and output slots.
-        // This also matches next_wakeup's exclusion of those retained jobs.
-        let Some(index) = self
-            .retries
-            .iter()
-            .position(|r| r.at <= now && !self.pending.iter().any(|p| p.query == Some(r.query)))
-        else {
-            return Ok(false);
-        };
-        let query = self.retries[index].query;
-        let Some(q) = self.local.queries.iter().find(|q| q.token == query) else {
-            return Err(Error::Stale);
-        };
-        let key = q.key;
-        let kind = q.kind;
-        let options = q.options;
-        let replication = origin_replication(q.replication);
-        let xquery = copy(&q.xquery)?;
-        let seen = copy_hashes(&q.seen)?;
-        let mut group = self.group(kind, None, blocks, entropy)?;
-        for h in &seen {
-            group.mark(h)?;
-        }
-        let mut outputs = self.forward_get(
-            kind,
-            RouteOptions::from_bits(options as u16),
-            replication,
-            0,
-            &key,
-            &xquery,
-            &group,
-            PeerBloom::empty(),
-            now,
-            entropy,
-            Charge::default(),
-        )?;
-        self.reserve_outputs(&outputs)?;
-        let next = finite_add(now, self.limits.retry_micros)?;
-        for output in &mut outputs {
-            output.query = Some(query);
-        }
-        self.commit_outputs(outputs);
-        self.retries[index].at = next;
-        Ok(true)
     }
     /// Earliest original finite logical target. The native owner must also use
     /// its original native alarms; this value never grants a fresh operation.
     #[must_use]
     pub fn next_wakeup(&self) -> Option<u64> {
         self.pending
-            .iter()
-            .filter(|p| !p.retiring)
-            .map(|p| p.until)
-            .chain(self.routes.iter().map(|r| r.until))
-            .chain(
-                self.retries
-                    .iter()
-                    .filter(|r| !self.pending.iter().any(|p| p.query == Some(r.query)))
-                    .map(|r| r.at),
-            )
-            .chain(self.unrouted.iter().map(|put| put.until))
-            .chain(
-                self.unrouted
-                    .iter()
-                    .filter(|put| self.put_ready(put))
-                    .map(|put| put.at),
-            )
+            .next_expiry()
+            .into_iter()
+            .chain(self.routes.next_deadline())
+            .chain(self.next_get_wakeup())
+            .chain(self.unrouted.next_wakeup(&self.pending))
             .min()
     }
     /// Borrow bounded original work in transmission preference order. Issued
@@ -904,24 +340,18 @@ impl<'id> NetworkOwner<'id> {
     /// resource availability and can skip a busy candidate. No queue/payload is
     /// copied, no effect starts, and already issued work is not preempted.
     pub fn work(&self) -> impl Iterator<Item = Work<'_, 'id>> {
-        let retire = self
-            .pending
-            .iter()
-            .filter(|p| p.retiring && p.issued)
-            .map(|p| Work::Retire {
-                job: p.job,
-                peer: p.peer,
-            });
+        let retire = self.pending.in_class(Class::Retire).map(|p| Work::Retire {
+            job: p.job,
+            peer: p.peer,
+        });
         let results = self
             .pending
-            .iter()
-            .filter(|p| !p.retiring && !p.issued && p.kind == JobKind::Result)
-            .map(Self::active_work);
+            .in_class(Class::Result)
+            .map(|p| self.active_work(p));
         let requests = self
             .pending
-            .iter()
-            .filter(|p| !p.retiring && !p.issued && p.kind != JobKind::Result)
-            .map(Self::active_work);
+            .in_class(Class::Request)
+            .map(|p| self.active_work(p));
         retire.chain(results).chain(requests)
     }
     /// Peek the first original preference without consuming it. Hosts with
@@ -930,108 +360,97 @@ impl<'id> NetworkOwner<'id> {
     pub fn next_work(&self) -> Option<Work<'_, 'id>> {
         self.work().next()
     }
-    fn active_work<'work>(p: &'work Pending<'id>) -> Work<'work, 'id> {
-        match &p.signing {
-            Some(s) => Work::Sign {
+    fn active_work<'work>(&'work self, p: &'work Pending<'id>) -> Work<'work, 'id> {
+        match self.pending.view(p, &self.local.payloads) {
+            None => Work::Sign {
                 job: p.job,
                 peer: p.peer,
-                frame_bytes: p.frame.len(),
-                material: &s.material,
+                frame_bytes: p.frame.wire_len(),
                 until: p.until,
             },
-            None => Work::Send {
+            Some(frame) => Work::Send {
                 job: p.job,
                 peer: p.peer,
                 kind: p.kind,
-                frame: &p.frame,
+                frame,
                 until: p.until,
             },
         }
     }
-    /// Mark actual original PILS admission only after it retained this material.
-    pub fn sign_started(&mut self, job: Job<'id>) -> Result<(), Error> {
-        let p = self.job_mut(job)?;
-        if p.retiring || p.issued || p.signing.is_none() {
+    /// Materialize the original purpose-6 region for one unissued path job.
+    /// Read this only after selecting its carrier. Reading the bytes does not
+    /// record admission, change its deadline, or authorize a different job.
+    ///
+    /// # Errors
+    ///
+    /// Rejects foreign or stale jobs, jobs already issued or retiring, and
+    /// frames that do not need a signature.
+    pub fn signing_material(&self, job: Job<'id>) -> Result<[u8; crate::path::SIGNED_LEN], Error> {
+        let pending = &self.pending.rows()[self.job_index(job)?];
+        if pending.state.issued() || pending.state.retiring() {
             return Err(Error::Conflict);
         }
-        p.issued = true;
-        Ok(())
+        pending
+            .frame
+            .signing_material(self.peer(pending.peer)?.public())
+    }
+
+    /// Mark actual original PILS admission only after it retained this material.
+    pub fn sign_started(&mut self, job: Job<'id>) -> Result<(), Error> {
+        let index = self.job_index(job)?;
+        self.pending.start_signature(index)
     }
     /// Accept only the actual callback for an issued original job, verifying the
     /// exact original local key/purpose/material before exposing its same frame.
     pub fn signed(&mut self, job: Job<'id>, signature: [u8; 64]) -> Result<Signed, Error> {
         let index = self.job_index(job)?;
-        let pending = &self.pending[index];
-        if !pending.issued {
+        let pending = &self.pending.rows()[index];
+        if !pending.state.issued() {
             return Err(Error::Conflict);
         }
-        if pending.retiring {
-            self.remove_job(index);
+        if pending.state.retiring() {
+            self.remove_job(index, Terminal::Retired)?;
             return Ok(Signed::Retired);
         }
-        let signing = pending.signing.as_ref().ok_or(Error::Conflict)?;
-        EddsaPublicKey::from_bytes(self.identity).verify(
-            crate::path::PURPOSE,
-            &signing.material,
-            &EddsaSignature::from_bytes(signature),
-        )?;
-        let offset = signing.offset;
-        let output = self.pending.get_mut(index).ok_or(Error::Stale)?;
-        output
-            .frame
-            .get_mut(offset..offset + 64)
-            .ok_or(Error::InvalidInput)?
-            .copy_from_slice(&signature);
-        output.signing = None;
-        output.issued = false;
+        let sender = EddsaPublicKey::from_bytes(*self.peers.local().public());
+        let successor = self.peers.identity(pending.peer)?.public();
+        self.pending.seal(index, sender, successor, &signature)?;
         Ok(Signed::Ready)
     }
     /// Original signature failed/was canceled and its native owner is terminal.
     /// The host separately retains the actual provider error; no frame is sent.
     pub fn signing_failed(&mut self, job: Job<'id>) -> Result<(), Error> {
         let i = self.job_index(job)?;
-        if !self.pending[i].issued {
+        if !self.pending.rows()[i].state.issued() {
             return Err(Error::Conflict);
         }
-        self.remove_job(i);
-        Ok(())
+        self.remove_job(i, Terminal::Retired).map(drop)
     }
     /// Transfer the same complete frame after real native FIFO admission. This
+    /// returns the original PUT whose retry authority ended, if any. Other
+    /// frames, including later siblings of that PUT, return `None`. Admission
     /// never claims written bytes, remote storage or remote callback success.
-    pub fn admitted(&mut self, job: Job<'id>, peer: Peer<'id>) -> Result<(), Error> {
+    pub fn admitted(
+        &mut self,
+        job: Job<'id>,
+        peer: Peer<'id>,
+    ) -> Result<Option<PutId<'id>>, Error> {
         let i = self.job_index(job)?;
-        let p = &self.pending[i];
-        if p.peer != peer || p.issued || p.retiring || p.signing.is_some() {
+        let p = &self.pending.rows()[i];
+        if p.peer != peer || p.state.issued() || p.state.retiring() || p.frame.needs_signature() {
             return Err(Error::Conflict);
         }
-        let put = p.put;
-        let monitor = p.monitor;
-        Self::monitor_terminal(&mut self.monitor_fanouts, monitor, true);
-        self.remove_job(i);
-        if let Some(put) = put {
-            // Caller has already transferred the original frame to its native
-            // FIFO. Never recreate this intent after loss or Unknown.
-            if let Some(index) = self.put_index(put) {
-                let original = self.unrouted.remove(index);
-                self.put_bytes -= original.payload.capacity();
-                self.put_stats.submitted = self.put_stats.submitted.saturating_add(1);
-            }
-            for sibling in &mut self.pending {
-                if sibling.put == Some(put) {
-                    sibling.put = None;
-                }
-            }
-        }
-        Ok(())
+        self.remove_job(i, Terminal::Admitted)
     }
     /// Clock-free cancellation of this original job by the native owner. A
     /// hard deadline is not a provider completion: issued work keeps its original
     /// tombstone until `retired` or its genuine signature callback arrives.
     pub fn cancel_job(&mut self, job: Job<'id>) -> Result<(), Error> {
         let i = self.job_index(job)?;
-        self.pending[i].retiring = true;
-        if !self.pending[i].issued {
-            self.remove_job(i);
+        if self.pending.rows()[i].state.issued() {
+            self.pending.retire(i);
+        } else {
+            self.remove_job(i, Terminal::Retired)?;
         }
         Ok(())
     }
@@ -1050,33 +469,36 @@ impl<'id> NetworkOwner<'id> {
         if until <= now || until == u64::MAX {
             return Err(Error::Deadline);
         }
-        let key = routing::peer_key(&self.identity);
+        let key = *self.peers.local().key();
         blocks.query(13, &key, &[])?;
         let mut filter = self.group(13, None, blocks, entropy)?;
-        for peer in &self.peers {
-            filter.mark(&routing::peer_key(&peer.identity))?;
+        for peer in self.peers.identities() {
+            filter.mark(peer.key())?;
         }
         let mut outputs = self.forward_get(
-            13,
-            RouteOptions::FIND_APPROXIMATE | RouteOptions::RECORD_ROUTE,
-            4,
-            0,
-            &key,
-            &[],
+            GetQuery::local(
+                13,
+                RouteOptions::FIND_APPROXIMATE | RouteOptions::RECORD_ROUTE,
+                4,
+                &key,
+                &[],
+            ),
             &filter,
             PeerBloom::empty(),
             now,
             entropy,
-            Charge::default(),
         )?;
         // The round was minted before this attempt. Logical clock rollback or
         // another capacity attempt cannot give these new jobs a fresh target.
-        for output in &mut outputs {
-            output.until = until;
-        }
-        self.reserve_outputs(&outputs)?;
-        let prepared = outputs.len();
-        self.commit_outputs(outputs);
+        let prepared = if let Some(batch) = &mut outputs {
+            batch.until = until;
+            batch.plan.len()
+        } else {
+            0
+        };
+        self.pending
+            .reserve_get(outputs.as_ref(), Charge::default())?;
+        self.pending.commit_get(outputs, None, &mut self.serial);
         Ok(prepared)
     }
     /// Cache/deliver a genuinely observed public HELLO using the installed
@@ -1091,7 +513,7 @@ impl<'id> NetworkOwner<'id> {
     ) -> Result<(), Error> {
         let (key, expiration) = self.hello_facts(payload, now, blocks)?;
         let block = hello_block(&key, payload, expiration);
-        self.accept_block(&block, BlockOrigin::ForeignHello, now, blocks)
+        self.accept_block(&block, BlockOrigin::ForeignHello, now, blocks, None)
     }
     /// Observe the actual current local PILS announcement, in that original
     /// source's observation order. Native callers must not route remote HELLOs
@@ -1105,18 +527,20 @@ impl<'id> NetworkOwner<'id> {
         blocks: &mut impl NetworkBlocks,
     ) -> Result<(), Error> {
         let (key, expiration) = self.hello_facts(payload, now, blocks)?;
-        if key != routing::peer_key(&self.identity) {
+        if &key != self.peers.local().key() {
             return Err(Error::Authentication);
         }
         // Prepare the dedicated allocation before local output or the old
         // announcement changes. Delivery uses the original borrowed HELLO.
         let block = hello_block(&key, payload, expiration);
-        let retained = block.retain()?;
-        if retained.payload.capacity() > self.local.limits.block_bytes {
+        let prepared = self.local.payloads.prepare(payload)?;
+        if prepared.capacity(&self.local.payloads) > self.local.limits.block_bytes {
             return Err(Error::Capacity);
         }
-        self.accept_block(&block, BlockOrigin::LocalHello, now, blocks)?;
-        self.local.own_hello = Some(retained);
+        self.accept_block(&block, BlockOrigin::LocalHello, now, blocks, None)?;
+        let payload = self.local.payloads.store(prepared);
+        self.local
+            .replace_own_hello(Some(super::Entry::new(&block, payload, Vec::new())));
         Ok(())
     }
     fn hello_facts(
@@ -1134,23 +558,20 @@ impl<'id> NetworkOwner<'id> {
         if expiration < now {
             return Err(Error::Deadline);
         }
-        let kind = 13;
-        let key = blocks
-            .derive_key(kind, payload, now)?
-            .ok_or(Error::Authentication)?;
-        if blocks.validate(kind, &key, payload, now)? != Validity::Valid {
+        let KeyedValidity::Valid(key) =
+            blocks.validate_derived(BlockType::DHT_HELLO.0, payload, None, now)?
+        else {
             return Err(Error::Authentication);
-        }
+        };
         Ok((key, expiration))
     }
     /// Clock-free actual original issued-provider retirement, not a timeout ACK.
     pub fn retired(&mut self, job: Job<'id>) -> Result<(), Error> {
         let i = self.job_index(job)?;
-        if !self.pending[i].issued || !self.pending[i].retiring {
+        if self.pending.rows()[i].state != frames::State::Retiring {
             return Err(Error::Conflict);
         }
-        self.remove_job(i);
-        Ok(())
+        self.remove_job(i, Terminal::Retired).map(drop)
     }
     /// Stop local/peer business while preserving real issued signing debts.
     /// The caller must additionally close/drain its original native frame queues.
@@ -1160,21 +581,13 @@ impl<'id> NetworkOwner<'id> {
         // No monitoring MQ remains: abandon notifications without claiming
         // their delivery or prematurely retiring issued signing tombstones.
         self.monitor_fanouts.clear();
-        self.monitor_frames = 0;
-        self.monitor_bytes = 0;
         self.routes.clear();
         self.retries.clear();
-        self.put_stats.closed = self
-            .put_stats
-            .closed
-            .saturating_add(self.unrouted.len() as u64);
-        self.unrouted.clear();
-        self.put_bytes = 0;
+        self.unrouted.close(&mut self.local.payloads);
         self.peers.clear();
-        for p in &mut self.pending {
-            p.retiring = true;
-        }
+        self.pending.retire_matching(|_| true);
         self.prune_unissued();
+        self.pending.reclaim_rows();
     }
 
     fn open(&self) -> Result<(), Error> {
@@ -1184,129 +597,87 @@ impl<'id> NetworkOwner<'id> {
             Ok(())
         }
     }
-    fn peer(&self, peer: Peer<'id>) -> Result<&PeerRow<'id>, Error> {
-        if peer.brand != self.local.brand {
-            return Err(Error::InvalidInput);
-        }
-        self.peers
-            .iter()
-            .find(|p| p.token == peer)
-            .ok_or(Error::Stale)
+    fn peer(&self, peer: Peer<'id>) -> Result<&RoutingIdentity, Error> {
+        self.peers.identity(peer)
     }
     fn job_index(&self, job: Job<'id>) -> Result<usize, Error> {
         if job.brand != self.local.brand {
             return Err(Error::InvalidInput);
         }
-        let index = self
-            .pending
-            .binary_search_by_key(&job.serial, |p| p.job.serial)
-            .map_err(|_| Error::Stale)?;
+        let index =
+            serial_index(self.pending.rows(), job.serial, |p| p.job.serial).ok_or(Error::Stale)?;
         // A serial only locates a row; it never substitutes for its complete
         // original capability, even after churn leaves gaps in this index.
-        if self.pending[index].job != job {
+        if self.pending.rows()[index].job != job {
             return Err(Error::InvalidInput);
         }
         Ok(index)
     }
-    fn job_mut(&mut self, job: Job<'id>) -> Result<&mut Pending<'id>, Error> {
-        let i = self.job_index(job)?;
-        self.pending.get_mut(i).ok_or(Error::Stale)
-    }
-    fn new_job(&mut self) -> Result<Job<'id>, Error> {
-        next_job(&mut self.serial, self.local.brand)
-    }
-    fn remove_job(&mut self, index: usize) {
-        let p = self.pending.remove(index);
-        self.pending_bytes -= p.frame.len();
-        Self::monitor_terminal(&mut self.monitor_fanouts, p.monitor, false);
+    fn remove_job(
+        &mut self,
+        index: usize,
+        terminal: Terminal,
+    ) -> Result<Option<PutId<'id>>, Error> {
+        let (monitor, put) = self
+            .pending
+            .remove(index, &mut self.local.payloads, terminal)
+            .ok_or(Error::Stale)?;
+        self.monitor_fanouts.settle(monitor, terminal);
+        Ok(match terminal {
+            Terminal::Admitted => put.and_then(|id| self.submit_put(id)),
+            Terminal::Retired => None,
+        })
     }
     fn prune_unissued(&mut self) {
         let fanouts = &mut self.monitor_fanouts;
-        self.pending.retain(|p| {
-            if p.retiring && !p.issued {
-                Self::monitor_terminal(fanouts, p.monitor, false);
-                false
-            } else {
-                true
-            }
-        });
-        self.pending_bytes = self.pending.iter().map(|p| p.frame.len()).sum();
-    }
-    fn prune_queries(&mut self) {
-        self.retries.retain(|r| {
-            self.local
-                .queries
-                .iter()
-                .any(|q| q.token == r.query && q.client == r.client)
-        });
-        for p in &mut self.pending {
-            if p.query
-                .is_some_and(|id| !self.local.queries.iter().any(|q| q.token == id))
-            {
-                p.retiring = true;
-            }
-        }
-        self.prune_unissued();
-    }
-    fn reserve_outputs(&mut self, stage: &[Pending<'id>]) -> Result<(), Error> {
-        let n = self
-            .pending
-            .len()
-            .checked_add(stage.len())
-            .ok_or(Error::Overflow)?;
-        let used = stage.iter().try_fold(self.pending_bytes, |n, p| {
-            n.checked_add(p.frame.len()).ok_or(Error::Overflow)
-        })?;
-        if n > self.limits.output_frames || used > self.limits.output_bytes {
-            return Err(Error::Capacity);
-        }
         self.pending
-            .try_reserve(stage.len())
-            .map_err(|_| Error::Capacity)
-    }
-    fn check_frame(
-        &self,
-        prefix: Charge,
-        stage: &[Pending<'id>],
-        bytes: usize,
-    ) -> Result<(), Error> {
-        let staged = Charge::of(stage)?;
-        let count = self
-            .pending
-            .len()
-            .checked_add(prefix.frames)
-            .and_then(|n| n.checked_add(staged.frames))
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::Overflow)?;
-        let used = self
-            .pending_bytes
-            .checked_add(prefix.bytes)
-            .and_then(|n| n.checked_add(staged.bytes))
-            .and_then(|n| n.checked_add(bytes))
-            .ok_or(Error::Overflow)?;
-        if count > self.limits.output_frames || used > self.limits.output_bytes {
-            return Err(Error::Capacity);
-        }
-        Ok(())
-    }
-    fn commit_outputs(&mut self, stage: Vec<Pending<'id>>) {
-        for p in stage {
-            self.pending_bytes += p.frame.len();
-            let index = self
-                .pending
-                .partition_point(|old| old.job.serial < p.job.serial);
-            self.pending.insert(index, p);
-        }
-    }
-    fn candidates(&self) -> Result<Vec<Candidate<Peer<'id>>>, Error> {
-        let mut out = super::reserved(self.peers.len())?;
-        for p in &self.peers {
-            out.push(Candidate {
-                origin: p.token,
-                identity: p.identity,
+            .prune_unissued(&mut self.local.payloads, |monitor| {
+                fanouts.settle(monitor, Terminal::Retired);
             });
+    }
+    fn reserve_outputs<Tail>(&mut self, stage: &[Pending<'id, Tail>]) -> Result<(), Error> {
+        self.pending.reserve(Charge::of(stage)?)
+    }
+    fn prepare_fanout(
+        &mut self,
+        jobs: Vec<Staged<'id>>,
+        payload: &[u8],
+    ) -> Result<Option<PreparedFanout<'id>>, Error> {
+        if jobs.is_empty() {
+            return Ok(None);
         }
-        Ok(out)
+        self.reserve_outputs(&jobs)?;
+        let payload = self.local.payloads.prepare(payload)?;
+        Ok(Some(PreparedFanout { jobs, payload }))
+    }
+    fn commit_fanout(&mut self, fanout: Option<PreparedFanout<'id>>) {
+        if let Some(fanout) = fanout {
+            let payload = self.local.payloads.store(fanout.payload);
+            self.pending.commit_staged(
+                fanout.jobs,
+                &mut self.local.payloads,
+                &payload,
+                &mut self.serial,
+            );
+            self.local.payloads.release(payload);
+        }
+    }
+    fn forwarding_plan(
+        &self,
+        key: &[u8; 64],
+        visited: PeerBloom,
+        hop: u16,
+        replication: u16,
+        entropy: &mut impl Entropy,
+    ) -> Result<routing::Plan<Peer<'id>>, Error> {
+        Selection::new(self.peers.local().key(), key).plan(
+            &self.peers,
+            visited,
+            self.policy.estimate,
+            hop,
+            replication,
+            entropy,
+        )
     }
 
     fn demultiplex(
@@ -1316,13 +687,8 @@ impl<'id> NetworkOwner<'id> {
         visited: Option<&PeerBloom>,
     ) -> bool {
         options.contains(RouteOptions::DEMULTIPLEX_EVERYWHERE)
-            || routing::closest_among(
-                &self.identity,
-                key,
-                self.peers.iter().map(|peer| &peer.identity),
-                visited,
-                self.limits.bucket_size,
-            )
+            || Selection::new(self.peers.local().key(), key)
+                .am_closest(self.peers.admitted().map(|(_, key)| key), visited)
     }
     fn group(
         &self,
@@ -1336,439 +702,18 @@ impl<'id> NetworkOwner<'id> {
         if size > self.limits.filter_bytes {
             return Err(Error::Capacity);
         }
-        if kind == 0 || blocks.type_capability(kind)? == TypeCapability::Absent {
+        let mut filter = if kind == 0 || blocks.type_capability(kind)? == TypeCapability::Absent {
             // RF_SIZE and XQUERY belong to the unknown type's codec. Retain
             // the received bytes without guessing a nonce/group layout.
-            return Filter::opaque(
-                kind,
-                raw.unwrap_or(&[]),
-                self.limits.group_profile,
-                self.limits.opaque_seen_hashes,
-            );
-        }
-        let mut filter =
-            blocks.filter(kind, raw, size, nonce(entropy)?, self.limits.group_profile)?;
+            Filter::opaque(raw.unwrap_or_default())?
+        } else {
+            blocks.filter(kind, raw, size, nonce(entropy)?)?
+        };
         filter.set_seen_limit(self.limits.opaque_seen_hashes);
         Ok(filter)
     }
 }
-enum PutPlan<'id> {
-    Ready(Vec<Pending<'id>>),
-    Blocked,
-}
 impl<'id> NetworkOwner<'id> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original query metadata, route filter, visited peers and independent entropy are explicit caller-owned inputs"
-    )]
-    fn forward_get(
-        &mut self,
-        kind: u32,
-        options: RouteOptions,
-        replication: u16,
-        hop: u16,
-        key: &[u8; 64],
-        xquery: &[u8],
-        filter: &Filter,
-        visited: PeerBloom,
-        now: u64,
-        entropy: &mut impl Entropy,
-        prefix: Charge,
-    ) -> Result<Vec<Pending<'id>>, Error> {
-        if xquery.len() > self.limits.extended_query_bytes {
-            return Err(Error::Capacity);
-        }
-        let candidates = self.candidates()?;
-        let plan = routing::plan(
-            &self.identity,
-            key,
-            &candidates,
-            visited,
-            self.policy.estimate,
-            hop,
-            replication,
-            self.limits.bucket_size,
-            entropy,
-        )?;
-        let raw = filter.encode()?;
-        let mut out = super::reserved(routing::MAX_REPLICATION)?;
-        for peer in plan.selected() {
-            let next = hop.checked_add(1).ok_or(Error::Overflow)?;
-            let message = GetMessage {
-                block_type: kind,
-                options,
-                hop_count: next,
-                desired_replication_level: replication,
-                peer_bloom: plan.bloom().as_bytes(),
-                key,
-                result_filter: &raw,
-                extended_query: xquery,
-            };
-            let job = self.new_job()?;
-            self.check_frame(prefix, &out, message.encoded_len()?)?;
-            out.push(Pending::get(
-                job,
-                peer,
-                message,
-                finite_add(now, self.limits.operation_lifetime_micros)?,
-            )?);
-        }
-        Ok(out)
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original complete block, signed path and routing inputs stay independently bound without copying a private message shape"
-    )]
-    fn forward_put(
-        &mut self,
-        kind: u32,
-        options: RouteOptions,
-        replication: u16,
-        hop: u16,
-        expiration: u64,
-        key: &[u8; 64],
-        payload: &[u8],
-        truncated: Option<&[u8; 32]>,
-        path: Path<'_>,
-        visited: PeerBloom,
-        now: u64,
-        entropy: &mut impl Entropy,
-    ) -> Result<Vec<Pending<'id>>, Error> {
-        match self.plan_put(
-            kind,
-            options,
-            replication,
-            hop,
-            expiration,
-            key,
-            payload,
-            truncated,
-            path,
-            visited,
-            now,
-            entropy,
-        )? {
-            PutPlan::Ready(outputs) => Ok(outputs),
-            PutPlan::Blocked => Err(Error::Capacity),
-        }
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Same complete original PUT/path inputs; known output backpressure is separate from allocation/provider failure"
-    )]
-    fn plan_put(
-        &mut self,
-        kind: u32,
-        options: RouteOptions,
-        replication: u16,
-        hop: u16,
-        expiration: u64,
-        key: &[u8; 64],
-        payload: &[u8],
-        truncated: Option<&[u8; 32]>,
-        path: Path<'_>,
-        visited: PeerBloom,
-        now: u64,
-        entropy: &mut impl Entropy,
-    ) -> Result<PutPlan<'id>, Error> {
-        let candidates = self.candidates()?;
-        let plan = routing::plan(
-            &self.identity,
-            key,
-            &candidates,
-            visited,
-            self.policy.estimate,
-            hop,
-            replication,
-            self.limits.bucket_size,
-            entropy,
-        )?;
-        let mut out = super::reserved(routing::MAX_REPLICATION)?;
-        for peer in plan.selected() {
-            let identity = self.peer(peer)?.identity;
-            let job = self.new_job()?;
-            let message = PutMessage {
-                block_type: kind,
-                options,
-                hop_count: hop.checked_add(1).ok_or(Error::Overflow)?,
-                desired_replication_level: replication,
-                expiration: AbsoluteTime::from_micros(expiration),
-                peer_bloom: plan.bloom().as_bytes(),
-                key,
-                truncated_peer: truncated,
-                put_path: path,
-                sender_signature: None,
-                payload,
-            };
-            // One temporary complete frame is permitted, never an unbounded
-            // multicast stage. The original transition is still atomic.
-            let output = Pending::put(
-                job,
-                peer,
-                &identity,
-                message,
-                self.limits.put_frame_limit,
-                finite_add(now, self.limits.operation_lifetime_micros)?.min(expiration),
-            )?;
-            match self.check_frame(Charge::default(), &out, output.frame.len()) {
-                Ok(()) => {}
-                Err(Error::Capacity) => return Ok(PutPlan::Blocked),
-                Err(error) => return Err(error),
-            }
-            out.push(output);
-        }
-        Ok(PutPlan::Ready(out))
-    }
-    fn reply_to(
-        &mut self,
-        peer: Peer<'id>,
-        requested: &[u8; 64],
-        requested_options: RouteOptions,
-        block: &Block<'_>,
-        now: u64,
-        until: u64,
-    ) -> Result<Pending<'id>, Error> {
-        let identity = self.peer(peer)?.identity;
-        let job = self.new_job()?;
-        Pending::result(
-            job,
-            peer,
-            &identity,
-            result_for(block, requested, requested_options),
-            finite_add(now, self.limits.operation_lifetime_micros)?
-                .min(until)
-                .min(block.expiration),
-        )
-    }
-
-    fn cache_replies(
-        &mut self,
-        peer: Peer<'id>,
-        get: GetMessage<'_>,
-        original_filter: &Filter,
-        now: u64,
-        until: u64,
-        blocks: &mut impl NetworkBlocks,
-    ) -> Result<Option<CacheReplies<'id>>, Error> {
-        self.local
-            .cache
-            .select(get.key, get.block_type, u32::from(get.options.bits()), now);
-        let own_hello = self
-            .local
-            .own_hello
-            .as_ref()
-            .filter(|entry| matches!(get.block_type, 0 | 13) && entry.expiration >= now);
-        if own_hello.is_none() && self.local.cache.selected().is_empty() {
-            return Ok(None);
-        }
-        let mut filter = original_filter.duplicate()?;
-        let identity = self.peer(peer)?.identity;
-        let until = finite_add(now, self.limits.operation_lifetime_micros)?.min(until);
-        let mut outputs = Vec::new();
-        let mut complete = false;
-        // Offer the original self announcement before the selected cache keys.
-        for entry in own_hello.into_iter().chain(
-            self.local
-                .cache
-                .selected()
-                .iter()
-                .map(|&index| &self.local.cache.entries()[index]),
-        ) {
-            if blocks.validate(entry.kind, &entry.key, &entry.payload, now)? != Validity::Valid {
-                continue;
-            }
-            let block = Block {
-                reserved: 0,
-                kind: entry.kind,
-                options: RouteOptions::from_bits(entry.options as u16),
-                expiration: entry.expiration,
-                payload: &entry.payload,
-                truncated: entry.truncated_peer.as_ref(),
-                put: Path::new(&entry.put_path)?,
-                get: Path::empty(),
-            };
-            let evaluation = evaluate_reply(
-                blocks,
-                get.block_type,
-                &entry.key,
-                get.extended_query,
-                &block,
-                &entry.hash,
-                now,
-                true,
-                &mut filter,
-            )?;
-            if !matches!(evaluation, ReplyEvaluation::More | ReplyEvaluation::Last) {
-                continue;
-            }
-            self.check_frame(
-                Charge::default(),
-                &outputs,
-                reply_length(get.key, get.options, &block)?,
-            )?;
-            outputs.try_reserve(1).map_err(|_| Error::Capacity)?;
-            let job = next_job(&mut self.serial, self.local.brand)?;
-            outputs.push(Pending::result(
-                job,
-                peer,
-                &identity,
-                result_for(&block, get.key, get.options),
-                until.min(block.expiration),
-            )?);
-            if evaluation == ReplyEvaluation::Last {
-                complete = true;
-                break;
-            }
-        }
-        Ok((!outputs.is_empty()).then_some(CacheReplies {
-            outputs,
-            filter,
-            complete,
-        }))
-    }
-    fn get(
-        &mut self,
-        peer: Peer<'id>,
-        get: GetMessage<'_>,
-        now: u64,
-        blocks: &mut impl NetworkBlocks,
-        entropy: &mut impl Entropy,
-    ) -> Result<Outcome, Error> {
-        if get.extended_query.len() > self.limits.extended_query_bytes {
-            return Err(Error::Capacity);
-        }
-        let installed = get.block_type != 0
-            && blocks.type_capability(get.block_type)? == TypeCapability::Installed;
-        if installed {
-            blocks.query(get.block_type, get.key, get.extended_query)?;
-        }
-        let existing = self.routes.iter().position(|r| {
-            r.peer == peer
-                && r.key == *get.key
-                && r.kind == get.block_type
-                && r.xquery == get.extended_query
-        });
-        let until = if let Some(index) = existing {
-            self.routes[index].until
-        } else {
-            finite_add(now, self.limits.route_lifetime_micros)?
-        };
-        let mut filter = self.group(get.block_type, Some(get.result_filter), blocks, entropy)?;
-        if let Some(index) = existing {
-            filter.merge(&self.routes[index].filter)?;
-        }
-        let mut visited = PeerBloom::from_bytes(*get.peer_bloom);
-        visited.insert_key(&routing::peer_key(&self.peer(peer)?.identity));
-        let local = self.demultiplex(get.options, get.key, Some(&visited));
-        let cached = if local && (installed || get.block_type == 0) {
-            match self.cache_replies(peer, get, &filter, now, until, blocks) {
-                Ok(replies) => replies,
-                Err(Error::Capacity) => None,
-                Err(error) => return Err(error),
-            }
-        } else {
-            None
-        };
-        let mut forward = |owner: &mut Self, group: &Filter, charge: Charge| {
-            owner.forward_get(
-                get.block_type,
-                get.options,
-                get.desired_replication_level,
-                get.hop_count,
-                get.key,
-                get.extended_query,
-                group,
-                visited,
-                now,
-                entropy,
-                charge,
-            )
-        };
-        let (replies, mut forwarded, last) = match cached {
-            Some(CacheReplies {
-                outputs,
-                complete: true,
-                ..
-            }) => (outputs, Vec::new(), true),
-            Some(CacheReplies {
-                outputs,
-                filter: updated,
-                complete: false,
-            }) => {
-                match forward(self, &updated, Charge::of(&outputs)?) {
-                    Ok(forwarded) => {
-                        filter = updated;
-                        (outputs, forwarded, false)
-                    }
-                    Err(Error::Capacity) => {
-                        // A reply that could not be staged must not mark the
-                        // original group as having seen its block.
-                        drop(outputs);
-                        drop(updated);
-                        (
-                            Vec::new(),
-                            forward(self, &filter, Charge::default())?,
-                            false,
-                        )
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-            None => (
-                Vec::new(),
-                forward(self, &filter, Charge::default())?,
-                false,
-            ),
-        };
-        self.reserve_outputs(&replies)?;
-        self.reserve_outputs(&forwarded)?;
-        let xquery = if existing.is_none() && !last {
-            copy(get.extended_query)?
-        } else {
-            Vec::new()
-        };
-        let mut monitor_frames = Vec::new();
-        self.monitor_get(get, &mut monitor_frames)?;
-        let monitor = self.prepare_monitor(
-            &mut forwarded,
-            monitor_frames,
-            0,
-            get.block_type,
-            *get.key,
-            u32::from(get.options.bits()),
-        )?;
-        // All allocation, query evaluation and output staging succeeded. A
-        // terminal reply removes only reverse-route metadata, never the old
-        // signing/native-send debt or the newly staged terminal RESULT.
-        if let Some(index) = existing {
-            if last {
-                self.routes.remove(index);
-            } else {
-                self.routes[index].filter = filter;
-            }
-        } else if !last {
-            if self.routes.len() == self.limits.routes {
-                self.routes.pop_front();
-            }
-            self.routes.push_back(Route {
-                peer,
-                key: *get.key,
-                kind: get.block_type,
-                options: get.options,
-                xquery,
-                filter,
-                until,
-            });
-        }
-        self.commit_monitor(monitor);
-        self.commit_outputs(replies);
-        self.commit_outputs(forwarded);
-        Ok(if get.block_type == 0 || installed {
-            Outcome::Get
-        } else {
-            Outcome::OpaqueGet
-        })
-    }
     fn put(
         &mut self,
         peer: Peer<'id>,
@@ -1801,87 +746,97 @@ impl<'id> NetworkOwner<'id> {
             }
             TypeCapability::Absent => false,
         };
-        let sender = self.peer(peer)?.identity;
-        let path = self.incoming_path(
-            put.payload,
-            expiration,
-            put.options,
-            put.truncated_peer,
-            put.put_path,
-            Path::empty(),
-            put.sender_signature,
-            &sender,
-            now,
-            false,
-        )?;
+        let sender = self.peer(peer)?;
+        let incoming = self.receive_block(put.into(), sender.public(), now)?;
+        let (put_path, _) = incoming.paths()?;
+        let options = incoming.options();
+        let truncated = incoming.truncated();
+        let payload = incoming.payload();
         let mut visited = PeerBloom::from_bytes(*put.peer_bloom);
-        visited.insert_key(&routing::peer_key(&sender));
-        let cache = installed && self.demultiplex(path.options, put.key, Some(&visited));
-        let mut outputs = self.forward_put(
-            put.block_type,
-            path.options,
-            put.desired_replication_level,
-            put.hop_count,
-            expiration,
-            put.key,
-            put.payload,
-            path.truncated.as_ref(),
-            path.put()?,
-            visited,
-            now,
-            entropy,
-        )?;
-        self.reserve_outputs(&outputs)?;
-        let mut monitor_frames = Vec::new();
-        // A monitor records the actual received payload and selected recorded
-        // path; it is not a validated payload result. Opaque transit still needs
-        // no owned Entry or payload copy.
-        self.monitor_put(
-            ipc::MonitorPut {
-                options: u32::from(path.options.bits()),
+        visited.insert_key(sender.key());
+        let cache = installed && self.demultiplex(options, put.key, Some(&visited));
+        let outputs = self
+            .plan_put(
+                PutMessage {
+                    options,
+                    peer_bloom: visited.as_bytes(),
+                    truncated_peer: truncated,
+                    put_path,
+                    payload,
+                    ..put
+                },
+                None,
+                incoming.recorded_digest(),
+                now,
+                entropy,
+            )?
+            .into_forwarding()?;
+        // An opaque PUT can still be observed with its actual selected path.
+        let monitor = self.monitor_fanouts.prepare_for(
+            &self.local.monitors,
+            outputs.as_ref().map(PutBatch::recipients),
+            Observation::Put(ipc::MonitorPut {
+                options: u32::from(options.bits()),
                 block_type: put.block_type,
                 hop_count: u32::from(put.hop_count),
                 replication: u32::from(put.desired_replication_level),
                 expiration: put.expiration,
                 key: put.key,
-                truncated_peer: path.truncated.as_ref(),
-                put_path: path.put()?,
-                payload: put.payload,
-            },
-            &mut monitor_frames,
+                truncated_peer: truncated,
+                put_path,
+                payload,
+            }),
+            u32::from(options.bits()),
         )?;
-        let monitor = self.prepare_monitor(
-            &mut outputs,
-            monitor_frames,
-            2,
-            put.block_type,
-            *put.key,
-            u32::from(path.options.bits()),
-        )?;
-        if !installed {
-            // The unchanged payload may reach a peer with this type installed.
-            // Do not claim it is valid or run cache/local-query delivery paths.
-            self.commit_monitor(monitor);
-            self.commit_outputs(outputs);
-            return Ok(Outcome::OpaquePut);
-        }
-        let block = ValidatedBlock {
-            reply: Reply {
-                key: put.key,
-                kind: put.block_type,
-                options: u32::from(path.options.bits()),
-                expiration,
-                payload: put.payload,
-                put: path.put()?,
-                get: Path::empty(),
-                truncated: path.truncated.as_ref(),
-            },
-            hash: hash512(put.payload),
+        let mut fanout = if let Some(batch) = outputs {
+            batch.reserve(&mut self.pending)?;
+            Some((batch, self.local.payloads.prepare(payload)?))
+        } else {
+            None
         };
-        self.accept_block(&block, BlockOrigin::PeerPut { cache }, now, blocks)?;
-        self.commit_monitor(monitor);
-        self.commit_outputs(outputs);
-        Ok(Outcome::Put)
+        // The unchanged opaque payload may reach a peer with this block type
+        // installed, but only a validated block can feed local queries or cache.
+        if installed {
+            let block = ValidatedBlock {
+                reply: Reply {
+                    key: put.key,
+                    kind: put.block_type,
+                    options: u32::from(options.bits()),
+                    expiration,
+                    payload,
+                    put: put_path,
+                    get: Path::empty(),
+                    truncated,
+                },
+                hash: incoming.payload_hash(),
+            };
+            self.accept_block(
+                &block,
+                BlockOrigin::PeerPut { cache },
+                now,
+                blocks,
+                fanout.as_mut().map(|(_, payload)| payload),
+            )?;
+        }
+        let original = monitor.as_ref().and_then(MonitorFanout::original);
+        self.monitor_fanouts.commit(monitor);
+        if let Some((batch, payload)) = fanout {
+            let payloads = &mut self.local.payloads;
+            let payload = payloads.store(payload);
+            batch.commit(
+                &mut self.pending,
+                payloads,
+                &payload,
+                original,
+                &mut self.serial,
+            );
+            payloads.release(payload);
+        }
+        Ok(if installed {
+            Outcome::Put
+        } else {
+            Outcome::OpaquePut
+        })
     }
     fn result(
         &mut self,
@@ -1903,58 +858,48 @@ impl<'id> NetworkOwner<'id> {
         }
         let installed = blocks.type_capability(result.block_type)? == TypeCapability::Installed;
         let key = if installed {
-            let key = blocks
-                .derive_key(result.block_type, result.payload, now)?
-                .unwrap_or(*result.key);
-            match blocks.validate(result.block_type, &key, result.payload, now)? {
-                Validity::Valid => {}
-                Validity::Invalid => return Err(Error::Authentication),
-                Validity::Unsupported => return Err(Error::Unsupported),
+            match blocks.validate_derived(
+                result.block_type,
+                result.payload,
+                Some(result.key),
+                now,
+            )? {
+                KeyedValidity::Valid(key) => key,
+                KeyedValidity::Invalid => return Err(Error::Authentication),
+                KeyedValidity::Unsupported => return Err(Error::Unsupported),
             }
-            key
         } else {
             // Only the original routed query key is known. This is not a
             // plugin-derived key or an authenticated cache-entry association.
             *result.key
         };
-        let sender = self.peer(peer)?.identity;
-        let path = self.incoming_path(
-            result.payload,
-            expiration,
-            result.options,
-            result.truncated_peer,
-            result.put_path,
-            result.get_path,
-            result.sender_signature,
-            &sender,
-            now,
-            true,
-        )?;
+        let sender = self.peer(peer)?.public();
+        let incoming = self.receive_block(result.into(), sender, now)?;
+        let (put, get) = incoming.paths()?;
         let block = Block {
             reserved: result.reserved,
             kind: result.block_type,
-            options: path.options,
+            options: incoming.options(),
             expiration,
-            payload: result.payload,
-            truncated: path.truncated.as_ref(),
-            put: path.put()?,
-            get: path.get()?,
+            payload: incoming.payload(),
+            truncated: incoming.truncated(),
+            put,
+            get,
         };
         // Snapshot original pending ownership before any terminal filter
         // verdict removes a route or local query. No output does not imply no
         // pending request: a real request can filter this candidate out.
-        let pending = self
-            .routes
-            .iter()
-            .any(|route| route.until > now && route.key == *result.key)
+        let matches = self.routes.matching(result.key);
+        let pending = matches.clone().any(|(_, route)| route.until > now)
             || self.local.queries.iter().any(|q| q.key == *result.key);
         if !pending {
             // An independent monitor still observes the complete received
             // result. It is not cache admission or a query result, and an
             // absent handler does not acquire a validated Entry capability.
-            let mut stage = Vec::new();
-            self.monitor_reply(
-                &super::Reply {
+            let mut stage = Stage::default();
+            self.local.stage_monitor(
+                &mut stage,
+                BlockNotice::Result.observation(&Reply {
                     key: &key,
                     kind: block.kind,
                     options: u32::from(block.options.bits()),
@@ -1963,24 +908,23 @@ impl<'id> NetworkOwner<'id> {
                     put: block.put,
                     get: block.get,
                     truncated: block.truncated,
-                },
-                &mut stage,
+                }),
             )?;
-            self.local.commit(stage);
+            self.local.output.prepare(stage)?.commit();
             return Ok(if installed {
                 Outcome::UnmatchedResult
             } else {
                 Outcome::OpaqueUnmatchedResult
             });
         }
-        let hash = hash512(result.payload);
+        let hash = incoming.payload_hash();
         let mut outputs = Vec::new();
         let mut updates = Vec::new();
-        for index in 0..self.routes.len() {
-            let route = &self.routes[index];
+        let mut charge = Charge::default();
+        let mut serial = self.serial;
+        for (slot, route) in matches {
             if route.until <= now
                 || route.peer == peer
-                || route.key != *result.key
                 || (route.kind != 0 && route.kind != result.block_type)
                 || route.filter.has_seen(&hash)
                 || (!route.options.contains(RouteOptions::FIND_APPROXIMATE) && route.key != key)
@@ -2006,20 +950,29 @@ impl<'id> NetworkOwner<'id> {
             if !matches!(evaluation, ReplyEvaluation::More | ReplyEvaluation::Last) {
                 continue;
             }
-            self.check_frame(
-                Charge::default(),
-                &outputs,
-                reply_length(&requested, options, &block)?,
-            )?;
+            let frame = ResultFrame::new(result_for(&block, &requested, options))?;
+            charge = charge.checked_add(Charge::frame(frame.wire_len()))?;
+            self.pending.check(charge)?;
             outputs.try_reserve(1).map_err(|_| Error::Capacity)?;
             updates.try_reserve(1).map_err(|_| Error::Capacity)?;
-            outputs.push(self.reply_to(original_peer, &requested, options, &block, now, until)?);
+            let job = next_job(&mut serial, self.local.brand)?;
+            outputs.push(
+                frame.stage(
+                    job,
+                    original_peer,
+                    &hash,
+                    finite_add(now, self.limits.operation_lifetime_micros)?
+                        .min(until)
+                        .min(block.expiration),
+                    (),
+                )?,
+            );
             updates.push((
-                index,
+                slot,
                 (evaluation != ReplyEvaluation::Last).then_some(filter),
             ));
         }
-        self.reserve_outputs(&outputs)?;
+        let mut fanout = self.prepare_fanout(outputs, block.payload)?;
         if !installed {
             // Only borrowed metadata is needed. In particular, do not copy an
             // unknown payload into Entry merely to reuse trusted cache logic.
@@ -2036,8 +989,8 @@ impl<'id> NetworkOwner<'id> {
                 },
                 &hash,
             )?;
-            self.commit_route_updates(updates);
-            self.commit_outputs(outputs);
+            self.routes.finish_replies(result.key, updates);
+            self.commit_fanout(fanout);
             return Ok(Outcome::OpaqueResult);
         }
         let validated = ValidatedBlock {
@@ -2061,149 +1014,20 @@ impl<'id> NetworkOwner<'id> {
             },
             now,
             blocks,
+            fanout.as_mut().map(|fanout| &mut fanout.payload),
         )?;
-        self.commit_route_updates(updates);
-        self.commit_outputs(outputs);
+        self.routes.finish_replies(result.key, updates);
+        self.commit_fanout(fanout);
         Ok(Outcome::Result)
     }
-    // Updates contain increasing original route indices. Commit in one stable
-    // pass after every fallible result/output/cache preparation has succeeded;
-    // deletion therefore cannot shift a later update onto a different route.
-    // None is an actual FILTER_LAST decision; no native work is retired here.
-    fn commit_route_updates(&mut self, updates: Vec<(usize, Option<Filter>)>) {
-        let mut updates = updates.into_iter();
-        let mut next = updates.next();
-        let mut index = 0;
-        self.routes.retain_mut(|route| {
-            let update = if next
-                .as_ref()
-                .is_some_and(|(original, _)| *original == index)
-            {
-                next.take()
-            } else {
-                None
-            };
-            index += 1;
-            match update {
-                Some((_, filter)) => {
-                    next = updates.next();
-                    if let Some(filter) = filter {
-                        route.filter = filter;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => true,
-            }
-        });
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Exact sender/recipient, payload, original time and independently borrowed PUT/GET metadata are required for purpose6 verification"
-    )]
-    fn incoming_path<'a>(
-        &self,
-        payload: &[u8],
-        expiration: u64,
-        options: RouteOptions,
-        truncated: Option<&[u8; 32]>,
-        put: Path<'a>,
-        get: Path<'a>,
-        signature: Option<&[u8; 64]>,
-        sender: &[u8; 32],
-        now: u64,
-        is_result: bool,
-    ) -> Result<IncomingPath<'a>, Error> {
-        if !options.contains(RouteOptions::RECORD_ROUTE) {
-            if truncated.is_some() || !put.is_empty() || !get.is_empty() || signature.is_some() {
-                return Err(Error::Authentication);
-            }
-            return Ok(IncomingPath {
-                options,
-                truncated: None,
-                put: Cow::Borrowed(&[]),
-                get: Cow::Borrowed(&[]),
-            });
-        }
-        let signature = signature.ok_or(Error::Authentication)?;
-        if put
-            .len()
-            .checked_add(get.len())
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::Overflow)?
-            > self.limits.path_entries
-        {
-            return Err(Error::Capacity);
-        }
-        let selected = crate::path::receive_incoming(
-            payload,
-            expiration,
-            now,
-            truncated,
-            put,
-            get,
-            sender,
-            &self.identity,
-            signature,
-        )?;
-        let options = if selected.removed == 0 {
-            options
-        } else {
-            options | RouteOptions::TRUNCATED
-        };
-        let mut appended = copy(if is_result {
-            selected.get.as_bytes()
-        } else {
-            selected.put.as_bytes()
-        })?;
-        appended
-            .try_reserve(dht::PATH_ELEMENT_LEN)
-            .map_err(|_| Error::Capacity)?;
-        // These are still the exact signature and authenticated identity of the
-        // actual underlay sender, including after an older recorded failure.
-        appended.extend_from_slice(signature);
-        appended.extend_from_slice(sender);
-        let (put, get) = if is_result {
-            (Cow::Borrowed(selected.put.as_bytes()), Cow::Owned(appended))
-        } else {
-            (Cow::Owned(appended), Cow::Borrowed(selected.get.as_bytes()))
-        };
-        Ok(IncomingPath {
-            options,
-            truncated: selected.truncated,
-            put,
-            get,
-        })
-    }
     fn accept_opaque(&mut self, reply: &super::Reply<'_>, hash: &[u8; 64]) -> Result<(), Error> {
-        let mut stage = Vec::new();
-        let mut updates = Vec::new();
-        for (index, q) in self.local.queries.iter().enumerate() {
-            if q.key != *reply.key || (q.kind != 0 && q.kind != reply.kind) || q.seen.contains(hash)
-            {
-                continue;
-            }
-            if q.seen.len() >= self.local.limits.seen_hashes {
-                return Err(Error::Capacity);
-            }
-            self.local.stage_reply(q, reply, &mut stage)?;
-            updates.try_reserve(1).map_err(|_| Error::Capacity)?;
-            updates.push(index);
-        }
-        self.monitor_reply(reply, &mut stage)?;
-        for index in &updates {
-            self.local.queries[*index]
-                .seen
-                .try_reserve_exact(1)
-                .map_err(|_| Error::Capacity)?;
-        }
-        // No fallible operation remains. Exact seen denotes retained complete
-        // original local output, never a Last verdict or remote delivery ACK.
-        for index in updates {
-            self.local.queries[index].seen.push(*hash);
-        }
-        self.local.commit(stage);
+        let mut stage = Stage::default();
+        let updates = self.local.stage_opaque_replies(&mut stage, reply, hash)?;
+        let output = self.local.output.prepare(stage)?;
+        updates
+            .prepare(&mut self.local.queries, self.local.limits.seen_hashes)?
+            .apply();
+        output.commit();
         Ok(())
     }
     fn accept_block(
@@ -2212,6 +1036,7 @@ impl<'id> NetworkOwner<'id> {
         origin: BlockOrigin<'_>,
         now: u64,
         blocks: &mut impl NetworkBlocks,
+        forwarded: Option<&mut PreparedPayload>,
     ) -> Result<(), Error> {
         let (query_key, cache) = match origin {
             BlockOrigin::PeerPut { cache } => (None, cache),
@@ -2220,113 +1045,30 @@ impl<'id> NetworkOwner<'id> {
             BlockOrigin::LocalHello => (None, false),
         };
         // Stage fallible frames and query filters before committing any effect.
-        let mut local_stage = Vec::new();
-        let mut updates = Vec::new();
-        for (index, q) in self.local.queries.iter().enumerate() {
-            if query_key.is_some_and(|key| q.key != *key) {
-                continue;
-            }
-            if let Some(last) = self
-                .local
-                .deliver(q, block, now, blocks, &mut local_stage)?
-            {
-                updates.try_reserve(1).map_err(|_| Error::Capacity)?;
-                updates.push((index, last));
-            }
-        }
+        let mut local_stage = Stage::default();
         // P2P PUT notifications belong to their separately reserved original
-        // fanout. RESULT observations keep their existing local output path.
-        if !matches!(origin, BlockOrigin::PeerPut { .. }) {
-            self.monitor_reply(&block.reply, &mut local_stage)?;
-        }
-        for (index, last) in &updates {
-            if !last {
-                let q = &mut self.local.queries[*index];
-                if q.seen.len() == self.local.limits.seen_hashes {
-                    return Err(Error::Capacity);
-                }
-                q.seen.try_reserve(1).map_err(|_| Error::Capacity)?;
-            }
-        }
+        // fanout; other observations can share the local result payload.
+        let notice =
+            (!matches!(origin, BlockOrigin::PeerPut { .. })).then_some(BlockNotice::Result);
+        let updates = self.local.stage_block_replies(
+            &mut local_stage,
+            block,
+            query_key,
+            notice,
+            now,
+            blocks,
+        )?;
+        let queries = self.local.queries.len();
+        let output = self.local.output.prepare(local_stage)?;
+        let updates = updates.prepare(&mut self.local.queries, self.local.limits.seen_hashes)?;
         if cache {
-            self.local.cache.store(block, now);
+            self.local
+                .cache
+                .store(block, now, &mut self.local.payloads, forwarded);
         }
-        for (index, last) in updates.into_iter().rev() {
-            if last {
-                self.local.queries.remove(index);
-            } else {
-                self.local.queries[index].seen.push(block.hash);
-            }
-        }
-        self.local.commit(local_stage);
-        self.prune_queries();
-        Ok(())
-    }
-    fn monitor_get(&self, get: GetMessage<'_>, stage: &mut Vec<Output<'id>>) -> Result<(), Error> {
-        for client in self.local.monitor_targets(0, get.block_type, get.key) {
-            let m = ipc::MonitorGet {
-                options: u32::from(get.options.bits()),
-                block_type: get.block_type,
-                hop_count: u32::from(get.hop_count),
-                replication: u32::from(get.desired_replication_level),
-                key: get.key,
-            };
-            let mut frame = self.monitor_frame(stage, 88)?;
-            m.encode(&mut frame)?;
-            stage.push(Output {
-                client,
-                query: None,
-                correlation: None,
-                bytes: frame,
-            });
-        }
-        Ok(())
-    }
-    fn monitor_put(
-        &self,
-        put: ipc::MonitorPut<'_>,
-        stage: &mut Vec<Output<'id>>,
-    ) -> Result<(), Error> {
-        for client in self.local.monitor_targets(2, put.block_type, put.key) {
-            let mut frame = self.monitor_frame(stage, put.encoded_len()?)?;
-            put.encode(&mut frame)?;
-            stage.push(Output {
-                client,
-                query: None,
-                correlation: None,
-                bytes: frame,
-            });
-        }
-        Ok(())
-    }
-    fn monitor_reply(
-        &self,
-        reply: &super::Reply<'_>,
-        stage: &mut Vec<Output<'id>>,
-    ) -> Result<(), Error> {
-        for client in self.local.monitor_targets(1, reply.kind, reply.key) {
-            let m = ipc::MonitorResult {
-                block_type: reply.kind,
-                options: reply.options,
-                put_path: reply.put,
-                get_path: reply.get,
-                expiration: AbsoluteTime::from_micros(reply.expiration),
-                key: reply.key,
-                truncated_peer: reply.truncated,
-                payload: reply.payload,
-            };
-            let mut frame = self.local.frame(stage, m.encoded_len()?)?;
-            m.encode(&mut frame)?;
-            self.local.stage(
-                stage,
-                Output {
-                    client,
-                    query: None,
-                    correlation: None,
-                    bytes: frame,
-                },
-            )?;
-        }
+        updates.apply();
+        output.commit();
+        self.prune_ended_queries(queries);
         Ok(())
     }
 }
@@ -2351,11 +1093,11 @@ fn evaluate_reply(
     let evaluation = if installed {
         blocks.filtered_reply(
             requested,
-            key,
-            xquery,
-            block.kind,
-            block.payload,
-            now,
+            ValidatedReply::new(
+                block.kind,
+                BlockReply::new(key, Some(xquery), block.payload).with_payload_hash(hash),
+                now,
+            ),
             filter,
         )?
     } else {
@@ -2377,34 +1119,6 @@ fn evaluate_reply(
     }
     Ok(evaluation)
 }
-#[derive(Clone, Copy, Default)]
-struct Charge {
-    frames: usize,
-    bytes: usize,
-}
-impl Charge {
-    fn of(stage: &[Pending<'_>]) -> Result<Self, Error> {
-        Ok(Self {
-            frames: stage.len(),
-            bytes: stage.iter().try_fold(0usize, |n, p| {
-                n.checked_add(p.frame.len()).ok_or(Error::Overflow)
-            })?,
-        })
-    }
-}
-fn reply_length(
-    requested: &[u8; 64],
-    options: RouteOptions,
-    block: &Block<'_>,
-) -> Result<usize, Error> {
-    let zero = [0; 64];
-    let mut message = result_for(block, requested, options);
-    message.sender_signature = options
-        .contains(RouteOptions::RECORD_ROUTE)
-        .then_some(&zero);
-    message.encoded_len()
-}
-
 fn result_for<'a>(
     block: &'a Block<'_>,
     requested: &'a [u8; 64],
@@ -2428,7 +1142,7 @@ fn hello_block<'a>(key: &'a [u8; 64], payload: &'a [u8], expiration: u64) -> Val
     ValidatedBlock {
         reply: Reply {
             key,
-            kind: 13,
+            kind: BlockType::DHT_HELLO.0,
             options: 0,
             expiration,
             payload,

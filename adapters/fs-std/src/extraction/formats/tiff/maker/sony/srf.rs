@@ -1,6 +1,7 @@
 //! Layered Sony SRF MakerNote IFDs, confined to their metadata area.
 
 use super::{Row, Tiff, WHITE_BALANCE};
+use crate::extraction::formats::camera::AsShotGains;
 
 const CLEAR_DIRECTORY: &[u8; 14] = b"\x01\0\x03\0\x04\0\x01\0\0\0\0\0\0\x01";
 pub(super) const HEADER_BYTES: usize = CLEAR_DIRECTORY.len() + size_of::<u32>();
@@ -67,10 +68,8 @@ pub(in super::super) fn visit<E>(
         return Ok(());
     }
     metadata.extend_from_slice(encrypted);
-    if let Some([red, green, blue]) = recover(&mut metadata, start, key) {
-        // Stored camera coefficients in red:green:blue order. Their ratio,
-        // with green as the reference, expresses the relative gain.
-        let value = format!("As-shot RGB gains {red}:{green}:{blue}");
+    if let Some(gains) = recover(&mut metadata, start, key) {
+        let value = gains.to_string();
         if value.len() <= limit {
             emit(WHITE_BALANCE, value.as_bytes())?;
         }
@@ -78,7 +77,7 @@ pub(in super::super) fn visit<E>(
     Ok(())
 }
 
-fn recover(area: &mut [u8], start: u64, key: u32) -> Option<[u16; 3]> {
+fn recover(area: &mut [u8], start: u64, key: u32) -> Option<AsShotGains> {
     decipher(area, key);
     let key_directory = Directory::read(area, start, 0)?;
     let settings_key = u32::from_le_bytes(*key_directory.inline_scalar(0, ScalarType::Long)?);
@@ -88,17 +87,21 @@ fn recover(area: &mut [u8], start: u64, key: u32) -> Option<[u16; 3]> {
     // SRF2 supplies the primary sensor gains. SRF3 through SRF5 and the
     // terminating preview IFD must still form a forward chain in this area.
     let sensor = Directory::read(area, start, at)?;
-    let gains = [
+    let [red, green, blue] = [
         sensor.short(0x00d0)?,
         sensor.short(0x00d1)?,
         sensor.short(0x00d2)?,
-    ];
+    ]
+    .map(u64::from);
     at = sensor.next?;
     for _ in 3..=5 {
         at = Directory::read(area, start, at)?.next?;
     }
     let preview = Directory::read(area, start, at)?;
-    (preview.next.is_none() && gains.into_iter().all(|value| value != 0)).then_some(gains)
+    if preview.next.is_some() {
+        return None;
+    }
+    AsShotGains::new([red, green, green, blue])
 }
 
 struct Directory<'a> {
@@ -227,7 +230,7 @@ mod tests {
         };
         assert_eq!(
             recover(&mut fixture(0xd1, START + 80), u64::from(START), MASTER),
-            Some([405, 256, 742])
+            AsShotGains::new([405, 256, 256, 742])
         );
         assert_eq!(
             recover(&mut fixture(0xd0, START + 80), u64::from(START), MASTER),

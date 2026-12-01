@@ -52,15 +52,20 @@ peer budget.
 
 ## Limits
 
-Limits bound groups, clients, peers, sampler slots, view entries,
-original queued/admitted effects and retained allocation capacities. Tables
-start empty and grow fallibly. A changed group's state and effects are staged
-before semantic commit, and unpublished metadata reservations cannot leave a
-partly modified live table after failure. Retained accounting includes secret
-samplers, names-free public identity tables, original snapshots, and temporary
-round/staging capacities; it is not a process RSS or allocator benchmark. Internal canonical HMAC byte ordering and integer percentage arithmetic are
-Rust implementation choices, not new wire profiles. Resource limits may reject
-an otherwise valid frame rather than evicting or inventing a result.
+Limits bound groups, clients, peers, sampler slots, view entries, effects, and
+retained allocations. Tables grow fallibly. Peer input, Brahms rounds, and NSE
+target changes stage affected records, outputs, and required growth before
+publishing them. A resource, rank, or entropy failure leaves that group's state
+and original outstanding pulls unchanged. PULL reply hints beyond the available
+budget may be skipped while consuming the original correlated reply.
+
+Accounting includes the peer directory, sampler storage, original snapshots,
+and heap staging capacity. Probe triplets fit inline. Queued and admitted
+effects share reusable slots, and the service releases oversized effect tables
+when the backlog drains. Polling reads the earliest probe or PULL deadline in
+each group. Due peers retire in admission order. A scheduled round can reuse
+the freed slots for history probes, and an NSE target change leaves the peer
+table in place.
 
 ## Shutdown
 
@@ -73,6 +78,7 @@ remaining live group and no original effect debt.
 `peer_closing(group,peer)` holds the original ClosePeer barrier until the host
 has retired every old channel/input/pending frame for that group/peer,
 then completes the original close effect. Discovery and incoming qualification
-return WouldBlock during it; history/reply candidates being retired are skipped. The host checks this barrier before old IO and keeps public hints for a new
-independent probe after retirement. Old wire channel/epoch handles remain
-subject to the native CADET owner; no new peer-generation wire field is added.
+return WouldBlock during it; history/reply candidates being retired are skipped.
+Hosts can observe queued retirements through the [effect contract](API.md)
+before polling old native owners. Public hints may start a fresh probe after
+retirement. Wire channel and epoch ownership remain with the CADET client.

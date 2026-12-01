@@ -1,17 +1,20 @@
 //! Real official DV boxed-payload KEM, XChaCha20-Poly1305 and purpose30 material.
-//! No IO, allocator, clock or hidden entropy is used. Caller-owned source/task
+//! No IO, clock or hidden entropy is used. Caller-owned source/task
 //! brands bind each operation; the separate replay module grants bounded live
 //! admission. Authentication alone proves neither freshness nor durability.
 #![no_std]
 #![forbid(unsafe_code)]
 /// Fixed caller-storage certified material reuse, with no IO/replay admission.
 pub mod cache;
+mod open_buffers;
+pub use open_buffers::{OpenBuffers, ReleasedBuffer};
+use open_buffers::{PlaintextBuffer, Scratch};
 /// Bounded exact live-source replay admission from authentic plaintext only.
 pub mod replay;
 use core::{cell::Cell, fmt};
 use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature, Entropy};
 use gnunet_session_crypto::{
-    aead::{xchacha20poly1305_open, xchacha20poly1305_seal},
+    aead::{Payload, open_xchacha, xchacha20poly1305_seal},
     exchange::{EcdhePublic, EcdheSecret, kem_decapsulate, kem_encapsulate_random},
 };
 use gnunet_transport::{
@@ -419,6 +422,30 @@ pub struct OpenRequest<'source, 'id, 'packet> {
     task: Task<'source, 'id>,
     packet: BoxPacket<'packet>,
 }
+
+struct OpenHeader {
+    encapsulation: [u8; 32],
+    nonce: [u8; 24],
+    tag: [u8; 16],
+}
+
+impl OpenHeader {
+    fn decode(packet: BoxPacket<'_>) -> Result<Self, Error> {
+        Ok(Self {
+            encapsulation: packet.encapsulation()?,
+            nonce: packet.nonce()?,
+            tag: packet.mac()?,
+        })
+    }
+
+    fn decrypt<'a>(
+        &self,
+        key: &[u8; 32],
+        payload: Payload<'_, 'a>,
+    ) -> Result<Plaintext<'a>, Error> {
+        Plaintext::decode(open_xchacha(key, &self.nonce, &[], payload, &self.tag)?)
+    }
+}
 impl fmt::Debug for OpenRequest<'_, '_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DvOpenRequest")
@@ -451,10 +478,9 @@ impl<'source, 'id, 'packet> OpenRequest<'source, 'id, 'packet> {
         self,
         key: &RecipientKey,
         now: u64,
-        scratch: &mut [u8],
-        out: &'out mut [u8],
+        buffers: OpenBuffers<'_, 'out>,
     ) -> Result<Opened<'source, 'id, 'out>, Error> {
-        self.open_local_recover(key, now, scratch, out)
+        self.open_local_recover(key, now, buffers)
             .map_err(|failure| failure.error())
     }
     /// Real local decapsulation with complete erased-loan recovery on every
@@ -464,10 +490,8 @@ impl<'source, 'id, 'packet> OpenRequest<'source, 'id, 'packet> {
         self,
         key: &RecipientKey,
         now: u64,
-        scratch: &mut [u8],
-        out: &'out mut [u8],
+        buffers: OpenBuffers<'_, 'out>,
     ) -> Result<Opened<'source, 'id, 'out>, OpenFailure<'out>> {
-        let work = Scratch::new(scratch);
         let checked = (|| {
             self.check(now)?;
             if self.local() != key.local {
@@ -480,9 +504,9 @@ impl<'source, 'id, 'packet> OpenRequest<'source, 'id, 'packet> {
         })();
         let material = match checked {
             Ok(material) => material,
-            Err(error) => return Err(OpenFailure::new(error, out)),
+            Err(error) => return Err(OpenFailure::new(error, buffers)),
         };
-        self.open_inner_recover(&material, now, work, out)
+        self.open_recover(&material, now, buffers)
     }
 
     /// Use exact32 bytes from an explicitly trusted caller-owned decapsulation
@@ -495,10 +519,10 @@ impl<'source, 'id, 'packet> OpenRequest<'source, 'id, 'packet> {
         self,
         material: &[u8; 32],
         now: u64,
-        scratch: &mut [u8],
-        out: &'out mut [u8],
+        buffers: OpenBuffers<'_, 'out>,
     ) -> Result<Opened<'source, 'id, 'out>, Error> {
-        self.open_inner(material, now, Scratch::new(scratch), out)
+        self.open_recover(material, now, buffers)
+            .map_err(|failure| failure.error())
     }
     /// Recover the complete zeroized caller loan on authentication, capacity or
     /// source refusal. A failed loan carries no authentication/replay authority.
@@ -506,82 +530,51 @@ impl<'source, 'id, 'packet> OpenRequest<'source, 'id, 'packet> {
         self,
         material: &[u8; 32],
         now: u64,
-        scratch: &mut [u8],
-        out: &'out mut [u8],
-    ) -> Result<Opened<'source, 'id, 'out>, OpenFailure<'out>> {
-        self.open_inner_recover(material, now, Scratch::new(scratch), out)
-    }
-    fn open_inner<'out>(
-        self,
-        key: &[u8; 32],
-        now: u64,
-        work: Scratch<'_>,
-        out: &'out mut [u8],
-    ) -> Result<Opened<'source, 'id, 'out>, Error> {
-        self.open_inner_recover(key, now, work, out)
-            .map_err(|failure| failure.error())
-    }
-    fn open_inner_recover<'out>(
-        self,
-        key: &[u8; 32],
-        now: u64,
-        work: Scratch<'_>,
-        out: &'out mut [u8],
+        mut buffers: OpenBuffers<'_, 'out>,
     ) -> Result<Opened<'source, 'id, 'out>, OpenFailure<'out>> {
         let checked = (|| {
             self.check(now)?;
-            let n = self.packet.ciphertext().len();
-            let message = n.checked_sub(dv::PAYLOAD_PREFIX).ok_or(Error::Truncated)?;
-            if work.0.len() < n || out.len() < message {
-                return Err(Error::Capacity);
-            }
-            work.0[..n].copy_from_slice(self.packet.ciphertext());
-            let encapsulation = self.packet.encapsulation()?;
-            let nonce = self.packet.nonce()?;
-            xchacha20poly1305_open(key, &nonce, &[], &mut work.0[..n], &self.packet.mac()?)?;
-            let plain = Plaintext::decode(&work.0[..n])?;
-            plain.verify_signature(self.local(), &encapsulation)?;
+            let header = OpenHeader::decode(self.packet)?;
+            let payload = buffers.payload(self.packet.ciphertext())?;
+            let plain = header.decrypt(material, payload)?;
+            plain.verify_signature(self.local(), &header.encapsulation)?;
             Ok((
-                encapsulation,
-                nonce,
+                header,
                 plain.sender()?,
                 plain.stamp()?,
-                message,
+                plain.message().len(),
             ))
         })();
-        let (encapsulation, nonce, source, stamp, used) = match checked {
+        let (header, source, stamp, used) = match checked {
             Ok(parts) => parts,
-            Err(error) => return Err(OpenFailure::new(error, out)),
+            Err(error) => return Err(OpenFailure::new(error, buffers)),
         };
-        out[..used].copy_from_slice(&work.0[dv::PAYLOAD_PREFIX..dv::PAYLOAD_PREFIX + used]);
         Ok(Opened {
-            encapsulation,
-            nonce,
+            encapsulation: header.encapsulation,
+            nonce: header.nonce,
             task: self.task,
             source,
             stamp,
-            output: out,
-            used,
+            output: buffers.authenticated(used),
         })
     }
 }
-/// Actual AEAD + purpose30 authentication receipt and borrowed zeroizing plaintext
-/// owner. It does NOT prove replay admission, durable stamp/nonce state, current
-/// route validation, enqueue, IO or remote processing. Drop erases its output.
+/// AEAD and purpose30 authentication receipt with a zeroizing plaintext buffer.
+/// Replay admission and durable stamp/nonce checks are separate. Dropping the
+/// receipt erases the buffer.
 pub struct Opened<'source, 'id, 'out> {
     encapsulation: [u8; 32],
     nonce: [u8; 24],
     task: Task<'source, 'id>,
     source: PeerId,
     stamp: u64,
-    output: &'out mut [u8],
-    used: usize,
+    output: PlaintextBuffer<'out>,
 }
 impl fmt::Debug for Opened<'_, '_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenedDvPayload")
             .field("task", &self.task.token())
-            .field("bytes", &self.used)
+            .field("bytes", &self.output.bytes().len())
             .field("plaintext", &"[REDACTED]")
             .finish()
     }
@@ -616,19 +609,16 @@ impl<'source, 'id, 'out> Opened<'source, 'id, 'out> {
     /// current. The outer owner additionally checks its immutable native target.
     pub fn message(&self, now: u64) -> Result<&[u8], Error> {
         self.task.check(now)?;
-        Ok(&self.output[..self.used])
+        let bytes = self.output.bytes();
+        if bytes.is_empty() {
+            return Err(Error::Stale);
+        }
+        Ok(bytes)
     }
-    /// Consume all authentication authority and erase the COMPLETE original
-    /// caller slice before returning it for bounded pool reuse. This does not
-    /// acknowledge a network input, cancel a provider or undo replay admission.
-    pub fn recycle(mut self) -> &'out mut [u8] {
-        self.output.zeroize();
-        core::mem::take(&mut self.output)
-    }
-}
-impl Drop for Opened<'_, '_, '_> {
-    fn drop(&mut self) {
-        self.output.zeroize()
+    /// Erase any remaining storage, then return the original slice or the
+    /// allocation charge for caller accounting.
+    pub fn recycle(self) -> ReleasedBuffer<'out> {
+        self.output.release()
     }
 }
 /// Failed authentication/capacity/source check plus the complete zeroized caller
@@ -646,35 +636,18 @@ impl core::fmt::Debug for OpenFailure<'_> {
     }
 }
 impl<'out> OpenFailure<'out> {
-    fn new(error: Error, output: &'out mut [u8]) -> Self {
-        output.zeroize();
-        Self { error, output }
+    fn new(error: Error, buffers: OpenBuffers<'_, 'out>) -> Self {
+        Self {
+            error,
+            output: buffers.recycle(),
+        }
     }
     /// Actual original refusal; no successful crypto result is manufactured.
     pub const fn error(&self) -> Error {
         self.error
     }
     /// Consume this failed operation and return the complete erased loan.
-    pub fn recycle(mut self) -> &'out mut [u8] {
-        self.output.zeroize();
-        core::mem::take(&mut self.output)
-    }
-}
-impl Drop for OpenFailure<'_> {
-    fn drop(&mut self) {
-        self.output.zeroize();
-    }
-}
-
-struct Scratch<'a>(&'a mut [u8]);
-impl<'a> Scratch<'a> {
-    fn new(bytes: &'a mut [u8]) -> Self {
-        bytes.zeroize();
-        Self(bytes)
-    }
-}
-impl Drop for Scratch<'_> {
-    fn drop(&mut self) {
-        self.0.zeroize()
+    pub fn recycle(self) -> &'out mut [u8] {
+        self.output
     }
 }

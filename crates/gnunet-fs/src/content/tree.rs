@@ -1,6 +1,7 @@
 //! Plaintext encoding over the separate bounded reference frontier.
 use super::{
-    BlockKey, Content, Encoded, Layout, Node, ReferenceFrontier, encode_data, encode_index,
+    BlockKey, Content, Encoded, Layout, Node, ReferenceFrontier, encode_data, encode_data_in_place,
+    encode_index,
 };
 use gnunet_types::Error;
 
@@ -63,24 +64,41 @@ impl<'a> FileEncoder<'a> {
         plaintext: &[u8],
         output: &'b mut [u8],
     ) -> Result<EncodedNode<'b>, Error> {
-        let node = self.next().ok_or(Error::Closed)?;
-        if node.level() != 0 {
-            return Err(Error::WouldBlock);
-        }
+        let node = self.next_leaf()?;
         if plaintext.len() != node.plaintext_bytes() {
             return Err(Error::InvalidInput);
         }
         let block = encode_data(plaintext, output)?;
+        self.accept_leaf(node, block)
+    }
+
+    /// Seal the next leaf from the initialized plaintext prefix of `block`,
+    /// using its geometry for the plaintext length. Leave room for `TAG_BYTES`.
+    pub fn push_data_in_place<'b>(
+        &mut self,
+        block: &'b mut [u8],
+    ) -> Result<EncodedNode<'b>, Error> {
+        let node = self.next_leaf()?;
+        let encoded = encode_data_in_place(block, node.plaintext_bytes())?;
+        self.accept_leaf(node, encoded)
+    }
+
+    fn next_leaf(&self) -> Result<Node, Error> {
+        let node = self.next().ok_or(Error::Closed)?;
+        (node.level() == 0).then_some(node).ok_or(Error::WouldBlock)
+    }
+
+    fn accept_leaf<'b>(
+        &mut self,
+        node: Node,
+        block: Encoded<'b>,
+    ) -> Result<EncodedNode<'b>, Error> {
         self.frontier.accept_reference(node, block.key())?;
         Ok(EncodedNode { node, block })
     }
     /// Seal the pending index from its exact ordered references. More data is
-    /// requested with WouldBlock; insufficient scratch/output changes no progress.
-    pub fn emit_index<'b>(
-        &mut self,
-        scratch: &mut [u8],
-        output: &'b mut [u8],
-    ) -> Result<EncodedNode<'b>, Error> {
+    /// requested with WouldBlock; insufficient output changes no progress.
+    pub fn emit_index<'b>(&mut self, output: &'b mut [u8]) -> Result<EncodedNode<'b>, Error> {
         let pending = self
             .frontier
             .pending_index()
@@ -90,7 +108,7 @@ impl<'a> FileEncoder<'a> {
                 Error::WouldBlock
             })?;
         let node = pending.node;
-        let block = encode_index(pending.children, scratch, output)?;
+        let block = encode_index(pending.children, output)?;
         self.frontier.record_index(block.key())?;
         Ok(EncodedNode { node, block })
     }

@@ -10,7 +10,7 @@ use crate::{
     fixed::{Store, iteration_end, iteration_row},
     ipc::{Iteration, Request, Response},
 };
-use gnunet_gnsrecord::{RecordFlags, RecordType};
+use gnunet_gnsrecord::{RecordFlags, RecordSet, RecordType};
 use gnunet_types::Error;
 // A transformation of one original record; retaining its original bytes and
 // removing it are distinct, so deleted references cannot reappear by fallback.
@@ -906,14 +906,11 @@ impl Job {
         }
         self.mutation_ready()
     }
-    fn consume_authorization(
-        &mut self,
-        records: gnunet_wire::official::namestore::Records<'_>,
-    ) -> Result<(), Error> {
-        if usize::from(records.count()) > self.quota.limits.records {
+    fn consume_authorization(&mut self, records: RecordSet<'_>) -> Result<(), Error> {
+        let count = records.len();
+        if count > self.quota.limits.records {
             return Err(Error::Capacity);
         }
-        let count = usize::from(records.count());
         self.work(
             count
                 .checked_add(1)
@@ -927,7 +924,7 @@ impl Job {
         let mut rp = None;
         let mut references = Table::new(&self.quota, self.quota.limits.items)?;
         let mut presentations = Table::new(&self.quota, self.quota.limits.items)?;
-        for record in records.records().iter() {
+        for record in records.iter() {
             let r = record?;
             match r.record_type {
                 RecordType::TXT => {
@@ -980,21 +977,13 @@ impl Job {
             self.transition(Phase::ConsumeRef(0))
         }
     }
-    fn consume_attribute(
-        &mut self,
-        index: usize,
-        records: gnunet_wire::official::namestore::Records<'_>,
-    ) -> Result<(), Error> {
-        if usize::from(records.count()) > self.quota.limits.records {
+    fn consume_attribute(&mut self, index: usize, records: RecordSet<'_>) -> Result<(), Error> {
+        if records.len() > self.quota.limits.records {
             return Err(Error::Capacity);
         }
-        self.work(
-            usize::from(records.count())
-                .checked_add(1)
-                .ok_or(Error::Overflow)?,
-        )?;
+        self.work(records.len().checked_add(1).ok_or(Error::Overflow)?)?;
         let expected = self.references.get(index).ok_or(Error::Stale)?.value();
-        for record in records.records().iter() {
+        for record in records.iter() {
             let r = record?;
             if r.record_type != RecordType::RECLAIM_ATTRIBUTE {
                 continue;

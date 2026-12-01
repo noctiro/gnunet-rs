@@ -22,10 +22,10 @@ For Intel simulators, add `x86_64-apple-ios` and pass `--intel-simulator`. The
 builder runs one Cargo job by default. Set `GNUNET_IOS_BUILD_JOBS` to override it.
 [Apple XCFramework packaging](https://developer.apple.com/documentation/xcode/creating-a-multi-platform-binary-framework-bundle)
 
-The [Xcode SDK consumer](../../tools/ci/ios-sdk-consumer/README.md) links the
-generated package into an app, a Packet Tunnel extension and a DNS Proxy
-extension. Its unsigned app bundle checks target and entitlement wiring before
-device signing and provisioning.
+Pass `--archive` to produce `GNUnetNode.zip`. Extract it before adding the
+enclosed `GNUnetNode` directory as a local Swift package. The
+[Xcode SDK consumer](../../tools/ci/ios-sdk-consumer/README.md) builds an unsigned
+app, a Packet Tunnel extension and a DNS Proxy extension from that archive.
 
 ## Configure and own the peer
 

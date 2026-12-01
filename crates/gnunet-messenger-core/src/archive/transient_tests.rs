@@ -28,6 +28,17 @@ fn limits() -> Limits {
         ..Limits::default()
     }
 }
+
+fn fixture_frame(
+    frames: &mut FrameStore<'_>,
+    bytes: &[u8],
+    budget: usize,
+) -> Result<RetainedFrame, Error> {
+    frames
+        .retain(bytes, None, budget)
+        .map_err(|(error, _)| error)
+}
+
 fn node(room: Slot, kind: Kind, hash: Hash, parent: Hash, sequence: u64) -> Node {
     let peer = [3; 32];
     let mut public = [0; 36];
@@ -84,7 +95,7 @@ fn node(room: Slot, kind: Kind, hash: Hash, parent: Hash, sequence: u64) -> Node
         semantic_kind: kind,
         timestamp: sequence,
         sequence,
-        queued: false,
+        work: Default::default(),
         requested: false,
         delete_at: None,
         deleted_by: None,
@@ -103,8 +114,7 @@ fn install_mock<'id>(core: &mut Core<'id>) -> Result<Room<'id>, Error> {
     row.sequence = 4;
     row.current_epoch = EPOCH;
     row.last_message = CHILD;
-    row.queues.frontier.push(CHILD)?;
-    row.epoch_aliases.initialize(32, usize::MAX)?;
+    row.epoch_aliases.reserve(4, usize::MAX)?;
     let mut payload_bytes = 0;
     for (kind, hash, parent, seq) in [
         (Kind::MERGE, EPOCH, [0; 64], 1),
@@ -115,7 +125,11 @@ fn install_mock<'id>(core: &mut Core<'id>) -> Result<Room<'id>, Error> {
         let mut n = node(id.slot, kind, hash, parent, seq);
         if crate::graph::discourse_kind(kind) {
             n.phase = MessagePhase::Applied;
-            n.frame = Some(core.frames.copy(PAYLOAD, frame_budget - payload_bytes)?);
+            n.frame = Some(fixture_frame(
+                &mut core.frames,
+                PAYLOAD,
+                frame_budget - payload_bytes,
+            )?);
             n.discourse = Some(DISCOURSE);
             n.meta.context = Some(OLD_CONTEXT);
             n.meta.epoch = OLD_EPOCH;
@@ -125,21 +139,22 @@ fn install_mock<'id>(core: &mut Core<'id>) -> Result<Room<'id>, Error> {
         if hash == CHILD {
             n.complete = false;
         }
-        row.insert_node(n)?;
+        let at = row.insert_node(n)?;
+        if hash == CHILD {
+            row.history.insert_tip(at)?;
+        }
         row.put_alias(hash, EPOCH)?;
     }
-    row.epochs
-        .insert(EpochRow::hosted(
-            EPOCH,
-            [[0; 64]; 2],
-            EpochMutation::Merge,
-            crate::epoch::members::Snapshot::default(),
-            true,
-            1,
-        ))
-        .map_err(|(e, _)| e)?;
-    let bytes =
-        row.epoch_aliases.capacity() * core::mem::size_of::<Option<EpochAlias>>() + payload_bytes;
+    let slot = row.epochs.prepare_admission(frame_budget - payload_bytes)?;
+    let epoch_bytes = slot.bytes();
+    slot.insert(EpochRow::hosted(
+        EPOCH,
+        [[0; 64]; 2],
+        EpochMutation::Merge,
+        Some(crate::epoch::members::Snapshot::default()),
+        1,
+    ));
+    let bytes = row.epoch_aliases.bytes()? + row.history.bytes()? + payload_bytes + epoch_bytes;
     core.charge(bytes)?;
     Ok(id)
 }
@@ -157,7 +172,6 @@ impl CommittedArchive for Trusted {
 fn rooted_recovery_verifies_cross_page_parents_and_cycles_without_restoring_pages()
 -> Result<(), Error> {
     use core::num::NonZeroU64;
-    use gnunet_crypto::EddsaPublicKey;
     const MAXIMUM: usize = 8 * 1024;
     const ROOM: Hash = [10; 64];
     const PARENT: Hash = [11; 64];
@@ -202,9 +216,12 @@ fn rooted_recovery_verifies_cross_page_parents_and_cycles_without_restoring_page
     let mut core = Core::new(&mut instance, Mode::Service, limits, PROFILE)?;
     core.configure_local_peer(PEER)?;
     let room = core.room(ROOM, None)?;
+    let mut public = [3; 36];
+    public[..4].copy_from_slice(&wire::KeyType::Eddsa.value().to_be_bytes());
+    let auth = crate::model::member_auth_fixture(&mut core, room.slot, public)?;
     let row = core.rooms.get_mut(room.slot)?;
     row.sequence = 3;
-    row.epoch_aliases.initialize(32, usize::MAX)?;
+    row.epoch_aliases.reserve(3, usize::MAX)?;
     for (hash, parent, sequence) in [
         (PARENT, [0; 64], 1),
         (BETWEEN, PARENT, 2),
@@ -213,19 +230,11 @@ fn rooted_recovery_verifies_cross_page_parents_and_cycles_without_restoring_page
         // Deleted payloads have trusted historical metadata but no frame to
         // verify again, which allows constructing an invalid graph cycle.
         let mut n = node(room.slot, Kind::TEXT, hash, parent, sequence);
-        n.auth.as_mut().ok_or(Fault::Conflict)?.peer = None;
+        n.auth = Some(auth);
         row.insert_node(n)?;
         row.put_alias(hash, EPOCH)?;
     }
-    let id = |ordinal| {
-        GraphPageIdentity::new(
-            NAMESPACE,
-            EddsaPublicKey::from_bytes(PEER),
-            ROOM,
-            NonZeroU64::MIN,
-            ordinal,
-        )
-    };
+    let id = |ordinal| GraphPageIdentity::new(NAMESPACE, ROOM, NonZeroU64::MIN, ordinal);
     let mut parent_bytes = [0; 2048];
     let mut between_bytes = [0; 2048];
     let mut cycle_bytes = [0; 2048];
@@ -237,7 +246,7 @@ fn rooted_recovery_verifies_cross_page_parents_and_cycles_without_restoring_page
     {
         let row = core.rooms.get_mut(room.slot)?;
         let parent = row.find_node(&PARENT).ok_or(Fault::NotFound)?;
-        row.nodes.get_mut(parent)?.parents[0] = CHILD;
+        row.history.get_mut(parent)?.parents[0] = CHILD;
     }
     let cyclic_parent =
         core.prepare_graph_page_into(room, id(1), &[PARENT], &mut cycle_bytes, no_frame)?;
@@ -245,8 +254,7 @@ fn rooted_recovery_verifies_cross_page_parents_and_cycles_without_restoring_page
         let row = core.rooms.get_mut(room.slot)?;
         for hash in [PARENT, BETWEEN] {
             let slot = row.find_node(&hash).ok_or(Fault::NotFound)?;
-            row.index.retain(|at| at != slot);
-            row.nodes.remove(slot)?;
+            row.history.remove(slot)?;
             row.remove_alias(&hash)?;
         }
     }
@@ -275,24 +283,60 @@ fn rooted_recovery_verifies_cross_page_parents_and_cycles_without_restoring_page
             Err(Error::Protocol(Fault::NotFound))
         ));
     }
-    // A bounded closing walk crosses both pages while ordinary working
-    // publications change the full archive revision between work units.
+    // Changing the working revision and growing its backing must preserve
+    // the cursor over these same two detached pages.
     let mut offsets = [ArchiveHistoryCell::EMPTY; 1];
     let view =
         CommittedRoomHistory::from_committed(&checkpoint, limits, MAXIMUM, &ROOM, &mut offsets)?
             .ok_or(Fault::NotFound)?;
-    let row = restored.rooms.get_mut(room.slot)?;
-    row.queues.completion = crate::graph::completion::Completion::owned(10, 1)?;
-    let mut closing = crate::model::session(1, 1);
+    let mut closing = crate::model::session(1, 1)?;
     closing.phase = SessionPhase::Closing;
     closing.first_bound = PARENT;
     closing.last_bound = CHILD;
-    let closing = row.sessions.insert(closing).map_err(|(error, _)| error)?;
-    row.schedule_completion(closing)?;
+    let closing = crate::model::insert_session_fixture(&mut restored, room.slot, closing)?;
+    restored
+        .rooms
+        .get_mut(room.slot)?
+        .schedule_completion(closing)?;
+    let mut scratch = 0;
     for turn in 1..=3 {
         let revision = NonZeroU64::new(turn).ok_or(Fault::Conflict)?;
         let view = view.with_detached_pages(&NAMESPACE, revision, &pages)?;
-        assert!(row.completion_step(Some(&view))? == (turn == 3).then_some(closing));
+        let slots = restored.rooms.get(room.slot)?.history.backed_slots();
+        let required = HistoryWorkspace::required_bytes(slots + pages.len())?;
+        let charged = restored.charged_bytes();
+        let exact = charged + required - scratch;
+        if required > scratch {
+            restored.limits.total_bytes = exact - 1;
+            assert!(matches!(
+                restored.completion_step(room.slot, Some(&view)),
+                Err(Error::Protocol(Fault::Capacity))
+            ));
+            assert_eq!(restored.charged_bytes(), charged);
+        }
+        restored.limits.total_bytes = exact;
+        assert!(
+            restored.completion_step(room.slot, Some(&view))? == (turn == 3).then_some(closing)
+        );
+        assert_eq!(restored.charged_bytes(), exact);
+        restored.limits.total_bytes = limits.total_bytes;
+        scratch = required;
+        if turn == 1 {
+            let row = restored.rooms.get_mut(room.slot)?;
+            let before = row.history.bytes()?;
+            for marker in 40..43 {
+                row.insert_node(node(
+                    room.slot,
+                    Kind::TEXT,
+                    [marker; 64],
+                    [0; 64],
+                    u64::from(marker),
+                ))?;
+            }
+            assert!(row.history.backed_slots() > slots);
+            let growth = row.history.bytes()? - before;
+            restored.charge(growth)?;
+        }
     }
 
     let mut rejected = Instance::new();
@@ -370,7 +414,7 @@ fn committed_room_history_walks_deleted_ancestry_without_restoring_nodes() -> Re
     let next = Later(Trusted(core.prepare_archive(MAXIMUM)?.into_body()));
     core.rooms
         .get_mut(room.slot)?
-        .nodes
+        .history
         .get_mut(inserted)?
         .sequence = 3;
     let duplicate = Later(Trusted(core.prepare_archive(MAXIMUM)?.into_body()));
@@ -421,11 +465,12 @@ fn single_message_row_preserves_originals_and_projects_transient_traffic() -> Re
         wire::profile::Profile::LITTLE_255,
     )?;
     let room = install_mock(&mut core)?;
-    let frame = core.frames.copy(PAYLOAD, core.remaining_bytes())?;
+    let budget = core.remaining_bytes();
+    let frame = fixture_frame(&mut core.frames, PAYLOAD, budget)?;
     core.charge(frame.capacity())?;
     let room = core.rooms.get_mut(room.slot)?;
     let child = room.find_node(&CHILD).ok_or(Fault::NotFound)?;
-    let child = room.nodes.get_mut(child)?;
+    let child = room.history.get_mut(child)?;
     child.frame = Some(frame);
     child.phase = MessagePhase::Applied;
 
@@ -435,7 +480,7 @@ fn single_message_row_preserves_originals_and_projects_transient_traffic() -> Re
         (TALK, EPOCH, 2, None),
     ] {
         let at = room.find_node(&hash).ok_or(Fault::NotFound)?;
-        let node = room.nodes.get(at)?;
+        let node = room.history.get(at)?;
         let row = AuthenticatedMessageRow::from_node(&room.key, at, node).ok_or(Fault::NotReady)?;
         let mut encoder = Encoder::new(SliceSink::new(&mut output));
         row.write(&mut encoder, &core.frames)?;
@@ -475,16 +520,22 @@ fn caller_archive_preserves_schema_and_erases_written_bytes() -> Result<(), Erro
     let room = install_mock(&mut core)?;
     // A durable original has the same position and bytes in either encoder.
     let key = *core.room_key(room)?;
-    let frame = core.frames.copy(PAYLOAD, core.remaining_bytes())?;
+    let budget = core.remaining_bytes();
+    let frame = fixture_frame(&mut core.frames, PAYLOAD, budget)?;
     core.charge(frame.capacity())?;
     let row = core.rooms.get_mut(room.slot)?;
     let child = row.find_node(&CHILD).ok_or(Fault::NotFound)?;
-    let child = row.nodes.get_mut(child)?;
+    let child = row.history.get_mut(child)?;
     child.frame = Some(frame);
     child.phase = MessagePhase::Applied;
     let mut output = [UNWRITTEN; 4096];
     let original = core.prepare_archive(output.len())?;
     let len = original.len();
+    assert!(matches!(
+        core.prepare_archive(len - 1),
+        Err(Error::Protocol(Fault::Capacity))
+    ));
+    let exact = core.prepare_archive(len)?;
     let mut cells = [const { ArchiveOriginalCell::EMPTY }; 1];
     let mut index = ArchiveOriginals::new(&mut cells);
 
@@ -493,6 +544,7 @@ fn caller_archive_preserves_schema_and_erases_written_bytes() -> Result<(), Erro
         core.prepare_paged_archive_into(&mut output[..len], &mut index, prepare_resident)?;
     assert_eq!(prepared.historical_peer(), original.historical_peer());
     assert_eq!(prepared.expose(), original.into_body().as_slice());
+    assert_eq!(prepared.expose(), exact.into_body().as_slice());
     let range = index.get(&key, &CHILD).ok_or(Fault::NotFound)?;
     assert_eq!(range.length(), PAYLOAD.len());
     assert_eq!(range.digest(), gnunet_crypto::hash256(PAYLOAD));
@@ -531,7 +583,7 @@ fn caller_archive_preserves_schema_and_erases_written_bytes() -> Result<(), Erro
     // have begun, as happens when the next committed cut must wait for graph work.
     let row = core.rooms.get_mut(room.slot)?;
     let child = row.find_node(&CHILD).ok_or(Fault::NotFound)?;
-    row.nodes.get_mut(child)?.epoch_indexed = false;
+    row.history.get_mut(child)?.epoch_indexed = false;
     output.fill(UNWRITTEN);
     assert!(matches!(
         core.prepare_archive_into(&mut output),
@@ -555,10 +607,29 @@ fn paged_original_preserves_the_archive_and_recovers_without_a_frame_pool() -> R
 
     const UNWRITTEN: u8 = 0x5c;
     const PROFILE: Profile = Profile::LITTLE_255;
-    let limits = limits();
+    let limits = Limits {
+        messages_per_room: 64,
+        epochs_per_room: 16,
+        ..limits()
+    };
     let mut instance = Instance::new();
     let mut core = Core::new(&mut instance, Mode::Service, limits, PROFILE)?;
     let room = install_mock(&mut core)?;
+    let sparse_epoch = Slot {
+        index: 8,
+        generation: 7,
+    };
+    let budget = core.remaining_bytes();
+    let row = core.rooms.get_mut(room.slot)?;
+    let epoch = row
+        .epochs
+        .remove(row.find_epoch(&EPOCH).ok_or(Fault::NotFound)?)?;
+    let growth = row.epochs.reserve_restore(sparse_epoch.index + 1, budget)?;
+    row.epochs
+        .restore_entry(sparse_epoch.index, sparse_epoch.generation, epoch)?;
+    row.epochs.finish_restore();
+    core.charge(growth)?;
+
     let mut seed = Zeroizing::new([7; 36]);
     seed[..4].copy_from_slice(&wire::KeyType::Eddsa.value().to_be_bytes());
     let signer = SecretKey::from_serialized(&seed[..])?;
@@ -589,15 +660,26 @@ fn paged_original_preserves_the_archive_and_recovers_without_a_frame_pool() -> R
         peer: None,
     });
     child.phase = MessagePhase::Applied;
+    let sparse = Slot {
+        index: 16,
+        generation: 9,
+    };
+    let budget = core.remaining_bytes();
+    let records = core
+        .rooms
+        .get_mut(room.slot)?
+        .history
+        .reserve_restore(sparse.index + 1, budget)?;
+    core.charge(records)?;
     let baseline = core.charged_bytes();
-    let frame = core
-        .frames
-        .copy(original.expose(), core.remaining_bytes())?;
+    let budget = core.remaining_bytes();
+    let frame = fixture_frame(&mut core.frames, original.expose(), budget)?;
     core.charge(frame.capacity())?;
     child.frame = Some(frame);
     let row = core.rooms.get_mut(room.slot)?;
     row.sequence = 5;
-    row.insert_node(child)?;
+    row.history.restore_node(sparse, child)?;
+    row.history.finish_restore();
     row.put_alias(hash, EPOCH)?;
 
     let mut output = [UNWRITTEN; 8192];
@@ -648,16 +730,101 @@ fn paged_original_preserves_the_archive_and_recovers_without_a_frame_pool() -> R
         &committed,
         limits,
         output.len(),
-        DagWorkspace::owned(limits),
+        DagWorkspace::owned(),
         RecoveryOriginals::Paged,
         CommittedGraphPages::EMPTY,
         || Core::with_frame_pool(&mut restored_instance, limits, PROFILE, pool, &mut decode),
     )?;
     let (restored, _, _) = recovered.into_parts();
     let room = restored.retained_rooms().next().ok_or(Fault::NotFound)?;
+    let row = restored.rooms.get(room.slot)?;
+    assert!(row.find_node(&hash) == Some(sparse));
+    assert!(row.find_epoch(&EPOCH) == Some(sparse_epoch));
+    assert!(row.epochs.backed_slots() < limits.epochs_per_room);
+    assert_eq!(row.epochs.plan_slot()?.key.index, 0);
+    assert!(row.history.backed_slots() < limits.messages_per_room);
+    assert_eq!(row.history.logical_limit(), limits.messages_per_room);
     let message = restored.message(room, &hash)?;
     assert!(message.has_original());
     assert!(message.original().is_none());
+    Ok(())
+}
+
+#[cfg(feature = "std")]
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Compare actual chunk ownership, size limits and encoded bytes"
+)]
+fn streamed_archive_reuses_the_original_and_can_be_replayed_after_core_drops() -> Result<(), Error>
+{
+    const ORIGINAL: &[u8] = &[0x61; 4096];
+    let mut instance = Instance::new();
+    let mut core = Core::new(
+        &mut instance,
+        Mode::Service,
+        limits(),
+        wire::profile::Profile::LITTLE_255,
+    )?;
+    let room = install_mock(&mut core)?;
+    let budget = core.remaining_bytes();
+    let frame = fixture_frame(&mut core.frames, ORIGINAL, budget)?;
+    core.charge(frame.capacity())?;
+    let row = core.rooms.get_mut(room.slot)?;
+    let at = row.find_node(&CHILD).ok_or(Fault::NotFound)?;
+    let child = row.history.get_mut(at)?;
+    child.frame = Some(frame);
+    child.phase = MessagePhase::Applied;
+    let address = core
+        .message(room, &CHILD)?
+        .original()
+        .ok_or(Fault::NotReady)?
+        .as_ptr();
+    let ordinary = core.prepare_archive(2 * ORIGINAL.len())?.into_body();
+
+    let total_budget = core.limits.total_bytes;
+    let charged = core.charged_bytes();
+    core.limits.total_bytes = charged;
+    let inline = core
+        .prepare_streamed_archive(ordinary.len())?
+        .into_contiguous()
+        .map_err(|_| Fault::Conflict)?;
+    assert_eq!(inline.as_slice(), ordinary.as_slice());
+    assert_eq!(core.charged_bytes(), charged);
+    core.limits.total_bytes = total_budget;
+
+    assert!(matches!(
+        core.prepare_streamed_archive(ordinary.len() - 1),
+        Err(Error::Protocol(Fault::Capacity))
+    ));
+    let image = core.prepare_streamed_archive(ordinary.len())?;
+    assert_eq!(image.len(), ordinary.len());
+    assert_eq!(image.historical_peer(), Some([9; 32]));
+    let after_share = core.charged_bytes();
+    assert!(after_share > charged);
+    drop(core.prepare_streamed_archive(ordinary.len())?);
+    assert_eq!(core.charged_bytes(), after_share);
+    drop(core);
+
+    assert_eq!(
+        image.write_chunks(|_| Err(Fault::Closed)),
+        Err(Fault::Closed)
+    );
+    for _ in 0..2 {
+        let mut rest = ordinary.as_slice();
+        let mut seen = false;
+        image.write_chunks(|chunk| {
+            let (expected, tail) = rest.split_at_checked(chunk.len()).ok_or(Fault::Truncated)?;
+            assert_eq!(chunk, expected);
+            if chunk == ORIGINAL {
+                assert_eq!(chunk.as_ptr(), address);
+                seen = true;
+            }
+            rest = tail;
+            Ok::<_, Fault>(())
+        })?;
+        assert!(seen && rest.is_empty());
+    }
     Ok(())
 }
 
@@ -684,7 +851,7 @@ fn transient_projection_preserves_durable_child_and_real_epoch() -> Result<(), E
     // Preparation itself must not erase/mutate the live original input owner.
     let row = original.rooms.get(id.slot)?;
     assert!(
-        row.nodes
+        row.history
             .get(row.find_node(&TALK).ok_or(Fault::NotFound)?)?
             .frame
             .is_some()
@@ -704,7 +871,7 @@ fn transient_projection_preserves_durable_child_and_real_epoch() -> Result<(), E
     ));
     let row = original.rooms.get_mut(id.slot)?;
     let child = row.find_node(&CHILD).ok_or(Fault::NotFound)?;
-    row.nodes.get_mut(child)?.sequence = 3;
+    row.history.get_mut(child)?.sequence = 3;
     let duplicate = Trusted(original.prepare_archive(1 << 20)?.into_body());
     let mut duplicate_domain = Instance::new();
     assert!(matches!(
@@ -716,6 +883,36 @@ fn transient_projection_preserves_durable_child_and_real_epoch() -> Result<(), E
             1 << 20,
         ),
         Err(Error::Protocol(Fault::Conflict))
+    ));
+    let mut corrupt = Trusted(body.clone());
+    let mut offsets = [ArchiveHistoryCell::EMPTY; 8];
+    CommittedRoomHistory::from_committed(
+        &corrupt,
+        limits(),
+        1 << 20,
+        original.room_key(id)?,
+        &mut offsets,
+    )?
+    .ok_or(Fault::NotFound)?;
+    let talk = offsets
+        .iter()
+        .find(|cell| cell.row != 0 && history::hash_at(&corrupt.0, **cell) == TALK)
+        .ok_or(Fault::NotFound)?;
+    let mut reader = Decoder::at(&corrupt.0, talk.row as usize);
+    MessageRecord::read(&mut reader, limits(), u64::MAX)?;
+    // Set a receive flag before the three empty optional receive fields.
+    let flag = reader.position() - 4;
+    corrupt.0[flag] = 1;
+    let mut corrupt_domain = Instance::new();
+    assert!(matches!(
+        Core::recover_archive(
+            &mut corrupt_domain,
+            &corrupt,
+            limits(),
+            wire::profile::Profile::LITTLE_255,
+            1 << 20,
+        ),
+        Err(Error::Protocol(Fault::Malformed))
     ));
     let mut next = Instance::new();
     // A history that never used groups or authenticated nonces must fit below
@@ -739,7 +936,7 @@ fn transient_projection_preserves_durable_child_and_real_epoch() -> Result<(), E
     for hash in [TALK, SUBSCRIPTION] {
         let row = restored.rooms.get(room.slot)?;
         let n = row
-            .nodes
+            .history
             .get(row.find_node(&hash).ok_or(Fault::NotFound)?)?;
         assert!(n.phase == MessagePhase::Deleted && n.frame.is_none() && n.discourse.is_none());
         assert!(n.epoch == [0; 64] && n.meta.context.is_none() && n.origin.is_archived());
@@ -748,45 +945,19 @@ fn transient_projection_preserves_durable_child_and_real_epoch() -> Result<(), E
         );
         assert!(restored.service_message_epoch(room, &hash)? == EPOCH);
     }
-    let talk = restored
-        .rooms
-        .get(room.slot)?
-        .find_node(&TALK)
-        .ok_or(Fault::NotFound)?;
-    restored
-        .rooms
-        .get_mut(room.slot)?
-        .nodes
-        .get_mut(talk)?
-        .meta
-        .context = Some(OLD_CONTEXT);
-    assert!(matches!(
-        restored.validate_archive_using(
-            Some([9; 32]),
-            DagWorkspace::owned(restored.limits),
-            &[],
-            CommittedGraphPages::EMPTY,
-        ),
-        Err(Error::Protocol(Fault::Malformed))
-    ));
-    restored
-        .rooms
-        .get_mut(room.slot)?
-        .nodes
-        .get_mut(talk)?
-        .meta
-        .context = None;
     assert!(restored.service_message_epoch(room, &CHILD)? == EPOCH);
     assert!(restored.epoch_members(room, &EPOCH)?.next().is_none());
     let row = restored.rooms.get_mut(room.slot)?;
     let child = row.find_node(&CHILD).ok_or(Fault::NotFound)?;
-    assert!(row.nodes.get(child)?.parents == [SUBSCRIPTION, [0; 64]]);
-    assert!(row.nodes.get(child)?.sequence == 4 && row.nodes.get(child)?.auth.is_some());
+    assert!(row.history.get(child)?.parents == [SUBSCRIPTION, [0; 64]]);
+    assert!(row.history.get(child)?.sequence == 4 && row.history.get(child)?.auth.is_some());
     row.put_alias(TALK, [88; 64])?;
     assert!(row.alias(&TALK).is_none());
-    row.queue_node(child)?;
+    assert!(!row.history.get(child)?.complete && !row.history.has_ready());
+    row.queue_dependants(&SUBSCRIPTION)?;
+    assert!(row.history.ready_at(0) == Some(child));
     restored.advance(room, 100)?;
-    let n = restored.rooms.get(room.slot)?.nodes.get(child)?;
+    let n = restored.rooms.get(room.slot)?.history.get(child)?;
     assert!(n.complete && n.origin.is_archived());
     Ok(())
 }
@@ -808,7 +979,7 @@ fn cleanup_erases_both_discourse_kinds_and_cannot_refill_alias() -> Result<(), E
         let row = core.rooms.get_mut(room.slot)?;
         row.put_alias(hash, [89; 64])?;
         assert!(row.alias(&hash).is_none());
-        let n = row.nodes.get(slot)?;
+        let n = row.history.get(slot)?;
         assert!(n.frame.is_none() && n.discourse.is_none() && n.meta.context.is_none());
         assert!(n.epoch == [0; 64] && n.phase == MessagePhase::Deleted);
     }
@@ -818,7 +989,8 @@ fn cleanup_erases_both_discourse_kinds_and_cannot_refill_alias() -> Result<(), E
 #[test]
 fn backshift_preserves_wrapped_full_cluster_values_and_count() -> Result<(), Error> {
     let mut room = RoomRow::new([1; 64], None, limits(), wire::profile::Profile::LITTLE_255)?;
-    room.epoch_aliases.initialize(4, usize::MAX)?;
+    room.epoch_aliases
+        .reserve(4, AliasBuckets::required_bytes(4)?)?;
     let mut keys = [[0; 64]; 4];
     for (i, key) in keys.iter_mut().enumerate() {
         key[0] = 3;
@@ -828,12 +1000,12 @@ fn backshift_preserves_wrapped_full_cluster_values_and_count() -> Result<(), Err
             [u8::try_from(i + 40).map_err(|_| Fault::Overflow)?; 64],
         )?;
     }
-    assert!(room.remove_alias(&keys[0])? && room.epoch_alias_count == 3);
+    assert!(room.remove_alias(&keys[0])? && room.epoch_aliases.len() == 3);
     for (i, key) in keys.iter().enumerate().skip(1) {
         assert!(room.alias(key) == Some([u8::try_from(i + 40).map_err(|_| Fault::Overflow)?; 64]));
     }
-    assert!(room.remove_alias(&keys[2])? && room.epoch_alias_count == 2);
+    assert!(room.remove_alias(&keys[2])? && room.epoch_aliases.len() == 2);
     assert!(room.alias(&keys[1]) == Some([41; 64]) && room.alias(&keys[3]) == Some([43; 64]));
-    assert!(!room.remove_alias(&keys[0])? && room.epoch_alias_count == 2);
+    assert!(!room.remove_alias(&keys[0])? && room.epoch_aliases.len() == 2);
     Ok(())
 }

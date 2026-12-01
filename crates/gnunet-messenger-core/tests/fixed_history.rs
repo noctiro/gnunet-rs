@@ -7,9 +7,9 @@
 
 use gnunet_identity::SecretKey;
 use gnunet_messenger_core::{
-    CommittedArchive, Core, Error, HistoryNodeCell, HistorySlotCell, Instance, Limits, Mode,
-    OriginalLayout, OriginalPool, OriginalPoolInstance, OriginalSigner, OriginalSlot, ReceiveMeta,
-    RoomHistoryStorage, SensitiveBuffer, SourceRole, carrier,
+    CommittedArchive, Core, Error, HistoryMaintenanceCell, HistoryNodeCell, HistorySlotCell,
+    Instance, Limits, Mode, OriginalLayout, OriginalPool, OriginalPoolInstance, OriginalSigner,
+    OriginalSlot, ReceiveMeta, RoomHistoryStorage, SensitiveBuffer, SourceRole, carrier,
     crypto::signature::{SigningHeader, message_hash},
     wire::{
         KeyType, SensitiveBytes, body::Body, envelope, message::Message, padding, profile::Profile,
@@ -135,29 +135,36 @@ fn borrowed_history_releases_its_pool_slot_when_the_room_is_forgotten() -> Resul
     Ok(())
 }
 
-struct HistoryArena<const N: usize> {
+struct HistoryArena<const N: usize, const M: usize> {
     nodes: [HistoryNodeCell; N],
     index: [HistorySlotCell; N],
     ready: [HistorySlotCell; N],
+    maintenance: [HistoryMaintenanceCell; M],
 }
 
-impl<const N: usize> HistoryArena<N> {
+impl<const N: usize, const M: usize> HistoryArena<N, M> {
     const fn new() -> Self {
         Self {
             nodes: [const { HistoryNodeCell::empty() }; N],
             index: [HistorySlotCell::empty(); N],
             ready: [HistorySlotCell::empty(); N],
+            maintenance: [HistoryMaintenanceCell::EMPTY; M],
         }
     }
 
     fn storage(&mut self) -> RoomHistoryStorage<'_> {
-        RoomHistoryStorage::new(&mut self.nodes, &mut self.index, &mut self.ready)
+        RoomHistoryStorage::new(
+            &mut self.nodes,
+            &mut self.index,
+            &mut self.ready,
+            &mut self.maintenance,
+        )
     }
 }
 
 #[test]
 fn fixed_history_reuses_room_storage_after_forgetting_queued_input() -> Result<(), Error> {
-    let mut arena = HistoryArena::<1>::new();
+    let mut arena = HistoryArena::<1, 1>::new();
     let mut pool_instance = OriginalPoolInstance::new();
     let mut pool_slots = [OriginalSlot::EMPTY];
     let mut bytes = [0; FRAME_BYTES];
@@ -305,7 +312,7 @@ fn fixed_history_recovery_keeps_sparse_room_partitions_independent() -> Result<(
         )
     };
 
-    let mut arena = HistoryArena::<2>::new();
+    let mut arena = HistoryArena::<2, 2>::new();
     let mut pool_instance = OriginalPoolInstance::new();
     let mut pool_slots = [OriginalSlot::EMPTY; 2];
     let mut bytes = [0; 2 * FRAME_BYTES];

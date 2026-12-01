@@ -1,23 +1,45 @@
 # GNUnet DNS packet core
 
-This crate implements the bounded, pure Rust DNS wire/name/
-query/record/packet main chain in `crates/gnunet-dns`. It is `no_std`,
-uses no allocator or unsafe code, has no default features, and depends only on the
-existing internal types/wire crates. It has no network or native-library FFI.
+This crate implements bounded DNS names, queries, records and packets in pure
+Rust. The default `no_std` build requires no allocator. The crate uses no
+unsafe code, network I/O or native library FFI.
 
 ## Public interface
 
-Callers provide UTC, a byte arena, query/record slots, finite work/input limits
-and output storage. Parsing expands bounded compression including forward
-pointers, limits hops to the native hard maximum33, preserves original label
-bytes, parses all four sections and copies every payload into the caller arena. The incoming receive buffer can be dropped or reused before parsed values die. Packet slot lifetime and data-storage lifetime are separate. Failed parsing
-spends work/arena space but clears only the slots assigned by that attempt and publishes no Packet. Drop all views/slots before reusing their backing arena; individual Copy values
-do not erase or reclaim caller storage.
+Callers provide UTC, a byte arena, query and record slots, and work and input
+limits. Both parsers expand names with bounded compression, including forward
+pointers, and preserve original label bytes. `Packet::parse` copies data into
+the arena, so the input can be reused while the packet view is live.
+`Packet::parse_borrowed` keeps uncompressed names, raw fields and trailing bytes
+in the input and uses the arena only for expanded fields. Its view borrows both
+sources. A failed parse clears the slots it filled and publishes no packet.
+
+`Reader::query_borrowed` and `Reader::record_borrowed` apply the same borrowing
+rule to individual questions and records. `Reader::BORROWED_RECORD_SCRATCH_BYTES`
+bounds the expansion arena for one record. `skip_query` and `skip_opaque_record`
+validate wire framing without materializing names or interpreting record data.
+
+With the `alloc` feature, `PacketScratch::with_packet` lends a borrowed view
+to a callback. It counts all decoded fields toward the expanded size limit,
+even when they stay in the input. Expanded fields use stack space first, then
+reusable arena storage capped at one wire packet. Larger expansions use
+temporary storage. Impossible section counts are rejected before allocating.
+
+`PacketScratch::with_borrowed_edns_in` lends a borrowed view with EDNS fields.
+It uses a caller supplied expansion arena and only allocates metadata slots
+when the inline slots are insufficient. The caller controls arena growth and
+retry deadlines.
 
 Structured RDATA covers hostname NS/CNAME/PTR/DNAME, SOA, MX, SRV, CERT and URI. All other type/class values and opaque bytes remain lossless, including A, AAAA,
 TXT, CAA and unknown types. The library does not impose resolver-specific address
 widths or accept a response as authenticated. CAA flags/tag-length and all native
 type/certificate constants are available.
+
+Use `Packet::parse_with_edns` to read the original OPT control word and extended
+response code in the same pass. The EDNS accessor checks that there is at most
+one OPT, in the Additional section with a root owner. It exposes version, flags
+and option bytes for caller policy. Use `Opt::encode` to write these fields
+without TTL conversion.
 
 `encoded_len`, complete `encode`, standalone typed encoders, `encode_at` and
 `duplicate_into` are checked operations. Every encoder error leaves the

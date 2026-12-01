@@ -1,13 +1,10 @@
 //! Explicit one-thread bounded storage worker. The foreground calls start and
 //! owns stop/drain/join; constructing the socket Server never creates a thread.
 use crate::backend::{Failure, Wal};
-use gnunet_peerstore::{Envelope, Request, Response, Storage};
+use gnunet_peerstore::{ScanQuery, ScanRow, Storage, StoreFrame};
 use gnunet_types::Error;
 use std::{
-    sync::{
-        Arc,
-        mpsc::{self, SyncSender},
-    },
+    sync::Arc,
     task::{Context, Poll},
     thread::{self, JoinHandle},
 };
@@ -32,24 +29,21 @@ impl Job {
     }
 }
 pub(crate) enum Command {
-    Store(Vec<u8>),
-    Scan { query: Vec<u8>, after: u64 },
+    Store(StoreFrame),
+    Scan(ScanQuery),
     Expire(u64),
 }
+
 struct Submitted {
     job: Job,
     command: Command,
 }
-pub(crate) struct OwnedRow {
-    pub sequence: u64,
-    pub frame: Vec<u8>,
-}
 pub(crate) enum ResultData {
     Store {
-        request: Vec<u8>,
+        request: StoreFrame,
         result: Result<u64, Error>,
     },
-    Scan(Result<Option<OwnedRow>, Error>),
+    Scan(Result<Option<ScanRow>, Error>),
     Expire(Result<u64, Error>),
 }
 /// Private actual thread completion. No public arbitrary-success constructor.
@@ -78,20 +72,6 @@ pub struct Stopped {
     /// Actual commands completed by the worker, including known refusals.
     pub completed: u64,
 }
-fn record_frame(record: gnunet_peerstore::Record<'_>) -> Result<Vec<u8>, Error> {
-    let response = Response::Record(Envelope {
-        rid: 0,
-        options: 0,
-        reserved: 0,
-        record,
-    });
-    let n = response.encoded_len()?;
-    let mut b = Vec::new();
-    b.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
-    b.resize(n, 0);
-    response.encode(&mut b)?;
-    Ok(b)
-}
 fn execute(wal: &mut Wal, command: Command) -> ResultData {
     let unavailable = wal.poisoned();
     match command {
@@ -99,31 +79,15 @@ fn execute(wal: &mut Wal, command: Command) -> ResultData {
             let result = if unavailable {
                 Err(Error::Cancelled)
             } else {
-                match Request::decode(&request) {
-                    Ok(Request::Store(e)) => wal.store(e.record, e.options == 1),
-                    Ok(_) => Err(Error::InvalidInput),
-                    Err(e) => Err(e),
-                }
+                wal.store_frame(&request)
             };
             ResultData::Store { request, result }
         }
-        Command::Scan { query, after } => {
+        Command::Scan(query) => {
             let result = if unavailable {
                 Err(Error::Cancelled)
             } else {
-                (|| {
-                    let Request::IterateStart(i) = Request::decode(&query)? else {
-                        return Err(Error::InvalidInput);
-                    };
-                    wal.next(i.filter, after)?
-                        .map(|r| {
-                            record_frame(r.record).map(|frame| OwnedRow {
-                                sequence: r.sequence,
-                                frame,
-                            })
-                        })
-                        .transpose()
-                })()
+                wal.scan(query.filter(), query.after())
             };
             ResultData::Scan(result)
         }
@@ -140,7 +104,7 @@ fn execute(wal: &mut Wal, command: Command) -> ResultData {
 #[must_use = "Drain and join the explicitly started original storage worker."]
 pub struct Worker {
     domain: Arc<()>,
-    sender: Option<SyncSender<Submitted>>,
+    sender: Option<async_mpsc::Sender<Submitted>>,
     receiver: async_mpsc::Receiver<Completion>,
     thread: Option<JoinHandle<Stopped>>,
     capacity: usize,
@@ -149,8 +113,8 @@ pub struct Worker {
     ended: bool,
 }
 impl Worker {
-    /// Explicitly start exactly one storage thread for the whole service. Both
-    /// queue capacities are fixed; no per-client worker or runtime task exists.
+    /// Explicitly start exactly one storage thread for the whole service.
+    /// Commands and receipts retain FIFO order with bounded, demand-grown queues.
     pub fn start(mut wal: Wal, capacity: usize) -> Result<Self, std::io::Error> {
         if !(1..=4096).contains(&capacity) {
             return Err(std::io::Error::new(
@@ -158,14 +122,14 @@ impl Worker {
                 "worker capacity must be from 1 through 4096",
             ));
         }
-        let (sender, commands) = mpsc::sync_channel::<Submitted>(capacity);
+        let (sender, mut commands) = async_mpsc::channel::<Submitted>(capacity);
         let (results, receiver) = async_mpsc::channel(capacity);
         let domain = Arc::new(());
         let thread = thread::Builder::new()
             .name("gnunet-peerstore-storage".into())
             .spawn(move || {
                 let mut completed = 0_u64;
-                while let Ok(submitted) = commands.recv() {
+                while let Some(submitted) = commands.blocking_recv() {
                     let data = execute(&mut wal, submitted.command);
                     completed = completed.saturating_add(1);
                     if results
@@ -207,7 +171,11 @@ impl Worker {
     pub fn available(&self) -> bool {
         self.sender.is_some() && self.inflight < self.capacity
     }
-    pub(crate) fn submit(&mut self, command: Command) -> Result<Job, Error> {
+    /// Reserve the actual channel before a producer transfers input or changes state.
+    pub(crate) fn submit<T>(
+        &mut self,
+        prepare: impl FnOnce() -> Result<(Command, T), Error>,
+    ) -> Result<(Job, T), Error> {
         if !self.available() {
             return Err(if self.sender.is_none() {
                 Error::Closed
@@ -220,20 +188,23 @@ impl Worker {
             domain: self.domain.clone(),
             number,
         };
-        self.sender
+        let permit = self
+            .sender
             .as_ref()
             .ok_or(Error::Closed)?
-            .try_send(Submitted {
-                job: job.clone(),
-                command,
-            })
+            .try_reserve()
             .map_err(|e| match e {
-                mpsc::TrySendError::Full(_) => Error::WouldBlock,
-                mpsc::TrySendError::Disconnected(_) => Error::Closed,
+                async_mpsc::error::TrySendError::Full(_) => Error::WouldBlock,
+                async_mpsc::error::TrySendError::Closed(_) => Error::Closed,
             })?;
+        let (command, effect) = prepare()?;
+        permit.send(Submitted {
+            job: job.clone(),
+            command,
+        });
         self.next = number;
         self.inflight += 1;
-        Ok(job)
+        Ok((job, effect))
     }
     /// Poll only actual private completions. Cancellation keeps them queued.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Completion>, Error>> {

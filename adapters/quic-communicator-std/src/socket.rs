@@ -6,7 +6,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -31,6 +31,44 @@ pub struct Statistics {
     /// Most recent native error code among isolated receive notifications.
     pub last_isolated_receive_os_error: Option<i32>,
 }
+
+#[derive(Debug, Default)]
+struct FirstError {
+    pending: AtomicBool,
+    error: Mutex<Option<io::Error>>,
+}
+
+impl FirstError {
+    fn lock(&self) -> MutexGuard<'_, Option<io::Error>> {
+        self.error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn record(&self, error: &io::Error) {
+        let mut first = self.lock();
+        if first.is_none() {
+            *first = Some(match error.raw_os_error() {
+                Some(code) => io::Error::from_raw_os_error(code),
+                None => io::Error::new(error.kind(), error.to_string()),
+            });
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    fn take(&self) -> Option<io::Error> {
+        // Publish and clear the hint under the same lock as the error. The
+        // common path has no recorded error and doesn't acquire the lock.
+        if !self.pending.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut first = self.lock();
+        let error = first.take();
+        self.pending.store(false, Ordering::Release);
+        error
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Gate {
     hard: Instant,
@@ -40,7 +78,7 @@ pub(crate) struct Gate {
     isolated_sends: AtomicU64,
     isolated_receives: AtomicU64,
     last_isolated_receive_os_error: AtomicI32,
-    first: Mutex<Option<io::Error>>,
+    first: FirstError,
 }
 impl Gate {
     pub(crate) fn new(hard: Instant) -> Arc<Self> {
@@ -52,7 +90,7 @@ impl Gate {
             isolated_sends: AtomicU64::new(0),
             isolated_receives: AtomicU64::new(0),
             last_isolated_receive_os_error: AtomicI32::new(0),
-            first: Mutex::new(None),
+            first: FirstError::default(),
         })
     }
     fn check(&self) -> io::Result<()> {
@@ -65,18 +103,8 @@ impl Gate {
         Ok(())
     }
     fn record(&self, error: &io::Error) {
-        if error.kind() == io::ErrorKind::WouldBlock {
-            return;
-        }
-        let mut first = match self.first.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if first.is_none() {
-            *first = Some(match error.raw_os_error() {
-                Some(e) => io::Error::from_raw_os_error(e),
-                None => io::Error::new(error.kind(), error.to_string()),
-            })
+        if error.kind() != io::ErrorKind::WouldBlock {
+            self.first.record(error);
         }
     }
     fn record_isolated_receive(&self, error: &io::Error) {
@@ -100,10 +128,7 @@ impl Gate {
         }
     }
     pub(crate) fn take_error(&self) -> Option<io::Error> {
-        match self.first.lock() {
-            Ok(mut g) => g.take(),
-            Err(p) => p.into_inner().take(),
-        }
+        self.first.take()
     }
 }
 
@@ -164,7 +189,7 @@ impl AsyncUdpSocket for Socket {
             return Poll::Ready(Err(e));
         }
         // Cap the individual backend receive batch; Quinn's own work limiter
-        // and explicit owner round-robin driver polls supply further fairness.
+        // and the caller's bounded driver turns supply further fairness.
         let n = buffers.len().min(meta.len()).min(8);
         if n == 0 {
             return Poll::Ready(Err(io::Error::from(io::ErrorKind::InvalidInput)));

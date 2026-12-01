@@ -27,9 +27,10 @@ original error at `Stage::Preflight`. Rows, clients, watches and queued effects
 must all be empty. The loader owns the implementation through the complete normal
 read/replay/length validation; failure drops it. The factory does not replace
 file loading or turn corrupt input into empty state. Missing/empty inputs retain
-the caller's resource limits and their distinct `LoadSource` reports. For a nonempty input, the decoder frame's allocated capacity is charged
-in addition to the factory's original external-retained baseline before replay. On success the frame is dropped and that original baseline is restored; errors
-drop the unpublished candidate and temporary frame together.
+the caller's resource limits and their distinct `LoadSource` reports. For a
+nonempty input, the decode buffer is bounded by both the file size and the frame
+limit. Its capacity is charged to the core during replay and released before
+the loaded core is returned.
 
 ## Saving and publication
 
@@ -40,8 +41,10 @@ borrowed while a snapshot is encoded and written. One fallible
 `persistent_snapshot()` supplies both passes through `snapshot.iter()`: its
 sorted row indices are allocated for the persistent rows, within the
 core's remaining retained-memory budget, while names and encoded frames are
-not copied into a second full database. Snapshot admission failure retains its
-original error at `Stage::Preflight`; it cannot mutate the destination.
+not copied into a second full database. Preflight checks frame sizes without
+encoding. The writer then batches whole frames in the caller's scratch buffer.
+Snapshot admission failure returns the original error at `Stage::Preflight`
+and cannot mutate the destination.
 
 On Linux, macOS, FreeBSD and Windows, a nonempty save:
 

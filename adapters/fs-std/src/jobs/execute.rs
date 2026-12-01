@@ -461,7 +461,7 @@ pub(crate) async fn run(
             }
         }
         Owner::Unindex(task) => {
-            let setup = (|| -> Result<(Vec<u8>, AbsoluteTime, tokio::time::Instant), Error> {
+            let setup = (|| -> Result<(AbsoluteTime, tokio::time::Instant), Error> {
                 if let Some(authorization) = &metadata_authorization {
                     task.authorize_native_metadata(authorization)
                         .map_err(Error::Unindex)?;
@@ -475,19 +475,14 @@ pub(crate) async fn run(
                     ))
                     .ok_or(Error::Protocol(ProtocolError::Overflow))?;
                 let deadline = deadline(&fs, registration.policy.slice_us)?;
-                let mut request = Vec::new();
-                request
-                    .try_reserve_exact(65535)
-                    .map_err(|_| Error::Protocol(ProtocolError::Capacity))?;
-                request.resize(65535, 0);
-                Ok((request, deadline, hard))
+                Ok((deadline, hard))
             })();
             match setup {
                 Err(error) => Execution::NotStarted(error),
-                Ok((mut request, deadline, hard)) => {
+                Ok((deadline, hard)) => {
                     use gnunet_datastore_host as protocol;
                     let mut instance = protocol::Instance::new();
-                    let mut slots = [protocol::Slot::new(&mut request)];
+                    let mut slots = [protocol::Slot::new()];
                     let mut reservations = [];
                     let client = protocol::ProtocolClient::new(
                         &mut instance,

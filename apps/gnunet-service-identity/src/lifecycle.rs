@@ -1,6 +1,6 @@
 //! Original selected diagnostics, finite MQ grace, and owned terminal facts.
 use crate::Failure;
-use gnunet_identity_host::server;
+use gnunet_identity_host::{Error as IdentityError, server};
 use gnunet_program_host::reporting::Reporter;
 use gnunet_resolver_broker::{BrokerError, Driver, Progress};
 use std::{
@@ -18,18 +18,18 @@ use tokio::time::{Instant, Sleep};
 /// Only diagnostic causes are retained here, never private inventory or frames.
 #[derive(Debug, Default)]
 pub(super) struct Diagnostics {
-    errors: [Option<server::Error>; 4],
+    errors: [Option<IdentityError>; 4],
     additional: u64,
 }
 impl Diagnostics {
-    fn push(&mut self, error: server::Error) {
+    fn push(&mut self, error: IdentityError) {
         if let Some(slot) = self.errors.iter_mut().find(|slot| slot.is_none()) {
             *slot = Some(error);
         } else {
             self.additional = self.additional.saturating_add(1);
         }
     }
-    fn first(&self) -> Option<&server::Error> {
+    fn first(&self) -> Option<&IdentityError> {
         self.errors.iter().find_map(Option::as_ref)
     }
 }
@@ -55,7 +55,7 @@ impl Notes {
                 );
                 self.diagnostics
                     .borrow_mut()
-                    .push(server::Error::Storage(error));
+                    .push(IdentityError::Storage(error));
             }
             server::Event::CleanupFailed(error) => {
                 self.reporter.warning(
@@ -151,7 +151,7 @@ impl Grace {
 pub(super) struct Terminal {
     pub operation: Option<Failure>,
     pub server: Option<server::Shutdown>,
-    pub constructor_worker: Option<Result<gnunet_identity_host::worker::Stopped, server::Error>>,
+    pub constructor_worker: Option<Result<gnunet_identity_host::worker::Stopped, IdentityError>>,
     pub resolver: Option<BrokerError>,
     pub output: Option<io::Error>,
     pub logging: Option<io::Error>,

@@ -113,7 +113,9 @@ pub struct Buffers<'a> {
     pub estimator: &'a mut [Cell],
     /// One stratum's difference work.
     pub peel: &'a mut [Cell],
-    /// Raw bytes for the transmitted local prefix and receiving workspace.
+    /// Shared estimator, filter encoding and peel index scratch. With
+    /// differential enabled, also fit [`Differential::peel_index_bytes`]
+    /// for the configured maximum bucket count.
     pub raw: &'a mut [u8],
     /// Bounded physical compressed SEC member, excluding the 13-byte header.
     pub compressed: &'a mut [u8],
@@ -471,6 +473,9 @@ impl<'scope, 'memory, S: ElementSource> Session<'scope, 'memory, S> {
         {
             return Err(Error::Capacity);
         }
+        if let Some(delta) = buffers.differential.as_deref_mut() {
+            delta.reset(buffers.estimator.len(), buffers.raw.len())?;
+        }
         let order = match config.abi.order {
             wire::Order::Little => Order::Little,
             wire::Order::Big => Order::Big,
@@ -501,9 +506,6 @@ impl<'scope, 'memory, S: ElementSource> Session<'scope, 'memory, S> {
         }
         if buffers.remote.len() < config.limits.remote_elements {
             return Err(Error::Capacity);
-        }
-        if let Some(delta) = buffers.differential.as_deref_mut() {
-            delta.reset(buffers.estimator.len())?;
         }
         let generation = scope
             .generation

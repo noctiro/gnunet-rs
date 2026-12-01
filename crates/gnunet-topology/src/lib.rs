@@ -8,6 +8,7 @@ use gnunet_hello::{AbsoluteTime, Hello, SignatureProfile, VerifiedHello};
 use gnunet_types::Error;
 /// Public peer identity, never an address-validation or connection capability.
 pub type Peer = [u8; 32];
+const MAX_PEERS: usize = 1024;
 /// Exact original HELLO frame paired with actual shared signature verification.
 /// Parsing alone cannot create this value. Default official profile authenticates
 /// metadata only; no method upgrades that into address or transport authority.
@@ -79,7 +80,7 @@ impl Limits {
     /// Validate every finite capacity and arithmetic domain before allocation.
     pub fn validate(self) -> Result<(), Error> {
         if self.peers == 0
-            || self.peers > 1024
+            || self.peers > MAX_PEERS
             || self.frame_bytes < 112
             || self.frame_bytes > 65535
             || self.hello_bytes < self.frame_bytes
@@ -87,9 +88,6 @@ impl Limits {
         {
             return Err(Error::Capacity);
         }
-        self.peers
-            .checked_mul(self.peers.div_ceil(64))
-            .ok_or(Error::Overflow)?;
         if [
             self.advertisement_interval,
             self.repeat_interval,

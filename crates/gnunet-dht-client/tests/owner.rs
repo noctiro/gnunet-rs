@@ -8,7 +8,7 @@ use gnunet_dht_client::{
     Action, Cancel, Client, Event, Get, Ignored, Instance, Limits, Monitor, Outcome, ipc,
 };
 use gnunet_types::Error;
-use gnunet_wire::official::{AbsoluteTime, dht::Path};
+use gnunet_wire::official::{AbsoluteTime, OwnedFrame, datastore, dht::Path};
 fn query(key: &[u8; 64]) -> Get<'_> {
     Get {
         key,
@@ -98,7 +98,18 @@ fn reconnect_restores_query_known_monitor_and_hello_but_never_put() -> Result<()
     let mut i = Instance::new();
     let mut c = Client::new(&mut i, Limits::default())?;
     let key = [3; 64];
-    let q = c.get(query(&key))?;
+    let extended_query = b"plugin query";
+    let q = c.get(Get {
+        options: 0x1020_3040,
+        replication: 3,
+        extended_query,
+        ..query(&key)
+    })?;
+    let wire = c.request_id(q)?;
+    assert_eq!(
+        c.snapshot().source_bytes,
+        ipc::GET_FIXED_LEN + extended_query.len()
+    );
     c.known(q, &[[7; 64]])?;
     let m = c.monitor(Monitor {
         block_type: 8,
@@ -114,7 +125,18 @@ fn reconnect_restores_query_known_monitor_and_hello_but_never_put() -> Result<()
     for _ in 0..5 {
         let (action, bytes) = written(&mut c)?;
         if action == Action::Get(q) {
-            first_get = Some(bytes)
+            assert_eq!(
+                ipc::Request::decode(&bytes)?,
+                ipc::Request::Get(ipc::Get {
+                    options: 0x1020_3040,
+                    replication: 3,
+                    block_type: 8,
+                    key: &key,
+                    id: wire,
+                    extended_query,
+                })
+            );
+            first_get = Some(bytes);
         }
     }
     assert!(c.completion().is_some());
@@ -186,6 +208,56 @@ fn canceled_never_issued_get_does_not_create_stop_or_reuse_wire_id() -> Result<(
     assert!(c.next_size().is_none());
     Ok(())
 }
+
+#[test]
+fn ready_queries_rotate_chunks_and_reuse_only_retired_slots() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut c = Client::new(
+        &mut instance,
+        Limits {
+            gets: 3,
+            frame_bytes: 144,
+            ..Limits::default()
+        },
+    )?;
+    let key = [18; 64];
+    let first = c.get(query(&key))?;
+    let canceled = c.get(query(&key))?;
+    let other = c.get(query(&key))?;
+    let old_wire = c.request_id(first)?;
+    c.known(first, &[[1; 64], [2; 64], [3; 64]])?;
+    c.known(other, &[[4; 64]])?;
+    assert_eq!(c.stop(canceled)?, Cancel::BeforeIssue);
+    let reused = c.get(query(&key))?;
+    let epoch = c.connect()?;
+    for get in [first, other, reused] {
+        assert_eq!(written(&mut c)?.0, Action::Get(get));
+    }
+    for get in [first, other, first] {
+        assert_eq!(written(&mut c)?.0, Action::Known { get, count: 1 });
+    }
+
+    // Cancel while the first query is still ready to offer a final known hash.
+    assert_eq!(c.stop(first)?, Cancel::Draining);
+    assert_eq!(c.get(query(&key)), Err(Error::Capacity));
+    assert_eq!(written(&mut c)?.0, Action::Stop(first));
+    assert!(c.next_size().is_none());
+    let next = c.get(query(&key))?;
+    assert_eq!(written(&mut c)?.0, Action::Get(next));
+    assert_eq!(c.stop(first), Err(Error::Stale));
+    assert!(matches!(
+        c.receive(epoch, &result(&key, old_wire, 8, b"old")?)?
+            .event(),
+        Event::Ignored(Ignored::Result)
+    ));
+    let new_wire = c.request_id(next)?;
+    assert!(matches!(
+        c.receive(epoch, &result(&key, new_wire, 8, b"current")?)?.event(),
+        Event::Result { get, .. } if *get == next
+    ));
+    Ok(())
+}
+
 #[test]
 fn explicit_known_duplicates_and_capacity_refusal_are_atomic_and_chunked() -> Result<(), Error> {
     let mut i = Instance::new();
@@ -272,6 +344,112 @@ fn full_optional_history_never_blocks_actual_results_or_fakes_retention() -> Res
     Ok(())
 }
 #[test]
+fn known_history_grows_on_demand_under_the_shared_source_budget() -> Result<(), Error> {
+    const GETS: usize = 2 * ipc::GET_FIXED_LEN;
+    const HISTORY: usize = 2 * size_of::<[u8; 64]>();
+
+    let mut instance = Instance::new();
+    let mut c = Client::new(
+        &mut instance,
+        Limits {
+            source_bytes: GETS + HISTORY,
+            ..Limits::default()
+        },
+    )?;
+    let key = [11; 64];
+    let first = c.get(query(&key))?;
+    let second = c.get(query(&[12; 64]))?;
+    assert_eq!(c.snapshot().source_bytes, GETS);
+    assert_eq!(
+        c.known(first, &[[1; 64], [2; 64], [3; 64]]),
+        Err(Error::Capacity)
+    );
+    assert_eq!(c.snapshot().source_bytes, GETS);
+
+    let epoch = c.connect()?;
+    assert_eq!(written(&mut c)?.0, Action::Get(first));
+    assert_eq!(written(&mut c)?.0, Action::Get(second));
+    assert!(
+        c.next_size().is_none(),
+        "a refused batch queued known hashes"
+    );
+
+    let id = c.request_id(first)?;
+    let original = result(&key, id, 8, b"first result")?;
+    let next = result(&key, id, 8, b"next result")?;
+    assert!(matches!(
+        c.receive(epoch, &original)?.event(),
+        Event::Result {
+            duplicate: false,
+            remembered: true,
+            ..
+        }
+    ));
+    c.known(second, &[[4; 64], [4; 64]])?;
+    assert_eq!(c.snapshot().source_bytes, GETS + HISTORY);
+    assert!(matches!(
+        c.receive(epoch, &next)?.event(),
+        Event::Result {
+            duplicate: false,
+            remembered: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        c.receive(epoch, &original)?.event(),
+        Event::Result {
+            duplicate: true,
+            remembered: true,
+            ..
+        }
+    ));
+    assert_eq!(
+        written(&mut c)?.0,
+        Action::Known {
+            get: second,
+            count: 1
+        }
+    );
+
+    assert_eq!(c.stop(second)?, Cancel::Draining);
+    assert_eq!(c.snapshot().source_bytes, GETS + HISTORY);
+    assert_eq!(written(&mut c)?.0, Action::Stop(second));
+    assert!(matches!(
+        c.receive(epoch, &next)?.event(),
+        Event::Result {
+            duplicate: false,
+            remembered: true,
+            ..
+        }
+    ));
+    assert!(
+        c.next_size().is_none(),
+        "results already known to the original MQ were replayed"
+    );
+
+    c.lost(epoch)?;
+    c.connect()?;
+    assert_eq!(written(&mut c)?.0, Action::Get(first));
+    let (action, bytes) = written(&mut c)?;
+    let ipc::Request::Known(known) = ipc::Request::decode(&bytes)? else {
+        return Err(Error::Malformed);
+    };
+    assert_eq!(
+        action,
+        Action::Known {
+            get: first,
+            count: 2
+        }
+    );
+    assert!(known.hashes.iter().copied().eq([
+        gnunet_crypto::hash512(b"first result"),
+        gnunet_crypto::hash512(b"next result"),
+    ]));
+    c.close();
+    assert_eq!(c.snapshot().source_bytes, 0);
+    Ok(())
+}
+#[test]
 fn full_width_type_key_and_id_are_all_matched_before_callback() -> Result<(), Error> {
     let mut i = Instance::new();
     let mut c = Client::new(&mut i, Limits::default())?;
@@ -320,6 +498,156 @@ fn put_cancel_only_suppresses_original_notice_without_truncating_issued_frame() 
     assert!(c.completion().is_none());
     Ok(())
 }
+
+#[test]
+fn pipelined_puts_keep_original_fifo_and_epoch_across_cancellation_and_loss() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut c = Client::new(
+        &mut instance,
+        Limits {
+            attempts: 2,
+            operations: 4,
+            ..Limits::default()
+        },
+    )?;
+    let old = c.connect()?;
+    let key = [32; 64];
+    let first = c.put(put(&key, b"first"))?;
+    let issued = c.put(put(&key, b"issued"))?;
+    let canceled = c.put(put(&key, b"never issued"))?;
+    let pending = c.put(put(&key, b"pending"))?;
+
+    let a = c.outbound()?.ok_or(Error::NotReady)?;
+    let b = c.outbound()?.ok_or(Error::NotReady)?;
+    assert_eq!(a.attempt().action(), Action::Put(first));
+    assert_eq!(b.attempt().action(), Action::Put(issued));
+    assert_eq!(c.written(b.attempt()), Err(Error::Stale));
+    assert_eq!(c.cancel(canceled)?, Cancel::BeforeIssue);
+    let later = c.put(put(&key, b"later"))?;
+    assert_eq!(c.written(a.attempt())?, Action::Put(first));
+    let done = c.completion().ok_or(Error::NotFound)?;
+    assert_eq!(
+        (done.operation, done.epoch, done.outcome),
+        (first, Some(old), Outcome::Written)
+    );
+
+    let wrapped = c.put(put(&key, b"wrapped"))?;
+    assert_eq!(c.cancel(issued)?, Cancel::Draining);
+    assert_eq!(c.cancel(canceled), Err(Error::Stale));
+    assert!(c.completion().is_none());
+    c.lost(old)?;
+    let fresh = c.connect()?;
+    assert_eq!(c.written(b.attempt()), Err(Error::Stale));
+    assert!(c.next_size().is_none());
+    assert_eq!(c.put(put(&key, b"full")), Err(Error::Capacity));
+    let done = c.completion().ok_or(Error::NotFound)?;
+    assert_eq!(
+        (done.operation, done.epoch, done.outcome),
+        (issued, Some(old), Outcome::CanceledLost)
+    );
+
+    let current = c.put(put(&key, b"current"))?;
+    assert_eq!(written(&mut c)?.0, Action::Put(current));
+    for (operation, epoch, outcome) in [
+        (pending, old, Outcome::Lost),
+        (later, old, Outcome::Lost),
+        (wrapped, old, Outcome::Lost),
+        (current, fresh, Outcome::Written),
+    ] {
+        let done = c.completion().ok_or(Error::NotFound)?;
+        assert_eq!(
+            (done.operation, done.epoch, done.outcome),
+            (operation, Some(epoch), outcome)
+        );
+    }
+    assert_eq!(c.snapshot().source_bytes, 0);
+    assert!(c.completion().is_none());
+    Ok(())
+}
+
+#[test]
+fn owned_put_preserves_the_datastore_payload_or_compacts_to_budget() -> Result<(), Error> {
+    let key = [33; 64];
+    let payload = vec![0x7b; 8 * 1024];
+    let message = put(&key, &payload);
+    let prefix = message.prefix()?;
+    let mut expected = vec![0; message.encoded_len()?];
+    message.encode(&mut expected)?;
+    let mut original = vec![0; datastore::DATA_LEN + payload.len()];
+    datastore::Response::Data(datastore::Data {
+        reservation: 0,
+        kind: message.block_type,
+        priority: 0,
+        anonymity: 0,
+        replication: 1,
+        uid: 12,
+        expiration: message.expiration,
+        key: &key,
+        value: &payload,
+    })
+    .encode(&mut original)?;
+
+    for budget in [original.len(), expected.len()] {
+        let mut instance = Instance::new();
+        let mut c = Client::new(
+            &mut instance,
+            Limits {
+                operations: 1,
+                source_bytes: budget,
+                ..Limits::default()
+            },
+        )?;
+        let source = OwnedFrame::new(original.clone());
+        let address = source.bytes()[datastore::DATA_LEN..].as_ptr();
+
+        let refused = c
+            .put_from_frame(&prefix, source, datastore::DATA_LEN)
+            .err()
+            .ok_or(Error::Conflict)?;
+        assert_eq!(refused.reason, Error::NotReady);
+        assert_eq!(refused.value.bytes(), original);
+        let epoch = c.connect()?;
+        let refused = c
+            .put_from_frame(&prefix, refused.value, datastore::DATA_LEN + 1)
+            .err()
+            .ok_or(Error::Conflict)?;
+        assert_eq!(refused.reason, Error::InvalidInput);
+        assert_eq!(refused.value.bytes(), original);
+        assert_eq!(
+            refused.value.bytes()[datastore::DATA_LEN..].as_ptr(),
+            address
+        );
+        assert_eq!(c.snapshot().source_bytes, 0);
+
+        let operation = c
+            .put_from_frame(&prefix, refused.value, datastore::DATA_LEN)
+            .map_err(|e| e.reason)?;
+        assert_eq!(c.next_size(), Some(expected.len()));
+        assert_eq!(c.snapshot().source_bytes, budget);
+        let (attempt, outbound) = c.outbound()?.ok_or(Error::NotReady)?.into_parts();
+        assert_eq!(attempt.action(), Action::Put(operation));
+        assert_eq!(outbound.bytes(), expected);
+        assert_eq!(outbound.retained_bytes(), budget);
+        assert_eq!(
+            outbound.bytes()[ipc::PUT_FIXED_LEN..].as_ptr() == address,
+            budget == original.len()
+        );
+
+        assert_eq!(c.cancel(operation)?, Cancel::Draining);
+        drop(outbound);
+        c.lost(epoch)?;
+        let completion = c.completion().ok_or(Error::NotFound)?;
+        assert_eq!(
+            (completion.operation, completion.outcome),
+            (operation, Outcome::CanceledLost)
+        );
+        assert_eq!(c.snapshot().source_bytes, 0);
+        c.connect()?;
+        assert!(c.next_size().is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn hello_absence_is_actual_snapshot_for_only_current_written_observations() -> Result<(), Error> {
     let mut i = Instance::new();
@@ -437,7 +765,7 @@ fn unsupported_todo152_never_completes_a_put() -> Result<(), Error> {
 #[test]
 fn hello_offer_requires_actual_signature_expiry_and_preserves_metadata_only_coverage()
 -> Result<(), Error> {
-    use gnunet_hello::{HelloBuilder, SignatureCoverage, SignatureProfile};
+    use gnunet_hello::{HelloBuilder, Scratch, SignatureCoverage, SignatureProfile};
     let limits = gnunet_hello::Limits {
         maximum_input_bytes: 1024,
         maximum_address_bytes: 128,
@@ -458,16 +786,31 @@ fn hello_offer_requires_actual_signature_expiry_and_preserves_metadata_only_cove
     let mut instance = Instance::new();
     let mut c = Client::new(&mut instance, Limits::default())?;
     assert!(matches!(
-        c.offer_hello(url, &mut scratch, limits, AbsoluteTime::UNIX_EPOCH),
+        c.offer_hello(
+            url,
+            Scratch::Fixed(&mut scratch),
+            limits,
+            AbsoluteTime::UNIX_EPOCH
+        ),
         Err(Error::NotReady)
     ));
     c.connect()?;
     assert!(
-        c.offer_hello(url, &mut scratch, limits, AbsoluteTime::from_micros(6))
-            .is_err()
+        c.offer_hello(
+            url,
+            Scratch::Fixed(&mut scratch),
+            limits,
+            AbsoluteTime::from_micros(6)
+        )
+        .is_err()
     );
     assert_eq!(c.snapshot().operations, 0);
-    let (op, coverage) = c.offer_hello(url, &mut scratch, limits, AbsoluteTime::from_micros(5))?;
+    let (op, coverage) = c.offer_hello(
+        url,
+        Scratch::Fixed(&mut scratch),
+        limits,
+        AbsoluteTime::from_micros(5),
+    )?;
     assert_eq!(coverage, SignatureCoverage::MetadataOnly);
     let (action, bytes) = written(&mut c)?;
     assert_eq!(action, Action::Offer(op));
@@ -487,7 +830,7 @@ fn hello_offer_requires_actual_signature_expiry_and_preserves_metadata_only_cove
     assert!(
         c.offer_hello(
             unsigned.write_url(&mut bad)?.as_bytes(),
-            &mut scratch,
+            Scratch::Fixed(&mut scratch),
             limits,
             AbsoluteTime::UNIX_EPOCH
         )

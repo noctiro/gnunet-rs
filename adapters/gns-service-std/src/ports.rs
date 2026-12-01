@@ -1,6 +1,7 @@
 //! Explicit owned native work. These contracts do not manufacture a provider.
-use gnunet_gns::{BoxSelector, EffectKind, Record};
+use gnunet_gns::{BoxSelector, EffectKind, OwnedSignedFrame, Record};
 use gnunet_types::{AbsoluteTime, Error};
+use gnunet_wire::official::OwnedFrame;
 use std::{
     fmt::Debug,
     net::IpAddr,
@@ -57,8 +58,8 @@ impl NativeFailure for Error {
 pub enum Value {
     /// Actual revocation response.
     Revocation(bool),
-    /// Actual encrypted cache response or explicit miss.
-    Cache(Option<Vec<u8>>),
+    /// Actual signed encrypted cache response or explicit miss.
+    Cache(Option<OwnedSignedFrame>),
     /// Actual NAMECACHE reply. GNUNET_OK is 1.
     Stored(i32),
     /// Actual symbolic registry result; None is genuinely absent.
@@ -77,8 +78,8 @@ pub enum Value {
         /// Actual work units charged to this dependency.
         spent: u32,
     },
-    /// One encrypted candidate from the original DHT GET stream.
-    Block(Vec<u8>),
+    /// One encrypted candidate from the original DHT GET, without the IPC prefix.
+    Block(OwnedFrame),
     /// Actual terminal exhaustion of that original DHT GET.
     End,
 }
@@ -109,13 +110,17 @@ pub enum Close<R, E> {
 /// bytes and all unretired work. Retrying an idempotent read is permitted only
 /// inside this same owner and original Bounds. A potentially exposed mutation
 /// must not be replayed. CachePut admission/write is not its Stored reply.
+/// Each poll must arrange a wake when its pending work can progress. The same
+/// operation waker serves native guards, values and retirement; a shared driver
+/// must wake the affected operation when it publishes an observation.
 pub trait Operation {
     /// Original typed error.
     type Error: NativeFailure;
     /// Actual native terminal report, including exposed/unknown mutations.
     type Report: Debug;
     /// Check/register original native timers without source-clock samples or
-    /// new I/O. An error is yielded once; keep retirement guards functional.
+    /// new I/O. Register for changes that can cause failure, including while
+    /// closing. An error is yielded once; keep retirement guards functional.
     fn poll_native_guard(&mut self, cx: &mut Context<'_>) -> Option<Self::Error>;
     /// Poll actual I/O/callbacks. The manager supplies the common source time;
     /// this method must still check its original native guards before effects.

@@ -5,7 +5,10 @@
 //! ACKs describe accepted fragment transmissions and use the carrier's
 //! independent control admission path.
 
-use crate::p2p::{Fragment, encode_acknowledgements};
+use crate::{
+    fragment_coverage::{Span, bitmap_len},
+    p2p::{Fragment, encode_acknowledgements},
+};
 use core::fmt;
 use gnunet_types::{Duration, Error, MonoInstant};
 use gnunet_wire::official::{Frame, HEADER_LEN, message_type as mt};
@@ -76,7 +79,7 @@ impl<'a> FragmentLane<'a> {
             return Err(Error::InvalidInput);
         }
         let coverage = coverage
-            .get_mut(..body.len().div_ceil(8))
+            .get_mut(..bitmap_len(body.len()))
             .ok_or(Error::Capacity)?;
         Ok(Self { body, coverage })
     }
@@ -94,7 +97,7 @@ impl<'a> FragmentLane<'a> {
         if N == 0 || !(HEADER_LEN..=usize::from(u16::MAX)).contains(&frame_bytes) {
             return Err(Error::InvalidInput);
         }
-        let coverage_bytes = frame_bytes.div_ceil(8);
+        let coverage_bytes = bitmap_len(frame_bytes);
         let mut body = body
             .get_mut(..N.checked_mul(frame_bytes).ok_or(Error::Overflow)?)
             .ok_or(Error::Capacity)?;
@@ -180,12 +183,9 @@ impl<'storage, const N: usize> Reassembly<'storage, N> {
         fragment: Fragment<'_>,
         accept: impl FnOnce(Frame<'_>, &[u8]) -> Result<(), Error>,
     ) -> Result<Receive, Error> {
-        let start = usize::from(fragment.offset);
-        let stop = start
-            .checked_add(fragment.body.len())
-            .ok_or(Error::Overflow)?;
         let total = usize::from(fragment.total);
-        if total < HEADER_LEN || start == stop || stop > total {
+        let span = Span::new(usize::from(fragment.offset), total, fragment.body)?;
+        if total < HEADER_LEN {
             return Err(Error::Malformed);
         }
         if total > self.max_payload {
@@ -215,7 +215,8 @@ impl<'storage, const N: usize> Reassembly<'storage, N> {
             Slot::Assembling { missing, .. } => missing,
             _ => 0,
         };
-        let added = self.insert(index, start, fragment.body)?;
+        let FragmentLane { body, coverage } = &mut self.lanes[index];
+        let added = span.insert(body, coverage)?;
         let remaining = missing - added;
         let progress = if added == 0 {
             Receive::Duplicate
@@ -384,33 +385,12 @@ impl<'storage, const N: usize> Reassembly<'storage, N> {
             self.remember(previous);
             self.clear_body(index);
         }
-        self.lanes[index].coverage[..total.div_ceil(8)].fill(0);
+        self.lanes[index].coverage[..bitmap_len(total)].fill(0);
         self.slots[index] = Slot::Assembling {
             original,
             missing: total,
         };
         Ok(index)
-    }
-
-    fn insert(&mut self, index: usize, start: usize, bytes: &[u8]) -> Result<usize, Error> {
-        let FragmentLane { body, coverage } = &mut self.lanes[index];
-        for (offset, &byte) in (start..).zip(bytes) {
-            let bit = 1 << (offset % 8);
-            if coverage[offset / 8] & bit != 0 && body[offset] != byte {
-                return Err(Error::Malformed);
-            }
-        }
-        let mut added = 0;
-        for (offset, &byte) in (start..).zip(bytes) {
-            let seen = &mut coverage[offset / 8];
-            let bit = 1 << (offset % 8);
-            if *seen & bit == 0 {
-                body[offset] = byte;
-                *seen |= bit;
-                added += 1;
-            }
-        }
-        Ok(added)
     }
 
     fn complete(
@@ -457,7 +437,7 @@ impl<'storage, const N: usize> Reassembly<'storage, N> {
         if let Some(original) = self.slots[index].original() {
             let lane = &mut self.lanes[index];
             lane.body[..original.total].zeroize();
-            lane.coverage[..original.total.div_ceil(8)].fill(0);
+            lane.coverage[..bitmap_len(original.total)].fill(0);
         }
         self.slots[index] = Slot::Empty;
     }

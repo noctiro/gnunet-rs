@@ -1,25 +1,77 @@
 //! Bounded owner; actual asynchronous/physical ports are supplied by the caller.
+mod closing;
 mod effects;
+mod expiry;
 mod forward;
 mod leases;
+mod requests;
 mod tun_recovery;
+use crate::indexed::IndexedRows;
+use crate::packet_pool::PacketPool;
 use crate::*;
+use closing::FlowClosures;
 use core::ptr;
+use expiry::Expiry;
 use gnunet_types::{AbsoluteTime, Error, MonoInstant};
-/// Allocation-free actual lease/flow/packet owner. Shared caller packet slabs
-/// retain immutable originals until exact writing or physical-source retirement.
+pub use requests::ClientLoss;
+
+struct Tables<'store, 'bytes> {
+    clients: &'store mut [ClientSlot],
+    requests: RequestStorage<'store>,
+    leases: IndexedRows<'store, LeaseSlot>,
+    flows: IndexedRows<'store, FlowSlot>,
+    packets: PacketPool<'store, 'bytes>,
+}
+
+impl Tables<'_, '_> {
+    fn edit_packet(
+        &mut self,
+        packet: Reference,
+        edit: impl FnOnce(&mut PacketState),
+    ) -> Result<&mut FlowState, Error> {
+        let owner = self
+            .packets
+            .state(packet.row)
+            .filter(|state| state.serial == packet.serial)
+            .ok_or(Error::StaleGeneration)?
+            .flow();
+        let flow = self
+            .flows
+            .get_mut(owner.row)
+            .filter(|flow| flow.serial == owner.serial)
+            .ok_or(Error::StaleGeneration)?;
+        self.packets.update(packet.row, &mut flow.packets, edit)?;
+        Ok(flow)
+    }
+
+    fn cancel_peer_packets(&mut self, owner: Reference) -> Result<(), Error> {
+        let flow = self
+            .flows
+            .get_mut(owner.row)
+            .filter(|flow| flow.serial == owner.serial)
+            .ok_or(Error::StaleGeneration)?;
+        while let Some(row) = flow.packets.first_peer() {
+            self.packets
+                .update(row, &mut flow.packets, |p| p.status = Outcome::Canceled)?;
+        }
+        Ok(())
+    }
+}
+
+/// Bounded lease, flow and packet owner. Borrowed packet slots need no heap.
+/// Retained originals survive writing or source retirement until explicit release.
 pub struct Engine<'id, 'store, 'bytes> {
     domain: &'id Instance,
-    store: Storage<'store, 'bytes>,
+    store: Tables<'store, 'bytes>,
     limits: Limits,
     tun: Option<TunState>,
-    request_cursor: usize,
     flow_cursor: usize,
     last_activity: Option<MonoInstant>,
+    expiry: Expiry,
+    closures: FlowClosures,
 }
 impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
-    /// Reserve only caller storage. No device, route, discovery, channel or
-    /// successful allocation is fabricated by construction.
+    /// Adopt bounded storage without opening any native sources.
     pub fn new(
         domain: &'id mut Instance,
         store: Storage<'store, 'bytes>,
@@ -31,15 +83,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
             || limits.idle_micros == 0
             || limits.idle_micros == u64::MAX
             || store.clients.is_empty()
-            || store.requests.is_empty()
-            || store.leases.is_empty()
-            || store.flows.is_empty()
-            || store.packets.is_empty()
             || store.clients.iter().any(|x| x.state.is_some())
-            || store.requests.iter().any(|x| x.state.is_some())
-            || store.leases.iter().any(|x| x.state.is_some())
-            || store.flows.iter().any(|x| x.state.is_some())
-            || store.packets.iter().any(|x| x.state.is_some())
         {
             return Err(Error::InvalidInput);
         }
@@ -50,9 +94,6 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
                 .ok_or(Error::Overflow)?
                 .min(gnunet_wire::official::cadet::MAX_APPLICATION_MESSAGE_SIZE),
         );
-        if !store.packets.iter().any(|p| p.bytes.len() >= body_limit) {
-            return Err(Error::InvalidInput);
-        }
         if let Some(p) = limits.ipv4 {
             p.validate()?;
             if p.network.family() != Family::V4 {
@@ -67,28 +108,34 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         }
         Ok(Self {
             domain,
-            store,
+            store: Tables {
+                clients: store.clients,
+                requests: store.requests,
+                leases: IndexedRows::new(store.leases)?,
+                flows: IndexedRows::new(store.flows)?,
+                packets: PacketPool::new(store.packets, body_limit)?,
+            },
             limits,
             tun: None,
-            request_cursor: 0,
             flow_cursor: 0,
             last_activity: None,
+            expiry: Expiry::default(),
+            closures: FlowClosures::default(),
         })
     }
     /// Untouched origin suitable for binding one native activity epoch. Empty
     /// pools after prior work do not authorize restarting that original epoch.
     #[must_use]
     pub fn is_pristine(&self) -> bool {
-        self.domain.next.get() == 0
+        self.domain.last.get().is_none()
             && self.last_activity.is_none()
             && self.tun.is_none()
-            && self.request_cursor == 0
             && self.flow_cursor == 0
             && self.store.clients.iter().all(|row| row.state.is_none())
-            && self.store.requests.iter().all(|row| row.state.is_none())
-            && self.store.leases.iter().all(|row| row.state.is_none())
-            && self.store.flows.iter().all(|row| row.state.is_none())
-            && self.store.packets.iter().all(|row| row.state.is_none())
+            && self.store.requests.is_empty()
+            && self.store.leases.is_empty()
+            && self.store.flows.is_empty()
+            && self.store.packets.is_empty()
     }
     fn observe_activity(&mut self, now: MonoInstant) -> Result<(), Error> {
         if self.last_activity.is_some_and(|last| now < last) {
@@ -97,20 +144,14 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         self.last_activity = Some(now);
         Ok(())
     }
-    fn serial(&self) -> Result<u64, Error> {
-        let n = self
-            .domain
-            .next
-            .get()
-            .checked_add(1)
-            .ok_or(Error::Overflow)?;
-        self.domain.next.set(n);
-        Ok(n)
+    fn serial(&self) -> Result<Serial, Error> {
+        self.domain.issue()
     }
     fn preflight(&self, n: u64) -> Result<(), Error> {
         self.domain
-            .next
+            .last
             .get()
+            .map_or(0, Serial::get)
             .checked_add(n)
             .ok_or(Error::Overflow)?;
         Ok(())
@@ -144,26 +185,12 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         }
         Ok(r)
     }
-    fn request_ref(&self, request: Request<'id>) -> Result<Reference, Error> {
-        let r = self.reference(request.0)?;
-        if self
-            .store
-            .requests
-            .get(r.row)
-            .and_then(|x| x.state)
-            .is_none_or(|x| x.serial != r.serial)
-        {
-            return Err(Error::StaleGeneration);
-        }
-        Ok(r)
-    }
     fn lease_ref(&self, lease: Lease<'id>) -> Result<Reference, Error> {
         let r = self.reference(lease.0)?;
         if self
             .store
             .leases
             .get(r.row)
-            .and_then(|x| x.state)
             .is_none_or(|x| x.serial != r.serial)
         {
             return Err(Error::StaleGeneration);
@@ -176,7 +203,6 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
             .store
             .flows
             .get(r.row)
-            .and_then(|x| x.state)
             .is_none_or(|x| x.serial != r.serial)
         {
             return Err(Error::StaleGeneration);
@@ -188,8 +214,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         if self
             .store
             .packets
-            .get(r.row)
-            .and_then(|x| x.state)
+            .state(r.row)
             .is_none_or(|x| x.serial != r.serial)
         {
             return Err(Error::StaleGeneration);
@@ -219,9 +244,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     }
     fn peer_ref(&self, peer: Peer<'id>) -> Result<Reference, Error> {
         let r = self.flow_ref(peer.flow)?;
-        let f = self.store.flows[r.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
+        let f = self.store.flows.get(r.row).ok_or(Error::StaleGeneration)?;
         if f.peer
             .bound()
             .is_none_or(|source| source.serial != peer.serial || source.identity != peer.identity)
@@ -237,16 +260,6 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
             identity: source.identity,
         }
     }
-    fn packet_slot(&self, len: usize) -> Result<usize, Error> {
-        self.store
-            .packets
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.state.is_none() && p.bytes.len() >= len)
-            .min_by_key(|(_, p)| p.bytes.len())
-            .map(|(i, _)| i)
-            .ok_or(Error::Capacity)
-    }
     /// Whether an original TUN source or unretired tombstone occupies this
     /// engine. A dead source still requires original jobs/effects to retire.
     #[must_use]
@@ -257,10 +270,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// verified device; address leases require route_applied or an actual
     /// route_borrowed_verified receipt for this original source.
     pub fn attach_tun(&mut self) -> Result<Tun<'id>, Error> {
-        if self.tun.is_some()
-            || self.store.flows.iter().any(|f| f.state.is_some())
-            || self.store.packets.iter().any(|p| p.state.is_some())
-        {
+        if self.tun.is_some() || !self.store.flows.is_empty() || !self.store.packets.is_empty() {
             return Err(Error::Conflict);
         }
         let serial = self.serial()?;
@@ -482,8 +492,8 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         {
             w.revoked = true;
         }
-        for row in 0..self.store.flows.len() {
-            if let Some(f) = self.store.flows[row].state {
+        for row in 0..self.store.flows.span() {
+            if let Some(f) = self.store.flows.get(row) {
                 self.close_flow(
                     self.flow(Reference {
                         row,
@@ -532,8 +542,8 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         });
         t.routing_action = RouteAction::Remove;
         t.ready = false;
-        for row in 0..self.store.flows.len() {
-            if let Some(f) = self.store.flows[row].state {
+        for row in 0..self.store.flows.span() {
+            if let Some(f) = self.store.flows.get(row) {
                 self.close_flow(
                     self.flow(Reference {
                         row,
@@ -580,8 +590,8 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         let t = self.tun.as_mut().ok_or(Error::StaleGeneration)?;
         t.ready = false;
         t.routes = RouteState::BorrowedReleased;
-        for row in 0..self.store.flows.len() {
-            if let Some(f) = self.store.flows[row].state {
+        for row in 0..self.store.flows.span() {
+            if let Some(f) = self.store.flows.get(row) {
                 self.close_flow(
                     self.flow(Reference {
                         row,
@@ -614,23 +624,17 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     pub const fn ipc_af(&self) -> AfProfile {
         self.limits.ipc_af
     }
-    /// Original owning local MQ of a retained request, even after actual loss.
-    /// This grants no permission to admit a replacement source or revive it.
-    pub fn request_client(&self, request: Request<'id>) -> Result<Client<'id>, Error> {
-        let r = self.request_ref(request)?;
-        let request = self.store.requests[r.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
-        Ok(Client(self.handle(request.client)))
-    }
     /// Actual current flow facts; no source capability is minted by inspection.
     pub fn flow_info(&self, flow: Flow<'id>) -> Result<FlowInfo, Error> {
         let r = self.flow_ref(flow)?;
-        let f = self.store.flows[r.row]
-            .state
+        let entry = self
+            .store
+            .flows
+            .entry(r.row)
             .ok_or(Error::StaleGeneration)?;
+        let f = &entry.state;
         Ok(FlowInfo {
-            tuple: f.tuple,
+            tuple: entry.key,
             target: f.route.target(),
             phase: f.phase,
             last_used: f.used,
@@ -642,10 +646,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// bind one.
     pub fn flow_peer(&self, flow: Flow<'id>) -> Result<Option<[u8; 32]>, Error> {
         let r = self.flow_ref(flow)?;
-        let f = self.store.flows[r.row]
-            .state
-            .as_ref()
-            .ok_or(Error::StaleGeneration)?;
+        let f = self.store.flows.get(r.row).ok_or(Error::StaleGeneration)?;
         Ok(match f.peer {
             FlowPeer::Unselected => None,
             FlowPeer::Selected(peer) => Some(peer),
@@ -655,42 +656,24 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// Original allocation facts; an expired/reused lease token is stale.
     pub fn lease_info(&self, lease: Lease<'id>) -> Result<LeaseInfo, Error> {
         let r = self.lease_ref(lease)?;
-        let l = self.store.leases[r.row]
-            .state
+        let entry = self
+            .store
+            .leases
+            .entry(r.row)
             .ok_or(Error::StaleGeneration)?;
         Ok(LeaseInfo {
-            address: l.address,
-            target: l.target,
-            expires: l.expires,
-        })
-    }
-    /// Original response/callback outcome, separate from current lease validity.
-    pub fn request_info(&self, request: Request<'id>) -> Result<RequestInfo<'id>, Error> {
-        let r = self.request_ref(request)?;
-        let s = self.store.requests[r.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
-        Ok(RequestInfo {
-            request_id: s.id,
-            lease: s
-                .lease
-                .filter(|r| {
-                    self.store
-                        .leases
-                        .get(r.row)
-                        .and_then(|l| l.state)
-                        .is_some_and(|l| l.serial == r.serial)
-                })
-                .map(|r| Lease(self.handle(r))),
-            canceled: s.canceled,
-            outcome: s.status,
+            address: entry.key,
+            target: entry.state.target(),
+            expires: entry.state.expires,
         })
     }
     /// Original buffered packet's retained physical outcome.
     pub fn buffer_outcome(&self, buffer: Buffer<'id>) -> Result<Outcome, Error> {
         let r = self.buffer_ref(buffer)?;
-        Ok(self.store.packets[r.row]
-            .state
+        Ok(self
+            .store
+            .packets
+            .state(r.row)
             .ok_or(Error::StaleGeneration)?
             .status)
     }
@@ -699,48 +682,57 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// any prepared effect exists; prepared/native originals never change.
     pub fn buffer_bytes(&self, buffer: Buffer<'id>) -> Result<&[u8], Error> {
         let r = self.buffer_ref(buffer)?;
-        let p = &self.store.packets[r.row];
-        Ok(&p.bytes[..p.state.ok_or(Error::StaleGeneration)?.len])
+        self.store
+            .packets
+            .bytes(r.row)
+            .ok_or(Error::StaleGeneration)
     }
     /// Actual retained flow handles, including original close/drain debt.
     pub fn flows(&self) -> impl Iterator<Item = Flow<'id>> + '_ {
-        self.store.flows.iter().enumerate().filter_map(|(row, f)| {
-            f.state.map(|f| {
-                self.flow(Reference {
-                    row,
-                    serial: f.serial,
-                })
+        self.store.flows.iter().map(|(row, entry)| {
+            self.flow(Reference {
+                row,
+                serial: entry.state.serial,
             })
         })
     }
-    /// Original retained packet buffers; terminal facts require explicit release.
+    /// Original retained packet buffers in admission order.
+    /// Terminal facts require explicit release.
     pub fn buffers(&self) -> impl Iterator<Item = Buffer<'id>> + '_ {
-        self.store
-            .packets
-            .iter()
-            .enumerate()
-            .filter_map(|(row, p)| {
-                p.state.map(|p| {
-                    Buffer(self.handle(Reference {
-                        row,
-                        serial: p.serial,
-                    }))
-                })
-            })
+        self.store.packets.iter().map(|(row, p)| {
+            Buffer(self.handle(Reference {
+                row,
+                serial: p.serial,
+            }))
+        })
     }
-    /// Original retained redirection responses/callback metadata.
-    pub fn requests(&self) -> impl Iterator<Item = Request<'id>> + '_ {
-        self.store
-            .requests
-            .iter()
-            .enumerate()
-            .filter_map(|(row, r)| {
-                r.state.map(|r| {
-                    Request(self.handle(Reference {
-                        row,
-                        serial: r.serial,
-                    }))
-                })
-            })
+    /// Settled buffers and their owning flows in packet admission order.
+    /// The caller must still exclude any held by its original native attempts.
+    pub fn releasable_buffers(&self) -> impl Iterator<Item = (Buffer<'id>, Flow<'id>)> + '_ {
+        self.store.packets.iter().filter_map(|(row, packet)| {
+            if !packet.releasable() {
+                return None;
+            }
+            let buffer = Buffer(self.handle(Reference {
+                row,
+                serial: packet.serial,
+            }));
+            Some((buffer, self.flow(packet.flow())))
+        })
+    }
+
+    /// Oldest settled buffer accepted by `allow`, without visiting live packets.
+    /// Use the predicate to exclude buffers still held by native attempts. The
+    /// predicate's evaluation order is unspecified.
+    pub fn oldest_releasable_buffer(
+        &self,
+        mut allow: impl FnMut(Buffer<'id>) -> bool,
+    ) -> Option<(Buffer<'id>, Flow<'id>)> {
+        let buffer = |row, serial| Buffer(self.handle(Reference { row, serial }));
+        let (row, state) = self
+            .store
+            .packets
+            .first_releasable(|row, state| allow(buffer(row, state.serial)))?;
+        Some((buffer(row, state.serial), self.flow(state.flow())))
     }
 }

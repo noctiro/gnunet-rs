@@ -1,10 +1,11 @@
 //! Explicit process ports, source authority and bounded proxy policy.
-use crate::{budget::Stop, tls};
+use crate::{budget::Budget, tls};
 use gnunet_client_host::EndpointSource;
 use gnunet_config::Configuration;
 use gnunet_service_runtime::clock::RuntimeClock;
 use std::{
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    rc::Rc,
     sync::Arc,
     time::Duration,
 };
@@ -110,16 +111,23 @@ impl Default for Limits {
         }
     }
 }
-pub(crate) struct SessionInput {
-    pub socket: Option<tokio::net::TcpStream>,
+pub(crate) struct SessionPorts {
     pub sources: Sources,
-    pub configuration: Arc<Configuration>,
+    pub configuration: Configuration,
     pub context: gnunet_resolver_broker::Context<128, 256>,
     pub authority: Arc<tls::Authority>,
     pub roots: Arc<tls::TrustRoots>,
-    pub budget: crate::budget::Budget,
-    pub stop: Stop,
     pub disable_ipv6: bool,
     pub limits: Limits,
-    pub diagnostics: Option<gnunet_native::network::Diagnostics>,
+}
+
+pub(crate) struct SessionContext {
+    pub ports: Rc<SessionPorts>,
+    pub budget: Budget,
+}
+
+pub(crate) struct SessionInput {
+    pub socket: tokio::net::TcpStream,
+    pub context: SessionContext,
+    pub diagnostics: gnunet_native::network::Diagnostics,
 }

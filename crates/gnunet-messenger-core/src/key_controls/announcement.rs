@@ -26,7 +26,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             return Err(Error::AttributionConflict);
         }
         let snapshot = row.epochs.get(epoch)?;
-        if !snapshot.complete
+        if !snapshot.is_complete()
             || !row.epoch_has_member(snapshot, row.sessions.get(member.slot)?.contact)
         {
             return Err(Error::Permission);
@@ -60,7 +60,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let scope = self.key_control_scope(source, member, event)?;
         let row = self.rooms.get(source.room)?;
         let node = row
-            .nodes
+            .history
             .get(row.find_node(&event).ok_or(Fault::NotFound)?)?;
         if !matches!(node.body(&self.frames)?, Body::Announcement { identifier, .. } if *identifier == id)
         {

@@ -1,5 +1,5 @@
 //! Actual Quinn stream4 IO. No transport-node/TCP/UDP business dependency.
-use gnunet_transport_quic::{Instance, Role, raw as profile};
+use gnunet_transport_quic::{Instance, Role, frame, raw as profile};
 use gnunet_types::{Error as Protocol, MonoInstant};
 use std::{
     future::Future,
@@ -7,7 +7,9 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::Instant;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
+
+const READ_SLICE: usize = 1024;
 /// Exact original local send token, minted by the communicator's MQ owner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SendId(pub(crate) u64);
@@ -25,6 +27,17 @@ struct Sending {
     bytes: Zeroizing<Vec<u8>>,
     at: usize,
     hard: Instant,
+}
+type Streams = (quinn::SendStream, quinn::RecvStream);
+type Opening = Pin<Box<dyn Future<Output = Result<Streams, quinn::ConnectionError>> + Send>>;
+
+fn open_stream(connection: quinn::Connection, role: Role) -> Opening {
+    Box::pin(async move {
+        match role {
+            Role::Initiator { .. } => connection.open_bi().await,
+            Role::Acceptor => connection.accept_bi().await,
+        }
+    })
 }
 /// Actual stream IO failure. No payload, key or unauthenticated diagnostic bytes.
 #[derive(Debug)]
@@ -56,23 +69,20 @@ pub(crate) enum Step {
     },
     Fin,
 }
-/// One actual QUIC connection with original external slab and original identity.
+/// One actual QUIC connection with its original receive slot and identity.
 /// The otherwise-unused stream0 is retained without FIN/reset/STOP; C closes
 /// the connection on FIN of ANY stream. Never await0 before continuing to4.
 pub(crate) struct Link<'id, 'buf> {
     connection: quinn::Connection,
     profile: Option<profile::Connection<'id, 'buf>>,
-    zero: Option<(quinn::SendStream, quinn::RecvStream)>,
-    streams: Option<(quinn::SendStream, quinn::RecvStream)>,
+    zero: Option<Streams>,
+    streams: Option<Streams>,
+    opening: Option<Opening>,
     role: Role,
     tx: Option<Sending>,
     closed: bool,
-    fin: bool,
     frame: Option<FrameId<'id>>,
     next_frame: u64,
-    rx: [u8; 1024],
-    rx_at: usize,
-    rx_used: usize,
 }
 impl<'id, 'buf> Link<'id, 'buf> {
     /// Real completed handshake is required by the outer concrete endpoint
@@ -81,7 +91,7 @@ impl<'id, 'buf> Link<'id, 'buf> {
         connection: &quinn::Connection,
         instance: &'id Instance,
         now: MonoInstant,
-        loan: &mut Option<&'buf mut [u8]>,
+        loan: &mut Option<frame::Slot<'buf>>,
         options: profile::Options,
     ) -> Result<Self, Failure> {
         let data = connection.handshake_data().ok_or(Protocol::NotReady)?;
@@ -95,15 +105,12 @@ impl<'id, 'buf> Link<'id, 'buf> {
             profile: Some(profile),
             zero: None,
             streams: None,
+            opening: None,
             role: options.role,
             tx: None,
             closed: false,
-            fin: false,
             frame: None,
             next_frame: 0,
-            rx: [0; 1024],
-            rx_at: 0,
-            rx_used: 0,
         })
     }
     pub(crate) fn may_send(&self, now: MonoInstant) -> Result<bool, Failure> {
@@ -190,20 +197,17 @@ impl<'id, 'buf> Link<'id, 'buf> {
         }
         // Exactly two canonical ids, so this bounded loop cannot wait on0 data.
         for _ in 0..2 {
-            let result = if matches!(self.role, Role::Initiator { .. }) {
-                let open = self.connection.open_bi();
-                let mut open = std::pin::pin!(open);
-                open.as_mut().poll(cx)
-            } else {
-                let accept = self.connection.accept_bi();
-                let mut accept = std::pin::pin!(accept);
-                accept.as_mut().poll(cx)
-            };
+            // Quinn's open/accept futures own the readiness registration.
+            let opening = self
+                .opening
+                .get_or_insert_with(|| open_stream(self.connection.clone(), self.role));
+            let result = opening.as_mut().poll(cx);
             let pair = match result {
                 Poll::Pending => return Ok(false),
                 Poll::Ready(Err(e)) => return Err(Failure::Connection(e)),
                 Poll::Ready(Ok(p)) => p,
             };
+            self.opening = None;
             let id = u64::from(pair.0.id());
             if id == 0 && self.zero.is_none() {
                 self.zero = Some(pair);
@@ -290,41 +294,37 @@ impl<'id, 'buf> Link<'id, 'buf> {
                 }
             }
         }
-        match profile.frame(now) {
-            Ok(_) => return Ok(Step::Frame),
-            Err(Protocol::NotReady) => {}
-            Err(e) => return Err(e.into()),
+        if profile.finished() {
+            // This is the post-FIN clock check. Receive reports an already
+            // held frame itself, so the active path need only ask it once.
+            return match profile.frame(now) {
+                Ok(_) => Ok(Step::Frame),
+                Err(Protocol::NotReady) => Ok(Step::Pending),
+                Err(error) => Err(error.into()),
+            };
         }
-        if self.fin {
-            return Ok(Step::Pending);
-        }
-        if self.rx_at == self.rx_used {
-            match recv.poll_read(cx, &mut self.rx) {
-                Poll::Pending => return Ok(Step::Pending),
-                Poll::Ready(Err(e)) => return Err(Failure::Read(e)),
-                Poll::Ready(Ok(0)) => {
-                    profile.finish(4)?;
-                    self.fin = true;
-                    return Ok(Step::Fin);
-                }
-                Poll::Ready(Ok(n)) => {
-                    self.rx_at = 0;
-                    self.rx_used = n
-                }
-            }
-        }
-        let step = profile.push(4, &self.rx[self.rx_at..self.rx_used], now)?;
-        self.rx_at += step.consumed;
+        let step = match profile.poll_receive(profile::STREAM_ID, now, |window| {
+            let len = window.len().min(READ_SLICE);
+            recv.poll_read(cx, &mut window[..len])
+                .map_err(Failure::Read)
+        }) {
+            Poll::Pending => return Ok(Step::Pending),
+            Poll::Ready(Err(error)) => return Err(error),
+            Poll::Ready(Ok(None)) => return Ok(Step::Fin),
+            Poll::Ready(Ok(Some(step))) => step,
+        };
         if let Some(claim) = step.claim {
             return Ok(Step::Claim(claim.0));
         }
         if step.frame {
-            let serial = self.next_frame.checked_add(1).ok_or(Protocol::Overflow)?;
-            self.next_frame = serial;
-            self.frame = Some(FrameId {
-                epoch: profile.epoch(),
-                serial,
-            });
+            if self.frame.is_none() {
+                let serial = self.next_frame.checked_add(1).ok_or(Protocol::Overflow)?;
+                self.next_frame = serial;
+                self.frame = Some(FrameId {
+                    epoch: profile.epoch(),
+                    serial,
+                });
+            }
             return Ok(Step::Frame);
         }
         if step.consumed > 0 {
@@ -342,6 +342,7 @@ impl<'id, 'buf> Link<'id, 'buf> {
             self.connection.close(quinn::VarInt::from_u32(0), b"");
             self.closed = true
         }
+        self.opening = None;
         if let Some(profile) = &mut self.profile {
             profile.retire();
         }
@@ -352,11 +353,10 @@ impl<'id, 'buf> Link<'id, 'buf> {
     }
     /// Caller must first confirm actual original backend driver, incoming FC and
     /// communicator output debts retired. No new source may borrow early.
-    pub(crate) fn recycle(mut self) -> Result<&'buf mut [u8], Failure> {
+    pub(crate) fn recycle(mut self) -> Result<frame::Slot<'buf>, Failure> {
         self.close();
         drop(self.streams.take());
         drop(self.zero.take());
-        self.rx.zeroize();
         self.profile
             .take()
             .map(|p| p.recycle())
@@ -366,6 +366,5 @@ impl<'id, 'buf> Link<'id, 'buf> {
 impl Drop for Link<'_, '_> {
     fn drop(&mut self) {
         self.close();
-        self.rx.zeroize();
     }
 }

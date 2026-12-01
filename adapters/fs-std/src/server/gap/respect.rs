@@ -1,6 +1,7 @@
 //! FS respect balances owned by the original peer identity.
 
 use super::respect_store::{Event, LoadedBalance, LossCause, Outcome, Store, Submission};
+use gnunet_resources::{try_reserve_bounded, validate_array_capacity};
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_types::{AbsoluteTime, Error as Fault};
 use std::{
@@ -296,14 +297,11 @@ impl<'c> Book<'c> {
         if capacity == 0 || store.pending() != 0 {
             return Err(Fault::InvalidInput.into());
         }
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(capacity)
-            .map_err(|_| Fault::Capacity)?;
+        validate_array_capacity::<Peer>(capacity)?;
         Ok(Self {
             clock: store.clock(),
             store,
-            peers,
+            peers: Vec::new(),
             capacity,
             serial: 0,
             active: None,
@@ -359,9 +357,7 @@ impl<'c> Book<'c> {
             return Ok(());
         }
         self.forget_settled();
-        if self.peers.len() >= self.capacity {
-            return Err(Fault::Capacity.into());
-        }
+        try_reserve_bounded(&mut self.peers, self.capacity, 1)?;
         self.peers.push(Peer {
             identity: peer,
             connected: true,

@@ -1,26 +1,28 @@
 //! Publication-specific task/KSK preparation over the shared extraction core.
+mod metadata;
 mod simulation;
+pub use metadata::{MetadataArtifact, RootMetadata};
 pub use simulation::simulate;
 
-use super::plan::tree::{Event, Observer, emit, root_file_progress};
-use super::{Limits, Task, plan};
+use super::plan::tree::{Event, MetadataSite, MetadataStorage, Observer, emit, root_file_progress};
+use super::{Limits, ParkedTask, Task, plan, store::Store};
 use crate::{
     Buffers, Control, Progress,
     extraction::{
-        self, Budget, Context, MetadataSettings, copy, decoded, descriptor_info, keyword_bytes,
-        terms, zeros,
+        self, Budget, Context, MetadataSettings, decoded, descriptor_info, terms_from_metadata,
+        zeros,
     },
     input_tree::InputDir,
     network::BlockOptions,
 };
 use gnunet_fs::{Content, Keyword, Keywords, Location, Uri, metadata as md};
 use gnunet_native::filesystem::Directory;
+use metadata::MetadataStore;
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
-    fmt,
-    fs::{self, File},
-    io::Write,
+    collections::HashSet,
+    ffi::OsStr,
+    fmt, fs,
     path::{Path, PathBuf},
 };
 /// Publication-specific preparation policy and shared extraction selection.
@@ -192,29 +194,14 @@ fn finish<T>(
 }
 /// Actual prepared KSK task. Its whole ordered PUT plan must settle independently.
 pub struct KeywordTask {
-    /// Real locked publication task, not a projected success receipt.
-    pub task: Task,
+    /// Original locked journal. Load its plan when this keyword task runs.
+    pub task: ParkedTask,
     /// Literal group-relative directory, always keyword-N.
     pub name: PathBuf,
     /// Complete canonical KSK URI, for diagnostics/restoration.
     pub uri: Vec<u8>,
     /// Exact corresponding object's canonical CHK or signed LOC URI.
     pub target: Vec<u8>,
-}
-/// Standard metadata artifact actually written and synced inside the owned group.
-#[derive(Debug)]
-pub struct MetadataArtifact {
-    /// Relative metadata-N name, without an alternate absolute path.
-    pub name: PathBuf,
-    /// Original tree-relative object (empty for the selected input itself).
-    pub relative: PathBuf,
-    /// Exact object CHK or signed LOC to which this metadata and KSK belong.
-    pub target: Vec<u8>,
-    /// Complete official uncompressed v2 metadata bytes.
-    pub wire: Vec<u8>,
-    /// Actual optional native observation, never an Accepted/KSKComplete fact.
-    /// EmptyUnknown is a normal lack of callbacks, not whole-plugin validation.
-    pub provider: Option<gnunet_extractor_host::Observation>,
 }
 /// Complete local preparation only; original network results remain required.
 pub struct Prepared {
@@ -224,8 +211,10 @@ pub struct Prepared {
     pub keywords: Vec<KeywordTask>,
     /// Canonical selected content root CHK or signed LOC URI.
     pub content_uri: Vec<u8>,
-    /// Standard serialized metadata for every prepared object.
+    /// Synchronized metadata artifacts in content postorder.
     pub metadata: Vec<MetadataArtifact>,
+    /// Exact root artifact bytes when requested through [`RootMetadata::RetainWire`].
+    pub root_metadata: Option<Vec<u8>>,
     /// Actual group-directory naming barrier after metadata file synchronization.
     pub directory_sync: gnunet_native::DirectorySync,
 }
@@ -246,233 +235,44 @@ fn canonical_uri(value: Uri<'_>, limits: Limits) -> Result<Vec<u8>, Failure> {
     value.encode(&mut out)?;
     Ok(out)
 }
-struct Object {
-    wire: Vec<u8>,
-    provider: Option<gnunet_extractor_host::Observation>,
-    query_terms: Option<Vec<Vec<u8>>>,
-    manual_charge: usize,
-}
-struct Extractor<'a, C> {
-    core: extraction::Extractor<'a, C>,
-    objects: HashMap<PathBuf, Object>,
-    retained: usize,
-    total_limit: usize,
-    object_limit: usize,
-}
-impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
-    fn new(
-        input: &Path,
-        policy: Policy,
-        limits: Limits,
-        context: &'a Context<C>,
-        metadata: &'a MetadataSettings,
-    ) -> Result<Self, plan::Error> {
-        Ok(Self {
-            core: extraction::Extractor::new(
-                input,
-                policy.metadata,
-                extraction_limits(limits),
-                context,
-                metadata,
-            )?,
-            objects: HashMap::new(),
-            retained: 0,
-            total_limit: limits
-                .plan
-                .max_plan_bytes
-                .min(policy.max_group_plan_bytes)
-                .min(policy.metadata.max_retained_bytes),
-            object_limit: usize::try_from(limits.plan.tree.max_entries)
-                .unwrap_or(usize::MAX)
-                .saturating_add(1),
-        })
-    }
-    fn extract(
-        &mut self,
-        file: &File,
-        relative: &Path,
-        directory: bool,
-        base: &[u8],
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, plan::Error> {
-        let object = self
-            .core
-            .extract_one(file, relative, directory, base, max_bytes)?;
-        self.retain(relative, object)
-    }
-    fn retain(
-        &mut self,
-        relative: &Path,
-        object: extraction::Object,
-    ) -> Result<Vec<u8>, plan::Error> {
-        let extraction::Object {
-            wire,
-            provider: provider_observation,
-            query_terms,
-        } = object;
-        let mut manual_charge = if relative.as_os_str().is_empty() && self.core.manual.is_some() {
-            wire.capacity()
-                .checked_add(keyword_bytes(&query_terms)?)
-                .ok_or(plan::Error::Limit)?
-        } else {
-            0
-        };
-        // One stored result per actual object; a directory's parent record and
-        // its own root metadata describe the same original descriptor/path.
-        let previous_object = self.objects.get(relative);
-        let previous = if let Some(object) = previous_object {
-            object
-                .wire
-                .len()
-                .checked_add(keyword_bytes(&object.query_terms)?)
-                .ok_or(plan::Error::Limit)?
-        } else {
-            0
-        };
-        let previous_manual = previous_object.map_or(0, |o| o.manual_charge);
-        let extra = if previous == 0 {
-            relative
-                .as_os_str()
-                .as_encoded_bytes()
-                .len()
-                .checked_add(std::mem::size_of::<(PathBuf, Object)>())
-                .ok_or(plan::Error::Limit)?
-        } else {
-            0
-        };
-        let query_bytes = keyword_bytes(&query_terms)?;
-        let retained = self
-            .retained
-            .checked_sub(previous)
-            .and_then(|n| n.checked_add(wire.len()))
-            .and_then(|n| n.checked_add(query_bytes))
-            .and_then(|n| n.checked_add(extra))
-            .filter(|n| *n <= self.total_limit)
-            .ok_or(plan::Error::Limit)?;
-        if previous == 0 && self.objects.len() >= self.object_limit {
-            return Err(plan::Error::Limit);
-        }
-        let object_wire = copy(&wire)?;
-        if manual_charge != 0 {
-            manual_charge = object_wire
-                .capacity()
-                .checked_add(query_bytes)
-                .ok_or(plan::Error::Limit)?;
-        }
-        self.core
-            .context
-            .budget
-            .borrow_mut()
-            .replace(previous_manual, manual_charge)?;
-        self.objects
-            .try_reserve(1)
-            .map_err(|_| plan::Error::Limit)?;
-        let key = crate::input::owned_path(relative)?;
-        self.objects.insert(
-            key,
-            Object {
-                wire: object_wire,
-                provider: provider_observation,
-                query_terms,
-                manual_charge,
-            },
-        );
-        self.retained = retained;
-        Ok(wire)
-    }
-}
-impl<C: FnMut(Progress) -> Control> plan::tree::MetadataProvider for Extractor<'_, C> {
-    fn prepare(
-        &mut self,
-        source: &File,
-        relative: &Path,
-        directory: bool,
-        base: &[u8],
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, plan::Error> {
-        self.extract(source, relative, directory, base, max_bytes)
-    }
-}
-
 struct KeywordInput<'a> {
-    path: &'a Path,
+    group: &'a Directory,
+    name: PathBuf,
     target: Uri<'a>,
-    wire: &'a [u8],
-    terms: &'a [Keyword<'a>],
+    metadata: md::Wire<'a>,
+    keywords: Keywords<'a>,
     blocks: BlockOptions,
     limits: Limits,
-    policy: Policy,
-    task_credit: bool,
-    name_bytes: usize,
 }
 fn keyword_task<C: FnMut(Progress) -> Control>(
     input: KeywordInput<'_>,
     context: &Context<C>,
-) -> Result<Option<Task>, Failure> {
+) -> Result<KeywordTask, Failure> {
     context.check()?;
     let KeywordInput {
-        path,
+        group,
+        name,
         target,
-        wire,
-        terms,
+        metadata,
+        keywords,
         blocks,
         limits,
-        policy,
-        task_credit,
-        name_bytes,
     } = input;
-    if terms.is_empty() {
-        return Ok(None);
-    }
-    // The cap applies only when a real new Task is needed. Empty-term objects
-    // remain valid even after all original Task credits have been used.
-    if !task_credit
-        || terms.len() > limits.plan.ublock.uri.max_keywords
-        || terms.len() > limits.plan.max_puts
+    if keywords.len() > limits.plan.ublock.uri.max_keywords || keywords.len() > limits.plan.max_puts
     {
         return Err(Failure::Policy);
     }
-    context.check()?;
-    let mut items = Vec::new();
-    items
-        .try_reserve_exact(policy.metadata.max_metadata_items)
-        .map_err(|_| Failure::Policy)?;
-    for item in decoded(wire, policy.metadata)?.items() {
-        items.push(item);
-    }
-    let mut order = Vec::new();
-    order
-        .try_reserve_exact(items.len())
-        .map_err(|_| Failure::Policy)?;
-    order.resize(items.len(), 0);
-    let mut plain = zeros(policy.metadata.max_metadata_bytes)?;
-    let metadata = md::plan_uncompressed(
-        &items,
-        &mut order,
-        &mut plain,
-        md::Limits {
-            max_coded_bytes: policy.metadata.max_metadata_bytes,
-            max_plain_bytes: policy.metadata.max_metadata_bytes,
-            max_entries: policy.metadata.max_metadata_items,
-        },
-        md::Options {
-            compression: md::Compression::Never,
-            max_output_bytes: policy.metadata.max_metadata_bytes,
-            ..Default::default()
-        },
-    )
-    .map_err(plan::Error::from)?;
-    context.check()?;
-    Task::prepare_admitted(
-        path,
+    let persisted = Task::persist(
+        || Store::create_at(group.as_file(), name.as_os_str(), limits.storage),
         blocks,
-        limits,
+        limits.plan,
+        None,
         |repo| {
             plan::prepare_keywords(
                 repo,
-                Keywords::new(terms)?,
+                keywords,
                 target,
-                Some(&metadata),
+                Some(md::Encoding::Wire(metadata)),
                 limits.plan,
             )
         },
@@ -489,7 +289,7 @@ fn keyword_task<C: FnMut(Progress) -> Control>(
             let extra = query_uri
                 .len()
                 .checked_add(target_uri.len())
-                .and_then(|n| n.checked_add(name_bytes))
+                .and_then(|n| n.checked_add(name.as_os_str().as_encoded_bytes().len()))
                 .ok_or(plan::Error::Limit)?;
             context
                 .budget
@@ -498,8 +298,22 @@ fn keyword_task<C: FnMut(Progress) -> Control>(
                 .map_err(plan::Error::from)
         },
     )
-    .map(Some)
-    .map_err(Failure::Publication)
+    .map_err(Failure::Publication)?;
+    let (task, manifest) = persisted.park();
+    let plan::Artifact::Keywords {
+        query_uri,
+        target_uri,
+        ..
+    } = manifest.plan.artifact
+    else {
+        return Err(Failure::Plan(plan::Error::Binding));
+    };
+    Ok(KeywordTask {
+        task,
+        name,
+        uri: query_uri,
+        target: target_uri,
+    })
 }
 fn artifact_content(task: &Task) -> Result<Content, Failure> {
     match &task.manifest().plan.artifact {
@@ -507,12 +321,6 @@ fn artifact_content(task: &Task) -> Result<Content, Failure> {
         plan::Artifact::Tree(tree) => Ok(tree.root),
         _ => Err(Failure::Plan(plan::Error::Binding)),
     }
-}
-fn persist_metadata(root: &Directory, name: &Path, wire: &[u8]) -> Result<(), Failure> {
-    let mut file = root.create_private_file(name.as_os_str())?;
-    file.write_all(wire)?;
-    file.sync_all()?;
-    Ok(())
 }
 /// Prepare an actual immutable group below an exclusively caller-owned new
 /// directory. No socket, native runner, subprocess or hidden thread is started.
@@ -566,6 +374,7 @@ pub fn prepare_with_metadata(
             metadata,
             root_keywords: &RootKeywords::default(),
             observer: None,
+            root_metadata: RootMetadata::ArtifactOnly,
         },
         control,
     )
@@ -666,6 +475,8 @@ pub struct Annotations<'a> {
     pub root_keywords: &'a RootKeywords,
     /// Optional actual scan, extraction and plaintext encoding information.
     pub observer: Observer<'a>,
+    /// Whether to return the root wire bytes for a separate publication.
+    pub root_metadata: RootMetadata,
 }
 
 /// Prepare an ordinary file or tree with explicitly selected root annotations.
@@ -749,6 +560,7 @@ fn prepare_annotations(
         metadata,
         root_keywords,
         mut observer,
+        root_metadata: root_selection,
     } = annotations;
     let mut policy = policy;
     policy.metadata.extract &= metadata.automatic_keywords_enabled();
@@ -792,7 +604,7 @@ fn prepare_annotations(
     if observed.is_dir() && fs::canonicalize(group_root)?.starts_with(fs::canonicalize(input)?) {
         return Err(Failure::Policy);
     }
-    let mut extractor = Extractor::new(input, policy, limits, &context, &metadata)?;
+    let mut extractor = MetadataStore::new(input, policy, limits, &context, &metadata, &group)?;
     extractor.core.content_file_bytes = if observed.is_dir() {
         limits.plan.tree.max_file_bytes
     } else {
@@ -810,7 +622,8 @@ fn prepare_annotations(
                 Failure::Plan(crate::network::tree_publish::TreePublishCause::Source(e).into())
             })?;
             Task::prepare_admitted(
-                group_root.join("content"),
+                group.as_file(),
+                OsStr::new("content"),
                 blocks,
                 limits,
                 |repo| {
@@ -847,10 +660,10 @@ fn prepare_annotations(
                 },
             )?;
             emit(&mut observer, Event::ScanComplete)?;
-            extractor.extract(
+            let mut body = extractor.prepare_body(
                 &file,
                 Path::new(""),
-                false,
+                MetadataSite::File,
                 &[],
                 policy.metadata.max_metadata_bytes,
             )?;
@@ -858,7 +671,8 @@ fn prepare_annotations(
             emit(&mut observer, Event::MetadataComplete)?;
             let report = root_file_progress(&mut observer, stamp.bytes, |p| context.report(p));
             let task = Task::prepare_admitted(
-                group_root.join("content"),
+                group.as_file(),
+                OsStr::new("content"),
                 blocks,
                 limits,
                 |repo| {
@@ -891,6 +705,7 @@ fn prepare_annotations(
             if let Some(locations) = &mut locations {
                 let _root = locations.sign(0, artifact_content(&task)?)?;
             }
+            extractor.archive(&mut body)?;
             task
         };
         context.check()?;
@@ -899,6 +714,7 @@ fn prepare_annotations(
             plan::Artifact::Tree(t) => t.objects.len(),
             _ => 1,
         };
+        let archived = extractor.completed(count)?;
         let root_uri = locations
             .as_ref()
             .and_then(|owner| owner.values.last())
@@ -934,7 +750,9 @@ fn prepare_annotations(
             .try_reserve_exact(keyword_capacity)
             .map_err(|_| Failure::Policy)?;
         let no_explicit = RootKeywords::default();
-        for i in 0..count {
+        let mut root_metadata = None;
+        let mut scratch = Vec::new();
+        for (i, mut archive) in archived.into_iter().enumerate() {
             context.check()?;
             let (relative, target) = match &content.manifest().plan.artifact {
                 plan::Artifact::Tree(t) => {
@@ -949,16 +767,21 @@ fn prepare_annotations(
                 }
                 _ => (Path::new(""), root),
             };
-            let mut object = extractor
-                .objects
-                .remove(relative)
-                .ok_or(Failure::Plan(plan::Error::Binding))?;
-            let query_charge = keyword_bytes(&object.query_terms)?;
+            let root = relative.as_os_str().is_empty();
+            let retain_root = root && matches!(root_selection, RootMetadata::RetainWire);
+            let buffer = if retain_root {
+                root_metadata.insert(Vec::new())
+            } else {
+                &mut scratch
+            };
+            archive.read(&group, buffer)?;
+            let original = decoded(buffer, policy.metadata)?;
+            let wire = original.wire().ok_or(plan::Error::Binding)?;
             let selected_terms = if policy.metadata.extract {
-                if let Some(terms) = object.query_terms.take() {
+                if let Some(terms) = archive.query_terms.take() {
                     terms
                 } else {
-                    terms(&object.wire, policy.metadata)?
+                    terms_from_metadata(original, policy.metadata)?
                 }
             } else {
                 Vec::new()
@@ -969,69 +792,46 @@ fn prepare_annotations(
                 target.uri()
             };
             let target_uri = canonical_uri(target, limits)?;
-            let name = PathBuf::from(format!("metadata-{i}"));
-            // Original metadata body is already charged once in Extractor. Reserve
-            // the final collection's extra names/target before any persistent write.
+            // The extraction store charged the archived body separately.
             let descriptor = relative
                 .as_os_str()
                 .as_encoded_bytes()
                 .len()
                 .checked_add(target_uri.capacity())
-                .and_then(|n| n.checked_add(name.as_os_str().as_encoded_bytes().len()))
+                .and_then(|n| n.checked_add(archive.name.as_os_str().as_encoded_bytes().len()))
                 .ok_or(Failure::Policy)?;
             context.budget.borrow_mut().add(descriptor)?;
             context.check()?;
-            persist_metadata(&group, &name, &object.wire)?;
-            context.check()?;
-            let explicit = if relative.as_os_str().is_empty() {
-                root_keywords
-            } else {
-                &no_explicit
-            };
+            let explicit = if root { root_keywords } else { &no_explicit };
             let terms = explicit.with_automatic(&selected_terms)?;
             if !terms.is_empty() {
-                let keyword_name = PathBuf::from(format!("keyword-{}", keywords.len()));
-                let keyword_path = group_root.join(&keyword_name);
+                if keywords.len() >= policy.max_keyword_tasks {
+                    return Err(Failure::Policy);
+                }
                 let input = KeywordInput {
-                    path: &keyword_path,
+                    group: &group,
+                    name: PathBuf::from(format!("keyword-{}", keywords.len())),
                     target,
-                    wire: &object.wire,
-                    terms: &terms,
+                    metadata: wire,
+                    keywords: Keywords::new(&terms)?,
                     blocks,
                     limits,
-                    policy,
-                    task_credit: keywords.len() < policy.max_keyword_tasks,
-                    name_bytes: keyword_name.as_os_str().as_encoded_bytes().len(),
                 };
-                if let Some(task) = keyword_task(input, &context)? {
-                    let plan::Artifact::Keywords { query_uri, .. } = &task.manifest().plan.artifact
-                    else {
-                        return Err(Failure::Plan(plan::Error::Binding));
-                    };
-                    let query = copy(query_uri)?;
-                    keywords.push(KeywordTask {
-                        task,
-                        name: keyword_name,
-                        uri: query,
-                        target: copy(&target_uri)?,
-                    });
-                }
+                keywords.push(keyword_task(input, &context)?);
             }
-            // The root's query snapshot has fulfilled its actual Task inputs.
-            // Keep the final metadata wire charged, release only those terms.
             drop(terms);
             drop(selected_terms);
-            context.budget.borrow_mut().replace(query_charge, 0)?;
-            metadata.push(MetadataArtifact {
-                name,
-                relative: crate::input::owned_path(relative)?,
-                target: target_uri,
-                wire: object.wire,
-                provider: object.provider,
-            });
-        }
-        if !extractor.objects.is_empty() {
-            return Err(Failure::Plan(plan::Error::Binding));
+            let group_charge = archive.group_charge;
+            let kept_charge = if retain_root {
+                group_charge.min(buffer.capacity())
+            } else {
+                0
+            };
+            context
+                .budget
+                .borrow_mut()
+                .replace(group_charge, kept_charge)?;
+            metadata.push(archive.bind(relative, target_uri)?);
         }
         context.check()?;
         let directory_sync = group.sync()?;
@@ -1044,6 +844,7 @@ fn prepare_annotations(
             keywords,
             content_uri,
             metadata,
+            root_metadata,
             directory_sync,
         })
     })();

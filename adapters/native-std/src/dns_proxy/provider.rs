@@ -42,7 +42,8 @@ pub use app_extension::AppExtensionCallbacks;
 pub use bridge::{Controller, Event, ProviderLimits, ShutdownHandle};
 #[cfg(target_os = "macos")]
 pub use entry::{run_system_extension, stop_run_loop};
-pub use lease::{ProviderLease, Session};
+pub(in crate::dns_proxy) use lease::ProviderLease;
+pub use lease::Session;
 pub use requests::{StartRequest, StopRequest};
 
 /// Objective-C runtime name used by the system extension's NEProviderClasses.

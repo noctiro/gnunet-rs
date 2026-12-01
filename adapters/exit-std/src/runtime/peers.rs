@@ -19,18 +19,16 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 }
             }
             core::Effect::Processed { flow, input } => {
-                if let Some(i) = self.flow(&flow) {
-                    let outer = self.peers[i]
-                        .as_mut()
-                        .and_then(|p| p.input.as_mut())
-                        .ok_or(Fault::Stale)?;
-                    if outer.pending.as_ref() != Some(&input) {
-                        return Err(Fault::Stale.into());
-                    }
-                    outer.ready = true;
-                } else {
-                    self.engine.processing_retired(&input)?;
+                let i = self.flow(&flow).ok_or(Fault::Stale)?;
+                let outer = self
+                    .peers
+                    .get_mut(i)
+                    .and_then(|p| p.input.as_mut())
+                    .ok_or(Fault::Stale)?;
+                if outer.pending.as_ref() != Some(&input) {
+                    return Err(Fault::Stale.into());
                 }
+                outer.ready = true;
             }
             core::Effect::CloseSource { .. } => self.close_cadet(observe)?,
             core::Effect::CloseTun { .. } => {
@@ -40,63 +38,41 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 }
             }
             core::Effect::DnsQuery {
-                flow,
-                job,
-                packet,
-                expires,
-            } => {
-                let query = OwnedFrame::copy_from(packet)?;
-                self.dns_start(flow, job, query, expires, now, observe)?;
-            }
-            core::Effect::DnsCancel { job } => {
-                if let Some(i) = self
-                    .dns_jobs
-                    .iter()
-                    .position(|d| d.as_ref().is_some_and(|d| d.job == job))
-                {
-                    self.cancel_dns(i, None, observe)?;
-                } else {
-                    self.engine.dns_retired(&job, None)?;
-                }
-            }
+                flow, job, expires, ..
+            } => self.dns_start(flow, job, expires, now, observe)?,
+            core::Effect::DnsCancel { job } => self.dns_cancel(&job, observe)?,
         }
         Ok(true)
     }
-    fn inner(&mut self, i: usize, now: MonoInstant) -> Result<bool, Error> {
-        let p = self.peers[i].as_ref().ok_or(Fault::Stale)?;
+    fn inner(&mut self, i: PackedSlot, now: MonoInstant) -> Result<bool, Error> {
+        let p = self.peers.get(i).ok_or(Fault::Stale)?;
         if p.closing {
             return Ok(false);
         }
-        let flow = p.flow.as_ref().ok_or(Fault::Stale)?.clone();
-        if self.engine.info(&flow)?.closing {
+        let Some(outer) = &p.input else {
+            return Ok(false);
+        };
+        let flow = p.flow.as_ref().ok_or(Fault::Stale)?;
+        if self.engine.info(flow)?.closing {
             // The original core deadline/cancellation wins before any more
             // held bytes are admitted, including after a remote close.
             self.closing(i)?;
             return Ok(true);
         }
-        let Some(outer) = &p.input else {
-            return Ok(false);
-        };
         if let Some(input) = &outer.pending {
             if !outer.ready {
                 return Ok(false);
             }
-            let input = input.clone();
-            match self.engine.processing_batched(&input) {
-                Ok(()) => {
-                    let outer = self.peers[i]
-                        .as_mut()
-                        .and_then(|p| p.input.as_mut())
-                        .ok_or(Fault::Stale)?;
-                    outer.receipts.push(input);
-                    outer.at = outer.next;
-                    outer.pending = None;
-                    outer.ready = false;
-                    return Ok(true);
-                }
-                Err(Fault::WouldBlock) => return Ok(false),
-                Err(e) => return Err(e.into()),
-            }
+            self.engine.processing_batched(&outer.batch, input)?;
+            let outer = self
+                .peers
+                .get_mut(i)
+                .and_then(|p| p.input.as_mut())
+                .ok_or(Fault::Stale)?;
+            outer.at = outer.next;
+            outer.pending = None;
+            outer.ready = false;
+            return Ok(true);
         }
         if outer.at == outer.packet.messages().len() {
             if p.remote_closed {
@@ -121,15 +97,16 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             let started = Instant::now();
             match self.cadet.receive_done(delivery) {
                 Ok(transmit) => {
-                    let outer = self.peers[i]
-                        .as_mut()
+                    let outer = self
+                        .peers
+                        .get_mut(i)
                         .and_then(|p| p.input.take())
                         .ok_or(Fault::Stale)?;
                     self.pending(
                         transmit,
                         Action::Ack {
                             channel,
-                            receipts: outer.receipts,
+                            batch: outer.batch,
                         },
                         started,
                     )?;
@@ -144,10 +121,10 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
         let size = frame.encoded_len();
         match self
             .engine
-            .receive(&flow, &tail[..size], now, &mut self.entropy)
+            .receive_batched(&outer.batch, &tail[..size], now, &mut self.entropy)
         {
             Ok(input) => {
-                let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
+                let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
                 p.first = None;
                 let outer = p.input.as_mut().ok_or(Fault::Stale)?;
                 outer.next = outer.at + size;
@@ -180,32 +157,32 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             self.cancel_flow_tun(&flow, observe)?;
             return Ok(true);
         }
-        for n in 0..self.peers.len() {
-            let i = (self.cursor + n) % self.peers.len();
-            if let Some(p) = &self.peers[i] {
-                if p.remote_closed && (p.closing || p.input.is_none()) {
-                    let channel = p.channel;
-                    if !self
-                        .pending
-                        .as_ref()
-                        .is_some_and(|p| Self::action_channel(&p.action) == Some(channel))
-                    {
-                        self.finish_peer(i)?;
-                        self.cursor = (i + 1) % self.peers.len();
-                        return Ok(true);
-                    }
-                }
-                if self.inner(i, now)? {
-                    self.cursor = (i + 1) % self.peers.len();
+        let mut round = self.peers.round_from(self.cursor);
+        while let Some(i) = round.next(&self.peers) {
+            let p = self.peers.get(i).ok_or(Fault::Stale)?;
+            if p.remote_closed && (p.closing || p.input.is_none()) {
+                let channel = p.channel;
+                if !self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| Self::action_channel(&p.action) == Some(channel))
+                {
+                    self.finish_peer(i)?;
+                    self.cursor = i.after();
                     return Ok(true);
                 }
+            }
+            if self.inner(i, now)? {
+                self.cursor = i.after();
+                return Ok(true);
             }
         }
         if self.cadet.pending_transmit().is_some() {
             return Ok(false);
         }
-        for i in 0..self.peers.len() {
-            if let Some(p) = &self.peers[i]
+        let mut closing = self.peers.round_from(0);
+        while let Some(i) = closing.next(&self.peers) {
+            if let Some(p) = self.peers.get(i)
                 && p.closing
                 && !p.remote_closed
             {
@@ -284,12 +261,10 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             }
         }
         if let Some(held) = &self.peer_held {
-            let flow = held.flow.clone();
-            let write = held.write.clone();
-            let Some(i) = self.flow(&flow) else {
+            let Some(i) = self.flow(&held.flow) else {
                 return Err(Fault::Stale.into());
             };
-            let p = self.peers[i].as_ref().ok_or(Fault::Stale)?;
+            let p = self.peers.get(i).ok_or(Fault::Stale)?;
             if p.closing || p.remote_closed {
                 let held = self.peer_held.take().ok_or(Fault::Stale)?;
                 if let Some((_, s)) = &self.source {
@@ -298,27 +273,28 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 return Ok(true);
             }
             let channel = p.channel;
-            let out = self.engine.peer_output().ok_or(Fault::Stale)?;
-            if out.write != write || out.flow != flow {
-                return Err(Fault::Stale.into());
-            }
+            let source = &self.source.as_ref().ok_or(Fault::Stale)?.1;
             let started = Instant::now();
-            match self.cadet.send(channel, 0, out.bytes) {
+            let cadet = &mut self.cadet;
+            match self.engine.submit_peer(source, &held.write, |body| {
+                cadet.send_owned(channel, 0, body)
+            }) {
                 Ok(transmit) => {
-                    self.peer_held = None;
-                    self.pending(transmit, Action::Data { channel, write }, started)?;
+                    let held = self.peer_held.take().ok_or(Fault::Stale)?;
+                    self.pending(
+                        transmit,
+                        Action::Data {
+                            channel,
+                            write: held.write,
+                        },
+                        started,
+                    )?;
                     return Ok(true);
                 }
-                Err(e) if retry(&e) => {}
-                Err(e) => {
-                    let fault = match &e {
-                        cadet::Error::Protocol(e) => *e,
-                        _ => Fault::Io,
-                    };
+                Err(Fault::WouldBlock | Fault::NotReady) => {}
+                Err(fault) => {
                     let held = self.peer_held.take().ok_or(Fault::Stale)?;
-                    if let Some((_, s)) = &self.source {
-                        self.engine.peer_unsent(s, &held.write, fault)?;
-                    }
+                    self.engine.peer_unsent(source, &held.write, fault)?;
                     observe(Event::Refused {
                         channel,
                         error: fault,
@@ -343,10 +319,8 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 self.engine.peer_written(s, &write)?;
                 self.report.peer_written = self.report.peer_written.saturating_add(1);
             }
-            Action::Ack { receipts, .. } => {
-                for input in receipts {
-                    self.engine.acknowledged(&input)?;
-                }
+            Action::Ack { batch, .. } => {
+                self.engine.batch_acknowledged(&batch)?;
                 self.report.receive_done = self.report.receive_done.saturating_add(1);
             }
             Action::Destroy(channel) => {
@@ -377,7 +351,7 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
             cadet::Step::Written(w) => self.written(w)?,
             cadet::Step::Incoming { channel, port } => {
                 self.read_hard = None;
-                let Some(i) = self.peers.iter().position(Option::is_none) else {
+                let Ok(entry) = self.peers.reserve_entry() else {
                     let e = self.cadet.reconnect()?;
                     self.cadet_event(e, now, observe)?;
                     return Ok(true);
@@ -388,6 +362,10 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                     .find(|p| p.port == Some(port) && !p.disabled)
                     .map(|p| p.binding);
                 let info = self.cadet.channel_info(channel)?;
+                let admitted_at = Instant::now();
+                let first = admitted_at
+                    .checked_add(self.limits.first_input)
+                    .ok_or(Fault::Overflow)?;
                 let result = if self.stopping {
                     Err(Fault::Closed)
                 } else if let Some(binding) = binding {
@@ -396,25 +374,24 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 } else {
                     Err(Fault::NotFound)
                 };
-                let (flow, closing, hard) = match result {
-                    Ok(flow) => (Some(flow), false, None),
+                let (flow, closing, hard, first) = match result {
+                    Ok(flow) => (Some(flow), false, None, Some(first)),
                     Err(error) => {
                         observe(Event::Refused { channel, error });
-                        (None, true, Some(self.hard()?))
+                        let hard = admitted_at
+                            .checked_add(self.limits.io_grace)
+                            .ok_or(Fault::Overflow)?;
+                        (None, true, Some(hard), None)
                     }
                 };
-                self.peers[i] = Some(Peer {
+                entry.insert(Peer {
                     channel,
                     flow,
                     input: None,
                     closing,
                     remote_closed: false,
                     hard,
-                    first: Some(
-                        Instant::now()
-                            .checked_add(self.limits.first_input)
-                            .ok_or(Fault::Overflow)?,
-                    ),
+                    first,
                 });
                 self.report.channels = self.report.channels.saturating_add(1);
             }
@@ -422,8 +399,9 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 self.read_hard = None;
                 let channel = packet.channel();
                 let i = self.peer(channel).ok_or(Fault::Stale)?;
-                if self.peers[i]
-                    .as_ref()
+                if self
+                    .peers
+                    .get(i)
                     .is_none_or(|p| p.closing || p.remote_closed)
                 {
                     // Local revocation and known physical destruction admit no
@@ -445,38 +423,52 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                         return Ok(true);
                     }
                 }
-                let mut receipts = Vec::new();
-                receipts
-                    .try_reserve_exact(count)
-                    .map_err(|_| Fault::Capacity)?;
-                let lifetime = self.engine.input_lifetime();
-                let expires = MonoInstant(now.0.checked_add(lifetime).ok_or(Fault::Overflow)?);
-                let until = Instant::now()
-                    .checked_add(Duration::from_micros(lifetime))
-                    .ok_or(Fault::Overflow)?;
-                let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
-                if p.input.is_some() {
-                    return Err(Fault::Conflict.into());
-                }
+                let prepared = (|| {
+                    let frames = NonZeroUsize::new(count).ok_or(Fault::Malformed)?;
+                    let lifetime = self.engine.input_lifetime();
+                    let expires = MonoInstant(now.0.checked_add(lifetime).ok_or(Fault::Overflow)?);
+                    let until = self.until(now, expires, None)?;
+                    let p = self.peers.get(i).ok_or(Fault::Stale)?;
+                    if p.input.is_some() {
+                        return Err(Fault::Conflict);
+                    }
+                    let flow = p.flow.as_ref().ok_or(Fault::Stale)?;
+                    let batch = self.engine.begin_batch(flow, frames, now)?;
+                    Ok((batch, until))
+                })();
+                let (batch, until) = match prepared {
+                    Ok(admitted) => admitted,
+                    Err(
+                        error @ (Fault::Capacity
+                        | Fault::WouldBlock
+                        | Fault::Deadline
+                        | Fault::Closed),
+                    ) => {
+                        self.closing(i)?;
+                        observe(Event::Refused { channel, error });
+                        return Ok(true);
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
                 p.input = Some(Outer {
                     packet,
-                    expires,
+                    batch,
                     until,
                     at: 0,
                     next: 0,
                     pending: None,
                     ready: false,
-                    receipts,
                 });
             }
             cadet::Step::Destroyed(channel) => {
                 self.read_hard = None;
                 if let Some(i) = self.peer(channel) {
                     let hard = self.hard()?;
-                    let flow = self.peers[i].as_ref().ok_or(Fault::Stale)?.flow.clone();
+                    let flow = self.peers.get(i).ok_or(Fault::Stale)?.flow.clone();
                     if let Some(flow) = flow {
-                        // peer_held has never entered cadet.send. The distinct
-                        // pending native action is never selected as unadmitted.
+                        // A held frame has not been admitted to the native MQ.
+                        // The pending native action retains its write debt.
                         let unadmitted = self
                             .peer_held
                             .as_ref()
@@ -487,7 +479,7 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                             self.peer_held = None;
                         }
                     }
-                    let p = self.peers[i].as_mut().ok_or(Fault::Stale)?;
+                    let p = self.peers.get_mut(i).ok_or(Fault::Stale)?;
                     p.remote_closed = true;
                     let hard = p.input.as_ref().map_or(hard, |outer| hard.min(outer.until));
                     p.hard = Some(p.hard.map_or(hard, |original| original.min(hard)));
@@ -503,9 +495,8 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                     }
                     self.engine.source_lost(&source)?;
                 }
-                for p in &mut self.peers {
-                    *p = None;
-                }
+                self.peers.clear();
+                self.cursor = 0;
                 observe(Event::CadetLost { report, cause });
             }
             cadet::Step::ConnectRetry { error, retry_after } => {
@@ -573,9 +564,8 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
         {
             failure = Some(e.into());
         }
-        for p in &mut self.peers {
-            *p = None;
-        }
+        self.peers.clear();
+        self.cursor = 0;
         match result {
             Ok(Some(report)) => observe(Event::CadetLost {
                 report,

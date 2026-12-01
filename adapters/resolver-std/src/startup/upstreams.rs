@@ -13,21 +13,30 @@ impl Upstreams {
     /// Preserve address family, numeric IPv6 scope and priority. Keep only the
     /// first occurrence of an exact endpoint. An empty list revokes DNS.
     pub fn new(endpoints: impl IntoIterator<Item = SocketAddr>) -> Result<Self, Error> {
-        let mut ordered = Vec::new();
+        let mut ordered = Self::default();
         for address in endpoints {
-            if address.port() == 0 || address.ip().is_unspecified() {
-                return Err(Error::InvalidInput);
-            }
-            if ordered.contains(&address) {
-                continue;
-            }
-            if ordered.len() >= Self::MAX_ENDPOINTS {
-                return Err(Error::Capacity);
-            }
-            ordered.try_reserve(1).map_err(|_| Error::Capacity)?;
-            ordered.push(address);
+            ordered.insert(address)?;
         }
-        Ok(Self(ordered))
+        Ok(ordered)
+    }
+
+    /// Append a new endpoint at the lowest priority. A duplicate keeps its place.
+    ///
+    /// # Errors
+    /// Returns an error for unspecified addresses, zero ports or exhausted capacity.
+    pub fn insert(&mut self, address: SocketAddr) -> Result<(), Error> {
+        if address.port() == 0 || address.ip().is_unspecified() {
+            return Err(Error::InvalidInput);
+        }
+        if self.0.contains(&address) {
+            return Ok(());
+        }
+        if self.0.len() >= Self::MAX_ENDPOINTS {
+            return Err(Error::Capacity);
+        }
+        self.0.try_reserve(1).map_err(|_| Error::Capacity)?;
+        self.0.push(address);
+        Ok(())
     }
 
     /// Configured endpoints in preferred attempt order.

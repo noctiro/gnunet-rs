@@ -6,6 +6,8 @@ use gnunet_wire::official::communicator::Characteristics;
 mod deadline;
 #[path = "tests/source.rs"]
 mod source;
+#[path = "tests/storage.rs"]
+mod storage;
 use std::{
     os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
     path::{Path, PathBuf},
@@ -260,11 +262,11 @@ async fn recovery(disconnect: bool) -> Result<(), Failure> {
     check(runtime.attempt_send(now, &mut |event| trace.observe(event))?)?;
     check(trace.failures == 1 && runtime.statistics().bytes_sent == 0)?;
     runtime.restoring = true;
-    check(runtime.send_results(now, &mut |event| trace.observe(event))?)?;
+    check(runtime.send_results(&mut |event| trace.observe(event))?)?;
     check(!runtime.attempt_send(now, &mut |_| {})?)?;
-    check(!runtime.send_results(now, &mut |_| {})?)?;
+    check(!runtime.send_results(&mut |_| {})?)?;
     check(runtime.outputs.back().is_some_and(|output| {
-        matches!(output.role, Role::SendDown(q) if q == old)
+        matches!(output.role, Role::SendDown(key) if key.id == old)
             && runtime.restore_fence == output.id.serial
     }))?;
 
@@ -340,7 +342,7 @@ async fn recovery(disconnect: bool) -> Result<(), Failure> {
     input(&mut runtime, &mut trace).await?;
     check(runtime.dispatch(now, &mut |event| trace.observe(event))?)?;
     check(runtime.attempt_send(now, &mut |event| trace.observe(event))?)?;
-    check(runtime.send_results(now, &mut |event| trace.observe(event))?)?;
+    check(runtime.send_results(&mut |event| trace.observe(event))?)?;
     flush(&mut runtime, &mut trace).await?;
     ack(&read_frame(&mut service).await?, fresh, NEW_MID, 1)?;
     check(matches!(Request::decode(&read_frame(&mut service).await?)?,
@@ -510,7 +512,7 @@ async fn changed_identity_preserves_original_packet_and_exposed_ack() -> Result<
         gnunet_unix_communicator::Datagram::decode(&packet[..length], runtime.mtu)?.claimed_sender
             == a,
     )?;
-    check(runtime.send_results(now, &mut |event| trace.observe(event))?)?;
+    check(runtime.send_results(&mut |event| trace.observe(event))?)?;
     poll_fn(|cx| runtime.poll_write(cx, &mut |event| trace.observe(event))).await?;
     let output = runtime
         .outputs
@@ -520,8 +522,7 @@ async fn changed_identity_preserves_original_packet_and_exposed_ack() -> Result<
         output.bytes > 0
             && !runtime
                 .queues
-                .iter()
-                .flatten()
+                .values()
                 .find(|q| q.id == queues[1])
                 .and_then(|q| q.send.as_ref())
                 .ok_or("missing original whole send")?
@@ -540,8 +541,7 @@ async fn changed_identity_preserves_original_packet_and_exposed_ack() -> Result<
     check(runtime.dispatch(now, &mut |event| trace.observe(event))?)?;
     let queue = runtime
         .queues
-        .iter()
-        .flatten()
+        .values()
         .find(|q| q.id == queues[0])
         .ok_or("missing unsent queue")?;
     let pending = queue
@@ -588,8 +588,7 @@ async fn changed_identity_preserves_original_packet_and_exposed_ack() -> Result<
     )?;
     let queue = runtime
         .queues
-        .iter()
-        .flatten()
+        .values()
         .find(|q| q.id == queues[0])
         .ok_or("missing retained queue")?;
     let pending = queue
@@ -658,7 +657,7 @@ async fn changed_identity_preserves_original_packet_and_exposed_ack() -> Result<
     let length = first.recv(&mut packet).await?;
     let actual = gnunet_unix_communicator::Datagram::decode(&packet[..length], runtime.mtu)?;
     check(actual.claimed_sender == a && actual.message == [0, 5, 0, 0, 0x11])?;
-    check(runtime.send_results(now, &mut |event| trace.observe(event))?)?;
+    check(runtime.send_results(&mut |event| trace.observe(event))?)?;
     flush(&mut runtime, &mut trace).await?;
     ack(&read_frame(&mut transport).await?, queues[0], OLD_MID, 1)?;
     check(matches!(
@@ -674,7 +673,7 @@ async fn changed_identity_preserves_original_packet_and_exposed_ack() -> Result<
     let length = first.recv(&mut packet).await?;
     let actual = gnunet_unix_communicator::Datagram::decode(&packet[..length], runtime.mtu)?;
     check(actual.claimed_sender == b && actual.message == [0, 5, 0, 0, 0x13])?;
-    check(runtime.send_results(now, &mut |event| trace.observe(event))?)?;
+    check(runtime.send_results(&mut |event| trace.observe(event))?)?;
     flush(&mut runtime, &mut trace).await?;
     ack(&read_frame(&mut transport).await?, queues[0], NEW_MID, 1)?;
     check(matches!(

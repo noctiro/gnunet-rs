@@ -29,17 +29,8 @@ async fn excess_peer_preserves_the_original_mq_and_admitted_session()
     let (connection, mut stream) = pair().await?;
     host.attach_transport(connection)?;
     let mut bytes = [0; 40];
-    host.peers.insert(
-        admitted,
-        Peer {
-            session,
-            credits: tr::SEND_WINDOW,
-            ciphertexts: VecDeque::new(),
-            bytes: 0,
-            state: 7,
-            timeout: 30_000_000,
-        },
-    );
+    host.peers
+        .insert(admitted, Peer::new(session), &mut host.applications)?;
     tr::Response::Connected(tr::PeerId(excess.0)).encode(&mut bytes)?;
     stream.write_all(&bytes).await?;
     assert!(

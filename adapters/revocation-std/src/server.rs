@@ -1,5 +1,6 @@
 //! Bounded accepted MQ owner and original verification/persistence composition.
 use crate::{Inventory, inventory::Planned, verification};
+use gnunet_resources::PackedSlot;
 use gnunet_revocation::{Certificate, RevocationConfig, ipc};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection},
@@ -23,8 +24,12 @@ use std::{
 };
 use tokio::time::{Instant, Sleep};
 mod network;
+mod peers;
+#[cfg(test)]
+mod tests;
 mod types;
 pub use network::{Instances, NetworkEvent, Sources};
+use peers::Peers;
 pub use types::*;
 #[derive(Clone)]
 enum Origin<'id> {
@@ -45,8 +50,7 @@ enum Origin<'id> {
 struct Candidate<'id> {
     certificate: Certificate,
     origin: Origin<'id>,
-    until: u64,
-    hard: Instant,
+    bound: Bound,
 }
 #[derive(Clone, Copy)]
 struct Bound {
@@ -59,26 +63,16 @@ struct Write {
     request: u64,
     response: ipc::Response,
 }
-struct Peer {
-    client: Client,
-    io: Framed<Write>,
-    next_request: u64,
-    busy: Option<u64>,
-    first: bool,
-    first_bound: Bound,
-    input: Option<Bound>,
-    output: Option<Bound>,
-}
 struct Checking<'id> {
     job: verification::Job,
     retired: bool,
-    candidate: Candidate<'id>,
+    origin: Origin<'id>,
+    bound: Bound,
 }
 struct Storing<'id> {
     job: worker::Job,
     origin: Origin<'id>,
     planned: Planned,
-    expected: u64,
     bound: Bound,
 }
 /// Real accepted IPC service. Explicit recovery/start may create exactly one
@@ -93,18 +87,16 @@ pub struct Server<'id> {
     verifier: verification::Worker,
     checking: Option<Checking<'id>>,
     storing: Option<Storing<'id>>,
-    peers: Vec<Option<Peer>>,
+    peers: Peers,
     candidates: VecDeque<Candidate<'id>>,
     domain: Rc<Domain>,
     next_client: u64,
     accept: AcceptState,
     subscription: Box<dyn ClockSubscription>,
     revision: u64,
-    alarm: Option<Pin<Box<Deadline>>>,
-    alarm_at: Option<u64>,
+    alarm: Option<(u64, Pin<Box<Deadline>>)>,
     native: Pin<Box<Sleep>>,
     tick: Instant,
-    cursor: usize,
     turn: u8,
     accept_first: bool,
     network_first: bool,
@@ -163,13 +155,11 @@ impl<'id> Server<'id> {
         let mut inventory = Inventory::recover(loaded, limits.certificates, limits.snapshot_bytes)?;
         // Commit even the initial empty inventory before publishing this owner.
         // An existing marked root without its canonical image must fail closed.
-        if inventory.generation == 0 {
-            let image = inventory.image(&[])?;
-            let committed = store.commit(0, image).map_err(Error::Storage)?;
-            if committed.namespace() != Namespace::Revocation || committed.generation() != 1 {
-                return Err(Fault::OutcomeUnknown.into());
-            }
-            inventory.generation = committed.generation();
+        if inventory.generation() == 0 {
+            let committed = store
+                .commit(0, inventory.genesis_body()?)
+                .map_err(Error::Storage)?;
+            inventory.finish_genesis(committed)?;
         }
         let order = sources.core_order;
         let network = network::Network::new(instances, sources, limits, order)?;
@@ -178,15 +168,7 @@ impl<'id> Server<'id> {
         }
         let subscription = ports.clock.subscribe().map_err(Error::Clock)?;
         let sample = ports.clock.sample().map_err(Error::Clock)?;
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Fault::Capacity)?;
-        peers.resize_with(limits.clients, || None);
-        let mut candidates = VecDeque::new();
-        candidates
-            .try_reserve_exact(limits.network_inputs)
-            .map_err(|_| Fault::Capacity)?;
+        let peers = Peers::new(limits.clients)?;
         let storage = Storage::start(store)?;
         let verifier = verification::Worker::start(ports.clock.clone(), policy)?;
         let tick = plus(Instant::now(), limits.tick)?;
@@ -201,17 +183,15 @@ impl<'id> Server<'id> {
             checking: None,
             storing: None,
             peers,
-            candidates,
+            candidates: VecDeque::new(),
             domain: Rc::new(Domain),
             next_client: 0,
             accept: AcceptState::default(),
             subscription,
             revision: sample.revision,
             alarm: None,
-            alarm_at: None,
             native: Box::pin(tokio::time::sleep_until(tick)),
             tick,
-            cursor: 0,
             turn: 0,
             accept_first: false,
             network_first: false,
@@ -260,11 +240,11 @@ impl<'id> Server<'id> {
             observe(Event::Rejected(address));
             return Ok(None);
         }
-        let Some(index) = self.peers.iter().position(Option::is_none) else {
+        if self.peers.is_full() {
             drop(connection);
             observe(Event::Capacity);
             return Ok(None);
-        };
+        }
         let now = match self.ports.clock.sample() {
             Ok(sample) => sample.now.as_micros(),
             Err(error) => {
@@ -276,47 +256,53 @@ impl<'id> Server<'id> {
         let first_bound = bound(now, self.limits.first_input)?;
         let serial = self.next_client.checked_add(1).ok_or(Fault::Overflow)?;
         let io = Framed::new(connection, frame_limits(self.limits))?;
-        let client = Client {
-            domain: self.domain.clone(),
-            serial,
+        let slot = match self.peers.insert(serial, io, first_bound) {
+            Ok(slot) => slot,
+            Err(Fault::Capacity) => {
+                observe(Event::Capacity);
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
         };
+        let client = self.client(slot, serial);
         self.next_client = serial;
-        self.peers[index] = Some(Peer {
-            client: client.clone(),
-            io,
-            next_request: 0,
-            busy: None,
-            first: true,
-            first_bound,
-            input: None,
-            output: None,
-        });
         self.report.accepted = self.report.accepted.saturating_add(1);
         observe(Event::Accepted(client.clone()));
         Ok(Some(client))
     }
-    fn index(&self, client: &Client) -> Option<usize> {
-        self.peers
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| &p.client == client))
+    fn client(&self, slot: PackedSlot, serial: u64) -> Client {
+        Client {
+            domain: self.domain.clone(),
+            serial,
+            slot,
+        }
     }
-    fn close_index(
+    fn client_slot(&self, client: &Client) -> Option<PackedSlot> {
+        (Rc::ptr_eq(&self.domain, &client.domain)
+            && self
+                .peers
+                .get(client.slot)
+                .is_some_and(|p| p.serial == client.serial))
+        .then_some(client.slot)
+    }
+    fn close_slot(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         cause: CloseCause,
         observe: &mut impl FnMut(Event<'id>),
     ) {
-        if let Some(mut peer) = self.peers[index].take() {
+        if let Some(mut peer) = self.peers.remove(slot) {
             peer.io.retire();
             self.accept.client_closed();
+            let client = self.client(slot, peer.serial);
             if let Some(checking) = &mut self.checking
-                && matches!(&checking.candidate.origin,Origin::App{client,..} if client==&peer.client)
+                && matches!(&checking.origin, Origin::App { client: owner, .. } if owner == &client)
             {
                 checking.retired = true;
                 let _canceled = self.verifier.cancel(&checking.job);
             }
             self.report.closed = self.report.closed.saturating_add(1);
-            observe(Event::Closed(peer.client, cause));
+            observe(Event::Closed(client, cause));
         }
     }
     /// Close only this original accepted MQ, independent of all clock ports.
@@ -325,8 +311,8 @@ impl<'id> Server<'id> {
         client: &Client,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Error> {
-        let index = self.index(client).ok_or(Fault::Stale)?;
-        self.close_index(index, CloseCause::Shutdown, observe);
+        let slot = self.client_slot(client).ok_or(Fault::Stale)?;
+        self.close_slot(slot, CloseCause::Shutdown, observe);
         Ok(())
     }
     fn queue_response(
@@ -336,34 +322,27 @@ impl<'id> Server<'id> {
         response: ipc::Response,
         now: Option<u64>,
     ) -> Result<(), Error> {
-        let Some(index) = self.index(client) else {
+        let Some(slot) = self.client_slot(client) else {
             return Ok(());
         };
-        let peer = self.peers[index].as_mut().ok_or(Fault::Stale)?;
+        let peer = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
         if peer.busy.is_some_and(|old| old != request) {
             return Err(Fault::Stale.into());
         }
-        peer.io.reserve(ipc::RESPONSE_BYTES, Class::Ordinary)?;
-        let mut frame = Vec::new();
-        frame
-            .try_reserve_exact(ipc::RESPONSE_BYTES)
-            .map_err(|_| Fault::Capacity)?;
-        frame.resize(ipc::RESPONSE_BYTES, 0);
-        response.encode(&mut frame)?;
         let output = bound(now.ok_or(Fault::NotReady)?, self.limits.output_lifetime)?;
-        peer.io
-            .enqueue_owned(
-                gnunet_service_runtime::framing::OwnedFrame::new(frame),
-                Write {
-                    client: client.serial,
-                    request,
-                    response,
-                },
-                Class::Ordinary,
-            )
-            .map_err(|r| Error::Fault(r.reason))?;
+        peer.io.send_queue().enqueue_encoded(
+            ipc::RESPONSE_BYTES,
+            Write {
+                client: client.serial,
+                request,
+                response,
+            },
+            Class::Ordinary,
+            |bytes| response.encode(bytes),
+        )?;
         peer.busy = None;
-        peer.output = Some(output);
+        self.peers.set_output(slot, Some(output))?;
+        self.peers.schedule(slot);
         Ok(())
     }
     fn reply_origin(
@@ -384,34 +363,37 @@ impl<'id> Server<'id> {
         observe: &mut impl FnMut(Event<'id>),
     ) {
         if let Origin::App { client, .. } = origin
-            && let Some(index) = self.index(client)
+            && let Some(slot) = self.client_slot(client)
         {
-            self.close_index(index, CloseCause::Protocol(cause), observe)
+            self.close_slot(slot, CloseCause::Protocol(cause), observe)
         }
+    }
+    fn can_verify(&self) -> bool {
+        self.checking.is_none()
+            && self.storing.is_none()
+            && self.verifier.available()
+            && !self.inventory.is_blocked()
     }
     fn admit_check(
         &mut self,
         candidate: Candidate<'id>,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        if self.storing.is_some()
-            || self.checking.is_some()
-            || !self.verifier.available()
-            || self.inventory.blocked
-        {
+        if !self.can_verify() {
             return Ok(false);
         }
+        let Candidate {
+            certificate,
+            origin,
+            bound,
+        } = candidate;
         let job = self
             .verifier
-            .submit(
-                candidate.certificate.clone(),
-                candidate.until,
-                candidate.hard,
-            )
+            .submit(certificate, bound.until, bound.hard)
             .map_err(|r| Error::Fault(r.reason))?;
         self.report.verification_jobs = self.report.verification_jobs.saturating_add(1);
         observe(Event::VerificationQueued(job.clone()));
-        observe(Event::Input(match &candidate.origin {
+        observe(Event::Input(match &origin {
             Origin::App { client, request } => InputSource::Application(client.clone(), *request),
             Origin::Core { epoch, peer } => InputSource::Core(*epoch, *peer),
             Origin::Union {
@@ -423,7 +405,8 @@ impl<'id> Server<'id> {
         self.checking = Some(Checking {
             job,
             retired: false,
-            candidate,
+            origin,
+            bound,
         });
         self.network_first = !self.network_first;
         Ok(true)
@@ -433,15 +416,11 @@ impl<'id> Server<'id> {
         now: u64,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        if self.checking.is_some()
-            || self.storing.is_some()
-            || self.inventory.blocked
-            || self.stopping.is_some()
-        {
+        if self.stopping.is_some() || !self.can_verify() {
             return Ok(false);
         }
         while let Some(candidate) = self.candidates.pop_front() {
-            if Instant::now() >= candidate.hard || now >= candidate.until {
+            if Instant::now() >= candidate.bound.hard || now >= candidate.bound.until {
                 continue;
             }
             if self
@@ -465,8 +444,8 @@ impl<'id> Server<'id> {
         if job != checking.job {
             return Err(Fault::Stale.into());
         }
-        if let Origin::App { client, .. } = &checking.candidate.origin
-            && self.index(client).is_none()
+        if let Origin::App { client, .. } = &checking.origin
+            && self.client_slot(client).is_none()
         {
             return Ok(());
         }
@@ -478,58 +457,46 @@ impl<'id> Server<'id> {
                     .revoked(checked.certificate().proof()?.public()?)
                 {
                     return self.reply_origin(
-                        &checking.candidate.origin,
+                        &checking.origin,
                         ipc::Response::Revoke(0),
                         Some(now),
                     );
                 }
-                if Instant::now() >= checking.candidate.hard || now >= checking.candidate.until {
-                    self.invalid_origin(&checking.candidate.origin, Fault::Deadline, observe);
+                if Instant::now() >= checking.bound.hard || now >= checking.bound.until {
+                    self.invalid_origin(&checking.origin, Fault::Deadline, observe);
                     return Ok(());
                 }
-                let planned = match self.inventory.plan(*checked, self.policy, now) {
+                let (body, planned) = match self.inventory.plan(*checked, self.policy, now) {
                     Ok(plan) => plan,
                     Err(Fault::Capacity) => {
-                        self.reply_origin(
-                            &checking.candidate.origin,
-                            ipc::Response::Revoke(1),
-                            Some(now),
-                        )?;
+                        self.reply_origin(&checking.origin, ipc::Response::Revoke(1), Some(now))?;
                         observe(Event::Capacity);
                         return Ok(());
                     }
                     Err(e) => {
-                        self.invalid_origin(&checking.candidate.origin, e, observe);
+                        self.invalid_origin(&checking.origin, e, observe);
                         return Ok(());
                     }
                 };
-                let image = self.inventory.image(&planned.records)?;
-                let expected = self.inventory.generation;
                 let job = self
                     .storage
-                    .submit(expected, image)
+                    .submit(self.inventory.generation(), body)
                     .map_err(|(e, _)| Error::Fault(e))?;
                 observe(Event::StoreQueued(job.clone()));
                 self.storing = Some(Storing {
                     job,
-                    origin: checking.candidate.origin,
+                    origin: checking.origin,
                     planned,
-                    expected,
-                    bound: Bound {
-                        until: checking.candidate.until,
-                        hard: checking.candidate.hard,
-                    },
+                    bound: checking.bound,
                 });
             }
             verification::Outcome::Clock(e) => return Err(Error::Clock(e)),
-            verification::Outcome::Fault(e) => {
-                self.invalid_origin(&checking.candidate.origin, e, observe)
-            }
+            verification::Outcome::Fault(e) => self.invalid_origin(&checking.origin, e, observe),
             verification::Outcome::Invalid => {
-                self.invalid_origin(&checking.candidate.origin, Fault::Authentication, observe)
+                self.invalid_origin(&checking.origin, Fault::Authentication, observe)
             }
             verification::Outcome::Deadline | verification::Outcome::Cancelled => {
-                self.invalid_origin(&checking.candidate.origin, Fault::Deadline, observe)
+                self.invalid_origin(&checking.origin, Fault::Deadline, observe)
             }
         }
         Ok(())
@@ -542,53 +509,54 @@ impl<'id> Server<'id> {
     ) -> Result<(), Error> {
         let pending = self.storing.take().ok_or(Fault::Stale)?;
         let (job, result) = completion.into_parts();
-        if job != pending.job || job.namespace() != Namespace::Revocation {
-            return Err(Fault::Stale.into());
-        }
-        match result {
-            Ok(committed) => {
-                let expected = pending.expected.checked_add(1).ok_or(Fault::Overflow)?;
-                if committed.namespace() != Namespace::Revocation
-                    || committed.generation() != expected
-                {
-                    return Err(Fault::OutcomeUnknown.into());
-                }
-                self.inventory.publish(pending.planned)?;
-                self.inventory.generation = committed.generation();
+        let outcome = if job != pending.job || job.namespace() != Namespace::Revocation {
+            Err(Fault::OutcomeUnknown.into())
+        } else {
+            result.map_err(Error::Storage).and_then(|committed| {
+                self.inventory.publish(pending.planned, committed)?;
+                Ok(committed.generation())
+            })
+        };
+        match outcome {
+            Ok(generation) => {
                 self.report.commits = self.report.commits.saturating_add(1);
-                observe(Event::Committed(committed.generation()));
+                observe(Event::Committed(generation));
                 self.reply_origin(&pending.origin, ipc::Response::Revoke(0), now)?;
             }
-            Err(failure) => {
-                self.inventory.blocked = true;
-                self.stopping = Some(ShutdownMode::Soft);
-                let unknown = failure.exposure == Exposure::Unknown;
-                if unknown {
-                    self.close_all_with(CloseCause::StorageUnknown, observe)
-                } else {
-                    self.reply_origin(&pending.origin, ipc::Response::Revoke(1), now)?;
-                }
+            Err(error) => {
+                let unknown = match &error {
+                    Error::Storage(failure) => failure.exposure == Exposure::Unknown,
+                    _ => true,
+                };
+                self.inventory.fence();
+                self.request_shutdown(ShutdownMode::Soft, observe);
+                self.storage.request_stop();
                 if self.failure.is_none() {
-                    self.failure = Some(Error::Storage(failure))
+                    self.failure = Some(error);
                 }
+                let reply = if unknown {
+                    self.close_all_with(CloseCause::StorageUnknown, observe);
+                    Ok(())
+                } else {
+                    self.reply_origin(&pending.origin, ipc::Response::Revoke(1), now)
+                };
                 if let Err(e) = self.network.close(observe)
                     && self.network_failure.is_none()
                 {
                     self.network_failure = Some(e)
                 }
+                reply?;
             }
         }
         Ok(())
     }
     fn service_input(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         now: u64,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        let Some(peer) = &self.peers[index] else {
-            return Ok(false);
-        };
+        let peer = self.peers.get(slot).ok_or(Fault::Stale)?;
         if peer.busy.is_some() || peer.io.queued_frames() != 0 || self.stopping.is_some() {
             return Ok(false);
         }
@@ -598,12 +566,11 @@ impl<'id> Server<'id> {
         let request = match ipc::Request::decode(frame) {
             Ok(request) => request,
             Err(e) => {
-                self.close_index(index, CloseCause::Protocol(e), observe);
+                self.close_slot(slot, CloseCause::Protocol(e), observe);
                 return Ok(true);
             }
         };
         let order = peer.next_request.checked_add(1).ok_or(Fault::Overflow)?;
-        let client = peer.client.clone();
         let immediate = match request {
             ipc::Request::Query(public) => Some(ipc::Response::Query(u32::from(
                 !self.inventory.revoked(public),
@@ -614,70 +581,65 @@ impl<'id> Server<'id> {
             _ => None,
         };
         if let Some(response) = immediate {
-            self.peers[index]
-                .as_ref()
-                .ok_or(Fault::Stale)?
-                .io
+            let client = self.client(slot, peer.serial);
+            peer.io
                 .capacity(ipc::RESPONSE_BYTES, Class::Ordinary)
                 .then_some(())
                 .ok_or(Fault::Capacity)?;
             self.queue_response(&client, order, response, Some(now))?;
-            let peer = self.peers[index].as_mut().ok_or(Fault::Stale)?;
+            let peer = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
             peer.next_request = order;
-            peer.first = false;
-            peer.input = None;
-            peer.io.release_frame();
+            self.peers.release_input(slot)?;
             return Ok(true);
         }
-        if self.checking.is_some() || self.storing.is_some() || !self.verifier.available() {
+        if !self.can_verify() {
+            self.peers.wait_for_verifier(slot);
             return Ok(false);
         }
         let ipc::Request::Revoke(proof) = request else {
             return Err(Fault::Malformed.into());
         };
         let certificate = Certificate::copy(proof);
-        let target = peer.input.ok_or(Fault::Stale)?;
         let candidate = Candidate {
             certificate,
             origin: Origin::App {
-                client: client.clone(),
+                client: self.client(slot, peer.serial),
                 request: order,
             },
-            until: target.until,
-            hard: target.hard,
+            bound: peer.input_bound()?,
         };
         if self.admit_check(candidate, observe)? {
-            let peer = self.peers[index].as_mut().ok_or(Fault::Stale)?;
+            let peer = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
             peer.next_request = order;
             peer.busy = Some(order);
-            peer.input = None;
-            peer.first = false;
-            peer.io.release_frame();
+            self.peers.release_input(slot)?;
             return Ok(true);
         }
         Ok(false)
     }
     fn peer_io(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         cx: &mut Context<'_>,
         now: u64,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        let Some(peer) = &mut self.peers[index] else {
-            return Ok(false);
-        };
+        let peer = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
+        if self.stopping.is_some() && peer.busy.is_none() && peer.io.queued_frames() == 0 {
+            self.close_slot(slot, CloseCause::Shutdown, observe);
+            return Ok(true);
+        }
         if peer.io.queued_frames() != 0 {
             match peer.io.poll_write(cx) {
                 Poll::Ready(Ok(write)) => {
-                    if write.origin.client != peer.client.serial {
+                    if write.origin.client != peer.serial {
                         return Err(Fault::Stale.into());
                     }
                     if write.complete {
-                        peer.output = None;
+                        self.peers.set_output(slot, None)?;
                         self.report.replies = self.report.replies.saturating_add(1);
                         observe(Event::Written(
-                            peer.client.clone(),
+                            self.client(slot, write.origin.client),
                             write.origin.request,
                             write.origin.response,
                         ))
@@ -685,7 +647,7 @@ impl<'id> Server<'id> {
                     return Ok(true);
                 }
                 Poll::Ready(Err(e)) => {
-                    self.close_index(index, CloseCause::Io(e), observe);
+                    self.close_slot(slot, CloseCause::Io(e), observe);
                     return Ok(true);
                 }
                 Poll::Pending => {}
@@ -694,41 +656,30 @@ impl<'id> Server<'id> {
         if peer.io.frame().is_none() && self.stopping.is_none() {
             match peer.io.poll_read(cx) {
                 Poll::Ready(Ok(ReadStep::Eof)) => {
-                    self.close_index(index, CloseCause::Eof, observe);
+                    self.close_slot(slot, CloseCause::Eof, observe);
                     return Ok(true);
                 }
                 Poll::Ready(Err(e)) => {
-                    self.close_index(index, CloseCause::Io(e), observe);
+                    self.close_slot(slot, CloseCause::Io(e), observe);
                     return Ok(true);
                 }
                 Poll::Ready(Ok(ReadStep::Progress { complete, .. })) => {
-                    if peer.input.is_none() {
-                        peer.input = Some(bound(now, self.limits.operation_lifetime)?)
-                    }
-                    if complete {
-                        peer.first = false;
-                    }
+                    self.peers
+                        .received(slot, complete, now, self.limits.operation_lifetime)?;
                     return Ok(true);
                 }
                 Poll::Pending => {}
             }
         }
-        self.service_input(index, now, observe)
+        self.service_input(slot, now, observe)
     }
     fn close_all_with(&mut self, cause: CloseCause, observe: &mut impl FnMut(Event<'id>)) {
-        // Use only reproducible non-IO reasons here; each individual native IO
-        // cause is retained by close_index rather than cloned or replaced.
-        let kind = match cause {
-            CloseCause::StorageUnknown => 0,
-            CloseCause::Clock => 1,
-            _ => 2,
-        };
-        for index in 0..self.peers.len() {
-            self.close_index(
-                index,
-                match kind {
-                    0 => CloseCause::StorageUnknown,
-                    1 => CloseCause::Clock,
+        while let Some(slot) = self.peers.last_slot() {
+            self.close_slot(
+                slot,
+                match cause {
+                    CloseCause::StorageUnknown => CloseCause::StorageUnknown,
+                    CloseCause::Clock => CloseCause::Clock,
                     _ => CloseCause::Shutdown,
                 },
                 observe,
@@ -748,16 +699,18 @@ impl<'id> Server<'id> {
         {
             self.network_failure = Some(e)
         }
-        self.candidates.clear();
+        self.candidates = VecDeque::new();
         self.verifier.request_stop();
         self.storage.request_stop();
     }
     /// Stop acceptance. Soft mode drains original work/output under their fixed
     /// bounds; Immediate closes MQs and requests between-step verifier cancel.
     pub fn request_shutdown(&mut self, mode: ShutdownMode, observe: &mut impl FnMut(Event<'id>)) {
-        self.stopping = Some(mode);
         if mode == ShutdownMode::Immediate {
-            self.close_all(observe)
+            self.close_all(observe);
+        } else if self.stopping.is_none() {
+            self.stopping = Some(mode);
+            self.peers.schedule_all();
         }
     }
     fn native_expiry(
@@ -766,84 +719,79 @@ impl<'id> Server<'id> {
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Error> {
         let at = Instant::now();
-        for index in 0..self.peers.len() {
-            let expired = self.peers[index].as_ref().is_some_and(|p| {
-                p.first
-                    && (at >= p.first_bound.hard
-                        || now.is_some_and(|now| now >= p.first_bound.until))
-                    || p.input
-                        .is_some_and(|b| at >= b.hard || now.is_some_and(|now| now >= b.until))
-                    || p.output
-                        .is_some_and(|b| at >= b.hard || now.is_some_and(|now| now >= b.until))
-            });
-            if expired {
-                self.close_index(index, CloseCause::Deadline, observe)
+        let expired = |b: Bound| at >= b.hard || now.is_some_and(|now| now >= b.until);
+        while let Some((_, slot)) = self.peers.native_due().filter(|(due, _)| at >= *due) {
+            self.close_slot(slot, CloseCause::Deadline, observe);
+        }
+        if let Some(now) = now {
+            while let Some((_, slot)) = self.peers.logical_due().filter(|(due, _)| now >= *due) {
+                self.close_slot(slot, CloseCause::Deadline, observe);
             }
         }
         let expired_check = self
             .checking
             .as_ref()
-            .filter(|c| {
-                !c.retired
-                    && (at >= c.candidate.hard || now.is_some_and(|now| now >= c.candidate.until))
-            })
-            .map(|c| (c.job.clone(), c.candidate.origin.clone()));
+            .filter(|c| !c.retired && expired(c.bound))
+            .map(|c| (c.job.clone(), c.origin.clone()));
         if let Some((job, origin)) = expired_check {
             if let Some(check) = &mut self.checking {
                 check.retired = true;
             }
             let _cancel = self.verifier.cancel(&job);
             if let Origin::App { client, .. } = origin
-                && let Some(index) = self.index(&client)
+                && let Some(slot) = self.client_slot(&client)
             {
-                self.close_index(index, CloseCause::Deadline, observe)
+                self.close_slot(slot, CloseCause::Deadline, observe)
             }
         }
-        let expired_store = self
-            .storing
-            .as_ref()
-            .filter(|s| at >= s.bound.hard || now.is_some_and(|now| now >= s.bound.until))
-            .and_then(|s| match &s.origin {
-                Origin::App { client, .. } => Some(client.clone()),
-                _ => None,
-            });
-        if let Some(client) = expired_store
-            && let Some(index) = self.index(&client)
-        {
-            self.close_index(index, CloseCause::Deadline, observe)
+        let expired_store =
+            self.storing
+                .as_ref()
+                .filter(|s| expired(s.bound))
+                .and_then(|s| match &s.origin {
+                    Origin::App { client, .. } => self.client_slot(client),
+                    _ => None,
+                });
+        if let Some(slot) = expired_store {
+            self.close_slot(slot, CloseCause::Deadline, observe)
         }
         self.network.expire_native(observe)
     }
     fn target(&self) -> Option<u64> {
         self.peers
-            .iter()
-            .flatten()
-            .flat_map(|p| {
-                p.first
-                    .then_some(p.first_bound.until)
-                    .into_iter()
-                    .chain(p.input.map(|b| b.until))
-                    .chain(p.output.map(|b| b.until))
-            })
-            .chain(self.checking.as_ref().filter(|c|!c.retired).map(|c| c.candidate.until))
-            .chain(self.storing.as_ref().filter(|s|matches!(&s.origin,Origin::App{client,..} if self.index(client).is_some())).map(|s|s.bound.until))
+            .logical_due()
+            .map(|(due, _)| due)
+            .into_iter()
+            .chain(
+                self.checking
+                    .as_ref()
+                    .filter(|c| !c.retired)
+                    .map(|c| c.bound.until),
+            )
+            .chain(self.store_bound().map(|b| b.until))
             .min()
     }
     fn native_target(&self) -> Instant {
         self.peers
-            .iter()
-            .flatten()
-            .flat_map(|p| {
-                p.first
-                    .then_some(p.first_bound.hard)
-                    .into_iter()
-                    .chain(p.input.map(|b| b.hard))
-                    .chain(p.output.map(|b| b.hard))
-            })
-            .chain(self.checking.as_ref().filter(|c|!c.retired).map(|c| c.candidate.hard))
-            .chain(self.storing.as_ref().filter(|s|matches!(&s.origin,Origin::App{client,..} if self.index(client).is_some())).map(|s|s.bound.hard))
+            .native_due()
+            .map(|(due, _)| due)
+            .into_iter()
+            .chain(
+                self.checking
+                    .as_ref()
+                    .filter(|c| !c.retired)
+                    .map(|c| c.bound.hard),
+            )
+            .chain(self.store_bound().map(|b| b.hard))
             .chain(self.network.next_native())
             .fold(self.tick, Instant::min)
+    }
+    fn store_bound(&self) -> Option<Bound> {
+        let storing = self.storing.as_ref()?;
+        let Origin::App { client, .. } = &storing.origin else {
+            return None;
+        };
+        self.client_slot(client).map(|_| storing.bound)
     }
     fn poll_inner(
         &mut self,
@@ -853,7 +801,8 @@ impl<'id> Server<'id> {
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
         self.native_expiry(None, observe)?;
-        let at = wait.map_or(self.native_target(), |wait| wait.min(self.native_target()));
+        let target = self.native_target();
+        let at = wait.map_or(target, |wait| wait.min(target));
         self.native.as_mut().reset(at);
         if self.native.as_mut().poll(cx).is_ready() {
             self.tick = plus(Instant::now(), self.limits.tick)?;
@@ -875,28 +824,28 @@ impl<'id> Server<'id> {
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        if let Some(target) = self.target() {
-            if self.alarm_at != Some(target) {
-                self.alarm = Some(Box::pin(
-                    Deadline::at(
-                        self.ports.clock.clone(),
-                        gnunet_types::AbsoluteTime::from_micros(target),
-                    )
-                    .map_err(Error::Clock)?,
-                ));
-                self.alarm_at = Some(target)
-            }
-            if let Some(alarm) = &mut self.alarm {
-                match alarm.as_mut().poll(cx) {
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(Error::Clock(e))),
-                    Poll::Ready(Ok(())) => {
-                        self.alarm = None;
-                        self.alarm_at = None;
-                        cx.waker().wake_by_ref();
-                        return Poll::Pending;
-                    }
-                    Poll::Pending => {}
+        let target = self.target();
+        if self.alarm.as_ref().map(|(at, _)| *at) != target {
+            self.alarm = if let Some(at) = target {
+                let deadline = Deadline::at(
+                    self.ports.clock.clone(),
+                    gnunet_types::AbsoluteTime::from_micros(at),
+                )
+                .map_err(Error::Clock)?;
+                Some((at, Box::pin(deadline)))
+            } else {
+                None
+            };
+        }
+        if let Some((_, alarm)) = &mut self.alarm {
+            match alarm.as_mut().poll(cx) {
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(Error::Clock(e))),
+                Poll::Ready(Ok(())) => {
+                    self.alarm = None;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
+                Poll::Pending => {}
             }
         }
         if wait.is_some_and(|at| Instant::now() >= at) {
@@ -929,21 +878,12 @@ impl<'id> Server<'id> {
             }
             _ => {}
         }
-        if self.stopping.is_some() {
-            for index in 0..self.peers.len() {
-                if self.peers[index]
-                    .as_ref()
-                    .is_some_and(|p| p.busy.is_none() && p.io.queued_frames() == 0)
-                {
-                    self.close_index(index, CloseCause::Shutdown, observe)
-                }
-            }
-            if self.peers.iter().all(Option::is_none)
-                && self.checking.is_none()
-                && self.storing.is_none()
-            {
-                return Poll::Ready(Ok(Progress::Stopped));
-            }
+        if self.stopping.is_some()
+            && self.peers.is_empty()
+            && self.checking.is_none()
+            && self.storing.is_none()
+        {
+            return Poll::Ready(Ok(Progress::Stopped));
         }
         if self.stopping.is_none() && self.network_first && self.admit_network(now, observe)? {
             return Poll::Ready(Ok(Progress::Activity));
@@ -976,12 +916,21 @@ impl<'id> Server<'id> {
             return Ok(false);
         }
         if let Poll::Ready(result) = self.network.poll(cx, &self.inventory, now, wait, observe) {
-            if let Some(mut candidate) = result? {
-                let target = bound(now, self.limits.operation_lifetime)?;
-                candidate.until = target.until;
-                candidate.hard = target.hard;
-                if self.candidates.len() < self.limits.network_inputs {
-                    self.candidates.push_back(candidate)
+            if let Some(input) = result? {
+                let queued = self.candidates.len();
+                let limit = self.limits.network_inputs;
+                if queued < limit
+                    && (queued < self.candidates.capacity()
+                        || self
+                            .candidates
+                            .try_reserve_exact(queued.max(1).min(limit - queued))
+                            .is_ok())
+                {
+                    self.candidates.push_back(Candidate {
+                        certificate: input.certificate,
+                        origin: input.origin,
+                        bound: bound(now, self.limits.operation_lifetime)?,
+                    });
                 } else {
                     self.report.network_capacity_drops =
                         self.report.network_capacity_drops.saturating_add(1);
@@ -998,11 +947,18 @@ impl<'id> Server<'id> {
         now: u64,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        for offset in 0..self.peers.len() {
-            let index = (self.cursor + offset) % self.peers.len();
-            if self.peer_io(index, cx, now, observe)? {
-                self.cursor = (index + 1) % self.peers.len();
-                return Ok(true);
+        if self.stopping.is_none() && self.can_verify() {
+            self.peers.resume_waiter();
+        }
+        if self.peers.begin(cx.waker()) {
+            while let Some((slot, wake)) = self.peers.next_ready() {
+                if self.peer_io(slot, &mut Context::from_waker(&wake), now, observe)? {
+                    self.peers.schedule(slot);
+                    return Ok(true);
+                }
+            }
+            if self.peers.has_ready() {
+                cx.waker().wake_by_ref();
             }
         }
         Ok(false)
@@ -1013,8 +969,7 @@ impl<'id> Server<'id> {
         listeners: &[Listener<'_>],
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        if self.stopping.is_some() || !self.accept.ready() || self.peers.iter().all(Option::is_some)
-        {
+        if self.stopping.is_some() || !self.accept.ready() || self.peers.is_full() {
             return Ok(false);
         }
         for offset in 0..listeners.len() {
@@ -1076,7 +1031,7 @@ impl<'id> Server<'id> {
             self.failure = Some(e)
         }
         if self.storing.is_some() {
-            self.inventory.blocked = true;
+            self.inventory.fence();
             if self.failure.is_none() {
                 self.failure = Some(Fault::OutcomeUnknown.into())
             }
@@ -1097,11 +1052,7 @@ impl<'id> Server<'id> {
 
 impl Drop for Server<'_> {
     fn drop(&mut self) {
-        for slot in &mut self.peers {
-            if let Some(mut peer) = slot.take() {
-                peer.io.retire();
-            }
-        }
+        self.peers.retire_sockets();
         let _network = self.network.close(&mut |_| {});
         self.verifier.request_stop();
         self.storage.request_stop();

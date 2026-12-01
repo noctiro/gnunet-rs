@@ -6,7 +6,7 @@ use gnunet_crypto::{
     gns::{self, EdkeyDerivedSecret, EdkeySecret},
     hash512, hkdf_gnunet,
 };
-use gnunet_session_crypto::aead::{xchacha20poly1305_open, xchacha20poly1305_seal};
+use gnunet_session_crypto::aead::{Payload, open_xchacha, xchacha20poly1305_seal};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -267,19 +267,17 @@ impl<'a> Context<'a> {
         if !bool::from(wire[72..104].ct_eq(&self.public)) {
             return Err(Error::Authentication);
         }
-        let length = block.bytes.len() - HEADER_BYTES - TAG_BYTES;
-        if plaintext.len() < length {
-            return Err(Error::Capacity);
-        }
-        let target = &mut plaintext[..length];
-        target.copy_from_slice(&wire[HEADER_BYTES..wire.len() - TAG_BYTES]);
-        let tag: &[u8; TAG_BYTES] = wire[wire.len() - TAG_BYTES..]
-            .try_into()
-            .map_err(|_| Error::Framing)?;
-        xchacha20poly1305_open(&self.material.key, &self.material.nonce, &[], target, tag)
+        let (ciphertext, tag) = block.bytes[HEADER_BYTES..]
+            .split_last_chunk::<TAG_BYTES>()
+            .ok_or(Error::Framing)?;
+        let target = plaintext
+            .get_mut(..ciphertext.len())
+            .ok_or(Error::Capacity)?;
+        let payload = Payload::separate(ciphertext, target).map_err(Error::Crypto)?;
+        let bytes = open_xchacha(&self.material.key, &self.material.nonce, &[], payload, tag)
             .map_err(Error::Crypto)?;
         Ok(Plaintext {
-            bytes: target,
+            bytes,
             query: self.query,
             kind: self.kind,
             limits: self.limits,
@@ -514,9 +512,25 @@ impl<'a> Publisher<'a> {
         metadata: Option<&metadata::Plan<'_>>,
         output: &'o mut [u8],
     ) -> Result<Sealed<'o>, Error> {
+        self.seal_encoded(
+            update,
+            uri,
+            metadata.map(metadata::Encoding::Planned),
+            output,
+        )
+    }
+
+    /// Seal a local selection or reuse a complete validated encoding verbatim.
+    /// The metadata wire budget and output guarantees are those of [`Self::seal`].
+    pub fn seal_encoded<'o>(
+        &self,
+        update: &[u8],
+        uri: Uri<'_>,
+        metadata: Option<metadata::Encoding<'_>>,
+        output: &'o mut [u8],
+    ) -> Result<Sealed<'o>, Error> {
         let budget = self.metadata_budget(update, uri)?;
-        let selection = metadata.map(metadata::Plan::report);
-        let md_len = selection.map_or(0, |report| report.wire_bytes);
+        let md_len = metadata.map_or(0, metadata::Encoding::wire_bytes);
         if md_len > budget {
             return Err(Error::Limit);
         }
@@ -538,8 +552,9 @@ impl<'a> Publisher<'a> {
             at += uri_len;
             target[at] = 0;
             at += 1;
-            if let Some(plan) = metadata {
-                plan.write(&mut target[at..at + md_len])
+            if let Some(metadata) = metadata {
+                metadata
+                    .write(&mut target[at..at + md_len])
                     .map_err(Error::Metadata)?;
             }
             let end = length - TAG_BYTES;
@@ -569,7 +584,7 @@ impl<'a> Publisher<'a> {
         Ok(Sealed {
             bytes: target,
             query: self.context.query,
-            selection,
+            selection: metadata.and_then(metadata::Encoding::selection),
         })
     }
 }
@@ -590,7 +605,7 @@ impl Sealed<'_> {
     pub const fn query(&self) -> &[u8; 64] {
         &self.query
     }
-    /// Exact local metadata PART/Full report; None means metadata was absent.
+    /// Exact local metadata PART/Full report, when a local plan was supplied.
     #[must_use]
     pub const fn metadata_selection(&self) -> Option<metadata::Report> {
         self.selection

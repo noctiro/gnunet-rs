@@ -1,17 +1,13 @@
 //! Exactly one explicit bounded disk worker. The caller owns start/drain/join.
-//! Canonical secret state stays in the pure service; only one zeroizing owned
-//! serialized snapshot crosses this original worker's channel.
-use crate::backend::{Committed, Failure, Namespace, Store};
+//! Commands carry immutable cuts or exact selected-object identifiers.
+use crate::backend::{Body, Committed, Failure, Namespace, ObjectId, SnapshotCut, Store};
 use gnunet_types::Error;
 use std::{
-    sync::{
-        Arc,
-        mpsc::{self, SyncSender},
-    },
+    sync::Arc,
     task::{Context, Poll},
     thread::{self, JoinHandle},
 };
-use tokio::sync::mpsc as async_mpsc;
+use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 /// One actual original worker admission, private domain and checked serial.
 #[derive(Clone, Debug)]
@@ -41,21 +37,58 @@ impl Job {
         self.serial
     }
 }
-struct Command {
+struct WriteCut {
     job: Job,
     expected: u64,
-    body: Zeroizing<Vec<u8>>,
+    cut: SnapshotCut,
+}
+
+enum Command {
+    Write(WriteCut),
+    Read {
+        object: ObjectId,
+        reply: oneshot::Sender<ObjectRead>,
+    },
+}
+
+fn admission_error<T>(error: mpsc::error::TrySendError<T>) -> Error {
+    match error {
+        mpsc::error::TrySendError::Full(_) => Error::WouldBlock,
+        mpsc::error::TrySendError::Closed(_) => Error::Closed,
+    }
+}
+
+/// Result of reading one immutable object selected by the held root. A later
+/// write can replace it; the consumer checks selection again before use.
+pub struct ObjectRead {
+    object: ObjectId,
+    result: Result<Zeroizing<Vec<u8>>, Failure>,
+}
+
+impl ObjectRead {
+    /// Consume the original object identity and checked read result.
+    pub fn into_parts(self) -> (ObjectId, Result<Zeroizing<Vec<u8>>, Failure>) {
+        (self.object, self.result)
+    }
 }
 /// A private actual worker result. No arbitrary successful constructor is exposed.
 pub struct Completion {
     job: Job,
     result: Result<Committed, Arc<Failure>>,
+    selected: Option<ObjectId>,
 }
 impl Completion {
     /// Actual original job from the one owned worker channel.
     #[must_use]
     pub fn job(&self) -> &Job {
         &self.job
+    }
+
+    /// Exact original object written and selected by this cut. An ordinary
+    /// checkpoint carries existing selections forward without minting an ID.
+    #[must_use]
+    pub const fn selected_object(&self) -> Option<&ObjectId> {
+        self.selected.as_ref()
     }
     /// Consume original physical persistence outcome, with no secret payload.
     pub fn into_parts(self) -> (Job, Result<Committed, Arc<Failure>>) {
@@ -79,37 +112,58 @@ pub struct Stopped {
 pub struct Worker {
     namespace: Namespace,
     domain: Arc<()>,
-    sender: Option<SyncSender<Command>>,
-    receiver: async_mpsc::Receiver<Completion>,
+    sender: Option<mpsc::Sender<Command>>,
+    receiver: mpsc::Receiver<Completion>,
     thread: Option<JoinHandle<Stopped>>,
     next: u64,
-    inflight: bool,
+    pending: Pending,
     ended: bool,
+}
+
+enum Pending {
+    Idle,
+    Write,
+    Read(oneshot::Receiver<ObjectRead>),
 }
 impl Worker {
     /// Explicitly start the sole disk thread after configured UID/GID setup.
     pub fn start(mut store: Store) -> Result<Self, std::io::Error> {
         let namespace = store.namespace();
-        let (sender, requests) = mpsc::sync_channel::<Command>(1);
-        let (results, receiver) = async_mpsc::channel(1);
+        let (sender, mut requests) = mpsc::channel::<Command>(1);
+        let (results, receiver) = mpsc::channel(1);
         let domain = Arc::new(());
         let thread = thread::Builder::new()
             .name(namespace.thread_name().into())
             .spawn(move || {
                 let mut completed = 0u64;
-                while let Ok(command) = requests.recv() {
-                    let result = store.commit(command.expected, command.body);
-                    completed = completed.saturating_add(1);
-                    let failed = result.is_err();
-                    if results
-                        .blocking_send(Completion {
-                            job: command.job,
-                            result,
-                        })
-                        .is_err()
-                        || failed
-                    {
-                        break;
+                while let Some(command) = requests.blocking_recv() {
+                    match command {
+                        Command::Write(command) => {
+                            let (result, selected) =
+                                match store.commit_cut_selected(command.expected, command.cut) {
+                                    Ok((receipt, object)) => (Ok(receipt), object),
+                                    Err(error) => (Err(error), None),
+                                };
+                            let failed = result.is_err();
+                            completed = completed.saturating_add(1);
+                            if results
+                                .blocking_send(Completion {
+                                    job: command.job,
+                                    result,
+                                    selected,
+                                })
+                                .is_err()
+                                || failed
+                            {
+                                break;
+                            }
+                        }
+                        Command::Read { object, reply } if !reply.is_closed() => {
+                            let result = store.read_object(&object);
+                            drop(reply.send(ObjectRead { object, result }));
+                            completed = completed.saturating_add(1);
+                        }
+                        Command::Read { .. } => (),
                     }
                 }
                 Stopped {
@@ -126,7 +180,7 @@ impl Worker {
             receiver,
             thread: Some(thread),
             next: 0,
-            inflight: false,
+            pending: Pending::Idle,
             ended: false,
         })
     }
@@ -138,15 +192,22 @@ impl Worker {
     /// Actual original single-command admission capacity, including unobserved result.
     #[must_use]
     pub fn available(&self) -> bool {
-        self.sender.is_some() && !self.inflight && !self.ended
+        self.sender.is_some() && matches!(self.pending, Pending::Idle) && !self.ended
     }
     /// Reserve actual owned body into the original queue. Admission failure
-    /// returns the original zeroizing bytes unchanged; no successful job is minted.
-    pub fn submit(
+    /// returns the original body unchanged; no successful job is minted.
+    pub fn submit(&mut self, expected: u64, body: impl Into<Body>) -> Result<Job, (Error, Body)> {
+        self.submit_cut(expected, SnapshotCut::checkpoint(body))
+            .map_err(|(error, cut)| (error, cut.into_checkpoint()))
+    }
+
+    /// Admit a checkpoint and its immutable object edit as one worker job.
+    /// A refused admission returns the original cut without publishing it.
+    pub fn submit_cut(
         &mut self,
         expected: u64,
-        body: Zeroizing<Vec<u8>>,
-    ) -> Result<Job, (Error, Zeroizing<Vec<u8>>)> {
+        cut: SnapshotCut,
+    ) -> Result<Job, (Error, SnapshotCut)> {
         if !self.available() {
             return Err((
                 if self.sender.is_some() {
@@ -154,11 +215,11 @@ impl Worker {
                 } else {
                     Error::Closed
                 },
-                body,
+                cut,
             ));
         }
         let Some(serial) = self.next.checked_add(1) else {
-            return Err((Error::Overflow, body));
+            return Err((Error::Overflow, cut));
         };
         let job = Job {
             namespace: self.namespace,
@@ -166,21 +227,61 @@ impl Worker {
             serial,
         };
         let Some(sender) = &self.sender else {
-            return Err((Error::Closed, body));
+            return Err((Error::Closed, cut));
         };
-        if let Err(e) = sender.try_send(Command {
+        let permit = match sender.try_reserve() {
+            Ok(permit) => permit,
+            Err(error) => return Err((admission_error(error), cut)),
+        };
+        permit.send(Command::Write(WriteCut {
             job: job.clone(),
             expected,
-            body,
-        }) {
-            return Err(match e {
-                mpsc::TrySendError::Full(c) => (Error::WouldBlock, c.body),
-                mpsc::TrySendError::Disconnected(c) => (Error::Closed, c.body),
-            });
-        }
+            cut,
+        }));
         self.next = serial;
-        self.inflight = true;
+        self.pending = Pending::Write;
         Ok(job)
+    }
+
+    /// Admit one read under the same worker lease as commits. Another read or
+    /// write waits for its completion to be consumed. An admitted read does
+    /// not change the root or its generation.
+    ///
+    /// # Errors
+    /// Refuses an occupied or closed worker without starting a read.
+    pub fn submit_object_read(&mut self, object: &ObjectId) -> Result<(), Error> {
+        let sender = self.sender.as_ref().ok_or(Error::Closed)?;
+        if !self.available() {
+            return Err(Error::WouldBlock);
+        }
+        let (reply, receiver) = oneshot::channel();
+        sender
+            .try_send(Command::Read {
+                object: object.clone(),
+                reply,
+            })
+            .map_err(admission_error)?;
+        self.pending = Pending::Read(receiver);
+        Ok(())
+    }
+
+    /// Poll the admitted read without advancing or acknowledging a write.
+    /// Canceling this poll leaves the same read owned by the worker.
+    pub fn poll_object_read(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<ObjectRead>, Error>> {
+        use std::{future::Future, pin::Pin};
+        let Pending::Read(object) = &mut self.pending else {
+            return Poll::Ready(Ok(None));
+        };
+        match Pin::new(object).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => {
+                self.pending = Pending::Idle;
+                Poll::Ready(result.map(Some).map_err(|_| Error::Closed))
+            }
+        }
     }
     /// Poll only an actual private completion. Waiting future cancellation keeps
     /// the same channel/result/job and cannot replay or abandon the admitted write.
@@ -188,13 +289,13 @@ impl Worker {
         match self.receiver.poll_recv(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(completion)) => {
-                if !self.inflight
+                if !matches!(self.pending, Pending::Write)
                     || !Arc::ptr_eq(&completion.job.domain, &self.domain)
                     || completion.job.namespace != self.namespace
                 {
                     return Poll::Ready(Err(Error::Stale));
                 }
-                self.inflight = false;
+                self.pending = Pending::Idle;
                 if completion.result.is_err() {
                     self.request_stop();
                 }
@@ -202,8 +303,8 @@ impl Worker {
             }
             Poll::Ready(None) => {
                 self.ended = true;
-                if self.inflight {
-                    self.inflight = false;
+                if matches!(self.pending, Pending::Write) {
+                    self.pending = Pending::Idle;
                     Poll::Ready(Err(Error::OutcomeUnknown))
                 } else {
                     Poll::Ready(Ok(None))
@@ -223,6 +324,7 @@ impl Worker {
         mut observe: impl FnMut(Completion),
     ) -> Result<Stopped, Error> {
         self.request_stop();
+        self.cancel_read();
         let mut first = None;
         while !self.ended {
             match std::future::poll_fn(|cx| self.poll(cx)).await {
@@ -243,7 +345,7 @@ impl Worker {
     }
     /// Join only after actual result-channel termination; no guessed quiescence.
     pub fn poll_join(&mut self, cx: &mut Context<'_>) -> Poll<Result<Stopped, Error>> {
-        if !self.ended || self.inflight || self.sender.is_some() {
+        if !self.ended || !matches!(self.pending, Pending::Idle) || self.sender.is_some() {
             return Poll::Ready(Err(Error::WouldBlock));
         }
         let Some(thread) = &self.thread else {
@@ -256,9 +358,16 @@ impl Worker {
         let thread = self.thread.take().ok_or(Error::Stale)?;
         Poll::Ready(thread.join().map_err(|_| Error::OutcomeUnknown))
     }
+
+    fn cancel_read(&mut self) {
+        if matches!(self.pending, Pending::Read(_)) {
+            self.pending = Pending::Idle;
+        }
+    }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        self.cancel_read();
         self.request_stop();
         self.receiver.close(); // Wake a blocked result sender before joining.
         if let Some(thread) = self.thread.take() {

@@ -8,16 +8,24 @@ use crate::{
 use gnunet_arm_service_core::{ListenerAction, ListenerEffect, ListenerId, Owner, ReadinessId};
 use gnunet_config::{Configuration, Environment};
 use gnunet_service_runtime::readiness::{Readiness, RegisteredListener};
-use gnunet_service_runtime::{ActivatedSocket, CreatedPath, LocalListenerAccess};
+use gnunet_service_runtime::{ActivatedSocket, LocalListenerAccess};
 #[cfg(unix)]
 use std::os::fd::AsFd;
 #[cfg(windows)]
 use std::os::windows::io::AsSocket;
+#[cfg(windows)]
+use std::sync::Arc;
 use std::{
     fmt, io,
     task::{Context, Poll},
 };
 mod bind;
+
+#[cfg(unix)]
+pub(crate) type ManagedListener = RegisteredListener;
+#[cfg(windows)]
+pub(crate) type ManagedListener = Arc<RegisteredListener>;
+
 /// Observable nonfatal collection/bind failure. A registered service is retained
 /// even when every configured listener fails, as in the official setup callback.
 #[derive(Debug)]
@@ -125,9 +133,7 @@ pub struct Event<'scope> {
     pub readiness: Readiness,
 }
 struct Entry<'scope> {
-    // Field order is intentional: close/deregister the descriptor before unlink.
-    port: Option<RegisteredListener>,
-    path: Option<CreatedPath>,
+    port: Option<ManagedListener>,
     address: Address,
     service: usize,
     id: Option<ListenerId<'scope>>,
@@ -135,7 +141,7 @@ struct Entry<'scope> {
 }
 /// Parent-owned listeners and pending core leases. Binding and attachment are
 /// explicit startup phases; partially attached resources remain owned on error.
-/// Drop closes all descriptors before their corresponding owned path guards.
+/// Final retirement of each original closes its descriptor before removing its path.
 pub struct ManagedListeners<'scope> {
     entries: Vec<Entry<'scope>>,
     failures: Vec<Failure>,
@@ -324,13 +330,8 @@ impl<'scope> ManagedListeners<'scope> {
         let index = self.entries.len();
         let mut warnings = Vec::new();
         match bind::prepare(&address, access, &mut warnings).await {
-            Ok(bind::Bound {
-                port,
-                path,
-                address,
-            }) => self.entries.push(Entry {
+            Ok(bind::Bound { port, address }) => self.entries.push(Entry {
                 port: Some(port),
-                path,
                 address,
                 service,
                 id: None,
@@ -363,14 +364,9 @@ impl<'scope> ManagedListeners<'scope> {
         if self.entries.len() == self.maximum {
             return Err(Error::Capacity);
         }
-        let bind::Bound {
-            port,
-            address,
-            path,
-        } = bind::adopt(socket).map_err(Error::Io)?;
+        let bind::Bound { port, address } = bind::adopt(socket).map_err(Error::Io)?;
         self.entries.push(Entry {
             port: Some(port),
-            path,
             address,
             service,
             id: None,
@@ -393,7 +389,8 @@ impl<'scope> ManagedListeners<'scope> {
     }
     /// Apply at most one leased listener effect, without await/callback points.
     /// The pending lease remains stored on validation/error for explicit retry.
-    /// Close drops the actual FD then the inode guard before acknowledging core.
+    /// Close retires the managed owner. An in-flight Windows handoff can retain
+    /// the original socket and path through import or child retirement.
     pub fn apply_next(&mut self, owner: &mut Owner<'scope, '_, '_, '_>) -> Result<bool, Error> {
         self.check_owner(owner)?;
         let effect = if let Some(effect) = self.pending {
@@ -437,7 +434,6 @@ impl<'scope> ManagedListeners<'scope> {
                     self.ready = None;
                 }
                 drop(entry.port.take());
-                drop(entry.path.take());
             }
         }
         owner.listener_applied(effect.ticket)?;
@@ -549,16 +545,13 @@ impl<'scope> ManagedListeners<'scope> {
             })
     }
     #[cfg(windows)]
-    pub(crate) fn launch_source(
-        &self,
-        id: ListenerId<'scope>,
-    ) -> Option<gnunet_native::socket_activation::Source<'_>> {
+    pub(crate) fn launch_listener(&self, id: ListenerId<'scope>) -> Option<ManagedListener> {
         self.entries
             .iter()
             .find(|entry| entry.id == Some(id))?
             .port
             .as_ref()
-            .map(RegisteredListener::launch_source)
+            .cloned()
     }
     /// Actual bound endpoint for a listener, including the chosen fixture port.
     pub fn address(&self, index: usize) -> Option<&Address> {

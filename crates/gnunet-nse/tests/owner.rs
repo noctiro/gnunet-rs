@@ -6,6 +6,7 @@
 use gnunet_crypto::{EddsaPrivateKey, pow};
 use gnunet_nse::{
     crypto::{self, WorkBits},
+    history::{self, HISTORY_SIZE},
     owner::{AlarmProgress, Config, Instance, Random, Received, Service, WorkProgress},
 };
 use gnunet_types::Error;
@@ -55,6 +56,103 @@ fn packet(key: &EddsaPrivateKey, time: u64, bits: u32, proof: [u8; 8]) -> Result
     f.encode(&mut b)?;
     Ok(b)
 }
+
+#[test]
+fn equal_deadlines_rotate_past_a_reused_peer_slot() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut service = Service::<4, 0>::new(&mut instance, config()?)?;
+    let key = EddsaPrivateKey::from_seed([1; 32]);
+    let now = 2000;
+    activate(&mut service, &key, now)?;
+    let first = service.connect_peer([2; 32])?;
+    let second = service.connect_peer([3; 32])?;
+    let third = service.connect_peer([4; 32])?;
+    let alarm = service.next_alarm(now, &mut Zero)?.ok_or(Error::NotReady)?;
+    assert_eq!(service.alarm_fired(&alarm, now - 1)?, AlarmProgress::Early);
+    assert_eq!(service.next_alarm(now, &mut Zero)?, Some(alarm));
+    assert_eq!(service.alarm_fired(&alarm, now)?, AlarmProgress::Peer);
+    let abandoned = service.next_sign()?.ok_or(Error::NotReady)?;
+    assert_eq!(abandoned.peer(), first);
+    service.disconnect_peer(first)?;
+    let replacement = service.connect_peer([2; 32])?;
+    assert_ne!(replacement, first);
+    assert_eq!(service.alarm_fired(&alarm, now), Err(Error::Stale));
+    assert_eq!(service.cancel_sign(&abandoned), Err(Error::Stale));
+
+    for expected in [second, third, replacement] {
+        let next = service.next_alarm(now, &mut Zero)?.ok_or(Error::NotReady)?;
+        assert_eq!(next.deadline(), now);
+        assert_eq!(service.alarm_fired(&next, now)?, AlarmProgress::Peer);
+        let sign = service.next_sign()?.ok_or(Error::NotReady)?;
+        assert_eq!(sign.peer(), expected);
+        service.cancel_sign(&sign)?;
+    }
+    assert!(service.next_sign()?.is_none());
+    assert!(service.next_transmission()?.is_none());
+    service.core_lost();
+    assert_eq!(service.peer_count(), 0);
+    assert_eq!(
+        service.next_alarm(now, &mut Zero)?.map(|a| a.deadline()),
+        Some(3000)
+    );
+    Ok(())
+}
+
+#[test]
+fn blocked_transmission_keeps_its_frame_and_other_peers_can_send() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut service = Service::<2, 0>::new(&mut instance, config()?)?;
+    let key = EddsaPrivateKey::from_seed([1; 32]);
+    let now = 2500;
+    activate(&mut service, &key, now)?;
+    let first = service.connect_peer([2; 32])?;
+    let second = service.connect_peer([3; 32])?;
+    for _ in [first, second] {
+        let alarm = service.next_alarm(now, &mut Zero)?.ok_or(Error::NotReady)?;
+        assert_eq!(service.alarm_fired(&alarm, now)?, AlarmProgress::Peer);
+        let request = service.next_sign()?.ok_or(Error::NotReady)?;
+        let signature = key.sign(nse::flood::SIGNATURE_PURPOSE, &request.payload()?)?;
+        service.signed(
+            &request,
+            *key.public_key().as_bytes(),
+            *signature.as_bytes(),
+        )?;
+    }
+
+    let mut blocked_frame = None;
+    let (sent, receipt) = service
+        .admit_transmission(|peer, frame| {
+            if peer == first {
+                blocked_frame = Some(*frame);
+                return Ok::<_, Error>(None);
+            }
+            Ok(Some(peer))
+        })?
+        .ok_or(Error::NotReady)?;
+    assert_eq!(sent.peer(), second);
+    assert_eq!(receipt, second);
+    assert_eq!(service.metrics().values()[4], 1);
+    assert!(!service.transmission_admitted(sent));
+    assert!(service.has_transmission());
+    assert_eq!(
+        service.admit_transmission::<(), _>(|_, _| Err(Error::Io)),
+        Err(Error::Io)
+    );
+    assert!(service.has_transmission());
+    assert_eq!(service.metrics().values()[4], 1);
+
+    let retry = service.next_transmission()?.ok_or(Error::NotReady)?;
+    assert_eq!(retry.peer(), first);
+    assert_eq!(Some(retry.fields()), blocked_frame);
+    assert!(service.transmission_admitted(retry.id()));
+    assert_eq!(service.metrics().values()[4], 2);
+    assert!(!service.has_transmission());
+    service.transmission_abandoned(sent)?;
+    service.transmitted(retry.id())?;
+    assert_eq!(service.transmitted(sent), Err(Error::Stale));
+    Ok(())
+}
+
 #[test]
 fn immediate_subscription_nan_and_original_notification_capacity() -> Result<(), Error> {
     let mut instance = Instance::new();
@@ -67,12 +165,12 @@ fn immediate_subscription_nan_and_original_notification_capacity() -> Result<(),
     assert!(service.next_notification(10)?.is_none());
     let key = EddsaPrivateKey::from_seed([1; 32]);
     activate(&mut service, &key, 2500)?;
-    assert_eq!(service.notified(&first), Err(Error::Stale));
+    assert_eq!(service.notified(first.id()), Err(Error::Stale));
     let updated = service.next_notification(11)?.ok_or(Error::NotReady)?;
     assert!(updated.estimate().deviation.value().is_nan());
     assert!(service.next_notification(12)?.is_none());
-    service.notified(&updated)?;
-    assert_eq!(service.notified(&updated), Err(Error::Stale));
+    service.notified(updated.id())?;
+    assert_eq!(service.notified(updated.id()), Err(Error::Stale));
     assert!(service.next_notification(13)?.is_none());
     assert_eq!(service.subscribe(&[0, 4, 1, 65]), Err(Error::Capacity));
     service.unsubscribe(sub)?;
@@ -81,6 +179,48 @@ fn immediate_subscription_nan_and_original_notification_capacity() -> Result<(),
     assert_eq!(service.unsubscribe(sub), Err(Error::Stale));
     Ok(())
 }
+
+#[test]
+fn estimate_tracks_wrapped_history_and_peer_floor_without_reissuing_snapshots() -> Result<(), Error>
+{
+    let mut instance = Instance::new();
+    let mut service = Service::<2, 1>::new(&mut instance, config()?)?;
+    let sub = service.subscribe(&[0, 4, 1, 65])?;
+    let original = service.notification_for(sub, 9)?.ok_or(Error::NotReady)?;
+    let _first = service.connect_peer([2; 32])?;
+    let second = service.connect_peer([3; 32])?;
+    assert_eq!(service.summary()?.linear_count()?, 2);
+    assert_eq!(original.estimate().log2_size.value().to_bits(), 0);
+    service.notified(original.id())?;
+    assert!(service.notification_for(sub, 10)?.is_none());
+    service.disconnect_peer(second)?;
+    assert_eq!(service.summary()?.linear_count()?, 1);
+    service.core_lost();
+    assert_eq!(service.metrics().values()[9], 0);
+
+    let key = EddsaPrivateKey::from_seed([1; 32]);
+    activate(&mut service, &key, 2500)?;
+    let mut newest = vec![service.best().ok_or(Error::NotReady)?.matching_bits];
+    let mut now = 2500;
+    for _ in 0..=HISTORY_SIZE {
+        let alarm = service.next_alarm(now, &mut Zero)?.ok_or(Error::NotReady)?;
+        now = alarm.deadline();
+        assert_eq!(service.alarm_fired(&alarm, now)?, AlarmProgress::Round);
+        newest.insert(0, service.best().ok_or(Error::NotReady)?.matching_bits);
+        newest.truncate(HISTORY_SIZE);
+    }
+    let expected = history::summarize(&newest, 0)?;
+    let actual = service.summary()?;
+    assert_eq!(actual.mean.to_bits(), expected.mean.to_bits());
+    assert_eq!(actual.deviation.to_bits(), expected.deviation.to_bits());
+    assert_eq!(actual.log2_size.to_bits(), expected.log2_size.to_bits());
+    assert_eq!(service.metrics().values()[0], expected.linear_count()?);
+    let _retirement = service.begin_identity_change()?;
+    assert_eq!(service.summary()?.deviation.to_bits(), 0);
+    assert_eq!(service.metrics().values()[0], 1);
+    Ok(())
+}
+
 #[test]
 fn original_sign_snapshot_actual_signer_cancel_and_reconnect() -> Result<(), Error> {
     let mut instance = Instance::new();
@@ -120,7 +260,7 @@ fn original_sign_snapshot_actual_signer_cancel_and_reconnect() -> Result<(), Err
     service.disconnect_peer(peer)?;
     let replacement = service.connect_peer([9; 32])?;
     assert_ne!(replacement, peer);
-    assert_eq!(service.transmitted(&tx), Err(Error::Stale));
+    assert_eq!(service.transmitted(tx.id()), Err(Error::Stale));
     assert_eq!(
         service.signed(
             &sign,
@@ -171,7 +311,7 @@ fn higher_remote_forwarding_keeps_signature_and_carryover_changes_hops_only() ->
             *local.sign(14, &sign.payload()?)?.as_bytes(),
         )?;
         let tx = service.next_transmission()?.ok_or(Error::NotReady)?;
-        service.transmitted(&tx)?;
+        service.transmitted(tx.id())?;
     }
     let mut forwarded = None;
     for _ in 0..5 {
@@ -184,7 +324,7 @@ fn higher_remote_forwarding_keeps_signature_and_carryover_changes_hops_only() ->
                 forwarded = Some(tx);
                 break;
             }
-            service.transmitted(&tx)?;
+            service.transmitted(tx.id())?;
         }
         if let Some(sign) = service.next_sign()? {
             service.cancel_sign(&sign)?;
@@ -194,7 +334,7 @@ fn higher_remote_forwarding_keeps_signature_and_carryover_changes_hops_only() ->
     let mut bytes = [0; 132];
     tx.encode(&mut bytes)?;
     assert_eq!(&bytes[8..], &now[8..]);
-    service.transmitted(&tx)?;
+    service.transmitted(tx.id())?;
     let next = packet(&remote, 3000, 200, [0; 8])?;
     assert_eq!(
         service.receive(source, &next, &mut [])?,
@@ -213,7 +353,7 @@ fn higher_remote_forwarding_keeps_signature_and_carryover_changes_hops_only() ->
             service.cancel_sign(&s)?;
         }
         if let Some(t) = service.next_transmission()? {
-            service.transmitted(&t)?;
+            service.transmitted(t.id())?;
         }
     }
     assert_eq!(service.rounds(), Some((3000, 4000)));
@@ -498,17 +638,17 @@ fn in_flight_notifications_coalesce_and_foreign_credit_never_matches() -> Result
     right.subscribe(&[0, 4, 1, 65])?;
     let first = left.next_notification(1)?.ok_or(Error::NotReady)?;
     let foreign = right.next_notification(1)?.ok_or(Error::NotReady)?;
-    assert_eq!(left.notified(&foreign), Err(Error::Stale));
+    assert_eq!(left.notified(foreign.id()), Err(Error::Stale));
     assert_eq!(
         left.receive(p, &packet(&key, 2000, 100, [0; 8])?, &mut [])?,
         Received::SelfUpdate
     );
     assert!(left.next_notification(2)?.is_none());
-    left.notified(&first)?;
+    left.notified(first.id())?;
     let newer = left.next_notification(3)?.ok_or(Error::NotReady)?;
     assert_eq!(newer.estimate().timestamp.as_micros(), 3);
-    assert_eq!(left.notified(&first), Err(Error::Stale));
-    left.notified(&newer)?;
+    assert_eq!(left.notified(first.id()), Err(Error::Stale));
+    left.notified(newer.id())?;
     assert!(left.next_notification(4)?.is_none());
     Ok(())
 }

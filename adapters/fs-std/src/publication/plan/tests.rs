@@ -131,7 +131,7 @@ fn repeated_keywords_and_pre_signed_namespace_keep_exact_selected_wire_artifacts
         &mut repo,
         Keywords::new(&terms)?,
         target,
-        Some(&metadata),
+        Some(md::Encoding::Planned(&metadata)),
         Limits::default(),
     )?;
     assert_eq!(plan.puts.len(), 3);
@@ -150,7 +150,7 @@ fn repeated_keywords_and_pre_signed_namespace_keep_exact_selected_wire_artifacts
         b"this",
         b"next",
         target,
-        Some(&metadata),
+        Some(md::Encoding::Planned(&metadata)),
         Limits::default(),
     )?;
     drop(key);

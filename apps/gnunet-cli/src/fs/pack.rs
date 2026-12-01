@@ -88,40 +88,42 @@ impl MetadataBuffers {
 struct Entry {
     content: Content,
     metadata: Vec<u8>,
-    record: Vec<u8>,
 }
 
 /// Import each selected descriptor and stream a directory of those real CHKs.
 /// Basenames retain their Unix bytes; duplicate names remain distinct entries.
-/// Limits bound retained metadata and record arenas before any file is read.
+/// Limits bound retained metadata and complete wire records before any file is read.
 /// Files already imported remain useful if a later input fails. Size/mtime are
 /// checked on the same descriptor around its read; this is not a source snapshot.
 pub(super) fn pack(repository: &OsStr, files: &[impl AsRef<OsStr>]) -> Result<Content> {
     if files.is_empty() || files.len() > MAX_FILES {
         return Err("FS pack requires between 1 and 4096 explicit files".into());
     }
-    let longest_uri = Content {
-        key: [0; 64],
-        query: [0; 64],
-        size: u64::MAX,
-    }
-    .uri()
-    .encoded_len()?;
+    let longest_prefix = dir::PreparedEntry::prefix_bytes(
+        Content {
+            key: [0; 64],
+            query: [0; 64],
+            size: u64::MAX,
+        }
+        .uri(),
+    )?;
     let mut metadata_bound = raw_metadata_bytes(dir::MIME_ITEM)?;
     let mut record_bound = 12 + metadata_bound;
     for input in files {
         let name = basename(Path::new(input.as_ref()))?;
         let raw = md::HEADER_BYTES + md::ENTRY_BYTES + name.len() + 1;
         add_budget(&mut metadata_bound, raw, MAX_TOTAL_METADATA_BYTES)?;
-        let record = longest_uri
-            .checked_add(5)
-            .and_then(|n| n.checked_add(raw))
-            .ok_or(md::Error::Overflow)?;
+        let record = longest_prefix.checked_add(raw).ok_or(md::Error::Overflow)?;
         add_budget(&mut record_bound, record, MAX_TOTAL_RECORD_BYTES)?;
     }
 
     let mut metadata = MetadataBuffers::new()?;
     let root_bytes = metadata.encode(dir::MIME_ITEM, Compression::Never)?;
+    let mut prefix_bytes = bytes(
+        longest_prefix
+            .checked_mul(files.len())
+            .ok_or(md::Error::Overflow)?,
+    )?;
     let mut owned = Vec::new();
     owned.try_reserve_exact(files.len())?;
     let mut repository = Repository::open(repository)?;
@@ -150,8 +152,6 @@ pub(super) fn pack(repository: &OsStr, files: &[impl AsRef<OsStr>]) -> Result<Co
             },
             Compression::Adaptive,
         )?;
-        let record_size = longest_uri + 5 + encoded_metadata.len();
-        let record = bytes(record_size)?;
         let result = buffers.publish(
             &mut input,
             before.len(),
@@ -171,12 +171,9 @@ pub(super) fn pack(repository: &OsStr, files: &[impl AsRef<OsStr>]) -> Result<Co
         owned.push(Entry {
             content: result.content,
             metadata: encoded_metadata,
-            record,
         });
     }
 
-    // All Vec owners are now fixed. PreparedEntry borrows each distinct record
-    // arena until the final directory stream has been completely encoded.
     let root = dir::PreparedMetadata::validate(
         &root_bytes,
         &mut [],
@@ -186,18 +183,19 @@ pub(super) fn pack(repository: &OsStr, files: &[impl AsRef<OsStr>]) -> Result<Co
     let mut entries = Vec::new();
     entries.try_reserve_exact(owned.len())?;
     let mut inflater = Inflate::new();
-    for entry in &mut owned {
+    let mut prefixes = prefix_bytes.as_mut_slice();
+    for entry in &owned {
         let prepared = dir::PreparedMetadata::validate(
             &entry.metadata,
             &mut metadata.plain,
             &mut inflater,
             md::Limits::default(),
         )?;
-        entries.push(dir::PreparedEntry::prepare(
-            entry.content.uri(),
-            prepared,
-            &mut entry.record,
-        )?);
+        let uri = entry.content.uri();
+        let prefix = prefixes
+            .split_off_mut(..dir::PreparedEntry::prefix_bytes(uri)?)
+            .ok_or(dir::Error::Capacity)?;
+        entries.push(dir::PreparedEntry::prepare(uri, prepared, prefix)?);
     }
     let mut placements = Vec::new();
     placements.try_reserve_exact(entries.len())?;

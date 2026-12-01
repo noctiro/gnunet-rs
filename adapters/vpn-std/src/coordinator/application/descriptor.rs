@@ -1,18 +1,19 @@
 //! App-owned route settings with one reactor-owned duplicate of a raw IP descriptor.
 use super::{
-    CloseOutcome, PacketCompletion, PacketOutcome, PacketRequest, Provider, RequestId,
-    RouteCompletion, RouteOutcome, RouteReceipt, RouteRequest,
+    CloseOutcome, PacketCompletion, PacketOutcome, PacketRequest, Provider, ReadBuffer, ReadPacket,
+    RequestId, RouteCompletion, RouteOutcome, RouteReceipt, RouteRequest,
 };
 use gnunet_service_runtime::readiness::RegisteredIo;
 use gnunet_vpn::RouteAction;
 use std::{
-    io,
+    io, mem,
     num::NonZeroU16,
     os::fd::BorrowedFd,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::Duration,
 };
 use tokio::time::Instant;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Original route command or final retirement of this descriptor provider.
 pub enum Command {
@@ -29,22 +30,38 @@ pub struct Controller(super::Controller);
 /// Coordinator packet owner and original route mailbox.
 pub struct Mailbox {
     routes: super::Mailbox,
-    input: Vec<u8>,
-    output: Option<(PacketRequest, Vec<u8>)>,
+    output: Option<PendingWrite>,
+    spare: Zeroizing<Vec<u8>>,
     fd: Option<RegisteredIo>,
+}
+
+struct PendingWrite {
+    request: PacketRequest,
+    installed: RequestId,
+    packet: Zeroizing<Vec<u8>>,
+}
+
+impl Mailbox {
+    fn clear_output(&mut self) {
+        if let Some(PendingWrite { mut packet, .. }) = self.output.take() {
+            packet.as_mut_slice().zeroize();
+            packet.clear();
+            self.spare = packet;
+        }
+    }
 }
 
 /// Create a route-only command channel and a bounded native IP packet owner.
 /// The fd must provide nonblocking raw IP packets on whole read/write
 /// boundaries. Reactors, sockets and routes are supplied by the caller.
 pub fn channel(maximum_packet: NonZeroU16) -> io::Result<(Controller, Mailbox)> {
-    let (controller, routes) = super::channel(maximum_packet, NonZeroU16::MIN)?;
+    let (controller, routes) = super::pair(maximum_packet, None)?;
     Ok((
         Controller(controller),
         Mailbox {
             routes,
-            input: Vec::new(),
             output: None,
+            spare: Zeroizing::default(),
             fd: None,
         },
     ))
@@ -154,33 +171,44 @@ impl Provider for Mailbox {
     fn begin_write(&mut self, request: PacketRequest, packet: &[u8]) -> io::Result<()> {
         super::packet_bytes(packet, self.routes.0.packet)?;
         let state = self.routes.0.lock();
-        state.forwarding()?;
+        let installed = state.forwarding()?;
         if self.fd.is_none() {
             return Err(io::ErrorKind::NotConnected.into());
         }
         if self.output.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.output = Some((request, super::copy(packet)?));
+        self.spare
+            .try_reserve_exact(packet.len())
+            .map_err(io::Error::other)?;
+        self.spare.extend_from_slice(packet);
+        self.output = Some(PendingWrite {
+            request,
+            installed,
+            packet: mem::take(&mut self.spare),
+        });
         Ok(())
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>) -> Poll<PacketCompletion> {
-        let Some((request, packet)) = &self.output else {
+        let Some(pending) = &self.output else {
             return Poll::Pending;
         };
-        let id = request.id;
+        let id = pending.request.id;
         let state = self.routes.0.lock();
-        let result = if Instant::now() >= request.deadline {
+        let result = if Instant::now() >= pending.request.deadline {
             Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
         } else if state.packets_fenced {
             Poll::Ready(Err(io::ErrorKind::Interrupted.into()))
         } else {
-            match state
-                .forwarding()
-                .and_then(|()| self.fd.as_ref().ok_or(io::ErrorKind::BrokenPipe.into()))
-            {
-                Ok(fd) => fd.poll_write(cx, packet),
+            match state.forwarding().and_then(|installed| {
+                // A fresh installation may own a different native descriptor.
+                if installed != pending.installed {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                self.fd.as_ref().ok_or(io::ErrorKind::BrokenPipe.into())
+            }) {
+                Ok(fd) => fd.poll_write(cx, &pending.packet),
                 Err(error) => Poll::Ready(Err(error)),
             }
         };
@@ -188,10 +216,10 @@ impl Provider for Mailbox {
         drop(state);
         let outcome = match result {
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(Ok(written)) => write_outcome(written, packet.len()),
+            Poll::Ready(Ok(written)) => write_outcome(written, pending.packet.len()),
             Poll::Ready(Err(error)) => PacketOutcome::Unsent { error },
         };
-        self.output = None;
+        self.clear_output();
         Poll::Ready(PacketCompletion { id, outcome })
     }
 
@@ -200,9 +228,9 @@ impl Provider for Mailbox {
         if self
             .output
             .as_ref()
-            .is_some_and(|(request, _)| request.id == id)
+            .is_some_and(|pending| pending.request.id == id)
         {
-            self.output = None;
+            self.clear_output();
             PacketOutcome::Unsent { error }
         } else {
             PacketOutcome::Unknown {
@@ -212,11 +240,11 @@ impl Provider for Mailbox {
         }
     }
 
-    fn poll_read(
+    fn poll_read<'packet>(
         &mut self,
         cx: &mut Context<'_>,
-        max_bytes: usize,
-    ) -> Poll<io::Result<Option<Vec<u8>>>> {
+        buffer: ReadBuffer<'packet>,
+    ) -> Poll<io::Result<Option<ReadPacket<'packet>>>> {
         let mut state = self.routes.0.lock();
         if state.live().is_err() {
             return Poll::Ready(Ok(None));
@@ -225,37 +253,21 @@ impl Provider for Mailbox {
             return state.wait(cx);
         }
         let fd = self.fd.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-        let maximum = max_bytes.min(self.routes.0.packet);
-        if maximum < 20 {
-            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
-        }
-        let extent = maximum + 1;
-        if self.input.len() < extent {
-            self.input
-                .try_reserve_exact(extent - self.input.len())
-                .map_err(io::Error::other)?;
-            self.input.resize(extent, 0);
-        }
-        let result = fd.poll_read(cx, &mut self.input[..extent]);
+        let mut buffer = buffer.limit(self.routes.0.packet);
+        let result = fd.poll_read(cx, buffer.read_area()?);
+        // Keep the syscall ordered with route fencing, but validate after unlocking.
         drop(state);
-        let read = match result {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(result) => result?,
-        };
+        let read = ready!(result)?;
         if read == 0 {
             return Poll::Ready(Ok(None));
         }
-        let packet = self.input.get(..read).ok_or(io::ErrorKind::InvalidData)?;
-        super::packet_bytes(packet, maximum)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let mut packet = std::mem::take(&mut self.input);
-        packet.truncate(read);
-        Poll::Ready(Ok(Some(packet)))
+        Poll::Ready(buffer.complete(read).map(Some))
     }
 
     fn close(&mut self) -> CloseOutcome {
         self.fd = None;
         self.output = None;
+        self.spare = Zeroizing::default();
         self.routes.close()
     }
 }

@@ -1,9 +1,9 @@
 //! Actual monitor -> prepared tasks -> original DATASTORE/FS results -> catalog.
 use super::{
     Error, Event, Limits, Options, Stop,
-    catalog::{Catalog, Phase, Reply, TaskRef},
+    catalog::{Catalog, Phase, Reply},
     scan::{Entry, Snapshot},
-    worker::{Group, Load, Prepare, Worker},
+    worker::{Group, Load, NamedTask, Prepare, Worker},
 };
 use crate::{
     Buffers,
@@ -14,6 +14,7 @@ use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_types::AbsoluteTime;
 
 use std::{
+    collections::VecDeque,
     future::{Future, poll_fn},
     path::Path,
     pin::Pin,
@@ -383,10 +384,11 @@ impl Owner {
                         else {
                             continue;
                         };
-                        if group.tasks.iter().any(|t| {
-                            let s = t.task.status();
-                            s.phase != PublishPhase::Complete || uncertain(s)
-                        }) {
+                        if group
+                            .tasks
+                            .iter()
+                            .any(|t| t.phase != PublishPhase::Complete || t.uncertain)
+                        {
                             self.catalog.phase(id, Phase::Blocked, Vec::new())?;
                             report.blocked = report.blocked.saturating_add(1);
                             observe(Event::Blocked {
@@ -572,7 +574,7 @@ impl Owner {
             else {
                 return Ok(());
             };
-            if original.tasks.iter().any(|t| uncertain(t.task.status())) {
+            if original.tasks.iter().any(|t| t.uncertain) {
                 self.catalog.phase(id, Phase::Blocked, Vec::new())?;
                 observe(Event::Blocked {
                     version: id,
@@ -583,7 +585,7 @@ impl Owner {
             }
             self.catalog.phase(id, Phase::Superseded, Vec::new())?;
         }
-        let (id, mut group) = if let Some(id) = reuse {
+        let (id, group) = if let Some(id) = reuse {
             let Some(group) = self
                 .load_or_fence(lease, id, &entry.name, report, observe)
                 .await?
@@ -669,12 +671,7 @@ impl Owner {
                 .try_reserve_exact(group.tasks.len())
                 .map_err(|_| Error::Binding("task binding allocation"))?;
             for t in &group.tasks {
-                tasks.push(TaskRef {
-                    name: t.name.clone(),
-                    id: *t.task.task_id(),
-                    uri: t.uri.clone(),
-                    target: t.target.clone(),
-                })
+                tasks.push(t.binding.clone());
             }
             self.catalog.prepared(
                 id,
@@ -715,12 +712,33 @@ impl Owner {
         let mut alarm = std::pin::pin!(tokio::time::sleep_until(hard));
         let mut expired = false;
         let mut buffers = Buffers::new();
-        for (index, task) in group.tasks.iter_mut().enumerate() {
+        let mut tasks = VecDeque::from(group.tasks);
+        for index in 0..tasks.len() {
             if self.stop.requested() || expired || Instant::now() >= hard {
                 return Ok(());
             }
             self.catalog.check_live()?;
-            let status = task.task.status();
+            let task = tasks
+                .pop_front()
+                .ok_or(Error::Binding("missing locked task"))?;
+            let mut original = match lease
+                .during(&self.stop, self.worker.activate(task.task))
+                .await
+            {
+                Ok(task) => task,
+                Err(Error::Scan(super::ScanError::Stopped)) if self.stop.requested() => {
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.fence_load(id, &entry.name, report, observe, error)?;
+                    return Ok(());
+                }
+            };
+            if self.stop.requested() || Instant::now() >= hard {
+                return Ok(());
+            }
+            self.catalog.check_live()?;
+            let status = original.status();
             if uncertain(status) {
                 self.catalog.phase(id, Phase::Blocked, Vec::new())?;
                 report.blocked = report.blocked.saturating_add(1);
@@ -734,12 +752,12 @@ impl Owner {
             // The official auto-share retry policy explicitly authorizes real negative
             // refusals only, using the SAME task and original retained reply history.
             if status.indexes.pending.is_some() {
-                task.task
+                original
                     .retry_index_refused()
                     .map_err(|_| Error::Binding("cannot retry original index refusal"))?
             }
             if status.requires_explicit_retry {
-                task.task
+                original
                     .retry_refused()
                     .map_err(|_| Error::Binding("cannot retry original negative PUT reply"))?
             }
@@ -748,7 +766,7 @@ impl Owner {
             let stopping = self.stop.clone();
             let mut timed_out = false;
             let answer = {
-                let mut running = std::pin::pin!(task.task.run_indexed(
+                let mut running = std::pin::pin!(original.run_indexed(
                     fs,
                     datastore,
                     &mut buffers,
@@ -786,7 +804,7 @@ impl Owner {
                                 index,
                                 name: &entry.name,
                             },
-                            &mut task.task,
+                            &mut original,
                             failure,
                             report,
                             observe,
@@ -806,7 +824,7 @@ impl Owner {
                             index,
                             name: &entry.name,
                         },
-                        &mut task.task,
+                        &mut original,
                         failure,
                         report,
                         observe,
@@ -814,11 +832,11 @@ impl Owner {
                     return Ok(());
                 }
             }
+            tasks.push_back(NamedTask::park(task.binding, original));
         }
-        // Metadata and Tasks are actual prepared artifacts; release their memory only
-        // after all original native owners settled, then account actual owned files.
-        drop(group);
+        // Keep every original lock until the state of the whole group is committed.
         self.catalog.phase(id, Phase::Complete, Vec::new())?;
+        drop(tasks);
         let v = self.catalog.version(id)?;
         report.published = report.published.saturating_add(1);
         observe(Event::Published {
@@ -859,27 +877,38 @@ impl Owner {
             Ok(group) => Ok(Some(group)),
             Err(Error::Scan(super::ScanError::Stopped)) if self.stop.requested() => Ok(None),
             Err(original) => {
-                report.failures = report.failures.saturating_add(1);
-                observe(Event::Failed {
-                    version: Some(id),
-                    path: name,
-                    error: &original,
-                });
-                if let Err(cleanup) = self.catalog.phase(id, Phase::Blocked, Vec::new()) {
-                    return Err(Error::WithCleanup {
-                        original: Box::new(original),
-                        cleanup: Box::new(cleanup),
-                    });
-                }
-                report.blocked = report.blocked.saturating_add(1);
-                observe(Event::Blocked {
-                    version: id,
-                    path: name,
-                    reason: "original task restore failed; no new version can bypass it",
-                });
+                self.fence_load(id, name, report, observe, original)?;
                 Ok(None)
             }
         }
+    }
+    fn fence_load(
+        &mut self,
+        id: u64,
+        name: &[u8],
+        report: &mut RunReport,
+        observe: &mut impl FnMut(Event<'_>),
+        original: Error,
+    ) -> Result<(), Error> {
+        report.failures = report.failures.saturating_add(1);
+        observe(Event::Failed {
+            version: Some(id),
+            path: name,
+            error: &original,
+        });
+        if let Err(cleanup) = self.catalog.phase(id, Phase::Blocked, Vec::new()) {
+            return Err(Error::WithCleanup {
+                original: Box::new(original),
+                cleanup: Box::new(cleanup),
+            });
+        }
+        report.blocked = report.blocked.saturating_add(1);
+        observe(Event::Blocked {
+            version: id,
+            path: name,
+            reason: "original task restore failed; no new version can bypass it",
+        });
+        Ok(())
     }
     fn fail(
         &mut self,
@@ -1003,7 +1032,7 @@ fn pure_extraction_stop(error: &crate::extraction::Error) -> bool {
         _ => false,
     }
 }
-fn uncertain(status: publication::Status) -> bool {
+pub(super) fn uncertain(status: publication::Status) -> bool {
     status.fenced
         || status.uncertain
         || matches!(

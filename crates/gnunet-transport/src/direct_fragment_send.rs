@@ -1,9 +1,13 @@
 //! Send one borrowed original as official fragments on a reliable carrier.
 use crate::p2p::{FRAGMENT_HEADER_LEN, Fragment};
 use core::{fmt, num::NonZeroU16};
-use gnunet_crypto::{Entropy, hash256, symmetric::aes256ctr};
+use gnunet_crypto::{
+    Entropy,
+    fingerprint::{Digest, View},
+    symmetric::aes256ctr,
+};
 use gnunet_types::{Duration, Error, MonoInstant, RelativeTime};
-use gnunet_wire::official::Frame;
+use gnunet_wire::official::{Frame, FrameParts};
 use zeroize::Zeroizing;
 
 /// Progress reported by the original carrier admission callback.
@@ -59,7 +63,7 @@ impl Ids {
 
 struct Original {
     id: [u8; 8],
-    fingerprint: [u8; 32],
+    fingerprint: Digest,
     offset: u16,
     deadline: MonoInstant,
 }
@@ -123,10 +127,9 @@ impl Sender {
     pub(crate) fn send<T>(
         &mut self,
         now: MonoInstant,
-        frame: &[u8],
-        scratch: &mut [u8],
+        source: &mut View<'_>,
         entropy: &mut impl Entropy,
-        admit: impl FnOnce(&[u8], Span) -> Result<T, Error>,
+        admit: impl FnOnce(FrameParts<'_>, Span) -> Result<T, Error>,
     ) -> Result<Progress<T>, Error> {
         if now < self.clock || now.0 == u64::MAX {
             return Err(Error::TimeUncertain);
@@ -141,9 +144,10 @@ impl Sender {
             .checked_sub(FRAGMENT_HEADER_LEN)
             .filter(|&body| body != 0)
             .ok_or(Error::TooLarge)?;
+        let frame = source.bytes();
         let original_size = Frame::decode(frame)?.header().size();
         let total = u16::try_from(original_size).map_err(|_| Error::TooLarge)?;
-        let fingerprint = hash256(frame);
+        let fingerprint = source.fingerprint();
         let offset = match &self.original {
             Some(original) if original.fingerprint != fingerprint => return Err(Error::Conflict),
             Some(original) => original.offset,
@@ -153,9 +157,6 @@ impl Sender {
         let start = usize::from(offset);
         let end = (start + maximum_body).min(original_size);
         let body = frame.get(start..end).ok_or(Error::Conflict)?;
-        if scratch.len() < FRAGMENT_HEADER_LEN + body.len() {
-            return Err(Error::Capacity);
-        }
         let next_offset = u16::try_from(end).map_err(|_| Error::TooLarge)?;
         let serial = self.attempt_serial.checked_add(1).ok_or(Error::Overflow)?;
         let ids = match &mut self.ids {
@@ -177,20 +178,20 @@ impl Sender {
                 })
             }
         };
-        let size = Fragment {
+        let prefix = Fragment {
             offset,
             total,
             ack: ids.attempt(serial)?,
             message_id: original.id,
             body,
         }
-        .encode(scratch)?;
+        .encode_prefix()?;
         let span = if next_offset == total {
             Span::Final
         } else {
             Span::Partial
         };
-        let admitted = admit(&scratch[..size], span)?;
+        let admitted = admit(FrameParts::new(&prefix, body)?, span)?;
         self.attempt_serial = serial;
         if next_offset == total {
             self.original = None;

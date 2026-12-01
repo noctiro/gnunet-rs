@@ -1,5 +1,6 @@
 //! Actual local SERVICE sockets. Each partial original belongs to one MQ until
 //! whole writing or physical close; the pure engine and its pools are external.
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, RuntimeClock},
@@ -8,12 +9,13 @@ use gnunet_service_runtime::{
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::{AbsoluteTime, Error as Fault, MonoInstant};
-use gnunet_vpn::{Client, Effect, Engine, Outcome, Request, RequestInfo, WireRequest};
+use gnunet_vpn::{Client, Effect, Engine, Request, RequestInfo, WireRequest};
 use gnunet_wire::official::{Frame, message_type as mt};
 use std::{
     fmt,
     future::{Future, poll_fn},
     io,
+    num::NonZeroUsize,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -27,29 +29,46 @@ mod apps;
 struct Output<'id> {
     effect: Effect<'id>,
     request: Request<'id>,
-    hard: Instant,
 }
 struct Held<'id> {
     frame: OwnedFrame,
     output: Output<'id>,
 }
+#[derive(Default)]
+enum Reply<'id> {
+    #[default]
+    Unprepared,
+    Held(Held<'id>),
+    Queued(Output<'id>),
+}
+struct Replies<'id> {
+    count: NonZeroUsize,
+    // More requests or partial writes never extend this deadline.
+    until: Instant,
+    next: Reply<'id>,
+}
 struct App<'id> {
     client: Client<'id>,
     io: Framed<Effect<'id>>,
-    requests: usize,
     blocked: bool,
-    held: Option<Held<'id>>,
-    queued: Option<Output<'id>>,
+    replies: Option<Replies<'id>>,
     read_hard: Option<Instant>,
-    send_hard: Option<Instant>,
     cursor: usize,
+}
+impl App<'_> {
+    fn deadline(&self) -> Option<Instant> {
+        self.read_hard
+            .into_iter()
+            .chain(self.replies.iter().map(|replies| replies.until))
+            .min()
+    }
 }
 /// One bounded production local SERVICE port. No listener, TUN, route, discovery,
 /// CADET source, private key or worker is created by this owner. The caller owns
 /// all pure pools and supplies the same canonical clock as its coordinator.
 pub struct Server<'id, 'store, 'bytes> {
     core: Engine<'id, 'store, 'bytes>,
-    apps: Vec<Option<App<'id>>>,
+    apps: PackedSlots<App<'id>>,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
@@ -69,10 +88,9 @@ pub struct Server<'id, 'store, 'bytes> {
     report: Report,
 }
 impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
-    /// Bind an untouched pure owner to one fixed native activity epoch, reserve
-    /// bounded metadata and one original clock subscription. Prior sampling or
-    /// retired work is refused before native setup; every physical backend
-    /// remains the caller's work.
+    /// Bind an untouched pure owner to one native activity epoch and clock
+    /// subscription. Connection metadata grows with admitted clients. Prior
+    /// sampling or retired work is refused before native setup.
     pub fn new(
         core: Engine<'id, 'store, 'bytes>,
         clock: Arc<dyn RuntimeClock>,
@@ -87,10 +105,7 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
         tokio::runtime::Handle::try_current().map_err(|e| io::Error::other(e.to_string()))?;
         let subscription = clock.subscribe()?;
         let revision = clock.sample()?.revision;
-        let mut apps = Vec::new();
-        apps.try_reserve_exact(limits.clients)
-            .map_err(|_| Fault::Capacity)?;
-        apps.resize_with(limits.clients, || None);
+        let apps = PackedSlots::new(limits.clients)?;
         let now = Instant::now();
         Ok(Self {
             core,
@@ -139,7 +154,7 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
     /// Whether every owned actual local MQ has physically retired.
     #[must_use]
     pub fn ipc_quiescent(&self) -> bool {
-        self.apps.iter().all(Option::is_none)
+        self.apps.is_empty()
     }
     fn framing(&self) -> FrameLimits {
         FrameLimits {
@@ -217,8 +232,7 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
         listeners: &[Listener<'_>],
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        if self.shutdown.is_some() || !self.accept.ready() || self.apps.iter().all(Option::is_some)
-        {
+        if self.shutdown.is_some() || !self.accept.ready() || self.apps.is_full() {
             return Poll::Pending;
         }
         for n in 0..listeners.len() {
@@ -297,16 +311,12 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
             .into_iter()
             .chain(deadline)
             .chain(self.stop_at)
-            .chain(self.apps.iter().flatten().flat_map(|app| {
-                app.read_hard
-                    .into_iter()
-                    .chain(app.send_hard)
-                    .chain(app.held.as_ref().map(|h| h.output.hard))
-                    .chain(app.queued.map(|q| q.hard))
-            }))
+            .chain(self.apps.values().filter_map(App::deadline))
             .min()
             .ok_or(Fault::NotReady)?;
-        self.timer.as_mut().reset(wake);
+        if self.timer.deadline() != wake {
+            self.timer.as_mut().reset(wake);
+        }
         if self.timer.as_mut().poll(cx).is_ready() {
             cx.waker().wake_by_ref();
         }
@@ -363,18 +373,16 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
         self.shutdown = Some(ShutdownMode::Immediate);
         // First stop every independent physical source. A callback failure below
         // cannot strand another MQ or require a functioning clock to close it.
-        for app in self.apps.iter_mut().flatten() {
+        for app in self.apps.values_mut() {
             app.io.retire();
         }
         let mut failure = None;
-        for i in 0..self.apps.len() {
-            if self.apps[i].is_some()
-                && let Err(e) = self.stop(
-                    i,
-                    cause.map_or(CloseCause::Shutdown, |e| CloseCause::Fault(e.into())),
-                    observe,
-                )
-                && failure.is_none()
+        while let Some(slot) = self.apps.first_slot_from(0) {
+            if let Err(e) = self.stop(
+                slot,
+                cause.map_or(CloseCause::Shutdown, |e| CloseCause::Fault(e.into())),
+                observe,
+            ) && failure.is_none()
             {
                 failure = Some(e);
             }
@@ -391,25 +399,6 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
 mod time_tests;
 impl Drop for Server<'_, '_, '_> {
     fn drop(&mut self) {
-        for app in self.apps.iter_mut().flatten() {
-            app.io.retire();
-        }
-        for app in &mut self.apps {
-            if let Some(app) = app.take() {
-                let _lost = self.core.client_lost(app.client, Fault::Closed);
-                loop {
-                    let next = self
-                        .core
-                        .requests()
-                        .find(|r| self.core.request_client(*r) == Ok(app.client));
-                    let Some(request) = next else {
-                        break;
-                    };
-                    if self.core.retire_request(request).is_err() {
-                        break;
-                    }
-                }
-            }
-        }
+        let _shutdown = self.close_all(None, &mut |_| {});
     }
 }

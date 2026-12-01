@@ -3,7 +3,7 @@
 //! Source GCM uses empty AAD. KID/enc prefixes are outside GCM and must never be
 //! silently added to AAD. Key-cache selection/credit/replay and the initial
 //! Elligator KEM plus identity confirmation remain the protocol owner's duties.
-use crate::{Prk, gcm::Aes256Gcm, session};
+use crate::{Prk, aead::Payload, gcm::Aes256Gcm, session};
 use gnunet_types::Error;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
@@ -14,28 +14,59 @@ pub const PREFIX_BYTES: usize = 48;
 /// peer32, signature64 and monotonic-timeBE64. It is not a signature check.
 pub const CONFIRMATION_BYTES: usize = 104;
 
-/// One derived datagram key/nonce, not a sequence/ACK admission capability.
-/// No Clone/Debug or secret exporter is provided. Reusing the same serial under
-/// the same master is the caller's protocol error, not hidden state here.
-pub struct DatagramKey {
+/// A UDP body cipher for a serial selected by the protocol owner.
+///
+/// This derives only the key and nonce. Any BOX selector must be matched by
+/// the caller; the official GCM payload does not authenticate the prefix.
+pub struct PayloadKey {
     cipher: Aes256Gcm,
     nonce: [u8; 12],
-    kid: [u8; 32],
     serial: u32,
+}
+
+impl PayloadKey {
+    /// Derive the official key and nonce for this master and serial.
+    pub fn derive(master: &Prk, serial: u32) -> Result<Self, Error> {
+        let mut key = Zeroizing::new([0; 32]);
+        let mut nonce = [0; 12];
+        session::udp_key_iv(master, serial, &mut key, &mut nonce)?;
+        Ok(Self {
+            cipher: Aes256Gcm::from_bytes(*key),
+            nonce,
+            serial,
+        })
+    }
+
+    /// Seal the supplied body with the official empty AAD.
+    /// The caller owns serial allocation and nonce uniqueness.
+    pub fn seal(&self, payload: Payload<'_, '_>) -> Result<[u8; 16], Error> {
+        self.cipher.seal_payload(&self.nonce, &[], payload)
+    }
+
+    /// Verify the body tag before writing plaintext. Authentication failure
+    /// erases the destination and does not grant or consume replay authority.
+    pub fn open<'output>(
+        &self,
+        payload: Payload<'_, 'output>,
+        tag: &[u8; 16],
+    ) -> Result<&'output mut [u8], Error> {
+        self.cipher.open_payload(&self.nonce, &[], payload, tag)
+    }
+}
+
+/// One derived UDP body cipher and its BOX selector.
+/// The caller owns serial allocation and ACK/replay admission.
+pub struct DatagramKey {
+    payload: PayloadKey,
+    kid: [u8; 32],
 }
 impl DatagramKey {
     /// Exact original get_iv_key/get_kid, with serialBE32 and nonce12. Serial0
     /// is the initial KX payload; acknowledged BOX serials start at1.
     pub fn derive(master: &Prk, serial: u32) -> Result<Self, Error> {
-        let mut key = Zeroizing::new([0; 32]);
-        let mut nonce = [0; 12];
-        session::udp_key_iv(master, serial, &mut key, &mut nonce)?;
-        let cipher = Aes256Gcm::from_bytes(*key);
         Ok(Self {
-            cipher,
-            nonce,
+            payload: PayloadKey::derive(master, serial)?,
             kid: session::udp_key_id(master, serial)?,
-            serial,
         })
     }
     /// Public key-cache selector. It is outside GCM's authenticated data.
@@ -46,66 +77,84 @@ impl DatagramKey {
     /// Public derived nonce; it is12 bytes in the pinned source.
     #[must_use]
     pub const fn nonce(&self) -> &[u8; 12] {
-        &self.nonce
+        &self.payload.nonce
     }
     /// Serial used for derivation. It is not carried directly in the datagram.
     #[must_use]
     pub const fn serial(&self) -> u32 {
-        self.serial
+        self.payload.serial
     }
     /// Encrypt the entire explicit confirmation/rekey/message/padding body.
     /// The caller supplies exactly the plaintext bytes and source-empty AAD is
     /// selected here. No random padding or application message is synthesized.
     pub fn seal_body(&self, bytes: &mut [u8]) -> Result<[u8; 16], Error> {
-        self.cipher.seal(&self.nonce, &[], bytes)
+        self.payload.seal(Payload::in_place(bytes))
     }
     /// Check the complete encrypted body before releasing plaintext. This does
     /// not authenticate a peer/enc/KID or commit any replay/ACK window.
     pub fn open_body(&self, bytes: &mut [u8], tag: &[u8; 16]) -> Result<(), Error> {
-        self.cipher.open(&self.nonce, &[], bytes, tag)
+        self.payload.open(Payload::in_place(bytes), tag).map(|_| ())
     }
     /// Emit the official KID32||tag16||ciphertext BOX layout. Nonzero serial and
     /// nonempty body are required; the full UDP receive path only classifies
     /// lengths greater than48 as BOX candidates. ACK credit is caller authority.
     pub fn seal_box(&self, plaintext: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        if self.serial == 0 || plaintext.is_empty() {
+        if self.serial() == 0 || plaintext.is_empty() {
             return Err(Error::InvalidInput);
         }
         let needed = PREFIX_BYTES
             .checked_add(plaintext.len())
             .ok_or(Error::Overflow)?;
-        if out.len() < needed {
-            return Err(Error::Capacity);
-        }
-        crate::gcm::validate_lengths(
-            u64::try_from(plaintext.len()).map_err(|_| Error::Overflow)?,
-            0,
-        )?;
-        out[PREFIX_BYTES..needed].copy_from_slice(plaintext);
-        let tag = self.seal_body(&mut out[PREFIX_BYTES..needed])?;
-        out[..32].copy_from_slice(&self.kid);
-        out[32..PREFIX_BYTES].copy_from_slice(&tag);
+        let (header, body) = out
+            .get_mut(..needed)
+            .and_then(|packet| packet.split_first_chunk_mut::<PREFIX_BYTES>())
+            .ok_or(Error::Capacity)?;
+        self.seal_box_payload(header, Payload::separate(plaintext, body)?)?;
         Ok(needed)
+    }
+    /// Seal the nonempty body already stored after the BOX prefix in `packet`.
+    /// The exact body becomes ciphertext and the prefix receives its KID and
+    /// tag. This operation grants no ACK credit or native delivery authority.
+    ///
+    /// # Errors
+    /// Refuses serial zero, a missing body, or a body outside the GCM bound.
+    pub fn seal_box_in_place(&self, packet: &mut [u8]) -> Result<(), Error> {
+        if self.serial() == 0 || packet.len() <= PREFIX_BYTES {
+            return Err(Error::InvalidInput);
+        }
+        let (header, body) = packet
+            .split_first_chunk_mut::<PREFIX_BYTES>()
+            .ok_or(Error::InvalidInput)?;
+        self.seal_box_payload(header, Payload::in_place(body))
+    }
+
+    fn seal_box_payload(
+        &self,
+        header: &mut [u8; PREFIX_BYTES],
+        payload: Payload<'_, '_>,
+    ) -> Result<(), Error> {
+        let tag = self.payload.seal(payload)?;
+        header[..32].copy_from_slice(&self.kid);
+        header[32..].copy_from_slice(&tag);
+        Ok(())
     }
     /// Open a BOX only after matching this exact expected key-cache selector.
     /// This separate selector check models cache routing, not invented GCM AAD.
     /// A mismatched KID or tag erases the plaintext range; basic refusal is atomic.
     pub fn open_box(&self, packet: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        if self.serial == 0 {
+        if self.serial() == 0 {
             return Err(Error::InvalidInput);
         }
         let view = BoxView::parse(packet)?;
         let n = view.ciphertext.len();
-        if out.len() < n {
-            return Err(Error::Capacity);
-        }
-        crate::gcm::validate_lengths(u64::try_from(n).map_err(|_| Error::Overflow)?, 0)?;
+        let output = out.get_mut(..n).ok_or(Error::Capacity)?;
         if !bool::from(view.kid.ct_eq(&self.kid)) {
-            out[..n].zeroize();
+            crate::gcm::preflight(n, 0)?;
+            output.zeroize();
             return Err(Error::Authentication);
         }
-        out[..n].copy_from_slice(view.ciphertext);
-        self.open_body(&mut out[..n], view.tag)?;
+        self.payload
+            .open(Payload::separate(view.ciphertext, output)?, view.tag)?;
         Ok(n)
     }
     /// Emit initial enc32||tag16||ciphertext using serial0. This only protects an
@@ -118,23 +167,19 @@ impl DatagramKey {
         plaintext: &[u8],
         out: &mut [u8],
     ) -> Result<usize, Error> {
-        if self.serial != 0 || plaintext.len() < CONFIRMATION_BYTES {
+        if self.serial() != 0 || plaintext.len() < CONFIRMATION_BYTES {
             return Err(Error::InvalidInput);
         }
         let needed = PREFIX_BYTES
             .checked_add(plaintext.len())
             .ok_or(Error::Overflow)?;
-        if out.len() < needed {
-            return Err(Error::Capacity);
-        }
-        crate::gcm::validate_lengths(
-            u64::try_from(plaintext.len()).map_err(|_| Error::Overflow)?,
-            0,
-        )?;
-        out[PREFIX_BYTES..needed].copy_from_slice(plaintext);
-        let tag = self.seal_body(&mut out[PREFIX_BYTES..needed])?;
-        out[..32].copy_from_slice(enc);
-        out[32..PREFIX_BYTES].copy_from_slice(&tag);
+        let (header, body) = out
+            .get_mut(..needed)
+            .and_then(|packet| packet.split_first_chunk_mut::<PREFIX_BYTES>())
+            .ok_or(Error::Capacity)?;
+        let tag = self.payload.seal(Payload::separate(plaintext, body)?)?;
+        header[..32].copy_from_slice(enc);
+        header[32..].copy_from_slice(&tag);
         Ok(needed)
     }
     /// Open an initial encrypted payload using an explicitly selected master.
@@ -146,17 +191,14 @@ impl DatagramKey {
         packet: &'a [u8],
         out: &mut [u8],
     ) -> Result<(&'a [u8; 32], usize), Error> {
-        if self.serial != 0 {
+        if self.serial() != 0 {
             return Err(Error::InvalidInput);
         }
         let view = InitialView::parse(packet)?;
         let n = view.ciphertext.len();
-        if out.len() < n {
-            return Err(Error::Capacity);
-        }
-        crate::gcm::validate_lengths(u64::try_from(n).map_err(|_| Error::Overflow)?, 0)?;
-        out[..n].copy_from_slice(view.ciphertext);
-        self.open_body(&mut out[..n], view.tag)?;
+        let output = out.get_mut(..n).ok_or(Error::Capacity)?;
+        self.payload
+            .open(Payload::separate(view.ciphertext, output)?, view.tag)?;
         Ok((view.enc, n))
     }
 }

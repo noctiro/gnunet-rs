@@ -1,5 +1,6 @@
-use crate::{backend, worker};
+use crate::{Error, backend, worker};
 use gnunet_identity::{ChangeKind, Code};
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     accepted::SocketEvent,
     clock::RuntimeClock,
@@ -8,39 +9,6 @@ use gnunet_service_runtime::{
 };
 use gnunet_types::Error as Fault;
 use std::{io, rc::Rc, sync::Arc, time::Duration};
-/// Actual original error, never a fabricated successful RESULT_CODE.
-#[derive(Debug)]
-pub enum Error {
-    /// Pure/core/resource ownership failure.
-    Protocol(Fault),
-    /// Original socket/reactor failure.
-    Io(io::Error),
-    /// Original canonical clock read/subscription failure.
-    Clock(Fault),
-    /// Original native persistence/cleanup cause.
-    Storage(Arc<backend::Failure>),
-}
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Protocol(e) => write!(f, "IDENTITY protocol: {e}"),
-            Self::Io(e) => e.fmt(f),
-            Self::Clock(e) => write!(f, "IDENTITY clock: {e}"),
-            Self::Storage(e) => e.fmt(f),
-        }
-    }
-}
-impl std::error::Error for Error {}
-impl From<Fault> for Error {
-    fn from(e: Fault) -> Self {
-        Self::Protocol(e)
-    }
-}
-impl From<io::Error> for Error {
-    fn from(e: io::Error) -> Self {
-        Self::Io(e)
-    }
-}
 pub(super) struct Domain {
     pub _private: u8,
 }
@@ -49,6 +17,7 @@ pub(super) struct Domain {
 pub struct Client {
     pub(super) domain: Rc<Domain>,
     pub(super) serial: u64,
+    pub(super) slot: PackedSlot,
 }
 impl PartialEq for Client {
     fn eq(&self, other: &Self) -> bool {
@@ -82,7 +51,7 @@ pub struct Ports {
 pub struct Limits {
     /// Maximum actual MQ sources.
     pub clients: usize,
-    /// Snapshot/result cursor items per source (preallocated at admission).
+    /// Maximum snapshot/result cursor items per source.
     pub output_items: usize,
     /// Maximum whole official input/output frame.
     pub frame_bytes: usize,
@@ -94,7 +63,7 @@ pub struct Limits {
     pub io_slice_bytes: usize,
     /// Maximum private encoded canonical snapshot body.
     pub snapshot_body_bytes: usize,
-    /// Maximum committed snapshot revisions held by live source cursors.
+    /// Maximum distinct revisions across the live inventory and queued cursors.
     pub retained_versions: usize,
     /// First complete input bound from actual accepted source admission.
     pub first_input: Duration,
@@ -135,7 +104,7 @@ pub enum CloseCause {
     Protocol(Fault),
     /// Local source queue/secret-view bound.
     Capacity,
-    /// Original first-input/output lifetime expired.
+    /// An original first-frame, input or output lifetime expired.
     Deadline,
     /// Service permanent cleanup.
     Shutdown,

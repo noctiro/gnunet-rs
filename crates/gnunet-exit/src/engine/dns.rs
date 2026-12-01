@@ -1,171 +1,162 @@
 //! Original official DNS exit193/194. Actual DNS socket operations stay outside
 //! this core; transaction IDs and all completions retain original request scope.
 use super::*;
+use gnunet_wire::official::{FrameParts, HEADER_LEN, MessageHeader, message_type};
+
+mod jobs;
+pub(super) use jobs::{Job as DnsJob, JobSlot as DnsSlot, Jobs as DnsJobs};
+
 impl Engine<'_> {
     pub(super) fn dns_start(
         &mut self,
-        index: usize,
+        index: PackedSlot,
         packet: &[u8],
         now: u64,
+        expires: u64,
         entropy: &mut impl Entropy,
     ) -> Result<Input, Error> {
-        let r = self.flows[index].as_ref().ok_or(Error::Stale)?;
-        if r.target != Target::Dns || !self.config.dns {
+        let r = self.record(index)?;
+        if !matches!(r.route, Route::Dns) {
             return Err(Error::PermissionDenied);
         }
-        if r.dns.is_some() {
+        if r.has_dns() {
             return Err(Error::WouldBlock);
         }
         if packet.len() < 12 || packet.len() > self.limits.dns_bytes || packet[2] & 0x80 != 0 {
             return Err(Error::Malformed);
         }
-        let original = [packet[0], packet[1]];
-        let mut wire = None;
-        for _ in 0..self.limits.entropy_draws {
-            let mut id = [0; 2];
-            entropy.fill(&mut id)?;
-            if !self
-                .flows
-                .iter()
-                .flatten()
-                .any(|r| r.dns.as_ref().is_some_and(|d| d.wire == id))
-            {
-                wire = Some(id);
-                break;
-            }
-        }
-        let wire = wire.ok_or(Error::Capacity)?;
-        let mut query = copy(packet)?;
-        query[..2].copy_from_slice(&wire);
-        let job = Dns {
-            owner: self.stamp.clone(),
-            serial: self.serial()?,
-        };
+        let draws = self.limits.entropy_draws;
+        let job = self.serial()?;
         let input = Input {
             owner: self.stamp.clone(),
             serial: self.serial()?,
+            slot: index,
         };
-        let expires = now
-            .checked_add(self.limits.input_lifetime)
-            .ok_or(Error::Overflow)?;
         let idle = now.checked_add(self.limits.idle).ok_or(Error::Overflow)?;
-        let r = self.flows[index].as_mut().ok_or(Error::Stale)?;
-        r.dns = Some(DnsJob {
-            id: job,
-            query,
-            original,
-            wire,
-            issued: false,
-            admitted: false,
-            written: false,
-            cancelling: false,
-            cancel_issued: false,
-        });
-        r.receipt = Some(Receipt {
-            id: input.clone(),
-            ready: false,
-            issued: false,
-            expires,
-        });
-        r.last = now;
-        r.idle = idle;
+        self.edit_dns(index, |r, jobs| {
+            r.start_dns(jobs, packet, job, draws, entropy)?;
+            r.receipt = Some(Receipt::pending(input.serial, expires));
+            r.last = now;
+            r.idle = idle;
+            Ok(())
+        })??;
         Ok(input)
     }
-    fn dns_index(&self, job: &Dns) -> Result<usize, Error> {
-        if !Rc::ptr_eq(&self.stamp, &job.owner) {
+
+    fn edit_dns<R>(
+        &mut self,
+        slot: PackedSlot,
+        edit: impl FnOnce(&mut Record, &mut DnsJobs) -> R,
+    ) -> Result<R, Error> {
+        self.flows.edit_dns(slot, edit).ok_or(Error::Stale)
+    }
+
+    fn dns(&self, job: &Dns) -> Result<&DnsJob, Error> {
+        self.flows
+            .dns(self.dns_flow_slot(job)?)
+            .filter(|dns| dns.serial == job.serial)
+            .ok_or(Error::Stale)
+    }
+
+    fn dns_flow_slot(&self, job: &Dns) -> Result<PackedSlot, Error> {
+        if Rc::ptr_eq(&self.stamp, &job.owner) {
+            Ok(job.slot)
+        } else {
+            Err(Error::Stale)
+        }
+    }
+    /// Borrow the exact wire query, including the transaction ID chosen for this job.
+    ///
+    /// # Errors
+    /// Returns `Error::Stale` for a foreign, unissued, or retired job and
+    /// `Error::Closed` once cancellation begins.
+    pub fn dns_query(&self, job: &Dns) -> Result<&[u8], Error> {
+        let dns = self.dns(job)?;
+        if dns.query_ready() {
             return Err(Error::Stale);
         }
-        self.flows
-            .iter()
-            .position(|r| {
-                r.as_ref()
-                    .is_some_and(|r| r.dns.as_ref().is_some_and(|d| d.id == *job))
-            })
-            .ok_or(Error::Stale)
+        if dns.cancelling() {
+            return Err(Error::Closed);
+        }
+        Ok(dns.query())
     }
     /// Actual external socket port admitted this exact immutable query. No write
     /// or response is inferred; cancelling it still requires dns_retired.
     pub fn dns_admitted(&mut self, job: &Dns) -> Result<(), Error> {
-        let i = self.dns_index(job)?;
-        let d = self.flows[i]
-            .as_mut()
-            .and_then(|r| r.dns.as_mut())
-            .ok_or(Error::Stale)?;
-        if !d.issued || d.admitted || d.cancelling {
-            return Err(Error::Stale);
-        }
-        d.admitted = true;
-        Ok(())
+        self.flows.admit_dns(self.dns_flow_slot(job)?, job.serial)
     }
     /// Actual whole UDP query write on its original socket. Only this completion
     /// makes the original VPN processing receipt ready; no DNS reply is invented.
     pub fn dns_written(&mut self, job: &Dns) -> Result<(), Error> {
-        let i = self.dns_index(job)?;
-        let r = self.flows[i].as_mut().ok_or(Error::Stale)?;
-        let d = r.dns.as_mut().ok_or(Error::Stale)?;
-        if !d.admitted || d.written {
-            return Err(Error::Stale);
-        }
-        d.written = true;
-        if !r.closing
-            && let Some(input) = &mut r.receipt
-        {
-            input.ready = true;
-        }
-        Ok(())
+        let i = self.dns_flow_slot(job)?;
+        self.edit_dns(i, |r, jobs| {
+            r.dns_mut(jobs)
+                .filter(|dns| dns.serial == job.serial)
+                .ok_or(Error::Stale)?
+                .written()?;
+            if !r.closing
+                && let Some(input) = &mut r.receipt
+            {
+                input.written();
+            }
+            Ok(())
+        })?
     }
-    /// Actual original DNS port returned a validated response on the selected
-    /// socket/server scope. Only its matching transaction ID is restored.
-    /// WouldBlock retains this original result for caller retry, with no replay.
+    /// Queue a validated response from the original resolver, restoring the client's ID.
+    ///
+    /// # Errors
+    /// A stale job or invalid response is refused. On `Error::WouldBlock`, the
+    /// engine keeps the job; the caller retries with the same response bytes.
     pub fn dns_reply(&mut self, job: &Dns, packet: &[u8], now: MonoInstant) -> Result<Flow, Error> {
-        let i = self.dns_index(job)?;
+        self.dns(job)?;
+        let i = job.slot;
         let now = self.time(now)?;
-        let r = self.flows[i].as_ref().ok_or(Error::Stale)?;
-        let d = r.dns.as_ref().ok_or(Error::Stale)?;
-        if r.closing || d.cancelling || !d.written {
+        let r = self.record(i)?;
+        let d = self.flows.dns(i).ok_or(Error::Stale)?;
+        if r.closing || d.cancelling() || !d.was_written() {
             return Err(Error::Closed);
         }
         if packet.len() < 12
             || packet.len() > self.limits.dns_bytes
-            || packet[..2] != d.wire
+            || !d.matches_wire_id(packet)
             || packet[2] & 0x80 == 0
         {
             return Err(Error::Authentication);
         }
-        let flow = r.flow.clone();
+        let flow = r.handle(i, &self.stamp);
         if r.peer_closed {
             // This actual response no longer has a peer consumer. Retire only
             // its original DNS job, leaving earlier held input/forwarding debts
             // intact until the native host reports their real completion.
-            self.flows[i].as_mut().ok_or(Error::Stale)?.dns = None;
+            self.edit_dns(i, |r, jobs| drop(r.retire_dns(jobs)))?;
             return Ok(flow);
         }
-        let mut response = copy(packet)?;
-        response[..2].copy_from_slice(&d.original);
-        self.queue_peer(
-            &flow,
-            r.af.reply(),
-            PeerMessage::Dns {
-                reply: true,
-                packet: &response,
-            },
-        )?;
-        let r = self.flows[i].as_mut().ok_or(Error::Stale)?;
-        r.dns = None;
-        r.last = now;
-        r.idle = now.checked_add(self.limits.idle).ok_or(Error::Overflow)?;
+        let mut prefix = [0; HEADER_LEN + 2];
+        MessageHeader::new(message_type::VPN_DNS_FROM_INTERNET, packet.len())?
+            .encode(&mut prefix)?;
+        prefix[HEADER_LEN..].copy_from_slice(&d.original_id());
+        let frame = FrameParts::new(&prefix, &packet[2..])?;
+        let idle = now.checked_add(self.limits.idle).ok_or(Error::Overflow)?;
+        self.queue_peer_parts(&flow, frame)?;
+        self.edit_dns(i, |r, jobs| {
+            drop(r.retire_dns(jobs));
+            r.last = now;
+            r.idle = idle;
+        })?;
         Ok(flow)
     }
     /// Actual original socket request is now closed/drained. None with no reply
     /// does not manufacture NXDOMAIN or another negative answer.
     pub fn dns_retired(&mut self, job: &Dns, failure: Option<Error>) -> Result<(), Error> {
-        let i = self.dns_index(job)?;
-        let r = self.flows[i].as_mut().ok_or(Error::Stale)?;
-        let d = r.dns.as_ref().ok_or(Error::Stale)?;
-        let unprocessed = !d.written;
-        r.dns = None;
-        if unprocessed || failure.is_some() {
-            self.close_index(i, failure.or(Some(Error::Io)));
+        let i = self.dns_flow_slot(job)?;
+        let d = self
+            .edit_dns(i, |r, jobs| {
+                r.dns(jobs).filter(|dns| dns.serial == job.serial)?;
+                r.retire_dns(jobs)
+            })?
+            .ok_or(Error::Stale)?;
+        if !d.was_written() || failure.is_some() {
+            self.close_slot(i, failure.or(Some(Error::Io)));
         }
         Ok(())
     }

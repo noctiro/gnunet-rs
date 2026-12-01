@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = []
 h3-profile = ["dep:h3", "dep:h3-quinn", "dep:http"]
-fresh-tls = ["dep:rcgen"]
+fresh-tls = ["dep:rcgen", "dep:gnunet-tls-crypto-host"]
 embedded-config = ["fresh-tls", "dep:gnunet-config"]
 program = ["embedded-config", "dep:gnunet-program-host", "dep:gnunet-resolver-broker", "dep:gnunet-service-startup", "tokio/signal"]
 [dependencies]
@@ -16,22 +16,22 @@ getrandom = { workspace = true, features = ["std"] }
 hkdf.workspace = true
 hmac.workspace = true
 sha2.workspace = true
-gnunet-tls-crypto-host.workspace = true
+gnunet-tls-crypto-host = { workspace = true, optional = true }
 gnunet-config = { workspace = true, optional = true }
 gnunet-program-host = { workspace = true, optional = true, features = ["resolver-broker"] }
 gnunet-resolver-broker = { workspace = true, optional = true }
 gnunet-service-startup = { workspace = true, optional = true }
-gnunet-transport-quic.workspace = true
+gnunet-transport-quic = { workspace = true, features = ["alloc"] }
 gnunet-wire.workspace = true
 gnunet-types.workspace = true
 gnunet-native.workspace = true
-gnunet-client.workspace = true
 gnunet-client-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-pils.workspace = true
 gnunet-pils-host = { workspace = true, features = ["client"] }
 gnunet-hello.workspace = true
 gnunet-nat-client-host.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
 zeroize = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util", "sync"] }
 rustls.workspace = true
@@ -43,6 +43,9 @@ h3 = { version = "0.0.8", default-features = false, optional = true }
 h3-quinn = { version = "0.0.10", default-features = false, optional = true }
 rcgen = { workspace = true, optional = true }
 socket2.workspace = true
+
+[dev-dependencies]
+gnunet-tls-crypto-host.workspace = true
 
 [lints]
 workspace = true

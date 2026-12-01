@@ -84,7 +84,7 @@ impl Worker {
     }
 }
 
-pub(super) struct Request(oneshot::Receiver<Outcome>);
+pub(crate) struct Request(oneshot::Receiver<Outcome>);
 
 impl Request {
     pub(super) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Outcome> {

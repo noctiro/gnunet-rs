@@ -8,6 +8,7 @@ use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::fs::{BlockType, SEARCH_LOOPBACK_ONLY, Search};
 use std::{
+    collections::HashMap,
     error::Error as StdError,
     fmt,
     sync::Arc,
@@ -251,29 +252,64 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum Child {
+    #[default]
+    Absent,
+    Live,
+    Ended,
+}
+
+#[derive(Clone, Copy, Default)]
 struct Route {
-    serial: u64,
-    backend: Backend,
-    ended: bool,
-    additional: Option<Backend>,
-    additional_ended: bool,
+    direct: Child,
+    secondary: Child,
 }
 impl Route {
+    fn one(backend: Backend) -> Self {
+        let mut route = Self::default();
+        route.admit(backend);
+        route
+    }
+
+    fn child(&self, backend: Backend) -> Child {
+        match backend {
+            Backend::Direct => self.direct,
+            Backend::Gap | Backend::Dht => self.secondary,
+            Backend::Provider => Child::Absent,
+        }
+    }
+
+    fn child_mut(&mut self, backend: Backend) -> Option<&mut Child> {
+        match backend {
+            Backend::Direct => Some(&mut self.direct),
+            Backend::Gap | Backend::Dht => Some(&mut self.secondary),
+            Backend::Provider => None,
+        }
+    }
+
+    fn admit(&mut self, backend: Backend) {
+        if let Some(child) = self.child_mut(backend) {
+            *child = Child::Live;
+        }
+    }
+
     fn live(&self, backend: Backend) -> bool {
-        self.backend == backend && !self.ended
-            || self.additional == Some(backend) && !self.additional_ended
+        self.child(backend) == Child::Live
     }
-    fn end(&mut self, backend: Backend) {
-        if self.backend == backend {
-            self.ended = true;
+
+    fn end(&mut self, backend: Backend) -> bool {
+        if let Some(child) = self.child_mut(backend)
+            && *child == Child::Live
+        {
+            *child = Child::Ended;
+            return self.complete();
         }
-        if self.additional == Some(backend) {
-            self.additional_ended = true;
-        }
+        false
     }
+
     fn complete(&self) -> bool {
-        self.ended && (self.additional.is_none() || self.additional_ended)
+        self.direct != Child::Live && self.secondary != Child::Live
     }
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -314,7 +350,8 @@ pub struct Pair<A: PeerRouter, B: PeerRouter> {
     discovery: bool,
     direct_retired: bool,
     secondary_retired: bool,
-    routes: Vec<Route>,
+    routes: HashMap<u64, Route>,
+    ended: Vec<u64>,
     capacity: usize,
     last_route: u64,
     first: Backend,
@@ -364,8 +401,12 @@ impl<A: PeerRouter, B: PeerRouter> Pair<A, B> {
         if routes == 0 {
             return Err(ProtocolError::InvalidInput);
         }
-        let mut owners = Vec::new();
+        let mut owners = HashMap::new();
         owners
+            .try_reserve(routes)
+            .map_err(|_| ProtocolError::Capacity)?;
+        let mut ended = Vec::new();
+        ended
             .try_reserve_exact(routes)
             .map_err(|_| ProtocolError::Capacity)?;
         Ok(Self {
@@ -376,6 +417,7 @@ impl<A: PeerRouter, B: PeerRouter> Pair<A, B> {
             direct_retired: false,
             secondary_retired: false,
             routes: owners,
+            ended,
             capacity: routes,
             last_route: 0,
             first: Backend::Direct,
@@ -494,8 +536,13 @@ impl<A: PeerRouter, B: PeerRouter> Pair<A, B> {
             }
             Backend::Provider => return None,
         };
-        for route in &mut self.routes {
-            route.end(backend);
+        // Canceled routes can leave notices behind. Reclaim those slots before
+        // appending a new batch so the preallocated route bound still holds.
+        self.ended.retain(|serial| self.routes.contains_key(serial));
+        for (&serial, route) in &mut self.routes {
+            if route.end(backend) {
+                self.ended.push(serial);
+            }
         }
         result.err()
     }
@@ -576,10 +623,10 @@ impl<A: PeerRouter, B: PeerRouter> Pair<A, B> {
             | PeerProgress::Ended(route) => *route,
             PeerProgress::Activity => return Poll::Ready(Ok(progress)),
         };
-        let Some(index) = self
+        let Some(route) = self
             .routes
-            .iter()
-            .position(|r| r.serial == serial && r.live(backend))
+            .get_mut(&serial)
+            .filter(|route| route.live(backend))
         else {
             if matches!(progress, PeerProgress::Ended(_)) {
                 // A successfully cancelled original consumer no longer owns a
@@ -594,9 +641,8 @@ impl<A: PeerRouter, B: PeerRouter> Pair<A, B> {
             });
         };
         if matches!(progress, PeerProgress::Ended(_)) {
-            self.routes[index].end(backend);
-            if self.routes[index].complete() {
-                self.routes.swap_remove(index);
+            if route.end(backend) {
+                self.routes.remove(&serial);
             } else {
                 // Ended revokes this child's delivery authority only. Its
                 // provider still polls original native cleanup, while the
@@ -641,38 +687,34 @@ impl<A: PeerRouter, B: PeerRouter> PeerRouter for Pair<A, B> {
         let Some(plan) = self.plan(search) else {
             return Ok(RouteAdmission::Idle);
         };
+        // Deleted hash buckets may reduce spare capacity even below the route
+        // limit. Guarantee insertion space before a child can accept work.
+        self.routes
+            .try_reserve(1)
+            .map_err(|_| Failure::operation(ProtocolError::Capacity))?;
         // This original plan is fixed before the first provider can admit any
         // effect. Its independent CORE child is not inferred later from Idle,
         // Refused, a timeout or Ended.
         let mut backend = plan.first();
-        // The fixed-capacity parent slot is reserved before either child can
-        // admit a native effect. No allocation or fallible parent insertion
-        // remains after a child reports Queued.
-        let index = self.routes.len();
-        self.routes.push(Route {
-            serial: route,
-            backend,
-            ended: false,
-            additional: None,
-            additional_ended: false,
-        });
         let mut result = self.start_backend(backend, route, search, seen);
         if matches!(plan, RoutePlan::DirectThenGap) && matches!(&result, Ok(RouteAdmission::Idle)) {
             // Idle is the provider's explicit no-effect contract. No original
             // child route, timer or native debt is transferred or restarted.
             backend = Backend::Gap;
-            self.routes[index].backend = backend;
             result = self.start_backend(backend, route, search, seen);
         }
         if matches!(plan, RoutePlan::DirectAndGap) {
-            let primary_queued = matches!(&result, Ok(RouteAdmission::Queued));
+            let mut owner = Route::default();
             let primary_refused = match result {
-                Ok(RouteAdmission::Queued | RouteAdmission::Idle) => false,
+                Ok(RouteAdmission::Queued) => {
+                    owner.admit(backend);
+                    false
+                }
+                Ok(RouteAdmission::Idle) => false,
                 Ok(RouteAdmission::Refused) => true,
                 Err(cause) => {
                     let failure = self.failed(backend, cause);
                     if failure.is_fatal() {
-                        self.routes.swap_remove(index);
                         return Err(failure.into_failure());
                     }
                     true
@@ -681,62 +723,43 @@ impl<A: PeerRouter, B: PeerRouter> PeerRouter for Pair<A, B> {
             // The CORE branch was part of the original plan even when the
             // optional primary refuses. Its cause and physical retirement stay
             // with that provider; no first-child effect is transferred/replayed.
-            return match self.start_backend(Backend::Gap, route, search, seen) {
+            let secondary = match self.start_backend(Backend::Gap, route, search, seen) {
                 Ok(RouteAdmission::Queued) => {
-                    if primary_queued {
-                        self.routes[index].additional = Some(Backend::Gap);
-                    } else {
-                        self.routes[index] = Route {
-                            serial: route,
-                            backend: Backend::Gap,
-                            ended: false,
-                            additional: None,
-                            additional_ended: false,
-                        };
-                    }
-                    Ok(RouteAdmission::Queued)
+                    owner.admit(Backend::Gap);
+                    RouteAdmission::Queued
                 }
-                Ok(admission @ (RouteAdmission::Idle | RouteAdmission::Refused)) => {
-                    if primary_queued {
-                        Ok(RouteAdmission::Queued)
-                    } else {
-                        self.routes.swap_remove(index);
-                        Ok(if primary_refused {
-                            RouteAdmission::Refused
-                        } else {
-                            admission
-                        })
-                    }
-                }
+                Ok(admission) => admission,
                 Err(cause) => {
                     let failure = self.failed(Backend::Gap, cause);
-                    if primary_queued {
-                        if failure.is_fatal() && self.pending_fatal.is_none() {
-                            // Keep the admitted primary for normal poll/error
-                            // shutdown, never a no-route admission-error path.
+                    if failure.is_fatal() {
+                        if owner.complete() {
+                            return Err(failure.into_failure());
+                        }
+                        // Return the admitted primary before reporting failure.
+                        if self.pending_fatal.is_none() {
                             self.pending_fatal = Some(failure);
                         }
-                        Ok(RouteAdmission::Queued)
-                    } else {
-                        self.routes.swap_remove(index);
-                        if failure.is_fatal() {
-                            Err(failure.into_failure())
-                        } else {
-                            Ok(RouteAdmission::Refused)
-                        }
                     }
+                    RouteAdmission::Refused
                 }
+            };
+            return if !owner.complete() {
+                self.routes.insert(route, owner);
+                Ok(RouteAdmission::Queued)
+            } else if primary_refused {
+                Ok(RouteAdmission::Refused)
+            } else {
+                Ok(secondary)
             };
         }
         match result {
-            Ok(RouteAdmission::Queued) => Ok(RouteAdmission::Queued),
-            Ok(admission @ (RouteAdmission::Idle | RouteAdmission::Refused)) => {
-                self.routes.swap_remove(index);
-                Ok(admission)
+            Ok(RouteAdmission::Queued) => {
+                self.routes.insert(route, Route::one(backend));
+                Ok(RouteAdmission::Queued)
             }
+            Ok(admission) => Ok(admission),
             Err(cause) => {
                 let failure = self.failed(backend, cause);
-                self.routes.swap_remove(index);
                 if failure.is_fatal() {
                     Err(failure.into_failure())
                 } else {
@@ -751,10 +774,10 @@ impl<A: PeerRouter, B: PeerRouter> PeerRouter for Pair<A, B> {
         if let Some(failure) = self.pending_fatal.take() {
             return Poll::Ready(Err(failure.into_failure()));
         }
-        if let Some(index) = self.routes.iter().position(Route::complete) {
-            return Poll::Ready(Ok(PeerProgress::Ended(
-                self.routes.swap_remove(index).serial,
-            )));
+        while let Some(serial) = self.ended.pop() {
+            if self.routes.remove(&serial).is_some() {
+                return Poll::Ready(Ok(PeerProgress::Ended(serial)));
+            }
         }
         if self.closed {
             return Poll::Pending;
@@ -805,8 +828,7 @@ impl<A: PeerRouter, B: PeerRouter> PeerRouter for Pair<A, B> {
         }
         let owner = self
             .routes
-            .iter()
-            .find(|r| r.serial == route)
+            .get(&route)
             .copied()
             .ok_or_else(|| Failure::operation(ProtocolError::StaleGeneration))?;
         let backend = if owner.live(Backend::Direct)
@@ -844,16 +866,14 @@ impl<A: PeerRouter, B: PeerRouter> PeerRouter for Pair<A, B> {
         Ok(())
     }
     fn cancel(&mut self, route: u64) -> Result<(), Failure> {
-        let Some(index) = self.routes.iter().position(|r| r.serial == route) else {
+        let Some(owner) = self.routes.remove(&route) else {
             return Ok(());
         };
-        let owner = self.routes[index];
         let mut fatal = None;
-        for backend in [Some(owner.backend), owner.additional]
-            .into_iter()
-            .flatten()
-        {
-            if self.backend_state(backend) == Some(PeerShutdown::Retired) {
+        for backend in [Backend::Direct, self.secondary_backend()] {
+            if owner.child(backend) == Child::Absent
+                || self.backend_state(backend) == Some(PeerShutdown::Retired)
+            {
                 continue;
             }
             let result = match backend {
@@ -869,10 +889,6 @@ impl<A: PeerRouter, B: PeerRouter> PeerRouter for Pair<A, B> {
                 }
             }
         }
-        // Revoke both original callbacks even if one cancel/close failed.
-        // Each backend retains its actual native drain owner after local
-        // authority is removed; no Ended or remote cancel is synthesized.
-        self.routes.swap_remove(index);
         match fatal {
             Some(failure) => Err(failure.into_failure()),
             None => Ok(()),
@@ -952,7 +968,8 @@ impl<A: PeerRouter, B: PeerRouter> PeerRouter for Pair<A, B> {
             .or_else(|| self.shutdown_secondary.take());
         self.closed = true;
         self.stopping = true;
-        self.routes.clear();
+        self.routes = HashMap::new();
+        self.ended = Vec::new();
         if direct.is_none() && secondary.is_none() {
             return match self.pending_fatal.take() {
                 Some(failure) => Err(failure.into_failure()),

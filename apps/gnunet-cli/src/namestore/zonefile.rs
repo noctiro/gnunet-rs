@@ -1,5 +1,5 @@
 //! Public zonefile import over the original IDENTITY/NAMESTORE clients.
-use super::{KEY_BYTES, Result, bytes, row, text};
+use super::{Result, bytes, row, text};
 use crate::{configured, control::Control};
 use gnunet::{
     clients::{identity, namestore as ns},
@@ -531,8 +531,6 @@ struct Buffers {
     work: Zeroizing<Vec<u8>>,
     value: Zeroizing<Vec<u8>>,
     unicode: Zeroizing<Vec<u8>>,
-    records: Zeroizing<Vec<u8>>,
-    sets: Zeroizing<Vec<u8>>,
     idna: idna::Workspace,
 }
 struct Pending {
@@ -551,8 +549,6 @@ impl Buffers {
             work: storage(4096)?,
             value: storage(FRAME_BYTES)?,
             unicode: storage(1024)?,
-            records: storage(FRAME_BYTES)?,
-            sets: storage(FRAME_BYTES)?,
             idna: idna::Workspace::new(),
         })
     }
@@ -668,7 +664,12 @@ impl Group {
         self.raw_owner.clear();
         self.owner.clear();
     }
-    fn encode(&self, buffers: &mut Buffers, limits: ns::Limits) -> Result<usize> {
+    fn submit<'id>(
+        &self,
+        client: &mut ns::Client<'id>,
+        key: &ns::SecretKey,
+        until: u64,
+    ) -> Result<ns::Operation<'id>> {
         let mut records = [RecordData {
             expiration_time: 0,
             record_type: RecordType::ANY,
@@ -684,32 +685,18 @@ impl Group {
             };
             destination.validate_fixed_size()?;
         }
-        let length = gnsrecord::serialize(&records[..self.records.len()], &mut buffers.records)?;
-        let set = ns::ipc::StoreSet {
-            label: ns::ipc::CString::new(&self.owner)?,
-            records: ns::ipc::Records::new(
-                &buffers.records[..length],
-                u16::try_from(self.records.len())?,
-            )?,
-            reserved: 0,
-        };
-        let sets = [set];
-        let length = ns::ipc::encoded_sets_len(&sets)?;
-        let total = ns::ipc::STORE_PREFIX
-            .checked_add(KEY_BYTES)
-            .and_then(|bytes| bytes.checked_add(length))
-            .ok_or("zonefile STORE length overflow")?;
-        if total > limits.frame_bytes || total > limits.source_bytes {
-            return Err("entire zonefile group does not fit one original STORE frame".into());
-        }
-        ns::ipc::encode_sets(&sets, &mut buffers.sets)?;
-        Ok(length)
+        Ok(client.store_records(
+            key,
+            &self.owner,
+            &records[..self.records.len()],
+            true,
+            until,
+        )?)
     }
 }
 
 async fn store(
     group: &mut Group,
-    buffers: &mut Buffers,
     client: &mut ns::Client<'_>,
     zones: &[Zone],
     execution: &mut Execution<'_, impl Write>,
@@ -724,24 +711,12 @@ async fn store(
     if group.records.is_empty() {
         return Ok(());
     }
-    control.gate().await?;
     let zone = zones
         .iter()
         .find(|zone| zone.name == group.origin)
         .ok_or("zonefile group has no actual resolved ego")?;
-    let limits = ns::Limits {
-        reconnect: false,
-        operations: 1,
-        ..Default::default()
-    };
-    let length = group.encode(buffers, limits)?;
     control.gate().await?;
-    let operation = client.store(
-        &zone.key,
-        ns::ipc::RecordSets::new(&buffers.sets[..length], 1)?,
-        true,
-        until,
-    )?;
+    let operation = group.submit(client, &zone.key, until)?;
     failure.report.admitted_sets += 1;
     failure.report.pending_store = true;
     loop {
@@ -867,14 +842,7 @@ async fn execute(
                     Some(zonefile::Event::Origin(origin)) => {
                         let initial = origin.initial;
                         let name = bytes(OsStr::new(origin.name), 255, "origin ego")?;
-                        store(
-                            &mut group,
-                            &mut buffers,
-                            &mut client,
-                            &zones,
-                            &mut execution,
-                        )
-                        .await?;
+                        store(&mut group, &mut client, &zones, &mut execution).await?;
                         zone(
                             &name,
                             initial,
@@ -890,14 +858,7 @@ async fn execute(
                         execution.failure.report.converted_records += 1;
                         execution.failure.report.pending_record = true;
                         if !group.records.is_empty() && !group.same(&pending) {
-                            store(
-                                &mut group,
-                                &mut buffers,
-                                &mut client,
-                                &zones,
-                                &mut execution,
-                            )
-                            .await?;
+                            store(&mut group, &mut client, &zones, &mut execution).await?;
                         }
                         group.push(pending, &buffers.value)?;
                         execution.failure.report.pending_record = false;
@@ -913,14 +874,7 @@ async fn execute(
                     }
                     Some(zonefile::Event::End) => {
                         execution.failure.report.legal_eof = true;
-                        store(
-                            &mut group,
-                            &mut buffers,
-                            &mut client,
-                            &zones,
-                            &mut execution,
-                        )
-                        .await?;
+                        store(&mut group, &mut client, &zones, &mut execution).await?;
                         return Ok(());
                     }
                     None => return Err("zonefile parser ended without its legal EOF event".into()),

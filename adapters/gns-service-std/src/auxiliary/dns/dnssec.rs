@@ -4,8 +4,8 @@ mod roots;
 
 use super::{
     Budget, Decision, Error, Inner, OperationFuture, OwnedQuery, OwnedRecord, Query, QueryFlags,
-    RecursiveDns, Reply, Run, Secure, SecuredRequest, Shared, address, address_data, canonical,
-    cooperate, copy_slice, kind, push_server, suffix, terminal, valid_server, wire_name, zeroes,
+    RecursiveDns, Reply, Run, Secure, Shared, address, address_data, canonical, cooperate,
+    copy_slice, kind, push_server, suffix, terminal, valid_server, wire_name, zeroes,
 };
 use crate::{
     Bounds, Operation, Value,
@@ -15,10 +15,13 @@ use gnunet_dns::{
     Name, Type,
     dnssec::{self as core, Rrset, Scratch, TrustedKeys, Validated, crypto::Backend, denial},
 };
-use gnunet_gns::{Origin, Record, RecordFlags, RecordType};
+use gnunet_gns::{DnsAttempt, Origin, Record, RecordFlags, RecordType};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
-use std::{cell::Cell, future::Future, marker::PhantomData, net::SocketAddr, pin::Pin, sync::Arc};
+use std::{
+    borrow::Cow, cell::Cell, future::Future, marker::PhantomData, net::SocketAddr, pin::Pin,
+    sync::Arc,
+};
 
 /// Explicit native validation resources; every operation also keeps the original
 /// parent DNS exchange/depth/packet limits and the original absolute Bounds.
@@ -87,7 +90,7 @@ impl Secure for Validator {
     }
     fn query<'id>(
         &self,
-        request: SecuredRequest,
+        request: DnsAttempt,
         bounds: Bounds,
     ) -> Result<
         Box<dyn Operation<Error = NativeError<'id>, Report = Report<'id>> + 'id>,
@@ -97,7 +100,7 @@ impl Secure for Validator {
         let run = Run::new(self.shared.clone(), bounds);
         let state = run.state.clone();
         let budget = run
-            .budget(request.remaining_steps)
+            .budget(request.remaining_steps())
             .map_err(NativeError::Dns)?;
         let mut task = Task {
             run,
@@ -130,11 +133,11 @@ impl Secure for Validator {
     }
 }
 
-enum AnchorRecord {
-    Ds(Vec<u8>),
-    Dnskey(Vec<u8>),
+enum AnchorRecord<'data> {
+    Ds(Cow<'data, [u8]>),
+    Dnskey(&'data [u8]),
 }
-impl AnchorRecord {
+impl AnchorRecord<'_> {
     fn borrow(&self) -> core::Anchor<'_> {
         match self {
             Self::Ds(data) => core::Anchor::Ds(data),
@@ -142,8 +145,8 @@ impl AnchorRecord {
         }
     }
 }
-struct AnchorData {
-    records: Vec<AnchorRecord>,
+struct AnchorData<'data> {
+    records: Vec<AnchorRecord<'data>>,
     expires: u64,
 }
 struct Route {
@@ -151,18 +154,18 @@ struct Route {
     servers: Vec<SocketAddr>,
     recursive: bool,
 }
-struct Anchor {
+struct Anchor<'data> {
     zone: Vec<u8>,
-    trust: Arc<AnchorData>,
+    trust: Arc<AnchorData<'data>>,
     route: Route,
 }
-struct Keys {
+struct Keys<'data> {
     zone: Vec<u8>,
-    trust: Arc<AnchorData>,
+    trust: Arc<AnchorData<'data>>,
     records: Vec<OwnedRecord>,
 }
-enum Chain {
-    Secure(Keys),
+enum Chain<'data> {
+    Secure(Keys<'data>),
     Insecure { expires: u64 },
 }
 struct Fetched {
@@ -170,7 +173,7 @@ struct Fetched {
     server: SocketAddr,
 }
 enum DsResult {
-    Cut(Arc<AnchorData>),
+    Cut(Arc<AnchorData<'static>>),
     NotCut,
     NameAbsent,
     Insecure(u64),
@@ -186,13 +189,15 @@ struct Task {
 type FetchFuture<'a> = Pin<Box<dyn Future<Output = Result<Fetched, Error>> + 'a>>;
 
 impl Task {
-    async fn resolve(&mut self, request: SecuredRequest) -> Result<Vec<Record>, Error> {
-        let mut name = wire_name(&request.name)?;
-        let authority = wire_name(&request.authority)?;
-        if !suffix(&name, &authority) || request.security.is_empty() {
+    async fn resolve(&mut self, request: DnsAttempt) -> Result<Vec<Record>, Error> {
+        let question = request.question();
+        let mut name = wire_name(question.name())?;
+        let authority = wire_name(question.authority())?;
+        let security = question.security();
+        if !suffix(&name, &authority) || security.is_empty() {
             return Err(Fault::InvalidInput.into());
         }
-        let wanted = kind(request.record_type)?;
+        let wanted = kind(question.record_type())?;
         // RFC 4035 section 2.2: RRSIGs do not form RRsets and must not be
         // signed themselves. RFC 8482 section 7 leaves standalone QTYPE=RRSIG
         // behavior unspecified. This required-security API rejects that query
@@ -202,14 +207,14 @@ impl Task {
             return Err(Fault::Unsupported.into());
         }
         let now = self.run.now(self.run.bounds.until())?.as_micros();
-        let server = SocketAddr::new(request.server, self.run.shared.limits.port);
+        let server = SocketAddr::new(request.server(), self.run.shared.limits.port);
         valid_server(server)?;
         let mut records = Vec::new();
         records
-            .try_reserve_exact(request.security.len())
+            .try_reserve_exact(security.len())
             .map_err(Error::allocation)?;
         let mut expires = u64::MAX;
-        for record in request.security {
+        for record in security {
             self.run.native(self.run.bounds.hard())?;
             let end = if record.flags.contains(RecordFlags::RELATIVE_EXPIRATION) {
                 now.saturating_add(record.expiration_time)
@@ -222,11 +227,11 @@ impl Task {
             let anchor = match u16::try_from(record.record_type.value()).map(Type) {
                 Ok(Type::DS) => {
                     check_ds(&record.data)?;
-                    AnchorRecord::Ds(record.data)
+                    AnchorRecord::Ds(Cow::Borrowed(&record.data))
                 }
                 Ok(Type::DNSKEY) => {
                     let _ = core::Dnskey::parse(&record.data)?;
-                    AnchorRecord::Dnskey(record.data)
+                    AnchorRecord::Dnskey(&record.data)
                 }
                 _ => return Err(Fault::Unsupported.into()),
             };
@@ -329,7 +334,7 @@ impl Task {
         }
     }
 
-    fn root_anchor(&self) -> Result<Anchor, Error> {
+    fn root_anchor(&self) -> Result<Anchor<'static>, Error> {
         if self.limits.root_ds.is_empty() {
             return Err(Fault::NotReady.into());
         }
@@ -338,8 +343,8 @@ impl Task {
         records
             .try_reserve_exact(self.limits.root_ds.len())
             .map_err(Error::allocation)?;
-        for raw in self.limits.root_ds {
-            records.push(AnchorRecord::Ds(copy_slice(raw)?));
+        for &raw in self.limits.root_ds {
+            records.push(AnchorRecord::Ds(Cow::Borrowed(raw)));
         }
         Ok(Anchor {
             zone: vec![0],
@@ -355,12 +360,12 @@ impl Task {
         })
     }
 
-    async fn load_keys(
+    async fn load_keys<'data>(
         &mut self,
         zone: &[u8],
-        trust: Arc<AnchorData>,
+        trust: Arc<AnchorData<'data>>,
         route: &Route,
-    ) -> Result<Keys, Error> {
+    ) -> Result<Keys<'data>, Error> {
         let fetched = self.fetch(copy_slice(zone)?, 48, route, 0).await?;
         if fetched.reply.code != 0 {
             return Err(Error::response_code(fetched.reply.code));
@@ -392,12 +397,12 @@ impl Task {
         Ok(material)
     }
 
-    async fn chain_to(
+    async fn chain_to<'data>(
         &mut self,
         target: &[u8],
-        mut keys: Keys,
+        mut keys: Keys<'data>,
         route: &Route,
-    ) -> Result<Chain, Error> {
+    ) -> Result<Chain<'data>, Error> {
         if !suffix(target, &keys.zone) {
             return Err(Fault::Authentication.into());
         }
@@ -424,7 +429,12 @@ impl Task {
         Ok(Chain::Secure(keys))
     }
 
-    fn ds_result(&mut self, keys: &Keys, reply: &Reply, name: &[u8]) -> Result<DsResult, Error> {
+    fn ds_result(
+        &mut self,
+        keys: &Keys<'_>,
+        reply: &Reply,
+        name: &[u8],
+    ) -> Result<DsResult, Error> {
         let run = self.run.clone();
         let limits = self.limits;
         context(
@@ -452,7 +462,7 @@ impl Task {
                         .map_err(Error::allocation)?;
                     for raw in &group.records {
                         check_ds(raw)?;
-                        records.push(AnchorRecord::Ds(copy_slice(raw)?));
+                        records.push(AnchorRecord::Ds(Cow::Owned(copy_slice(raw)?)));
                     }
                     return Ok(DsResult::Cut(Arc::new(AnchorData {
                         records,
@@ -510,7 +520,7 @@ impl Task {
 
     fn secure_decision(
         &mut self,
-        keys: &Keys,
+        keys: &Keys<'_>,
         reply: &Reply,
         name: &[u8],
         wanted: u16,
@@ -1145,7 +1155,7 @@ impl Workspace {
 
 fn context<T>(
     run: &Run,
-    keys: &Keys,
+    keys: &Keys<'_>,
     reply: Option<&Reply>,
     limits: Limits,
     crypto_left: &Cell<usize>,

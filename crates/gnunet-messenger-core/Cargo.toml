@@ -7,8 +7,8 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["zeroize/alloc"]
-std = ["alloc", "gnunet-types/std"]
+alloc = ["dep:hashbrown", "dep:rustc-hash", "zeroize/alloc"]
+std = ["alloc", "dep:triomphe", "gnunet-types/std"]
 
 [dependencies]
 gnunet-types.workspace = true
@@ -16,7 +16,10 @@ gnunet-wire.workspace = true
 gnunet-crypto.workspace = true
 gnunet-messenger.workspace = true
 gnunet-identity.workspace = true
+hashbrown = { workspace = true, optional = true }
+rustc-hash = { workspace = true, optional = true }
 subtle.workspace = true
+triomphe = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [lints]

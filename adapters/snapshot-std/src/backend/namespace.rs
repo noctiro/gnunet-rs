@@ -29,13 +29,17 @@ pub enum Namespace {
     GnsPublication,
 }
 impl Namespace {
+    pub(super) const fn uses_object_selection(self) -> bool {
+        matches!(self, Self::Messenger)
+    }
+
     pub(super) const fn marker(self) -> &'static [u8] {
         match self {
             Self::Identity => b"GNUNET-RUST-IDENTITY-STORE\nversion=1\n",
             Self::Namestore => b"GNUNET-RUST-NAMESTORE-SNAPSHOT\nversion=1\n",
             Self::Revocation => b"GNUNET-RUST-REVOCATION-SNAPSHOT\nversion=1\n",
             Self::Oidc => b"GNUNET-RUST-REST-OIDC-SNAPSHOT\nversion=1\n",
-            Self::Messenger => b"GNUNET-RUST-MESSENGER-SNAPSHOT\nversion=1\n",
+            Self::Messenger => b"GNUNET-RUST-MESSENGER-SNAPSHOT\nversion=2\n",
             Self::Hostlist => b"GNUNET-RUST-HOSTLIST-SNAPSHOT\nversion=1\n",
             Self::Transport => b"GNUNET-RUST-TRANSPORT-MONOTIME\nversion=1\n",
             Self::TransportDv => b"GNUNET-RUST-TRANSPORT-DV-PUBLIC\nversion=1\n",
@@ -91,7 +95,7 @@ impl Namespace {
             Self::Namestore => b"GNNMST01",
             Self::Revocation => b"GNREV001",
             Self::Oidc => b"GNOIDC01",
-            Self::Messenger => b"GNMSG001",
+            Self::Messenger => b"GNMSG002",
             Self::Hostlist => b"GNHOST01",
             Self::Transport => b"GNTRNS01",
             Self::TransportDv => b"GNDVST01",

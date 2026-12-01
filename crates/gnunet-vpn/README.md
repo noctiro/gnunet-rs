@@ -7,20 +7,27 @@ this is not an unbounded general-purpose RFC6145 router.
 
 ## Bounded VPN lease/flow owner
 
-`Engine` is an allocation-free VPN state/translation owner over
-explicit ports, not a native TUN, sysroute, REGEX discovery or CADET runtime. No
-network, OS route, thread or success stub is created. All protocol frames use the
-existing official VPN/EXIT codec. Raw UDP/IP handling is this new VPN capability;
-it does not use/recover any stopped communicator, network-DHT or GNS branch.
+`Engine` owns VPN state and translation over explicit TUN, route, discovery and
+CADET ports. Borrowed packet slots require no heap. Protocol frames use the
+official VPN/EXIT codec.
 
-`Engine::new(&mut Instance, Storage, Limits)` borrows fixed actual-client,
-redirection-response, lease, flow and shared packet rows. Packet slabs can have
-different sizes and are selected by best fit. No maximum payload body is reserved
-separately per flow. At least one slab must cover the declared raw-packet policy
-and its bounded peer-envelope overhead. Local IPC results use at most32 inline
-bytes per request. Instance/row/checked allocation id brand every capability;
-these local ids never become private wire RIDs or channel fields. All source/job
-and immutable output tokens remain stale across bounded row/source reuse.
+`Engine::new(&mut Instance, Storage, Limits)` borrows client, lease, flow and
+packet slots. `RequestStorage::fixed` uses caller-provided request slots without
+a heap. With `alloc`, `RequestStorage::growing` allocates on request admission
+up to a configured limit and reclaims excess capacity as requests retire.
+`IndexedStorage` pairs each lease or flow row with
+one `u32` of scratch space and groups live rows by destination without moving
+them. Several reservations can retain the same address; an admitted packet
+updates each matching lease's usage.
+
+Packet slabs can have different sizes. A vacancy bitmap in the slab descriptors
+selects the smallest fitting free slab. A retained packet occupies that slab
+until explicit release. At least one slab must cover the raw packet limit and
+its peer envelope. The `alloc` feature also provides `PacketSlot::lazy`, which
+grows backing at encoding and drops allocations above its reuse limit on release.
+Local IPC results use at most 32 inline bytes per request.
+Local capabilities carry the instance, row and generation. Reusing a row or
+source leaves earlier capabilities stale.
 
 ## Client requests and leases
 
@@ -31,7 +38,11 @@ allocation failure (no ready TUN/routes, expired request, no family/address
 or lease capacity) returns official AF_UNSPEC, not a fabricated usable mapping. Successful allocation does not claim any discovered exit or established TCP
 connection. Local `cancel_request` suppresses an observation and has no invented
 wire CANCEL; already created leases intentionally survive callback/MQ lifetime. `prepare_client` permits one immutable pending frame per MQ. `Effect::request`
-and `request_client` preserve exact original request/source association.
+and `request_client` preserve exact original request/source association. Each
+connection keeps its own admission order for RID checks and reply selection.
+After physical close, `client_lost` releases the client slot and returns a
+`ClientLoss` receipt for retiring that generation's requests. Dropping the
+receipt leaves unretired requests accessible through their original tokens.
 
 Only empty/expired lease rows are reused; unexpired addresses are not silently
 retargeted under resource pressure. Expired addresses still held by live flows
@@ -40,7 +51,8 @@ destroy active tuples: each flow retains its original virtual address, kernel
 5-tuple and copied target. Lease expiry is `AbsoluteTime`, preserving the exact
 official wire value and FOREVER. Genuine admitted packets update `MonoInstant`
 activity in one fixed native epoch; `expire(absolute_now, activity_now)` keeps
-wall adjustments separate from local idle duration. Idle expiry requests close
+wall adjustments separate from local idle duration. It scans either table only
+when a lease release or idle deadline can have elapsed. Idle expiry requests close
 rather than inventing a stopped channel. The original C service's
 legacy request protocol field is ignored just as its handler does; packet
 protocol, service port and EXIT policy govern forwarding.
@@ -90,6 +102,9 @@ end-to-end CADET source evidence for that expected peer. The bound source owns
 its transmit AF profile. Buffered packets retain their address family and
 write the endpoint's AF value immediately before their first prepared effect.
 Prepared bytes remain immutable through rejection, retry and native completion.
+Packet slab rows also index each flow's peer send queue, the shared TUN queue,
+and settled buffers. These indexes preserve admission order without copying
+packet bytes or allocating separate tables.
 
 ## Peer channels
 

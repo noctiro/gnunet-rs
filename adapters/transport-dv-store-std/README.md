@@ -4,7 +4,7 @@
 
 The provider reuses bounded snapshot recovery, original writer ownership, checksums, atomic file replacement, file/directory sync, readback, generation checks and the Unknown fence. It adds no second directory wrapper, lock protocol, worker or per-packet filesystem validation layer. Loads observe the catalog from the recovered or definitely committed snapshot. They are not new disk reads or invented worker-load operations. A pending/unobserved/unknown mutation blocks such loads.
 
-The official subsystem is `transport`. `Kind::Learn` stores `transport-dv-learn-monotonic-time` for the initiator; `Kind::Box` stores `transport-backchannel-monotonic-time` for the actually decrypted and verified sender. Their source-monotonic values are independent of UTC and each other. The bounded internal image uses GNDVM001, count/reserved fields and unique ordered kind/peer/stamp records. This is a private Rust storage format, not a wire extension. Full capacity refuses new forever watermarks without evicting any existing one.
+The official subsystem is `transport`. `Kind::Learn` stores `transport-dv-learn-monotonic-time` for the initiator; `Kind::Box` stores `transport-backchannel-monotonic-time` for the actually decrypted and verified sender. Their source-monotonic values are independent of UTC and each other. The private `GNDVM001` image contains unique ordered kind/peer/stamp records. The provider retains those validated bytes and grows the [shared fixed row storage](../snapshot-std/README.md#public-interfaces) with actual rows. The disk worker streams each edit; the provider installs it only after checking the original commit. Full capacity refuses new watermarks without evicting any existing one.
 
 `Request::from(SourceWork)` retains the original LEARN SourceId. BOX requests retain the original crypto Task token. These are caller metadata declarations, not authenticated or durable proofs. Operations have a private provider domain and checked serial. Only original Worker completion with matching Job, namespace and next generation can update the catalog and create a private `Persisted` receipt. Queue admission does not do so. Equal already durable values return `Known` with the previous recovery/commit Evidence and no fabricated new job, avoiding per-packet fsync for a reused BOX epoch.
 
@@ -24,7 +24,13 @@ Ready.grant performs a fresh SAME-provider load immediately before every live re
 
 Only current-store preadmission WouldBlock retains a retriable Ready or allows Refused.retry with the same original Bounds/task and no store debt. Terminal canceled/expired/Unknown/replay failures never expose their old Opened for reauthorization. Reattempting a Ready grant does only a fresh read, never another original store mutation. `Refused` preserves first cause plus independent cancel outcome and original debt metadata.
 
-All Waiting/Ready/Granted/Refused states have consuming recycle paths built on the separately frozen whole-loan Opened/Admitted hooks. Waiting.recycle(provider) first attempts original cancellation and returns the exact operation/job/cancel tombstone; Provider must still drain/join it. Closed waits return None because a prior Refused already owns the loan. Ready revokes local ungranted authority; Granted consumes live/crypto authority; neither pretends to finish Engine/FC/write work. `Recycled::into_parts` returns only the fully erased original mutable loan and historical Binding/reason/debt metadata, never an Opened or another grant. Original ciphertext nonce history is not undone.
+Waiting, Ready, Granted and Refused each consume their receipt on recycle.
+Waiting first requests cancellation of the original operation; the provider
+must still drain the returned worker debt. An already closed wait returns
+`None` because a prior Refused holds its receipt. `Recycled::into_parts`
+returns the erased caller slice or the released owned frame's capacity,
+along with the packet binding, reason and worker debt. Replay history and
+Engine or flow control obligations remain in force.
 
 Caller integration sequence: own fixed original frame/FC leases, construct original Bounds, perform crypto opening, call start, drive original Provider events + Waiting/Ready expiry, grant with the original live Replay, and feed Granted.message() to the Engine/native admission only under its independent capacity/write receipts. The containing owner maintains original Task→frame/FC-debt mapping; recycling or durable/replay grant never acknowledges physical MQ/flow-control delivery. Provider and one worker remain independently owned and must actually poll/drain/join even after payload recycle.
 

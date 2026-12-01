@@ -127,9 +127,14 @@ clock, I/O and cleanup failures retain their causes. Native recovery retains
 private publisher descriptors and control owners together with the original
 registry, including children that have not confirmed import.
 
-Output handoff copies a complete borrowed frame before releasing its ticket.
-Partial frames/writes retain cursors. A blocked client cannot prevent another
-source's close or original child retirement. RX/TX and source classes rotate;
+The core reserves reply bytes on demand within `FRAME_SLOTS` and `FRAME_BYTES`.
+The host reserves space in the send FIFO before taking the original reply
+allocation. When an embedded caller supplies a fixed frame buffer, the handoff
+copies that frame instead. The shared
+[IPC receiver](../service-runtime/README.md#framing-and-cancellation) allocates
+incoming frame bodies on demand.
+Partial reads and writes retain their cursors. A blocked client cannot prevent
+another source's close or original child retirement. RX/TX and source classes rotate;
 empty TX and disarmed listeners do not suppress idle restarts. A timer retains
 its original UTC target and native subscription across canceled waits and clock
 changes. Cooperative settlement yields preserve unfinished effects.

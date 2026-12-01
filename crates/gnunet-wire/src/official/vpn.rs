@@ -109,7 +109,7 @@ impl core::str::FromStr for AfProfile {
     }
 }
 /// Complete IP address without a synthetic wire tag.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum Address {
     /// Four network-order address bytes.
     V4([u8; 4]),

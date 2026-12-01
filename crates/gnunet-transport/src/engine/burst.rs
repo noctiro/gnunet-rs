@@ -214,9 +214,7 @@ impl Engine {
         self.burst.outcome.take()
     }
     fn burst_has_direct(&self, peer: PeerId, now: u64) -> bool {
-        self.routes
-            .iter()
-            .any(|r| r.description.peer == peer && r.valid_until > now)
+        self.routes.for_peer(peer).any(|r| r.valid_until() > now)
     }
     fn burst_finish(&mut self, reason: End) {
         if let Some(task) = self.burst.task.take() {
@@ -253,8 +251,7 @@ impl Engine {
             .unwrap_or(u64::MAX);
         let remote = self
             .peers
-            .iter()
-            .find(|p| p.id == peer)
+            .find(peer)
             .map(|p| p.remote_burst_rtt)
             .unwrap_or(u64::MAX);
         let ready = BurstSync {

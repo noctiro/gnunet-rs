@@ -40,14 +40,25 @@ pub struct Meta {
     /// Latest expiration from all merged PUTs.
     pub expiration: AbsoluteTime,
 }
-/// One actual value lent until the next exclusive backend call. It must fit
-/// gnunet_wire::official::datastore::MAX_VALUE_BYTES before any select side effect.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Record<'a> {
-    /// Owned metadata, including the original score before replication decrement.
-    pub meta: Meta,
-    /// Exact retained value bytes, not a synthetic blob descriptor.
-    pub value: &'a [u8],
+/// One original selected record, still free of replication side effects.
+pub trait SelectedValue {
+    /// Original backend read or commit failure.
+    type Error: BackendError;
+
+    /// Metadata as selected, including the score before any decrement.
+    fn metadata(&self) -> Meta;
+
+    /// Exact value size, bounded by the official DATA payload limit.
+    fn value_bytes(&self) -> usize;
+
+    /// Read the exact value into its final storage and settle any decrement.
+    /// Dropping this selection without reading must leave the score unchanged.
+    ///
+    /// # Errors
+    /// An incorrectly sized destination or a read/verification failure must
+    /// leave logical state unchanged. A failed commit reports its certainty.
+    /// The destination may be modified on failure; publish it only on success.
+    fn read(self, output: &mut [u8]) -> Result<(), Self::Error>;
 }
 /// Actual PUT input. Reservation identity and accounting stay in the service.
 #[derive(Clone, Copy, Debug)]
@@ -171,18 +182,23 @@ pub trait Lifecycle {
 /// Synchronous request execution. A definite failure preserves the complete
 /// logical state; Unknown retains/fences its original candidate.
 pub trait Backend: Lifecycle {
+    /// A selection bound to the original backend until read or abandoned.
+    type Selected<'a>: SelectedValue<Error = Self::Error>
+    where
+        Self: 'a;
+
     /// Merge key+exact value while retaining original UID/type/anonymity, or
     /// insert a stable new UID. Saturate priority/replication, max expiration.
     /// Quota eviction is one atomic commit; insufficient bounded work refuses
     /// before commit. All retained values must fit the official IPC payload limit.
     fn put(&mut self, value: Put<'_>, policy: PutPolicy) -> Result<PutReport, Self::Error>;
-    /// Select at most one actual value. For replication, reading/verifying the
-    /// bytes precedes the atomic score decrement; failure returns no fake record.
+    /// Select at most one actual value without reading its body or changing the
+    /// dataset. Only consuming the returned selection can decrement its score.
     fn select(
         &mut self,
         selection: Selection<'_>,
         random: u64,
-    ) -> Result<Option<Record<'_>>, Self::Error>;
+    ) -> Result<Option<Self::Selected<'_>>, Self::Error>;
     /// Remove the exact key/value, ignoring type; false means no matching identity.
     fn remove(&mut self, key: &[u8; 64], value: &[u8]) -> Result<bool, Self::Error>;
 }

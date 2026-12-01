@@ -9,11 +9,16 @@ unbounded payload queue is created. `clock()` returns the original shared source
 clock for containing owners.
 
 `listen`, `open`, `send`, `destroy` and `receive_done` retain one original
-immutable outgoing frame. `Step::Written` confirms the local full write;
-`Step::Credit` grants a local send slot. `Step::Data` owns original received IPC
-bytes and its processing token. Waiting-future cancellation preserves cursors. On physical loss, `Step::Lost` retains the original cause and pending exposure;
-only logical listening ports reannounce after reconnect. Channels and payloads
-require new explicit application work.
+immutable outgoing frame. Use `send_with` to encode directly into the final
+message buffer before any send credit is spent. Use `send_owned` to transfer an
+already encoded frame. A compact frame with exact CADET envelope headroom is
+wrapped in place; refusal returns the frame and preserves send credit.
+`Step::Written` confirms a full local write. `Step::Credit` grants a local send
+slot. `Step::Data` owns the received IPC bytes and their processing token.
+Canceling a wait preserves the
+cursors. On physical loss, `Step::Lost` retains the cause and whether the pending
+frame was exposed. Reconnect reannounces logical listening ports; channels and
+payloads require new application work.
 
 `discard_unexposed` removes an exact pending frame only when the native queue
 proves no byte was written, then rolls back its logical reservation and send
@@ -45,12 +50,17 @@ and retirement on the Resolver and clock of that invocation.
 
 `server::Server` drives the independent application SERVICE core over actual
 accepted streams. The caller supplies configured listeners, admission policy,
-bounded tables/shared payload buffers and the canonical clock. Each MQ retains
-its original input, immutable output and partial cursors across canceled waits. Positive output and complete writes update the pure owner before observation;
+bounded tables/shared payload buffers and the canonical clock. Native peer
+metadata grows with admitted MQs. Each MQ retains its input, immutable output
+and partial cursors across canceled waits. Positive output and complete writes
+update the pure owner before observation;
 physical retirement precedes detach. Local loopback uses port ownership,
 send credit and application receive_done.
 
-An accepted explicit Destroy retains its original finite drain bound. If that
+An explicit Destroy with accepted outgoing work reserves its drain row before
+the channel stops accepting new data. The server polls only active drains and
+releases the table when the last drain settles. The original finite bound
+survives retries and duplicate Destroy requests. If that
 source MQ subsequently reaches EOF or a socket error, ingress and ports revoke,
 other channel work cancels, and the native row stops I/O. Already admitted outgoing DATA drains on its existing destination owner.
 The first loss cause and immutable pending output remain retained. The source
@@ -81,10 +91,19 @@ not external peer-effect quiescence.
 
 ## CORE connection bridge
 
-`connection::Bridge` separately owns a CORE client and fixed peer/send maps. Actual CORE generations authorize neighbors, and each immutable connection frame
-binds one SendId. Only its per-send physical receipt exposes/completes that
-frame. An old partial send drains before a replacement peer generation receives
-a new neighbor. Committed input effects use mandatory synchronous callbacks;
+`connection::Bridge` owns the native CORE client and borrows fixed peer and send
+storage. Lookups use the original CORE slot and validate the full peer or send
+handle. Each peer can hold one native send at a time. On peer disconnect, the
+outstanding send keeps the original peer and Book neighbor while its CORE slot
+can be reused. A replacement with the same identity receives a new Book
+neighbor after the original retires.
+Large route frames stored on the heap share their original allocation with
+CORE. A relay can reuse the receive allocation for the next hop if it fits the
+chosen slot, including the hidden CORE notification prefix. Small frames and
+fixed caller buffers are copied. The routing and CORE byte limits still apply
+independently.
+Only actual write receipts record byte exposure. Committed input effects use
+mandatory synchronous callbacks;
 transactional capacity refusal returns the original input as explicit packet
 loss. Discovery, signing, KX/channel orchestration and connection timers remain
 the containing coordinator's work.
@@ -95,13 +114,16 @@ whose original frames contained tunnel ciphertext. Counts advance only when
 the original native source returns. They describe local partial retirement,
 not remote receipt or application delivery, and retain no payload history.
 
-A false-to-true local CORE request-availability transition schedules the same
-original Bridge/Node owner once, even if the Book has no frame yet. The Node's
-channel class may have just refused to prepare an ACK or DATA while that neighbor
-was busy; it must reconsider the newly available source without waiting for
-unrelated network input or a route timer. The bridge compares the exact original
-live Book neighbor state with current native admission availability. Repeated ready observations do not wake again. This grants no wire SendReady,
-remote acknowledgement, extra queue slot or changed retry deadline.
+The bridge observes shared CORE send slots, retained bytes and request output
+room separately from each neighbor's active send and request frontier. When
+either opens, it schedules the owner once so the Node can prepare ACK or DATA
+even when the Book has no queued frame. Availability permits an admission
+attempt; the exact source still has to fit and await its own wire SendReady.
+
+The next native send deadline is indexed by its retained send slot. Closing a
+bounded opening route hands the bridge the exact active CREATE to cancel, even
+before its deadline. The hard retirement bound stays fixed while exposed bytes
+drain.
 
 ## Identity and keys
 
@@ -137,8 +159,11 @@ authentication or peer-processing receipts.
 
 ## Peer coordinator and signing
 
-`node::Node` owns the application/connection/DH drivers and borrows explicit
-fixed registries and reusable key/payload pools. `poll_signing` drives one separate
+`node::Node` owns the application, connection and DH drivers, with fixed peer
+and channel slot counts. The foreground grows the
+[skipped-key buffers](../../crates/gnunet-cadet/TUNNEL.md#ownership-and-integration-api)
+on receive gaps, and seals channel output into its final connection book slot.
+`poll_signing` drives one separate
 node-wide `signing::Signer`, preserving original purpose38 jobs and native
 retirement. `monotime::Store::reserve` commits a range before Node consumes values
 with `take_next`; no disk sync runs inside socket polling. Original CORE sends
@@ -224,22 +249,21 @@ logging every input or allocating a traffic-sized history.
 
 ## Channel lifecycle
 
-Incoming CTN reservations follow original channel lifetimes. A closing owner
+CTNs are indexed by their original tunnel allocation. A closing owner
 still reserves its number while any original native attempt, send result,
-receive handoff or application binding remains. Only its closed owner
-returning the complete buffer package can release that reservation, after a
-final check for pending channel/negative-response effects. New incoming admission
-also checks those original pending effects independently of the reservation table,
-including an unknown-channel DATA's already queued negative response. A later authenticated
-OPEN on an absent CTN can therefore create a new generational channel, including
-a peer service restarting while the original encrypted tunnel survives. This
+receive handoff or application binding remains. It releases the CTN when the
+closed owner returns its buffer package. An unknown-channel negative response
+holds its CTN from successful queueing until the last response has a terminal
+local outcome. Rejections use the pending frame budget.
+A later authenticated OPEN on an absent CTN can create a new channel, including
+when a peer service restarts while the original encrypted tunnel survives. This
 matches the official active-channel map rather than banning a CTN until tunnel
 keys retire. Existing tunnel authentication, ciphertext replay checks, CTN side
 selection, port proof and original ChannelOwner/Application generations remain.
 
 An authenticated OPEN to a currently closed port retains the official
-LOOSE lifecycle in a separate fixed metadata slab sharing the same CTN claim
-budget. It keeps the original tunnel Scope, CTN and h_port, with canonical/native
+LOOSE lifecycle in a bounded table of active waits sharing the incoming CTN
+budget. It keeps the original tunnel allocation, CTN and h_port, with canonical/native
 bounds fixed 30 seconds after admission. Duplicate OPEN neither replaces those
 bytes nor renews that target. No payload/channel slab or application endpoint
 is allocated while the port is closed; DATA/ACK without a listener is ignored
@@ -260,20 +284,25 @@ same Node; expiry is checked again immediately before application accept. Pendin
 management channel counts. Stop/tunnel close or stale Scope retires them without
 minting a new source, key, retry or deadline.
 
-Unknown-channel negative responses still retain a bounded reservation only after
-their frame is queued, releasing it after all original negative frames
-have terminal local outcomes. A failed seal/queue creates no permanent
-reservation. The final ordinary INFO summary exposes retained, later-bound, expired
-and remotely destroyed waits as separate local counters. It does not turn them
-into application-delivery or remote-ACK receipts.
+The final INFO summary counts retained, bound, expired and remotely destroyed
+waits separately.
 
 ## Send scheduling
 
+Peer maintenance visits occupied channel rows in round-robin order. A row
+remains occupied until its owner returns the buffers. Channel output selects a
+route when a packet is due or a new confirmed tunnel epoch needs an outbound
+OPEN. A retry blocked on the path leaves original opening deadlines armed.
+
+The Node wakes at the earliest route alarm, eligible keepalive, idle tunnel
+deadline, or discovery deadline or backoff. CORE readiness and frame release
+drive work that is waiting for those resources.
+
 The Node selects pending application sends through the pure service's
-`next_send_where` boundary. Its readonly predicate checks the matching actual
-binding, channel retirement, a free retained-admission slot and the original
-peer owner's available send window. A blocked channel leaves other queued
-channel heads eligible, while copy/admission still validates the original
-capabilities and bytes. If all candidates are blocked, that application class
-returns no activity or self-wake; peer ACK/owner progress resumes admission. The original serial order, budgets, immutable bytes and message numbers are
-unchanged.
+`next_send_where` boundary. Its readonly predicate locates the native row by
+the original application channel and checks its binding, retirement, a free
+retained-admission slot and the original peer owner's available send window.
+A blocked channel leaves other queued
+channel heads eligible. `admit_send` checks the original binding and queue head,
+then moves compatible owned payloads to the reliable channel. If all candidates
+are blocked, the application class waits for peer ACKs or owner progress.

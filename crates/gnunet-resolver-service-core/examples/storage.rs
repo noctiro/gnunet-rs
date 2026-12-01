@@ -23,9 +23,9 @@ fn run() -> Result<String, Error> {
         },
         1,
     )?;
-    let mut scratch = core.make_scratch(staging.buffers())?;
+    let _scratch = core.make_scratch(staging.buffers())?;
     core.connect()?;
-    core.shutdown(&mut scratch)?;
+    core.shutdown();
     let ticket = core.take_effect()?.ok_or(Error::NotReady)?;
     if core.effect(ticket)? != Effect::Stop {
         return Err(Error::Malformed);

@@ -3,12 +3,16 @@
 //! Peer filters use the official 128-byte, 16-position peer-key Bloom scheme,
 //! independently of BLOCK result groups. Candidate admission/authentication is
 //! the underlay owner's responsibility; this planner cannot create a session.
-use core::cmp::Ordering;
+use core::{cmp::Ordering, num::NonZeroUsize};
 use gnunet_crypto::{Entropy, hash512};
 use gnunet_types::Error;
 
+pub(crate) mod roster;
+use roster::Roster;
+
 /// Maximum desired replication/outdegree in the official R5N profile.
 pub const MAX_REPLICATION: usize = 16;
+const BUCKET_COUNT: usize = 64 * u8::BITS as usize;
 /// Official peer Bloom filter, including its false-positive semantics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerBloom([u8; 128]);
@@ -123,9 +127,68 @@ impl Estimate {
 pub struct Candidate<T> {
     /// Original authenticated/explicitly profiled session token.
     pub origin: T,
-    /// Public peer identity.
-    pub identity: [u8; 32],
+    key: [u8; 64],
 }
+impl<T> Candidate<T> {
+    /// Bind an original session to its routing key once, for reuse across plans.
+    pub fn new(origin: T, identity: &[u8; 32]) -> Self {
+        Self {
+            origin,
+            key: peer_key(identity),
+        }
+    }
+
+    /// SHA-512 routing key of the peer's original public identity.
+    #[must_use]
+    pub const fn key(&self) -> &[u8; 64] {
+        &self.key
+    }
+}
+
+struct SliceRoster<'a, T> {
+    local: &'a [u8; 64],
+    peers: &'a [Candidate<T>],
+    bucket_size: usize,
+}
+
+impl<T> SliceRoster<'_, T> {
+    fn bucket_slots(&self) -> BucketSlots<'_> {
+        BucketSlots::new(self.local, self.bucket_size)
+    }
+
+    fn admitted_rows(&self) -> impl Iterator<Item = &Candidate<T>> {
+        let mut slots = self.bucket_slots();
+        self.peers
+            .iter()
+            .filter(move |candidate| slots.claim(candidate.key()))
+    }
+}
+
+impl<T: Copy> Roster for SliceRoster<'_, T> {
+    type Origin = T;
+
+    fn slots(&self) -> usize {
+        self.peers.len()
+    }
+
+    fn at(&self, index: usize) -> (T, &[u8; 64]) {
+        let row = &self.peers[index];
+        (row.origin, row.key())
+    }
+
+    fn admitted_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let mut slots = self.bucket_slots();
+        self.peers
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, row)| slots.claim(row.key()).then_some(index))
+    }
+
+    fn admitted(&self) -> impl Iterator<Item = (T, &[u8; 64])> + '_ {
+        self.admitted_rows().map(|row| (row.origin, row.key()))
+    }
+}
+
 /// Atomic routing plan; failure exposes no partially updated external Bloom filter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Plan<T: Copy> {
@@ -134,6 +197,12 @@ pub struct Plan<T: Copy> {
     len: usize,
 }
 impl<T: Copy> Plan<T> {
+    fn push(&mut self, origin: T, key: &[u8; 64]) {
+        self.selected[self.len] = Some(origin);
+        self.len += 1;
+        self.bloom.insert_key(key);
+    }
+
     /// Selected distinct original sessions, in forwarding order.
     pub fn selected(&self) -> impl Iterator<Item = T> + '_ {
         self.selected[..self.len].iter().flatten().copied()
@@ -142,6 +211,11 @@ impl<T: Copy> Plan<T> {
     #[must_use]
     pub const fn bloom(&self) -> &PeerBloom {
         &self.bloom
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
     }
 }
 /// Construct one bounded plan. At most `bucket_size` original candidates from
@@ -163,53 +237,13 @@ pub fn plan<T: Copy>(
     bucket_size: usize,
     entropy: &mut impl Entropy,
 ) -> Result<Plan<T>, Error> {
-    let local_key = peer_key(local);
-    let mut result = Plan {
-        selected: [None; MAX_REPLICATION],
-        bloom: visited,
-        len: 0,
+    let local = peer_key(local);
+    let roster = SliceRoster {
+        local: &local,
+        peers: candidates,
+        bucket_size,
     };
-    result.bloom.insert_key(&local_key);
-    let draw = if f64::from(hop) > estimate.0 * 2.0 || replication <= 1 {
-        0
-    } else {
-        random(entropy)? as u32
-    };
-    let count = estimate.fanout(hop, replication, draw);
-    for _ in 0..count {
-        let mut counts = [0usize; 512];
-        let mut chosen: Option<(T, [u8; 64])> = None;
-        let mut eligible = 0u64;
-        for candidate in candidates {
-            let key = peer_key(&candidate.identity);
-            let Some(index) = bucket(&local_key, &key) else {
-                continue;
-            };
-            let position = counts[index];
-            counts[index] = position.saturating_add(1);
-            if position >= bucket_size || result.bloom.contains_key(&key) {
-                continue;
-            }
-            if estimate.random_walk(hop) {
-                eligible = eligible.checked_add(1).ok_or(Error::Overflow)?;
-                if uniform(entropy, eligible)? == 0 {
-                    chosen = Some((candidate.origin, key));
-                }
-            } else if chosen
-                .as_ref()
-                .is_none_or(|(_, old)| distance_cmp(&key, old, target) == Ordering::Less)
-            {
-                chosen = Some((candidate.origin, key));
-            }
-        }
-        let Some((origin, key)) = chosen else {
-            break;
-        };
-        result.selected[result.len] = Some(origin);
-        result.len += 1;
-        result.bloom.insert_key(&key);
-    }
-    Ok(result)
+    Selection::new(&local, target).plan(&roster, visited, estimate, hop, replication, entropy)
 }
 /// Whether local is no farther than every eligible unfiltered candidate.
 #[must_use]
@@ -220,55 +254,139 @@ pub fn am_closest<T>(
     visited: Option<&PeerBloom>,
     bucket_size: usize,
 ) -> bool {
-    closest_among(
-        local,
-        target,
-        candidates.iter().map(|candidate| &candidate.identity),
-        visited,
+    let local = peer_key(local);
+    let roster = SliceRoster {
+        local: &local,
+        peers: candidates,
         bucket_size,
-    )
+    };
+    Selection::new(&local, target).am_closest(roster.admitted_rows().map(Candidate::key), visited)
 }
 
-pub(crate) fn closest_among<'a>(
-    local: &[u8; 32],
-    target: &[u8; 64],
-    identities: impl IntoIterator<Item = &'a [u8; 32]>,
-    visited: Option<&PeerBloom>,
-    bucket_size: usize,
-) -> bool {
-    let local = peer_key(local);
-    let mut counts = [0usize; 512];
-    for identity in identities {
-        let key = peer_key(identity);
-        let Some(index) = bucket(&local, &key) else {
-            continue;
-        };
-        let position = counts[index];
-        counts[index] = position.saturating_add(1);
-        if position < bucket_size
-            && !visited.is_some_and(|b| b.contains_key(&key))
-            && distance_cmp(&key, &local, target) == Ordering::Less
-        {
-            return false;
+/// Admit the first original peers in each XOR bucket before visited filtering.
+pub(crate) struct BucketSlots<'a> {
+    local: &'a [u8; 64],
+    limit: usize,
+    counts: [usize; BUCKET_COUNT],
+}
+
+impl<'a> BucketSlots<'a> {
+    pub(crate) const fn new(local: &'a [u8; 64], limit: usize) -> Self {
+        Self {
+            local,
+            limit,
+            counts: [0; BUCKET_COUNT],
         }
     }
-    true
+
+    pub(crate) fn claim(&mut self, key: &[u8; 64]) -> bool {
+        let Some(index) = bucket(self.local, key) else {
+            return false;
+        };
+        let count = &mut self.counts[index];
+        if *count == self.limit {
+            return false;
+        }
+        *count += 1;
+        true
+    }
 }
+
+pub(crate) struct Selection<'a> {
+    local: &'a [u8; 64],
+    target: &'a [u8; 64],
+}
+
+impl<'a> Selection<'a> {
+    pub(crate) const fn new(local: &'a [u8; 64], target: &'a [u8; 64]) -> Self {
+        Self { local, target }
+    }
+
+    pub(crate) fn plan<R: Roster>(
+        &self,
+        candidates: &R,
+        visited: PeerBloom,
+        estimate: Estimate,
+        hop: u16,
+        replication: u16,
+        entropy: &mut impl Entropy,
+    ) -> Result<Plan<R::Origin>, Error> {
+        let mut result = Plan {
+            selected: [None; MAX_REPLICATION],
+            bloom: visited,
+            len: 0,
+        };
+        result.bloom.insert_key(self.local);
+        let draw = if f64::from(hop) > estimate.0 * 2.0 || replication <= 1 {
+            0
+        } else {
+            random(entropy)? as u32
+        };
+        let count = estimate.fanout(hop, replication, draw);
+        if count == 0 {
+            return Ok(result);
+        }
+        if estimate.random_walk(hop) {
+            roster::random_walk(candidates, &mut result, count, entropy)?;
+        } else {
+            for _ in 0..count {
+                let Some((origin, key)) = self.closest(candidates.admitted(), &result.bloom) else {
+                    break;
+                };
+                result.push(origin, key);
+            }
+        }
+        Ok(result)
+    }
+
+    fn closest<'keys, T>(
+        &self,
+        candidates: impl Iterator<Item = (T, &'keys [u8; 64])>,
+        visited: &PeerBloom,
+    ) -> Option<(T, &'keys [u8; 64])> {
+        let mut chosen: Option<(T, &[u8; 64])> = None;
+        for (origin, key) in candidates {
+            if visited.contains_key(key) {
+                continue;
+            }
+            if chosen
+                .as_ref()
+                .is_none_or(|(_, best)| distance_cmp(key, best, self.target) == Ordering::Less)
+            {
+                chosen = Some((origin, key));
+            }
+        }
+        chosen
+    }
+
+    pub(crate) fn am_closest<'keys>(
+        &self,
+        keys: impl IntoIterator<Item = &'keys [u8; 64]>,
+        visited: Option<&PeerBloom>,
+    ) -> bool {
+        !keys.into_iter().any(|key| {
+            !visited.is_some_and(|b| b.contains_key(key))
+                && distance_cmp(key, self.local, self.target) == Ordering::Less
+        })
+    }
+}
+
 fn random(entropy: &mut impl Entropy) -> Result<u64, Error> {
     let mut bytes = [0; 8];
     entropy.fill(&mut bytes).map_err(|_| Error::Entropy)?;
     Ok(u64::from_be_bytes(bytes))
 }
-fn uniform(entropy: &mut impl Entropy, bound: u64) -> Result<u64, Error> {
-    // Rejection sampling avoids modulo bias. Bound is positive candidate count.
+fn uniform(entropy: &mut impl Entropy, bound: NonZeroUsize) -> Result<usize, Error> {
+    let bound = bound.get() as u64;
     if bound == 1 {
         return Ok(0);
     }
+    // Rejection sampling avoids modulo bias.
     let threshold = bound.wrapping_neg() % bound;
     for _ in 0..64 {
         let value = random(entropy)?;
         if value >= threshold {
-            return Ok(value % bound);
+            return Ok((value % bound) as usize);
         }
     }
     Err(Error::Entropy)

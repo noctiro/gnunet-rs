@@ -13,21 +13,19 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             return Err(Error::Permission);
         }
         let row = self.rooms.get(r)?;
-        let n = row.nodes.get(node)?;
+        let n = row.history.get(node)?;
         if !n.resume_pending {
             return Ok(true);
         }
         let source = n.origin.require_live(self.instance)?;
         self.check_source(source)?;
         let auth = n.auth.ok_or(Fault::Authentication)?;
-        let slot = auth.session.ok_or(Fault::Authentication)?;
-        let session = row.sessions.get(slot)?;
+        let (slot, session) = row.resolve_signing_session(auth)?;
         if !session.archived {
             return Ok(true);
         }
         if session.historical_phase != SessionPhase::Active
-            || session.successor.is_some()
-            || session.public != auth.public
+            || session.transition.is_some()
             || session.completed_at.is_some()
         {
             return Err(Error::Permission);
@@ -37,7 +35,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         // out-of-order or clock-rollback messages still get their real rebind
         // opportunity once this original in-scope parent is actually known.
         let known = if let Some(at) = row.find_node(&n.parents[0]) {
-            let parent = row.nodes.get(at)?;
+            let parent = row.history.get(at)?;
             parent.auth.is_some()
                 && (crate::graph::epoch_kind(parent.kind) || crate::graph::known(session, parent))
         } else if let Some(history) = history {
@@ -55,7 +53,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         session.archived = false;
         session.phase = SessionPhase::Active;
         session.historical_phase = SessionPhase::Active;
-        self.rooms.get_mut(r)?.nodes.get_mut(node)?.resume_pending = false;
+        self.rooms.get_mut(r)?.history.get_mut(node)?.resume_pending = false;
         self.event(Event::MemberChanged(
             self.member_id(r, slot),
             SessionPhase::Active,
@@ -78,7 +76,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         for (_, session) in row.sessions.iter() {
             if session.archived
                 && session.historical_phase == SessionPhase::Active
-                && session.successor.is_none()
+                && session.transition.is_none()
                 && session.public == *public
             {
                 if selected.is_some_and(|old| old != session.id) {

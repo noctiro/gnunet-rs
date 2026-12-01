@@ -2,14 +2,19 @@
 //! at the caller port; encoded output alone never reports protocol DONE.
 use crate::{
     Codec,
-    ibf::{Cell, Decode, Ibf, Key, Order},
+    ibf::{Cell, Key, Order},
     set::{Element, Snapshot},
-    strata::{self, Strata},
+    strata::Strata,
     wire::{Abi, Element as Borrowed, Options, Peer, Status},
 };
 use alloc::{collections::VecDeque, rc::Rc, vec::Vec};
+use gnunet_resources::try_reserve_bounded_deque;
 use gnunet_types::Error;
+mod differential;
+mod members;
 mod work;
+use differential::{FilterWork, IncomingFilter};
+use members::Members;
 pub use work::{Choice, choose};
 /// Explicit operation memory/work/Byzantine limits, independent of wire fields.
 #[derive(Clone, Copy, Debug)]
@@ -138,56 +143,39 @@ struct Output {
     bytes: Vec<u8>,
     leased: bool,
 }
-struct Known {
-    element: Rc<Element>,
-    remote_seen: bool,
-}
-enum IbfStage {
-    Build,
-    Send,
-    Peel,
-}
 enum Work {
     Strata {
         cells: Vec<Cell>,
         cursor: usize,
         remote: Option<(u8, Vec<u8>)>,
     },
-    Ibf {
-        cells: Vec<Cell>,
-        keys: Vec<Key>,
-        cursor: usize,
-        offset: usize,
-        salt: u32,
-        stage: IbfStage,
-        remote: Option<Vec<Cell>>,
-        decoded: usize,
-        last: Option<Key>,
-        pending: Option<(Key, i8)>,
-    },
+    Ibf(FilterWork),
     Full {
         cursor: usize,
-        missing_only: bool,
+        leg: FullTransfer,
     },
 }
-struct Receiving {
-    cells: Vec<Cell>,
-    received: usize,
-    salt: u32,
-    bits: u8,
+
+enum FullTransfer {
+    Initial,
+    Return,
+}
+
+enum ElementSource {
+    Full,
+    Demand,
 }
 /// Bounded no_std/alloc union owner. Rc shares only immutable elements and local
 /// brands; no network/thread/runtime, private key or peer authority is created.
 pub struct Union {
-    snapshot: Snapshot,
-    known: Vec<Known>,
+    members: Members,
     abi: Abi,
     order: Order,
     options: Options,
     limits: Limits,
     phase: Phase,
     work: Option<Work>,
-    receiving: Option<Receiving>,
+    receiving: Option<IncomingFilter>,
     remote_size: u64,
     remote_size_known: bool,
     remote_diff: u64,
@@ -200,7 +188,6 @@ pub struct Union {
     demands: Vec<[u8; 64]>,
     offered: Vec<[u8; 64]>,
     sent: Vec<[u8; 64]>,
-    received_bytes: usize,
     received_total: usize,
     retries: u16,
     over_queued: bool,
@@ -249,32 +236,18 @@ impl Union {
         phase: Phase,
     ) -> Result<Self, Error> {
         limits.validate()?;
-        snapshot.abi.validate()?;
+        snapshot.abi().validate()?;
         validate_options(options)?;
         if snapshot.len() > limits.elements {
             return Err(Error::InvalidInput);
         }
-        let abi = snapshot.abi;
+        let abi = snapshot.abi();
         let order = match abi.order {
             crate::wire::Order::Little => Order::Little,
             crate::wire::Order::Big => Order::Big,
         };
-        let mut known = vector(snapshot.len())?;
-        known.extend(snapshot.elements.iter().cloned().map(|element| Known {
-            element,
-            remote_seen: false,
-        }));
-        let mut outputs = VecDeque::new();
-        outputs
-            .try_reserve(limits.output_frames)
-            .map_err(|_| Error::Capacity)?;
-        let mut results = VecDeque::new();
-        results
-            .try_reserve(limits.results)
-            .map_err(|_| Error::Capacity)?;
         Ok(Self {
-            snapshot,
-            known,
+            members: Members::new(snapshot),
             abi,
             order,
             options,
@@ -286,15 +259,14 @@ impl Union {
             remote_size_known: false,
             remote_diff: 0,
             local_diff: 0,
-            outputs,
+            outputs: VecDeque::new(),
             output_bytes: 0,
             next_tx: 0,
             stamp: Rc::new(Stamp { _nonzero: 0 }),
-            results,
+            results: VecDeque::new(),
             demands: Vec::new(),
             offered: Vec::new(),
             sent: Vec::new(),
-            received_bytes: 0,
             received_total: 0,
             retries: 0,
             over_queued: false,
@@ -334,7 +306,7 @@ impl Union {
         let mut union = Self::new(snapshot, options, limits, Phase::ExpectIbf)?;
         union.remote_size = u64::from(remote_size);
         union.work = Some(Work::Strata {
-            cells: cells(strata::ALL_CELLS)?,
+            cells: cells(Strata::cell_count(1)?)?,
             cursor: 0,
             remote: None,
         });
@@ -353,7 +325,7 @@ impl Union {
     /// Actual known original+fresh remote union cardinality.
     #[must_use]
     pub fn size(&self) -> usize {
-        self.known.len()
+        self.members.len()
     }
     /// Actual IBF active/passive rounds, bounded by Limits.rounds.
     #[must_use]
@@ -484,7 +456,7 @@ impl Union {
                 Status::Failure
             },
             element: None,
-            current_size: self.known.len() as u64,
+            current_size: self.size() as u64,
             error: self.failure,
         })
     }
@@ -524,22 +496,16 @@ impl Union {
         self.next_tx = serial;
         Ok(())
     }
-    fn result(&mut self, status: Status, element: Rc<Element>) -> Result<(), Error> {
-        if self.results.len() == self.limits.results {
-            return Err(Error::Capacity);
-        }
-        self.results.try_reserve(1).map_err(|_| Error::Capacity)?;
+    fn reserve_results(&mut self, count: usize) -> Result<(), Error> {
+        try_reserve_bounded_deque(&mut self.results, self.limits.results, count)
+    }
+    fn push_result(&mut self, status: Status, element: Rc<Element>) {
         self.results.push_back(ResultEntry {
             status,
             element: Some(element),
-            current_size: self.known.len() as u64,
+            current_size: self.size() as u64,
             error: None,
         });
-        Ok(())
-    }
-    fn find(&self, hash: &[u8; 64]) -> Result<usize, usize> {
-        self.known
-            .binary_search_by_key(hash, |entry| *entry.element.hash())
     }
     fn check_bounds(&self) -> Result<(), Error> {
         if self.remote_size_known && self.remote_size > self.options.upper_bound {
@@ -552,7 +518,7 @@ impl Union {
                     .remote_size
                     .checked_add(self.remote_diff)
                     .is_none_or(|n| n > self.options.upper_bound)
-                || (self.snapshot.len() as u64)
+                || (self.members.original().len() as u64)
                     .checked_add(self.local_diff)
                     .is_none_or(|n| n > self.options.upper_bound))
         {
@@ -566,8 +532,9 @@ impl Union {
             || self.retired
             || self.work.is_some()
             || !self.demands.is_empty()
-            || self.offered.iter().any(|hash| !self.sent.contains(hash))
             || !self.outputs.is_empty()
+            // Every sent element was offered; only their counts need to match.
+            || self.offered.len() != self.sent.len()
         {
             return Ok(());
         }
@@ -585,49 +552,18 @@ impl Union {
         }
         Ok(())
     }
-    fn begin_ibf(
-        &mut self,
-        size: usize,
-        remote: Option<Vec<Cell>>,
-        salt: u32,
-    ) -> Result<(), Error> {
-        if size < 37 || size > self.limits.ibf_buckets || size < self.options.hashes as usize {
-            return Err(Error::Capacity);
-        }
-        self.retries = self.retries.checked_add(1).ok_or(Error::Overflow)?;
-        if self.retries > self.limits.rounds {
-            return Err(Error::Capacity);
-        }
-        let mut keys = vector(self.known.len())?;
-        keys.extend(
-            self.known
-                .iter()
-                .map(|entry| entry.element.key().salted(salt)),
-        );
-        self.work = Some(Work::Ibf {
-            cells: cells(size)?,
-            keys,
-            cursor: 0,
-            offset: 0,
-            salt,
-            stage: IbfStage::Build,
-            remote,
-            decoded: 0,
-            last: None,
-            pending: None,
-        });
-        Ok(())
-    }
     fn offer_key(&mut self, key: Key) -> Result<(), Error> {
-        if !self.known.iter().any(|entry| entry.element.key() == key) {
-            return Err(Error::Authentication);
-        }
+        let mut found = false;
         let mut hashes = Vec::new();
-        for entry in &self.known {
-            if entry.element.key() == key && !self.offered.contains(entry.element.hash()) {
+        for entry in self.members.by_key(key) {
+            found = true;
+            if self.offered.binary_search(entry.hash()).is_err() {
                 hashes.try_reserve(1).map_err(|_| Error::Capacity)?;
-                hashes.push(*entry.element.hash())
+                hashes.push(*entry.hash())
             }
+        }
+        if !found {
+            return Err(Error::Authentication);
         }
         self.reserve_output(
             hashes.len(),
@@ -642,53 +578,39 @@ impl Union {
         }
         Ok(())
     }
-    fn received_element(&mut self, element: Borrowed<'_>, full: bool) -> Result<(), Error> {
-        let owned = Element::new(element, self.abi)?;
-        let hash = *owned.hash();
-        if !full {
-            let position = self
-                .demands
-                .binary_search(&hash)
-                .map_err(|_| Error::Authentication)?;
-            self.demands.remove(position);
-        }
+    fn received_element(
+        &mut self,
+        element: Borrowed<'_>,
+        source: ElementSource,
+    ) -> Result<(), Error> {
+        let hash = crate::element_hash(element, self.abi)?;
+        let demand = match source {
+            ElementSource::Full => None,
+            ElementSource::Demand => Some(
+                self.demands
+                    .binary_search(&hash)
+                    .map_err(|_| Error::Authentication)?,
+            ),
+        };
         let received = self.received_total.checked_add(1).ok_or(Error::Overflow)?;
         if received > self.limits.received_records {
             return Err(Error::Capacity);
         }
-        if full && self.options.byzantine == 1 && received as u64 > self.remote_size {
+        if matches!(source, ElementSource::Full)
+            && self.options.byzantine == 1
+            && received as u64 > self.remote_size
+        {
             return Err(Error::Authentication);
         }
-        match self.find(&hash) {
-            Ok(index) => {
-                if self.known[index].remote_seen {
-                    return Err(Error::Replay);
-                }
-                if self.known[index].element.borrowed() != element {
-                    return Err(Error::Authentication);
-                }
-                self.known[index].remote_seen = true
-            }
-            Err(index) => {
-                let size = self
-                    .received_bytes
-                    .checked_add(element.data.len())
-                    .ok_or(Error::Capacity)?;
-                if self.known.len() == self.limits.elements || size > self.limits.received_bytes {
-                    return Err(Error::Capacity);
-                }
-                self.known.try_reserve(1).map_err(|_| Error::Capacity)?;
-                let owned = Rc::new(owned);
-                self.known.insert(
-                    index,
-                    Known {
-                        element: owned.clone(),
-                        remote_seen: true,
-                    },
-                );
-                self.received_bytes = size;
-                self.result(Status::AddLocal, owned)?;
-            }
+        let limits = &self.limits;
+        let results = &mut self.results;
+        if let Some(owned) = self.members.receive(element, hash, limits, || {
+            try_reserve_bounded_deque(results, limits.results, 1)
+        })? {
+            self.push_result(Status::AddLocal, owned);
+        }
+        if let Some(position) = demand {
+            self.demands.remove(position);
         }
         self.received_total = received;
         Ok(())
@@ -708,8 +630,9 @@ impl Union {
         }
         result
     }
-    /// Advance at most `budget` bounded work actions. One action handles one
-    /// element, one IBF peel/slice, or the fixed bounded estimator calculation.
+    /// Advance at most `budget` work actions. Filter setup may scan the
+    /// admitted buckets once. Other actions handle an element, IBF peel or
+    /// slice, or one estimator step.
     pub fn advance(&mut self, codec: &mut impl Codec, budget: usize) -> Result<usize, Error> {
         let mut count = 0;
         while count < budget && !self.retired && !self.cancelled && self.phase != Phase::Failed {

@@ -58,6 +58,67 @@ fn nonanonymous_any_and_ublock_keep_seen_groups_and_verified_multi_results() -> 
     multi_result_groups(0)
 }
 
+#[cfg(feature = "alloc")]
+#[test]
+fn reply_refused_by_one_route_preserves_other_routes_and_seen_groups() -> Result<(), Error> {
+    let (query, block) = signed(1)?;
+    let mut wire = [0; 256];
+    let length = frame(&block, &mut wire)?;
+    let mut instance = gap::Instance::new();
+    let mut neighbors = [NeighborSlot::default(); 2];
+    let mut routes = [
+        RouteSlot::with_result_limit(length),
+        RouteSlot::with_result_limit(length - 1),
+    ];
+    let mut paths = [PathSlot::default(); 2];
+    let mut output = [0; 256];
+    let mut router = Router::new(
+        &mut instance,
+        &mut neighbors,
+        &mut routes,
+        &mut paths,
+        &mut output,
+        gap::Limits::default(),
+    )?;
+    let peer = router.attach([1; 32])?;
+    let first = router.start_with_seen(
+        Selection::new(BlockType::UBLOCK, query)?,
+        1,
+        1,
+        32,
+        60,
+        0,
+        &[],
+        &mut Zero,
+    )?;
+    let second = router.start_with_seen(
+        Selection::new(BlockType::ANY, query)?,
+        2,
+        1,
+        32,
+        60,
+        0,
+        &[],
+        &mut Zero,
+    )?;
+    assert_ne!(first.route, second.route);
+    assert_eq!(
+        router.receive_put(peer, &wire[..length]),
+        Err(Error::Capacity)
+    );
+    assert!(!router.positive_pending(first.route)?);
+    assert!(!router.positive_pending(second.route)?);
+
+    let source = router.next_lookup().ok_or(Error::NotReady)?;
+    assert_eq!(source.route, first.route);
+    assert_eq!(
+        router.source_result(source.route, &wire[..length])?,
+        ResultState::Retained
+    );
+    assert_eq!(router.local_result(first.path)?, Some((1, &wire[..length])));
+    Ok(())
+}
+
 #[test]
 fn full_width_peer_filter_uses_its_supplied_slot_and_retires_without_heap() -> Result<(), Error> {
     use gnunet_block::{

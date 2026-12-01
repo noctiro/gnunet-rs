@@ -1,13 +1,7 @@
-//! Checked source admission and original resolver result intake.
-use super::{Captured, Gateway, GatewayProgress, Span};
-use crate::upstream::{Event as StubEvent, Flow};
+//! Checked packet source events and request admission.
+use super::{Gateway, GatewayProgress};
 use crate::{Error, Event, packet_source::SourceEvent};
-use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error as Fault;
-use std::{
-    future::Future,
-    task::{Context, Poll},
-};
 use tokio::time::Instant;
 
 impl<'id> Gateway<'id> {
@@ -27,9 +21,13 @@ impl<'id> Gateway<'id> {
                 if self.held_input.is_some() {
                     return Err(Fault::Conflict.into());
                 }
-                let hard = Instant::now()
+                let hard = frame
+                    .received_at()
                     .checked_add(self.limits.request_hard_lifetime)
                     .ok_or(Fault::Overflow)?;
+                if Instant::now() >= hard {
+                    return Ok(GatewayProgress::PacketDropped(Fault::Deadline));
+                }
                 self.held_input = Some((frame, hard));
                 Ok(GatewayProgress::Activity)
             }
@@ -75,12 +73,11 @@ impl<'id> Gateway<'id> {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             SourceEvent::FlowStopped { flow, reason } => {
                 for span in self
-                    .spans
-                    .iter()
-                    .flatten()
+                    .requests
+                    .values()
                     .filter(|span| span.flow == Some(flow))
                 {
-                    self.server.engine_mut().abort(span.request)?;
+                    self.server.engine_mut().abort(span.request())?;
                 }
                 if self
                     .held_input
@@ -93,13 +90,13 @@ impl<'id> Gateway<'id> {
             }
             #[cfg(target_os = "linux")]
             SourceEvent::IngressRetired => {
-                for span in self.spans.iter_mut().flatten() {
+                for span in self.requests.values_mut() {
                     if span
                         .ingress
                         .as_ref()
                         .is_some_and(|ingress| !ingress.active())
                     {
-                        self.server.engine_mut().abort(span.request)?;
+                        self.server.engine_mut().abort(span.request())?;
                         // The engine still owns original resolver/output debts
                         // until their normal cancellation receipts settle.
                         span.ingress = None;
@@ -184,20 +181,15 @@ impl<'id> Gateway<'id> {
             .checked_add(duration)
             .filter(|n| *n != u64::MAX)
             .ok_or(Fault::Overflow)?;
-        let Some(slot) = self.spans.iter().position(Option::is_none) else {
-            return Ok(Some(GatewayProgress::PacketDropped(Fault::Capacity)));
-        };
-        match frame.admit(self.server.engine_mut(), self.source, now, until) {
-            Ok((request, permit)) => {
-                self.spans[slot] = Some(Span {
-                    request,
-                    hard,
-                    #[cfg(any(target_os = "macos", target_os = "ios"))]
-                    flow: permit.flow_id(),
-                    #[cfg(target_os = "linux")]
-                    ingress: permit.ingress().cloned(),
-                    permit: Some(permit),
-                });
+        match self.requests.admit(
+            self.server.engine_mut(),
+            self.source,
+            frame,
+            now,
+            until,
+            hard,
+        ) {
+            Ok(_) => {
                 self.report.packets = self.report.packets.saturating_add(1);
                 Ok(Some(GatewayProgress::Activity))
             }
@@ -206,116 +198,6 @@ impl<'id> Gateway<'id> {
                     self.report.non_dns_udp = self.report.non_dns_udp.saturating_add(1);
                 }
                 Ok(Some(GatewayProgress::PacketDropped(refused.reason)))
-            }
-        }
-    }
-    pub(super) fn poll_stub(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<GatewayProgress<'id>, Error>> {
-        let mut captured = None;
-        let progress = {
-            let future = self.stub.drive(None, |event| {
-                captured = Some(match event {
-                    StubEvent::Datagram(packet) => match OwnedFrame::copy_from(packet.bytes) {
-                        Ok(frame) => Captured::Datagram {
-                            request: packet.request,
-                            frame,
-                        },
-                        Err(reason) => Captured::Refused {
-                            request: packet.request,
-                            reason,
-                        },
-                    },
-                    StubEvent::SocketOpened { result: Err(_), .. } => Captured::SocketFailure,
-                    _ => Captured::Activity,
-                });
-                Flow::Return
-            });
-            let mut future = std::pin::pin!(future);
-            future.as_mut().poll(cx)
-        };
-        match progress {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(Error::Io(std::io::Error::other(e)))),
-            Poll::Ready(Ok(_)) => match captured.ok_or(Fault::Conflict)? {
-                Captured::Activity => Poll::Ready(Ok(GatewayProgress::Activity)),
-                Captured::SocketFailure => {
-                    self.report.resolver_socket_failures =
-                        self.report.resolver_socket_failures.saturating_add(1);
-                    Poll::Ready(Ok(GatewayProgress::Activity))
-                }
-                Captured::Refused { request, reason } => {
-                    Poll::Ready(Ok(GatewayProgress::ResolverDiscarded {
-                        native: request,
-                        reason,
-                    }))
-                }
-                Captured::Datagram { request, frame } => {
-                    let Some(index) = self
-                        .maps
-                        .iter()
-                        .position(|m| m.as_ref().is_some_and(|m| m.native == request))
-                    else {
-                        self.report.resolver_discarded =
-                            self.report.resolver_discarded.saturating_add(1);
-                        return Poll::Ready(Ok(GatewayProgress::ResolverDiscarded {
-                            native: request,
-                            reason: Fault::StaleGeneration,
-                        }));
-                    };
-                    let job = self.maps[index].as_ref().ok_or(Fault::StaleGeneration)?.job;
-                    match self.server.engine_mut().resolved(job, frame.bytes()) {
-                        Ok(()) => {
-                            self.stub.resolve_cancel(request)?;
-                            self.maps[index] = None;
-                            self.report.resolver_answers =
-                                self.report.resolver_answers.saturating_add(1);
-                            Poll::Ready(Ok(GatewayProgress::Activity))
-                        }
-                        Err(reason) => {
-                            self.report.resolver_discarded =
-                                self.report.resolver_discarded.saturating_add(1);
-                            Poll::Ready(Ok(GatewayProgress::ResolverDiscarded {
-                                native: request,
-                                reason,
-                            }))
-                        }
-                    }
-                }
-            },
-        }
-    }
-
-    /// Retire existing native I/O and enforce its original monotonic bounds even
-    /// while the canonical clock is incoherent. Responses stay in their native
-    /// receive slots until the normal, clock-checked resolver turn.
-    pub(super) fn poll_stub_guard(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<GatewayProgress<'id>, Error>> {
-        let mut failed_socket = false;
-        let mut unexpected_datagram = false;
-        let result = self.stub.poll_native_guard(cx, |event| {
-            match event {
-                StubEvent::SocketOpened { result: Err(_), .. } => failed_socket = true,
-                StubEvent::Datagram(_) => unexpected_datagram = true,
-                _ => {}
-            }
-            Flow::Return
-        });
-        if unexpected_datagram {
-            return Poll::Ready(Err(Fault::Conflict.into()));
-        }
-        match result {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(Error::Io(std::io::Error::other(error)))),
-            Poll::Ready(Ok(_)) => {
-                if failed_socket {
-                    self.report.resolver_socket_failures =
-                        self.report.resolver_socket_failures.saturating_add(1);
-                }
-                Poll::Ready(Ok(GatewayProgress::Activity))
             }
         }
     }

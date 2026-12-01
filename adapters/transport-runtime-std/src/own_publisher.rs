@@ -31,10 +31,6 @@ struct Slot {
     certificate: Certificate,
     desired: bool,
 }
-struct Aggregate {
-    candidate: HelloCandidate,
-    set: PublicationId,
-}
 struct Receipt {
     set: PublicationId,
     refresh: Option<u64>,
@@ -112,9 +108,8 @@ pub(crate) struct Publisher<'a> {
     projection_limits: ProjectionLimits,
     slots: Vec<Slot>,
     claims: Vec<Claim>,
-    scratch: Vec<u8>,
     native: Option<Native<'a>>,
-    hello: Option<Aggregate>,
+    hello: Option<HelloCandidate>,
     receipt: Option<Receipt>,
     store: Option<Store>,
     desired_set: Option<PublicationId>,
@@ -147,11 +142,6 @@ impl<'a> Publisher<'a> {
         claims
             .try_reserve_exact(maximum_records)
             .map_err(|_| ProtocolError::Capacity)?;
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(bounds.address_bytes)
-            .map_err(|_| ProtocolError::Capacity)?;
-        scratch.resize(bounds.address_bytes, 0);
         Ok(Self {
             authority: ObservedAuthority::new(identity),
             maximum: maximum_records,
@@ -163,7 +153,6 @@ impl<'a> Publisher<'a> {
             },
             slots,
             claims,
-            scratch,
             native: None,
             hello: None,
             receipt: None,
@@ -216,7 +205,7 @@ impl<'a> Publisher<'a> {
             slot.certificate.retire();
         }
         if let Some(hello) = &mut self.hello {
-            hello.candidate.retire();
+            hello.retire();
         }
         if let Some(native) = &mut self.native {
             native.retire();
@@ -274,21 +263,30 @@ impl<'a> Publisher<'a> {
         }
         let server = server.ok_or(ProtocolError::NotReady)?;
         let set = server.address_snapshot()?;
-        let count = set.records().count();
+        let count = set.record_count();
         if count > self.maximum {
             return Err(ProtocolError::Capacity.into());
         }
         if self.desired_set.as_ref() != Some(set.id()) {
             self.desired_set = Some(set.id().clone());
-            self.desired_count = count;
             self.dirty = true;
             changed = true;
         }
+        // Identical URIs have independent ADD leases and purpose-29 records.
+        let mut changed_leases = self.desired_count != count;
+        self.desired_count = count;
         for slot in &mut self.slots {
-            if slot.desired && !server.owns_local_address(slot.certificate.lease()) {
+            if slot.desired && !set.owns(slot.certificate.lease()) {
                 slot.desired = false;
                 slot.certificate.retire();
-                changed = true;
+                changed_leases = true;
+            }
+        }
+        if changed_leases {
+            self.dirty = true;
+            changed = true;
+            if let Some(Store::Managed(store)) = &mut self.store {
+                store.abort = true;
             }
         }
         if let Some(Native::Address { slot, state, .. }) = &mut self.native
@@ -298,10 +296,10 @@ impl<'a> Publisher<'a> {
             *state = SignState::Retiring { attempted: false };
         }
         if let Some(hello) = &mut self.hello
-            && (!hello.candidate.matches(&set, self.authority.pure())
-                || hello.candidate.expiry().as_micros() <= self.last_now)
+            && (!hello.matches(&set, self.authority.pure())
+                || hello.expiry().as_micros() <= self.last_now)
         {
-            hello.candidate.retire();
+            hello.retire();
             if let Some(Native::Hello { state, .. }) = &mut self.native
                 && matches!(state, SignState::Waiting)
             {
@@ -393,8 +391,8 @@ impl<'a> Publisher<'a> {
                 if !matches!(state, SignState::Waiting | SignState::Retiring { .. }) {
                     return Ok(false);
                 }
-                let hello = &mut self.hello.as_mut().ok_or(ProtocolError::Stale)?.candidate;
-                match original.apply(hello, completion, client, &mut self.scratch)? {
+                let hello = self.hello.as_mut().ok_or(ProtocolError::Stale)?;
+                match original.apply(hello, completion, client)? {
                     HelloSignatureResult::Verified => *state = SignState::Done,
                     HelloSignatureResult::Retired => *state = SignState::Done,
                     HelloSignatureResult::Failed { .. } => {
@@ -463,7 +461,7 @@ impl<'a> Publisher<'a> {
                 }
             }
             Native::Hello { original, state } => {
-                let hello = &mut self.hello.as_mut().ok_or(ProtocolError::Stale)?.candidate;
+                let hello = self.hello.as_mut().ok_or(ProtocolError::Stale)?;
                 match *state {
                     SignState::Waiting => return Ok(false),
                     SignState::Done => {
@@ -499,7 +497,7 @@ impl<'a> Publisher<'a> {
         if self
             .hello
             .as_ref()
-            .is_some_and(|hello| hello.candidate.projection().is_none())
+            .is_some_and(|hello| hello.projection().is_none())
         {
             self.hello = None;
         }
@@ -526,12 +524,12 @@ impl<'a> Publisher<'a> {
         for slot in self.slots.iter().filter(|slot| slot.desired) {
             references.push(&slot.certificate);
         }
-        let aggregate = self.hello.as_ref().ok_or(ProtocolError::NotReady)?;
+        let hello = self.hello.as_ref().ok_or(ProtocolError::NotReady)?;
         let projection = OwnedProjection::copy_from(
             server.address_snapshot()?,
             &self.authority,
             &references,
-            &aggregate.candidate,
+            hello,
             self.projection_limits,
             now,
         )?;
@@ -581,7 +579,6 @@ impl<'a> Publisher<'a> {
         self.hello
             .as_mut()
             .ok_or(ProtocolError::Stale)?
-            .candidate
             .commit_started(store.original.projection().hello_offer())?;
         store.hello = ClaimState::Writing;
         store.abort = false;
@@ -625,11 +622,11 @@ impl<'a> Publisher<'a> {
             }
         }
         if !matches!(store.hello, ClaimState::Unstarted | ClaimState::Settled) {
-            let aggregate = &mut self.hello.as_mut().ok_or(ProtocolError::Stale)?.candidate;
+            let hello = self.hello.as_mut().ok_or(ProtocolError::Stale)?;
             let result = if store.hello == ClaimState::Unknown {
-                aggregate.recovered(store.original.projection().hello_offer(), outcome)
+                hello.recovered(store.original.projection().hello_offer(), outcome)
             } else {
-                aggregate.commit_finished(store.original.projection().hello_offer(), outcome)
+                hello.commit_finished(store.original.projection().hello_offer(), outcome)
             };
             match result {
                 Ok(()) => {
@@ -662,7 +659,7 @@ impl<'a> Publisher<'a> {
             self.withdrawn = store.original.projection().records().is_empty()
                 && store.original.projection().hello().is_none();
             if let Some(hello) = &self.hello {
-                let refresh = match hello.candidate.refresh_deadline() {
+                let refresh = match hello.refresh_deadline() {
                     Some(end) => match now
                         .checked_add(REFRESH_FLOOR)
                         .filter(|floor| *floor != u64::MAX)
@@ -676,10 +673,12 @@ impl<'a> Publisher<'a> {
                     None => None,
                 };
                 self.receipt = Some(Receipt {
-                    set: hello.set.clone(),
+                    set: hello.publication_id().clone(),
                     refresh,
                 });
-                self.dirty = self.retiring || self.desired_set.as_ref() != Some(&hello.set);
+                self.dirty = aborted
+                    || self.retiring
+                    || self.desired_set.as_ref() != Some(hello.publication_id());
             }
         } else {
             self.dirty = true;
@@ -882,19 +881,17 @@ impl<'a> Publisher<'a> {
             if !needed {
                 return Ok(false);
             }
-            let candidate = HelloCandidate::prepare(
+            self.hello = Some(HelloCandidate::prepare(
                 set,
                 self.authority.pure().clone(),
                 now,
                 self.bounds,
                 self.maximum,
                 journal.hello_profiles().managed,
-            )?;
-            let set = server.address_snapshot()?.id().clone();
-            self.hello = Some(Aggregate { candidate, set });
+            )?);
             return Ok(true);
         }
-        let hello = &mut self.hello.as_mut().ok_or(ProtocolError::Stale)?.candidate;
+        let hello = self.hello.as_mut().ok_or(ProtocolError::Stale)?;
         if hello.needs_signature() {
             let plan = HelloSignaturePlan::prepare(
                 hello,

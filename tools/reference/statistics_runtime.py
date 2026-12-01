@@ -19,7 +19,8 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from statistics_daemons import Harness, REVISION, digest, save, snapshot, source_state
+from build_reference import REVISION, source_state
+from statistics_daemons import Harness, digest, save, snapshot
 from source_fingerprint import fingerprints
 
 ROOT = Path(__file__).resolve().parents[2]

@@ -38,6 +38,8 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 type Failure = Box<dyn Error>;
+#[path = "service/readiness.rs"]
+mod readiness;
 mod support;
 use gnunet_service_runtime::local::Stream as UnixStream;
 use support::Scratch;

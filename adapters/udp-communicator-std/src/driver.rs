@@ -2,6 +2,7 @@
 //! Shared multi-peer routing, endpoint acquisition and NAT discovery belong to an
 //! enclosing communicator. No substitute TRANSPORT, PILS or service is created.
 use crate::{
+    plaintext,
     replay::{Journal, JournalError},
     socket::{DatagramSocket, Receipt, SocketError},
     transport::{self, Event, Queue},
@@ -14,8 +15,9 @@ use gnunet_service_runtime::{
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::{
     Identity, PeerId,
-    receive::{Policy as RxPolicy, Receiver},
+    receive::{Policy as RxPolicy, ReceiveLayout, Receiver},
     send::{Grant, Mode, Policy as TxPolicy, Sender},
+    wire,
 };
 use std::{
     collections::VecDeque,
@@ -23,7 +25,6 @@ use std::{
     net::SocketAddr,
     task::{Context, Poll},
 };
-use zeroize::Zeroizing;
 /// Actual original failure; no IO error is translated to a successful callback.
 #[derive(Debug)]
 pub enum DriverError {
@@ -145,8 +146,7 @@ enum Lifecycle {
 }
 struct Completion {
     mode: Mode,
-    success: OwnedFrame,
-    failure: OwnedFrame,
+    result: transport::SendResult,
 }
 fn frozen(
     size: usize,
@@ -190,7 +190,7 @@ pub struct Driver {
     completion: Option<Completion>,
     box_queue: Option<u32>,
     next_queue: u32,
-    scratch: Zeroizing<Vec<u8>>,
+    scratch: plaintext::Scratch,
     last_clock: u64,
     last_ack: u64,
     ack_timeout: u64,
@@ -249,11 +249,7 @@ impl Driver {
         effects
             .try_reserve_exact(capacity.frames)
             .map_err(|_| Error::Capacity)?;
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(65536)
-            .map_err(|_| Error::Capacity)?;
-        scratch.resize(65536, 0);
+        let scratch = plaintext::Scratch::new([socket.profile()]);
         let mut owner = Self {
             local,
             peer,
@@ -270,7 +266,7 @@ impl Driver {
             completion: None,
             box_queue: None,
             next_queue: 2,
-            scratch: Zeroizing::new(scratch),
+            scratch,
             last_clock: now,
             last_ack: now,
             ack_timeout: policy.acknowledgement_timeout_us,
@@ -300,9 +296,7 @@ impl Driver {
         })
     }
     fn room(&self, frames: usize, bytes: usize) -> bool {
-        // Both frozen success/failure alternatives occupy physical memory until
-        // the original native attempt settles, although only one can be emitted.
-        let held = usize::from(self.completion.is_some()) * 2;
+        let held = usize::from(self.completion.is_some());
         self.effects
             .len()
             .checked_add(held)
@@ -310,7 +304,7 @@ impl Driver {
             .is_some_and(|n| n <= self.capacity.frames)
             && self
                 .effect_bytes
-                .checked_add(held * 52)
+                .checked_add(held * transport::SEND_RESULT_BYTES)
                 .and_then(|n| n.checked_add(bytes))
                 .is_some_and(|n| n <= self.capacity.bytes)
     }
@@ -396,23 +390,31 @@ impl Driver {
         }
         Poll::Pending
     }
-    fn grant_buffer(&self) -> Result<Vec<u8>, Error> {
-        if self.box_queue.is_none() {
-            self.next_queue.checked_add(1).ok_or(Error::Overflow)?;
-        }
-        buffer(if self.box_queue.is_some() {
-            64
+    fn grant_size(&self) -> usize {
+        if self.box_queue.is_some() {
+            transport::QUEUE_UPDATE_BYTES
         } else {
-            65 + self.address.len()
-        })
+            transport::QUEUE_SETUP_OVERHEAD + self.address.len()
+        }
     }
-    fn grant(&mut self, grant: Grant, now: u64, b: Vec<u8>) -> Result<(), Error> {
+    fn grant_buffer(
+        box_queue: Option<u32>,
+        next_queue: u32,
+        size: usize,
+    ) -> Result<Vec<u8>, Error> {
+        if box_queue.is_none() {
+            next_queue.checked_add(1).ok_or(Error::Overflow)?;
+        }
+        buffer(size)
+    }
+    fn grant(&mut self, grant: Grant, now: u64, buffer: Option<Vec<u8>>) -> Result<(), Error> {
         if grant != Grant::Unknown {
             self.last_ack = now;
         }
         let Grant::Increased { delta, .. } = grant else {
             return Ok(());
         };
+        let b = buffer.ok_or(Error::Stale)?;
         if let Some(id) = self.box_queue {
             let queue = self.queue(id, u64::from(delta), true)?;
             self.push(freeze(b, |out| queue.update(out))?)?;
@@ -436,13 +438,12 @@ impl Driver {
         let Some(bytes) = self.io.frame() else {
             return Ok(None);
         };
-        // Complete input stays in the original Framed owner if pressure prevents
-        // admission. Copy only after bounded command/effect preflight.
+        // Complete input stays in the original Framed owner while pressure or
+        // another native send prevents admission.
         if !self.room(3, 1024) || self.completion.is_some() {
             return Ok(None);
         }
-        let frame = OwnedFrame::copy_from(bytes)?;
-        match Event::decode(frame.bytes())? {
+        match Event::decode(bytes)? {
             Event::Create {
                 request,
                 peer,
@@ -458,10 +459,9 @@ impl Driver {
                 peer,
                 message,
             } => {
-                let success = frozen(52, |out| transport::sent(qid, mid, peer, true, out))?;
-                let failure = frozen(52, |out| transport::sent(qid, mid, peer, false, out))?;
+                let result = transport::SendResult::reserve(qid, mid, peer)?;
                 if peer != self.peer || (qid != 1 && Some(qid) != self.box_queue) {
-                    self.push(failure)?;
+                    self.push(result.finish(false)?)?;
                 } else {
                     let prepared = if qid == 1 {
                         let (stamp, _) = journal.reserve_monotime(1, 1)?;
@@ -479,16 +479,10 @@ impl Driver {
                         Ok(packet) => {
                             let mode = packet.mode();
                             match self.socket.queue(self.target, packet) {
-                                Ok(()) => {
-                                    self.completion = Some(Completion {
-                                        mode,
-                                        success,
-                                        failure,
-                                    })
-                                }
+                                Ok(()) => self.completion = Some(Completion { mode, result }),
                                 Err(rejected) => {
                                     drop(rejected.value);
-                                    self.fail_send(failure)?;
+                                    self.fail_send(result.finish(false)?)?;
                                 }
                             }
                         }
@@ -498,16 +492,21 @@ impl Driver {
                             | Error::Capacity
                             | Error::Entropy
                             | Error::Timeout,
-                        ) => self.fail_send(failure)?,
+                        ) => self.fail_send(result.finish(false)?)?,
                         Err(error) => return Err(error.into()),
                     }
                 }
             }
             Event::Backchannel { peer, ack } => {
                 if peer == self.peer {
-                    let b = self.grant_buffer()?;
-                    let grant = self.sender.acknowledge(peer, ack, now)?;
-                    self.grant(grant, now, b)?;
+                    let size = self.grant_size();
+                    let prepared = self.sender.prepare_acknowledgement(peer, ack, now)?;
+                    let buffer = prepared
+                        .delta()
+                        .map(|_| Self::grant_buffer(self.box_queue, self.next_queue, size))
+                        .transpose()?;
+                    let grant = prepared.commit();
+                    self.grant(grant, now, buffer)?;
                 }
             }
             Event::IncomingCompleted { .. } | Event::Burst { .. } | Event::Unknown(_) => {}
@@ -525,14 +524,15 @@ impl Driver {
     ) -> Result<Option<Activity>, DriverError> {
         // Every accepted payload must also fit its official incoming88 wrapper.
         // Reject impossible extents before authentication/replay/KID consumption.
-        let payload_bound = receipt.len().saturating_sub(48);
-        let incoming_bound = 88 + payload_bound;
-        if incoming_bound > 65535 {
+        let payload_bound = receipt.len().saturating_sub(wire::PREFIX);
+        let incoming_bound = transport::INCOMING_PREFIX_BYTES + payload_bound;
+        if incoming_bound > usize::from(u16::MAX) {
             self.socket.consume(receipt)?;
             return Ok(Some(Activity::Discarded(Error::TooLarge)));
         }
         let frames = 4;
-        let bytes = incoming_bound + 232 + 128;
+        let grant_size = self.grant_size();
+        let bytes = incoming_bound + 2 * transport::ACK_NOTIFY_BYTES + grant_size;
         // A datagram that cannot fit even an empty configured effect budget
         // must not occupy the original RX slot forever. Only transient pressure
         // retains that receipt while existing original effects drain.
@@ -543,22 +543,54 @@ impl Driver {
         if !self.room(frames, bytes) {
             return Ok(None);
         }
-        // Reserve every possible outgoing frame before any crypto/replay commit.
-        // Freezing these original buffers performs no later heap allocation.
-        let ack_buffers = [buffer(116)?, buffer(116)?];
-        let message_buffer = buffer(incoming_bound)?;
-        let grant_buffer = self.grant_buffer()?;
+        // Authentication determines the exact output before a KID or durable
+        // replay stamp can be consumed. Invalid packets reserve no frame storage.
+        let reserve = |layout: ReceiveLayout| {
+            let frames = transport::ReceiveFrames::reserve(self.peer, layout)?;
+            let grant = layout
+                .has_incoming_ack()
+                .then(|| Self::grant_buffer(self.box_queue, self.next_queue, grant_size))
+                .transpose()?;
+            Ok::<_, Error>((frames, grant))
+        };
         // The original socket receipt remains owned until all effects are staged.
         let packet = self.socket.bytes(receipt)?;
-        let (boxed, received) = match self.receiver.boxed(identity, packet, &mut self.scratch) {
-            Err(Error::NotFound) => (
-                false,
-                self.receiver
-                    .initial(identity, packet, &mut self.scratch, journal),
-            ),
-            result => (true, result),
+        let mut scratch = match self.scratch.for_receipt(receipt) {
+            Ok(scratch) => scratch,
+            Err(error) => {
+                self.socket.consume(receipt)?;
+                return Ok(Some(Activity::Discarded(error)));
+            }
         };
-        let received = match received {
+        let boxed = match self
+            .receiver
+            .prepare_boxed(identity, packet, scratch.as_mut())
+        {
+            Ok(prepared) => {
+                let (mut frames, grant) = reserve(prepared.layout())?;
+                let effects = prepared.commit_into(frames.message_output());
+                Some(effects.map(|effects| (true, effects, frames, grant)))
+            }
+            Err(Error::NotFound) => None,
+            Err(error) => Some(Err(error)),
+        };
+        let received = if let Some(boxed) = boxed {
+            boxed
+        } else {
+            match self
+                .receiver
+                .prepare_initial(identity, packet, scratch.as_mut())
+            {
+                Ok(prepared) => {
+                    let (mut frames, grant) = reserve(prepared.layout())?;
+                    let effects = prepared.commit_into(journal, frames.message_output());
+                    effects.map(|effects| (false, effects, frames, grant))
+                }
+                Err(error) => Err(error),
+            }
+        };
+        drop(scratch);
+        let (boxed, effects, frames, grant_buffer) = match received {
             Ok(received) => received,
             Err(error) => {
                 self.socket.consume(receipt)?;
@@ -573,28 +605,13 @@ impl Driver {
                 };
             }
         };
-        let mut staged: [Option<OwnedFrame>; 3] = [None, None, None];
-        let rekey = received.acknowledgements[1].is_some();
-        for (index, (ack, b)) in received
-            .acknowledgements
-            .into_iter()
-            .zip(ack_buffers)
-            .enumerate()
-        {
-            if let Some(ack) = ack {
-                staged[index] = Some(freeze(b, |out| transport::notify(self.peer, ack, out))?);
-            }
-        }
-        if let Some(message) = received.message() {
-            staged[2] = Some(freeze(message_buffer, |out| {
-                transport::incoming(self.peer, message, out)
-            })?);
-        }
-        if let Some(ack) = received.incoming_ack {
+        let rekey = effects.acknowledgements[1].is_some();
+        let staged = frames.finish(effects.acknowledgements)?;
+        if let Some(ack) = effects.incoming_ack {
             let grant = self.sender.acknowledge(self.peer, ack, self.last_clock)?;
             self.grant(grant, self.last_clock, grant_buffer)?;
         }
-        for frame in staged.into_iter().flatten() {
+        for frame in staged {
             self.push(frame)?;
         }
         self.socket.consume(receipt)?;
@@ -650,7 +667,7 @@ impl Driver {
                                 match result {
                                     Ok(sent) => {
                                         let mode = completion.mode;
-                                        self.push(completion.success)?;
+                                        self.push(completion.result.finish(true)?)?;
                                         self.turn = (step + 1) % 5;
                                         return Poll::Ready(Ok(Activity::NativeSent {
                                             mode,
@@ -659,7 +676,7 @@ impl Driver {
                                     }
                                     Err(error) => {
                                         drop(self.socket.cancel_send());
-                                        self.fail_send(completion.failure)?;
+                                        self.fail_send(completion.result.finish(false)?)?;
                                         return Poll::Ready(Err(error.into()));
                                     }
                                 }
@@ -745,24 +762,24 @@ impl Driver {
         }
         self.lifecycle = Lifecycle::Retiring;
         let frames = 1 + usize::from(self.box_queue.is_some());
-        if !self.room(frames, frames * 40) {
+        if !self.room(frames, frames * transport::QUEUE_DOWN_BYTES) {
             return Err(Error::WouldBlock);
         }
         // Reserve every teardown buffer before changing the original native
         // attempt or publishing the first queue teardown. Allocator refusal must
         // leave that attempt and its FIFO effects intact for an explicit retry.
         let initial = self.queue(1, 0, false)?;
-        let initial = frozen(40, |out| initial.down(out))?;
+        let initial = frozen(transport::QUEUE_DOWN_BYTES, |out| initial.down(out))?;
         let boxed = self
             .box_queue
             .map(|id| {
                 let queue = self.queue(id, 0, true)?;
-                frozen(40, |out| queue.down(out))
+                frozen(transport::QUEUE_DOWN_BYTES, |out| queue.down(out))
             })
             .transpose()?;
         if let Some(completion) = self.completion.take() {
             drop(self.socket.cancel_send());
-            self.push(completion.failure)?;
+            self.push(completion.result.finish(false)?)?;
         }
         self.push(initial)?;
         if let Some(boxed) = boxed {
@@ -771,6 +788,7 @@ impl Driver {
         self.sender.close();
         self.receiver.close();
         self.socket.close();
+        self.scratch.release();
         self.lifecycle = Lifecycle::Draining;
         Ok(())
     }
@@ -781,6 +799,7 @@ impl Driver {
         self.socket.close();
         self.sender.close();
         self.receiver.close();
+        self.scratch.release();
         self.effects.clear();
         self.effect_bytes = 0;
         self.completion = None;

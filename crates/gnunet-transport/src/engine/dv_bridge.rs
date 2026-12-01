@@ -6,25 +6,49 @@ use super::*;
 #[cfg(test)]
 mod control_tests;
 use crate::dv;
+use core::num::NonZeroU64;
 use gnunet_types::{Duration, Rejected};
+use gnunet_wire::official::message_type::TRANSPORT_RELIABILITY_BOX;
+mod direct_queues;
+mod paths;
 mod rx;
+mod sends;
 mod tx;
-pub(super) use rx::HeldSource;
+pub use direct_queues::{DirectQueue, DirectQueueObservation, DirectQueues};
+pub(super) use paths::InstalledPath;
+pub use paths::PathId;
 use rx::RxBook;
-pub use rx::{InboxPacket, NativeInput};
+pub(super) use rx::{HeldSource, NativeOrigin};
+pub use rx::{InboxPacket, InboxRefusal, NativeInput};
+use sends::{Position as SendPosition, Receipt, SendFrame, Sends};
 use tx::TxBook;
 pub(super) use tx::VirtualPlan;
 pub use tx::{
-    FlowDiagnostic, JobDiagnostic, PathId, QueueDiagnostic, StagedSend, TransferCancellation,
+    FlowDiagnostic, JobDiagnostic, QueueDiagnostic, StagedSend, TransferCancellation,
     TransferDiagnostic, TransferId, TransferOutcome, TransferState, VirtualAttempt, VirtualId,
     VirtualPacket,
 };
+
+#[cfg(test)]
+pub(in crate::engine) fn test_box_mtu(inner: usize) -> Result<dv::BoxMtu, Error> {
+    dv::BoxMtu::new(inner + dv::box_overhead(1)?, 1)
+}
+#[cfg(test)]
+fn test_virtual_path(engine: &Engine, peer: PeerId, now: u64) -> Option<(PathId, dv::BoxMtu)> {
+    engine.virtual_path(engine.peers.position(peer)?, now)
+}
 
 /// One caller-adopted actual local DV source. Not a remote peer or queue.
 #[derive(Clone, Debug)]
 pub struct Source {
     instance: Arc<()>,
-    serial: u64,
+    serial: NonZeroU64,
+}
+impl Source {
+    /// Internal key for state already scoped to the Engine that minted it.
+    pub(super) const fn epoch(&self) -> NonZeroU64 {
+        self.serial
+    }
 }
 impl PartialEq for Source {
     fn eq(&self, other: &Self) -> bool {
@@ -32,37 +56,6 @@ impl PartialEq for Source {
     }
 }
 impl Eq for Source {}
-/// Exact current direct queue generation, minted only by this Engine.
-#[derive(Clone, Debug)]
-pub struct DirectQueue {
-    owner: ClientId,
-    peer: PeerId,
-    queue: u32,
-    route: u64,
-}
-impl PartialEq for DirectQueue {
-    fn eq(&self, other: &Self) -> bool {
-        self.owner == other.owner
-            && self.peer == other.peer
-            && self.queue == other.queue
-            && self.route == other.route
-    }
-}
-impl Eq for DirectQueue {}
-impl DirectQueue {
-    /// Original communicator MQ identity.
-    pub fn owner(&self) -> &ClientId {
-        &self.owner
-    }
-    /// Actual direct destination, distinct from a decrypted BOX sender.
-    pub const fn peer(&self) -> PeerId {
-        self.peer
-    }
-    /// Original communicator-local queue number.
-    pub const fn queue(&self) -> u32 {
-        self.queue
-    }
-}
 /// Original physical ingress debt. Non-Clone; only its owning actor can return
 /// it. A decoded sender must never replace carrier in the physical1203 callback.
 #[derive(Debug)]
@@ -72,7 +65,7 @@ pub struct Ingress {
 }
 /// Borrowed-owner lookup identity. Cloning it neither consumes nor releases the
 /// original physical FC debt; only the non-Clone Ingress can finish that debt.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IngressId {
     source: Source,
     serial: u64,
@@ -96,14 +89,12 @@ impl IngressId {
         &self.source
     }
 }
-/// Borrowed complete frame, with its exact physical source and reserved debt.
-pub struct Incoming<'a> {
+/// Reserved local flow debt and its exact physical queue.
+pub struct Incoming {
     /// Original actual direct queue, not an invented DV queue.
     pub queue: DirectQueue,
     /// Move this value into the actual actor's original J.
     pub origin: Ingress,
-    /// Original complete1218/1219 frame, excluding communicator1202 prefix.
-    pub message: &'a [u8],
 }
 /// Local admission result, never a remote application acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,8 +130,7 @@ impl Eq for SendId {}
 #[must_use = "admit to the same physical MQ, or discard without committing"]
 pub struct PreparedSend {
     queue: DirectQueue,
-    mid: [u8; 8],
-    bytes: Vec<u8>,
+    bytes: OwnedFrame,
     debit: u64,
     expires: u64,
 }
@@ -184,23 +174,30 @@ struct IngressRow {
     owner: ClientId,
     carrier: PeerId,
     flow: Option<[u8; 8]>,
-    admitted: bool,
-    delivered: bool,
-    failure: Option<Error>,
-    pending: Option<Zeroizing<Vec<u8>>>,
+    state: IngressState,
 }
-struct Virtual {
-    source: Source,
-    peer: PeerId,
-    until: u64,
+
+impl IngressRow {
+    fn is_prepared(&self) -> bool {
+        matches!(self.state, IngressState::Prepared)
+    }
 }
-struct SendRow {
-    parent: Option<(TransferId, Span)>,
-    id: SendId,
-    queue: DirectQueue,
-    debit: u64,
-    queue_debit: bool,
-    state: SendState,
+
+enum IngressState {
+    Prepared,
+    Active(Dispatch),
+    Delivered,
+    Failed(Error),
+}
+
+#[derive(Default)]
+enum Dispatch {
+    #[default]
+    Packet,
+    // The ACK was recorded. Retry the suffix of the same Actor grant.
+    Reliable,
+    // A completed body may combine several grants and needs its own owner.
+    Assembly(ReceiveBody),
 }
 pub(super) struct Book {
     tx: TxBook,
@@ -209,62 +206,55 @@ pub(super) struct Book {
     retiring: bool,
     serial: u64,
     ingresses: Vec<IngressRow>,
-    virtuals: Vec<Virtual>,
-    sends: Vec<SendRow>,
+    sends: Sends,
 }
 impl Book {
-    pub(super) fn new(limits: Limits) -> Result<Self, Error> {
-        let mut ingresses = Vec::new();
-        let mut virtuals = Vec::new();
-        let mut sends = Vec::new();
-        ingresses
-            .try_reserve_exact(limits.messages)
-            .map_err(|_| Error::Capacity)?;
-        virtuals
-            .try_reserve_exact(limits.peers)
-            .map_err(|_| Error::Capacity)?;
-        sends
-            .try_reserve_exact(limits.messages)
-            .map_err(|_| Error::Capacity)?;
+    pub(super) fn new(limits: Limits, queue_limit: usize) -> Result<Self, Error> {
+        slots::check_limit::<IngressRow>(limits.messages)?;
         Ok(Self {
-            tx: TxBook::new(limits)?,
+            tx: TxBook::new(limits, queue_limit)?,
             rx: RxBook::new(limits)?,
             source: None,
             retiring: false,
             serial: 0,
-            ingresses,
-            virtuals,
-            sends,
+            ingresses: Vec::new(),
+            sends: Sends::new(limits.messages)?,
         })
     }
+
+    fn release_idle_storage(&mut self) {
+        slots::release_empty(&mut self.ingresses);
+        self.sends.release_idle_storage(0);
+        self.tx.release_idle_storage();
+        self.rx.release_idle_storage();
+    }
+
+    fn retire_send(&mut self, position: SendPosition) -> Option<Receipt> {
+        let row = self.sends.remove(position)?;
+        if let Some(chunk) = row.chunk() {
+            self.tx.finish_chunk_if(chunk, row.state, |_| true);
+        }
+        self.release_send_storage();
+        Some(row)
+    }
+
+    fn release_send_storage(&mut self) {
+        let keep = if self.source.is_some() {
+            slots::INITIAL_RESERVATION
+        } else {
+            0
+        };
+        self.sends.release_idle_storage(keep);
+    }
+
     fn next(&mut self) -> Result<u64, Error> {
         let next = self.serial.checked_add(1).ok_or(Error::Overflow)?;
         self.serial = next;
         Ok(next)
     }
-    pub(super) fn has_peer(&self, peer: PeerId, now: u64) -> bool {
-        self.virtuals
-            .iter()
-            .any(|v| v.peer == peer && v.until > now && self.source.as_ref() == Some(&v.source))
-    }
-    pub(super) fn expire(&mut self, now: u64) {
-        self.virtuals.retain(|v| v.until > now);
-    }
     pub(super) fn source_lost(&mut self, owner: &ClientId) {
-        let mut i = 0;
-        while i < self.sends.len() {
-            if &self.sends[i].queue.owner == owner && self.sends[i].state.packet.is_none() {
-                self.sends[i].state.packet = Some(PacketOutcome::SourceLost);
-                if let Some((parent, span)) = self.sends[i].parent.clone() {
-                    let state = self.sends[i].state;
-                    self.transfer_packet(&parent, span, state);
-                    self.sends.swap_remove(i);
-                    self.settle_retired_transfer(&parent);
-                    continue;
-                }
-            }
-            i += 1;
-        }
+        self.sends.source_lost(&mut self.tx, owner);
+        self.release_send_storage();
     }
     pub(super) fn sent(
         &mut self,
@@ -274,26 +264,21 @@ impl Book {
         mid: [u8; 8],
         status: u32,
     ) {
-        let Some(i) = self.sends.iter().position(|r| {
-            r.queue.owner == *owner
-                && r.queue.peer == peer
-                && r.queue.queue == queue
-                && r.id.mid == mid
-        }) else {
+        if self.sends.is_empty() {
             return;
+        }
+        let outcome = if status == 1 {
+            PacketOutcome::Written
+        } else {
+            PacketOutcome::Failed(status)
         };
-        if self.sends[i].state.packet.is_none() {
-            self.sends[i].state.packet = Some(if status == 1 {
-                PacketOutcome::Written
-            } else {
-                PacketOutcome::Failed(status)
-            });
-            if let Some((parent, span)) = self.sends[i].parent.clone() {
-                let state = self.sends[i].state;
-                self.transfer_packet(&parent, span, state);
-                self.sends.swap_remove(i);
-                self.settle_retired_transfer(&parent);
-            }
+        if self
+            .sends
+            .record_outcome(&mut self.tx, mid, outcome, |original| {
+                original.matches_communicator(owner, peer, queue)
+            })
+        {
+            self.release_send_storage();
         }
     }
 }
@@ -309,7 +294,7 @@ impl Engine {
         }
         let source = Source {
             instance: self.instance.clone(),
-            serial: self.dv_bridge.next()?,
+            serial: NonZeroU64::new(self.dv_bridge.next()?).ok_or(Error::Overflow)?,
         };
         self.dv_bridge.retiring = false;
         self.dv_bridge.source = Some(source.clone());
@@ -325,11 +310,11 @@ impl Engine {
         }
         self.dv_bridge.retiring = true;
         self.monitor.retire_source(source);
-        self.dv_discard_assemblies(source);
-        self.dv_bridge.virtuals.retain(|v| &v.source != source);
-        self.dv_bridge.retire_tx_source(source);
+        self.assemblies.discard_source(source.epoch());
+        self.dv_clear_paths();
+        self.dv_bridge.retire_tx_source();
         for p in 0..self.peers.len() {
-            self.refresh(self.peers[p].id)?;
+            self.refresh_peer(p, self.peer_paths(p, self.last_monotonic))?;
         }
         Ok(())
     }
@@ -358,13 +343,14 @@ impl Engine {
         if self.dv_source_debts(source) != 0 {
             return Err(Error::NotReady);
         }
-        self.dv_discard_assemblies(source);
+        self.assemblies.discard_source(source.epoch());
         self.monitor.retire_source(source);
         self.dv_bridge.source = None;
         self.dv_bridge.retiring = false;
-        self.dv_bridge.virtuals.retain(|v| &v.source != source);
+        self.dv_clear_paths();
+        self.dv_bridge.release_idle_storage();
         for p in 0..self.peers.len() {
-            self.refresh(self.peers[p].id)?;
+            self.refresh_peer(p, self.peer_paths(p, self.last_monotonic))?;
         }
         Ok(())
     }
@@ -398,16 +384,6 @@ impl Engine {
     pub fn dv_source_active(&self) -> bool {
         self.dv_bridge.source.is_some()
     }
-    fn dv_discard_assemblies(&mut self, source: &Source) {
-        let mut i = 0;
-        while i < self.assemblies.len() {
-            if self.assemblies[i].source.as_ref() == Some(source) {
-                self.buffered -= self.assemblies.remove(i).charge();
-            } else {
-                i += 1;
-            }
-        }
-    }
     /// Business admission state, separate from the original retirement gate.
     pub fn dv_accepting(&self) -> bool {
         self.dv_bridge.source.is_some() && !self.dv_bridge.retiring
@@ -422,78 +398,15 @@ impl Engine {
         self.dv_bridge.source.as_ref()
     }
 
-    fn dv_queue_index(&self, queue: &DirectQueue, now: u64) -> Result<usize, Error> {
-        if !Arc::ptr_eq(&queue.owner.instance, &self.instance) {
-            return Err(Error::Stale);
-        }
-        self.routes
-            .iter()
-            .position(|r| {
-                r.serial == queue.route
-                    && r.owner == queue.owner
-                    && r.description.peer == queue.peer
-                    && r.description.id == queue.queue
-                    && r.valid_until > now
-                    && self.client(&r.owner).is_ok()
-            })
-            .ok_or(Error::Stale)
-    }
-    /// Mint only from an actual current validated direct route. Numeric peer/qid
-    /// alone cannot be rebound after teardown or physical source replacement.
-    pub fn dv_direct_queue(
-        &self,
-        owner: &ClientId,
-        peer: PeerId,
-        queue: u32,
-        times: Times,
-    ) -> Result<DirectQueue, Error> {
-        self.validate_times(times)?;
-        let c = self.client(owner)?;
-        if self.clients[c].role != Role::Communicator {
-            return Err(Error::PermissionDenied);
-        }
-        let route = self
-            .routes
-            .iter()
-            .find(|r| {
-                r.owner == *owner
-                    && r.description.peer == peer
-                    && r.description.id == queue
-                    && r.valid_until > times.monotonic().0
-            })
-            .ok_or(Error::NotReady)?;
-        Ok(DirectQueue {
-            owner: owner.clone(),
-            peer,
-            queue,
-            route: route.serial,
-        })
-    }
-    /// Inspect current direct routes without heap allocation. Each returned
-    /// lease is revalidated at actual queue admission.
-    pub fn dv_direct_queues(&self, times: Times) -> impl Iterator<Item = DirectQueue> + '_ {
-        let valid = self.validate_times(times).is_ok();
-        self.routes
-            .iter()
-            .filter(move |r| {
-                valid && r.valid_until > times.monotonic().0 && self.client(&r.owner).is_ok()
-            })
-            .map(|r| DirectQueue {
-                owner: r.owner.clone(),
-                peer: r.description.peer,
-                queue: r.description.id,
-                route: r.serial,
-            })
-    }
     /// Reserve only bounded original FC metadata. The native input is NOT yet
-    /// consumed. On actual actor refusal call dv_abort_incoming and retain RX.
-    pub fn dv_prepare_incoming<'a>(
+    /// consumed. On actual actor refusal call [`Self::dv_abort_prepared`].
+    pub fn dv_prepare_incoming(
         &mut self,
         source: &Source,
         owner: &ClientId,
-        input: &'a [u8],
+        input: &[u8],
         times: Times,
-    ) -> Result<Incoming<'a>, Error> {
+    ) -> Result<Incoming, Error> {
         self.dv_check_source(source)?;
         self.validate_times(times)?;
         let c = self.client(owner)?;
@@ -524,19 +437,11 @@ impl Engine {
         }
         let route = self
             .routes
-            .iter()
-            .find(|r| {
-                r.owner == *owner
-                    && r.description.peer == peer
-                    && r.valid_until > times.monotonic().0
-            })
+            .for_peer(peer)
+            .find(|r| r.owner == *owner && r.valid_until() > times.monotonic().0)
             .ok_or(Error::NotReady)?;
-        let queue = DirectQueue {
-            owner: owner.clone(),
-            peer,
-            queue: route.description.id,
-            route: route.serial,
-        };
+        let queue = DirectQueue::from_route(route);
+        slots::reserve_vec(&mut self.dv_bridge.ingresses, self.limits.messages)?;
         let serial = self.dv_bridge.next()?;
         self.time_at(times)?;
         self.dv_bridge.ingresses.push(IngressRow {
@@ -545,10 +450,7 @@ impl Engine {
             owner: owner.clone(),
             carrier: peer,
             flow: flow_control.then_some(flow_id),
-            admitted: false,
-            delivered: false,
-            failure: None,
-            pending: None,
+            state: IngressState::Prepared,
         });
         Ok(Incoming {
             queue,
@@ -556,7 +458,6 @@ impl Engine {
                 source: source.clone(),
                 serial,
             },
-            message,
         })
     }
     fn dv_ingress_index(&self, origin: &Ingress) -> Result<usize, Error> {
@@ -576,38 +477,21 @@ impl Engine {
     /// This trusted port grants no authentication or processing success.
     pub fn dv_input_admitted(&mut self, id: &IngressId) -> Result<(), Error> {
         let i = self.dv_ingress_id(id)?;
-        if self.dv_bridge.ingresses[i].admitted {
+        if !self.dv_bridge.ingresses[i].is_prepared() {
             return Err(Error::Conflict);
         }
-        self.dv_bridge.ingresses[i].admitted = true;
+        self.dv_bridge.ingresses[i].state = IngressState::Active(Dispatch::Packet);
         Ok(())
     }
     /// Zero-admission callback returned its original opaque metadata separately.
     /// Read-only identity can retire only a never-admitted reservation, not FC.
     pub fn dv_abort_prepared(&mut self, id: &IngressId) -> Result<(), Error> {
         let i = self.dv_ingress_id(id)?;
-        if self.dv_bridge.ingresses[i].admitted {
+        if !self.dv_bridge.ingresses[i].is_prepared() {
             return Err(Error::Conflict);
         }
         self.dv_bridge.ingresses.swap_remove(i);
         Ok(())
-    }
-    /// Actor did NOT admit this original. No ACK or success; caller retains the
-    /// same complete RX frame and may wait for an actual capacity wakeup.
-    pub fn dv_abort_incoming(&mut self, origin: Ingress) -> Result<(), Rejected<Ingress>> {
-        match self.dv_ingress_index(&origin) {
-            Ok(i) => {
-                let row = self.dv_bridge.ingresses.swap_remove(i);
-                if let Some(body) = row.pending {
-                    self.buffered -= body.len();
-                }
-                Ok(())
-            }
-            Err(reason) => Err(Rejected {
-                reason,
-                value: origin,
-            }),
-        }
     }
     /// Consume the real actor's original J after termination. Allocation refusal
     /// preserves it; an old source is never acknowledged on a new ClientId.
@@ -629,8 +513,8 @@ impl Engine {
         match result {
             Ok((i, end)) => {
                 let row = self.dv_bridge.ingresses.swap_remove(i);
-                if let Some(body) = row.pending {
-                    self.buffered -= body.len();
+                if let IngressState::Active(Dispatch::Assembly(body)) = row.state {
+                    self.buffered_other -= body.len();
                 }
                 Ok(end)
             }
@@ -640,106 +524,33 @@ impl Engine {
             }),
         }
     }
-    /// Install only a current actual actor route/proof duration, translated from
-    /// its original native hard target AFTER sampling Engine Times. This port
-    /// does not validate a raw caller assertion. The actual host uses Granted.
-    pub fn dv_virtual_peer(
-        &mut self,
-        source: &Source,
-        peer: PeerId,
-        remaining: Duration,
-        times: Times,
-    ) -> Result<(), Error> {
-        self.dv_check_source(source)?;
-        self.validate_times(times)?;
-        if remaining.0 == 0 || remaining.0 == u64::MAX {
-            return Err(Error::Deadline);
-        }
-        let until = times
-            .monotonic()
-            .0
-            .checked_add(remaining.0)
-            .filter(|t| *t != u64::MAX)
-            .ok_or(Error::Overflow)?;
-        let old = self
-            .dv_bridge
-            .virtuals
-            .iter()
-            .position(|v| v.source == *source && v.peer == peer);
-        if old.is_none() && self.dv_bridge.virtuals.len() == self.limits.peers {
-            return Err(Error::Capacity);
-        }
-        let p = self.ensure_peer(peer, times.monotonic().0)?;
-        let mut notify = Vec::new();
-        if !self.peers[p].connected {
-            let count = self.clients.iter().filter(|c| c.role == Role::Core).count();
-            if self
-                .output
-                .len()
-                .checked_add(count)
-                .is_none_or(|n| n > self.limits.messages + self.limits.control_messages)
-            {
-                return Err(Error::WouldBlock);
-            }
-            notify
-                .try_reserve_exact(count)
-                .map_err(|_| Error::Capacity)?;
-            for client in self.clients.iter().filter(|c| c.role == Role::Core) {
-                let mut bytes = message(0, 40)?;
-                CoreResponse::Connected(peer).encode(&mut bytes)?;
-                notify.push(Output::Frame {
-                    client: client.id.clone(),
-                    bytes,
-                });
-            }
-        }
-        self.time_at(times)?;
-        if let Some(i) = old {
-            self.dv_bridge.virtuals[i].until = until;
-        } else {
-            self.dv_bridge.virtuals.push(Virtual {
-                source: source.clone(),
-                peer,
-                until,
-            });
-        }
-        self.output.extend(notify);
-        self.peers[p].connected = true;
-        self.peers[p].flow_dirty = true;
-        Ok(())
-    }
-    /// Trusted-host port: deliver only immutable bytes borrowed from the actual
-    /// private box_admission::Granted, with its exact original physical Ingress.
-    /// Reuses existing Flow, reliable ACK, fragment and CORE allocation state.
-    /// The host must check grant target/local source before calling this method.
+    /// Trusted-host port: offer the actual private BOX grant with its original
+    /// physical ingress. The host must check the grant's binding and bounds.
+    /// Refusal preserves the backing allocation. Retry with the same grant;
+    /// a reliable suffix can already have its ACK recorded.
     pub fn dv_deliver(
         &mut self,
         origin: &IngressId,
         peer: PeerId,
-        input: &[u8],
+        mut input: FrameInput<'_>,
         times: Times,
         signer: &mut impl Signer,
     ) -> Result<Delivery, Error> {
         self.dv_check_source(&origin.source)?;
         let i = self.dv_ingress_id(origin)?;
-        if !self.dv_bridge.ingresses[i].admitted {
-            return Err(Error::NotReady);
-        }
-        if self.dv_bridge.ingresses[i].delivered {
-            return Ok(Delivery::AlreadyAccepted);
-        }
-        if let Some(reason) = self.dv_bridge.ingresses[i].failure {
-            return Err(reason);
+        match self.dv_bridge.ingresses[i].state {
+            IngressState::Prepared => return Err(Error::NotReady),
+            IngressState::Delivered => return Ok(Delivery::AlreadyAccepted),
+            IngressState::Failed(reason) => return Err(reason),
+            IngressState::Active(_) => {}
         }
 
         self.validate_times(times)?;
         if signer.identity() != self.identity {
             return Err(Error::Authentication);
         }
-        if matches!(
-            Frame::decode(input)?.header().message_type().value(),
-            dv::LEARN_TYPE | dv::BOX_TYPE | 1303
-        ) {
+        let kind = Frame::decode(input.bytes())?.header().message_type();
+        if matches!(kind.value(), dv::LEARN_TYPE | dv::BOX_TYPE | 1303) {
             return Err(Error::Unsupported);
         }
         // A genuine authenticated BOX can carry FLOW, acknowledgements or a
@@ -747,94 +558,89 @@ impl Engine {
         // exists. Dispatch control without promoting the sender to connected;
         // final payload delivery separately requires a current usable route.
         self.time_at(times)?;
-        let result = (|| -> Result<(), Error> {
-            // An outer reassembly/reliable envelope is consumed only once. If its
-            // final same-peer handler is blocked, retain the actual completed body
-            // under this original ingress, rather than replaying a last fragment.
-            let retained = self.dv_bridge.ingresses[i].pending.take();
-            if retained.is_none() && Frame::decode(input)?.header().message_type().value() == 1216 {
-                let inner = p2p::Reliable::decode(input)?.message;
-                if self
-                    .buffered
-                    .checked_add(inner.len())
-                    .is_none_or(|n| n > self.limits.bytes)
-                {
-                    return Err(Error::Capacity);
-                }
-            }
-            let step = if let Some(body) = retained {
-                self.buffered -= body.len();
-                self.dv_dispatch_retained(i, peer, body, times, signer)?
-            } else {
-                match self.network_peer(
-                    None,
-                    peer,
-                    input,
-                    PacketTiming::unbound(0),
-                    times,
-                    signer,
-                )? {
-                    NetworkStep::OwnedMessage(body, _) => {
-                        self.dv_dispatch_retained(i, peer, body, times, signer)?
-                    }
-                    other => other,
-                }
-            };
-            match step {
-                NetworkStep::LocalFailure(e) => return Err(e),
-                NetworkStep::Processed(_) => {}
-                NetworkStep::OwnedMessage(_, _) | NetworkStep::Diverted => {
-                    return Err(Error::Malformed);
-                }
-            }
-            Ok(())
-        })();
-        if let Err(reason) = result {
-            if !matches!(
-                reason,
-                Error::WouldBlock | Error::NotReady | Error::Capacity
-            ) {
-                self.dv_bridge.ingresses[i].failure = Some(reason);
-            }
-            return Err(reason);
+        let IngressState::Active(dispatch) = &mut self.dv_bridge.ingresses[i].state else {
+            return Err(Error::Conflict);
+        };
+        let mut dispatch = core::mem::take(dispatch);
+        if let Dispatch::Assembly(body) = &dispatch {
+            self.buffered_other -= body.len();
         }
-        self.dv_bridge.ingresses[i].delivered = true;
-        Ok(Delivery::Accepted)
+        let result = self.dv_dispatch(
+            peer,
+            &mut input,
+            kind == TRANSPORT_RELIABILITY_BOX,
+            &mut dispatch,
+            times,
+            signer,
+        );
+        self.dv_bridge.ingresses[i].state = match result {
+            Ok(()) => IngressState::Delivered,
+            Err(Error::WouldBlock | Error::NotReady | Error::Capacity) => {
+                if let Dispatch::Assembly(body) = &dispatch {
+                    self.buffered_other += body.len();
+                }
+                IngressState::Active(dispatch)
+            }
+            Err(reason) => IngressState::Failed(reason),
+        };
+        result.map(|()| Delivery::Accepted)
     }
-    fn dv_dispatch_retained(
+    fn dv_dispatch(
         &mut self,
-        i: usize,
         peer: PeerId,
-        body: Zeroizing<Vec<u8>>,
+        input: &mut FrameInput<'_>,
+        reliable: bool,
+        dispatch: &mut Dispatch,
         times: Times,
         signer: &mut impl Signer,
-    ) -> Result<NetworkStep, Error> {
-        // The completing assembly just released >=body.len() charge. Reliable
-        // envelopes may require a fresh bounded retained-body reservation.
-        let charged = self
-            .buffered
-            .checked_add(body.len())
-            .ok_or(Error::Overflow)?;
-        if charged > self.limits.bytes {
-            // An invariant violation is terminal, not a retry of a consumed
-            // fragment. Normal reliable preflight and assembly charge ensure fit.
-            return Err(Error::TooLarge);
+    ) -> Result<(), Error> {
+        // The actor already budgets the original grant. Check Engine room
+        // without reserving a second body if CORE cannot admit it yet.
+        if reliable
+            && !matches!(dispatch, Dispatch::Assembly(_))
+            && p2p::Reliable::decode(input.bytes())?.message.len()
+                > self.limits.bytes.saturating_sub(self.buffered_bytes())
+        {
+            return Err(Error::Capacity);
         }
-        let result = self.network_peer(None, peer, &body, PacketTiming::unbound(0), times, signer);
-        if matches!(
-            result,
-            Err(Error::WouldBlock | Error::NotReady | Error::Capacity)
-                | Ok(NetworkStep::LocalFailure(
-                    Error::WouldBlock | Error::NotReady | Error::Capacity
-                ))
-        ) {
-            self.buffered = self
-                .buffered
-                .checked_add(body.len())
-                .ok_or(Error::Overflow)?;
-            self.dv_bridge.ingresses[i].pending = Some(body);
+        match dispatch {
+            Dispatch::Packet => match self.network_box(peer, input, times, signer)? {
+                NetworkStep::Decapsulated { inner, .. } => {
+                    *dispatch = match inner {
+                        InnerMessage::Suffix => Dispatch::Reliable,
+                        InnerMessage::Owned(body) => Dispatch::Assembly(body),
+                    };
+                }
+                step => return Self::dv_delivery_result(step),
+            },
+            Dispatch::Reliable => {
+                if !reliable {
+                    return Err(Error::Conflict);
+                }
+                input.skip_prefix(p2p::RELIABLE_HEADER_LEN)?;
+            }
+            Dispatch::Assembly(_) => {}
         }
-        result
+        let step = match dispatch {
+            Dispatch::Reliable => self.network_box(peer, input, times, signer)?,
+            Dispatch::Assembly(body) => {
+                // Assembly charge was just released. Reserve room to retain the
+                // complete body again if its inner dispatch is deferred.
+                if body.len() > self.limits.bytes.saturating_sub(self.buffered_bytes()) {
+                    return Err(Error::TooLarge);
+                }
+                self.network_box(peer, &mut body.input()?, times, signer)?
+            }
+            Dispatch::Packet => return Err(Error::Conflict),
+        };
+        Self::dv_delivery_result(step)
+    }
+    fn dv_delivery_result(step: NetworkStep) -> Result<(), Error> {
+        match step {
+            NetworkStep::Processed(_) => Ok(()),
+            NetworkStep::LocalFailure(reason) => Err(reason),
+            NetworkStep::Decapsulated { .. } | NetworkStep::Diverted => Err(Error::Malformed),
+        }
     }
     /// Prepare one whole already-created DV packet for its ACTUAL selected
     /// direct queue. Larger packets explicitly require the shared fragmentation
@@ -865,15 +671,11 @@ impl Engine {
             return Err(Error::WouldBlock);
         }
         if self.dv_bridge.sends.len() == self.limits.messages
-            || self.attempts.len() >= self.limits.messages + self.limits.control_messages
+            || self.callbacks.len() >= self.limits.messages + self.limits.control_messages
         {
             return Err(Error::Capacity);
         }
-        let p = self
-            .peers
-            .iter()
-            .position(|p| p.id == queue.peer)
-            .ok_or(Error::Stale)?;
+        let p = self.peers.position(queue.peer).ok_or(Error::Stale)?;
         let debit = if without_fc {
             0
         } else {
@@ -897,14 +699,9 @@ impl Engine {
             .checked_add(1)
             .ok_or(Error::Overflow)?
             .to_be_bytes();
-        let mut bytes = message(1209, communicator::SEND_PREFIX_LEN + input.len())?;
-        bytes[4..8].copy_from_slice(&queue.queue.to_be_bytes());
-        bytes[8..16].copy_from_slice(&mid);
-        bytes[16..48].copy_from_slice(&queue.peer.0);
-        bytes[48..].copy_from_slice(input);
+        let bytes = SendPrefix::new(queue.queue, mid, queue.peer, input.len())?.frame(input)?;
         Ok(PreparedSend {
             queue: queue.clone(),
-            mid,
             bytes,
             debit,
             expires,
@@ -916,11 +713,12 @@ impl Engine {
         &mut self,
         prepared: PreparedSend,
         times: Times,
-    ) -> Result<(SendId, ClientId, Vec<u8>), Rejected<PreparedSend>> {
+    ) -> Result<(SendId, ClientId, OwnedFrame), Rejected<PreparedSend>> {
         let checked = (|| {
             self.validate_times(times)?;
             let q = self.dv_queue_index(&prepared.queue, times.monotonic().0)?;
-            if prepared.mid
+            let mid = SendPrefix::message_id(&prepared.bytes)?;
+            if mid
                 != self
                     .message_serial
                     .checked_add(1)
@@ -931,7 +729,7 @@ impl Engine {
                 return Err(Error::Stale);
             }
             if self.dv_bridge.sends.len() == self.limits.messages
-                || self.attempts.len() >= self.limits.messages + self.limits.control_messages
+                || self.callbacks.len() >= self.limits.messages + self.limits.control_messages
             {
                 return Err(Error::Capacity);
             }
@@ -940,8 +738,7 @@ impl Engine {
             }
             let p = self
                 .peers
-                .iter()
-                .position(|p| p.id == prepared.queue.peer)
+                .position(prepared.queue.peer)
                 .ok_or(Error::Stale)?;
             let used = self.peers[p]
                 .outbound_used
@@ -954,10 +751,10 @@ impl Engine {
                 .inflight
                 .checked_add(1)
                 .ok_or(Error::Overflow)?;
-            self.time_at(times)?;
-            Ok((q, p, used))
+            self.dv_bridge.sends.reserve(self.limits.messages)?;
+            Ok((q, p, used, mid))
         })();
-        let (q, p, used) = match checked {
+        let (q, p, used, mid) = match checked {
             Ok(v) => v,
             Err(reason) => {
                 return Err(Rejected {
@@ -968,47 +765,61 @@ impl Engine {
         };
         let id = SendId {
             instance: self.instance.clone(),
-            mid: prepared.mid,
+            mid,
+        };
+        let slot = match self
+            .callbacks
+            .reserve(self.limits.messages + self.limits.control_messages)
+        {
+            Ok(slot) => slot,
+            Err(reason) => {
+                return Err(Rejected {
+                    reason,
+                    value: prepared,
+                });
+            }
         };
         self.routes[q].inflight += 1;
         if !self.routes[q].unlimited {
             self.routes[q].available -= 1;
         }
         self.peers[p].outbound_used = used;
-        self.message_serial = u64::from_be_bytes(prepared.mid);
-        self.attempts.push(Attempt {
-            owner: prepared.queue.owner.clone(),
-            peer: prepared.queue.peer,
-            queue: prepared.queue.queue,
-            route: prepared.queue.route,
-            message_id: prepared.mid,
+        self.message_serial = u64::from_be_bytes(mid);
+        slot.commit(Attempt {
+            key: AttemptKey {
+                owner: prepared.queue.owner.clone(),
+                peer_slot: p,
+                queue: prepared.queue.queue,
+                route: prepared.queue.route,
+                message_id: mid,
+            },
             retired: false,
             remote_record: None,
             bytes: prepared.bytes.len() - communicator::SEND_PREFIX_LEN,
             expires: prepared.expires,
         });
-        self.dv_bridge.sends.push(SendRow {
-            parent: None,
-            id: id.clone(),
-            queue: prepared.queue.clone(),
-            debit: prepared.debit,
-            queue_debit: !self.routes[q].unlimited,
-            state: SendState {
-                ipc_exposed: false,
-                ipc_written: false,
-                packet: None,
-            },
-        });
+        self.dv_bridge.sends.push(
+            mid,
+            Receipt::standalone(
+                prepared.queue.clone(),
+                prepared.debit,
+                !self.routes[q].unlimited,
+            ),
+        );
+        self.commit_time(times);
         Ok((id, prepared.queue.owner, prepared.bytes))
     }
-    fn dv_send_index(&self, id: &SendId) -> Result<usize, Error> {
+    fn dv_send_position(&self, id: &SendId) -> Result<SendPosition, Error> {
         if !Arc::ptr_eq(&id.instance, &self.instance) {
             return Err(Error::Stale);
         }
+        self.dv_bridge.sends.position(id.mid).ok_or(Error::Stale)
+    }
+
+    fn dv_send_receipt(&self, id: &SendId) -> Result<&Receipt, Error> {
         self.dv_bridge
             .sends
-            .iter()
-            .position(|r| r.id == *id)
+            .at(self.dv_send_position(id)?)
             .ok_or(Error::Stale)
     }
     /// Original native1209 byte callback, not a packet send acknowledgement.
@@ -1018,68 +829,69 @@ impl Engine {
         bytes: usize,
         complete: bool,
     ) -> Result<(), Error> {
-        let i = self.dv_send_index(id)?;
+        let position = self.dv_send_position(id)?;
         if bytes == 0 {
             return Err(Error::InvalidInput);
         }
-        self.dv_bridge.sends[i].state.ipc_exposed = true;
-        self.dv_bridge.sends[i].state.ipc_written |= complete;
-        if let Some((parent, _)) = &self.dv_bridge.sends[i].parent
-            && let Some(t) = self
-                .dv_bridge
-                .tx
-                .transfers
-                .iter_mut()
-                .find(|t| &t.id == parent)
-        {
-            t.state.exposed = true;
+        let row = self.dv_bridge.sends.at_mut(position).ok_or(Error::Stale)?;
+        row.state.ipc_exposed = true;
+        row.state.ipc_written |= complete;
+        if let Some(chunk) = row.chunk() {
+            self.dv_bridge.tx.note_chunk_exposed(chunk.job);
         }
         Ok(())
     }
     /// Read retained actual facts without retiring its original callback row.
     pub fn dv_send_state(&self, id: &SendId) -> Result<SendState, Error> {
-        Ok(self.dv_bridge.sends[self.dv_send_index(id)?].state)
+        Ok(self.dv_send_receipt(id)?.state)
     }
     /// Original physical owner, also available after its actual source is lost.
     pub fn dv_send_owner(&self, id: &SendId) -> Result<&ClientId, Error> {
-        Ok(&self.dv_bridge.sends[self.dv_send_index(id)?].queue.owner)
+        self.dv_send_receipt(id)?
+            .queue(&self.dv_bridge.tx)
+            .map(DirectQueue::owner)
+            .ok_or(Error::Stale)
     }
     /// Actual native queue admission failed with zero exposure. No packet was
     /// admitted; restore only this original unspent queue/Flow debit.
     pub fn dv_unsent(&mut self, id: SendId) -> Result<(), Error> {
-        let i = self.dv_send_index(&id)?;
-        let row = &self.dv_bridge.sends[i];
+        let position = self.dv_send_position(&id)?;
+        let row = self.dv_bridge.sends.at(position).ok_or(Error::Stale)?;
         if row.state.ipc_exposed || row.state.packet.is_some() {
             return Err(Error::Conflict);
         }
-        if let Some(q) = self.routes.iter_mut().find(|q| q.serial == row.queue.route) {
+        let queue = row.queue(&self.dv_bridge.tx).ok_or(Error::Stale)?;
+        if let Some(q) = self.routes.by_serial_mut(queue.route) {
             q.inflight = q.inflight.checked_sub(1).ok_or(Error::Overflow)?;
             if row.queue_debit && !q.unlimited {
                 q.available = q.available.checked_add(1).ok_or(Error::Overflow)?;
             }
         }
-        if let Some(p) = self.peers.iter_mut().find(|p| p.id == row.queue.peer) {
+        if let Some(p) = self.peers.find_mut(queue.peer) {
             p.outbound_used = p
                 .outbound_used
-                .checked_sub(row.debit)
+                .checked_sub(row.debit())
                 .ok_or(Error::Overflow)?;
         }
-        self.attempts.retain(|a| a.message_id != id.mid);
-        self.dv_bridge.sends.swap_remove(i);
+        self.callbacks.remove_active(id.mid);
+        drop(self.dv_bridge.retire_send(position));
         Ok(())
     }
     /// Retire only an actual original terminal packet/source fact. The bounded
     /// existing Engine completed-attempt table remains its callback tombstone.
     pub fn dv_take_send(&mut self, id: SendId) -> Result<SendState, Rejected<SendId>> {
-        let result = self.dv_send_index(&id).and_then(|i| {
-            self.dv_bridge.sends[i]
-                .state
-                .packet
-                .map(|_| i)
-                .ok_or(Error::NotReady)
+        let result = self.dv_send_position(&id).and_then(|position| {
+            let row = self.dv_bridge.sends.at(position).ok_or(Error::Stale)?;
+            if row.state.packet.is_none() {
+                return Err(Error::NotReady);
+            }
+            self.dv_bridge
+                .retire_send(position)
+                .map(|row| row.state)
+                .ok_or(Error::Stale)
         });
         match result {
-            Ok(i) => Ok(self.dv_bridge.sends.swap_remove(i).state),
+            Ok(state) => Ok(state),
             Err(reason) => Err(Rejected { reason, value: id }),
         }
     }

@@ -50,10 +50,11 @@ C strings should pass the bytes before the first terminator.
 ## Capacity and failure
 
 The compiler uses iterative Thompson construction, bounded subset
-determinization, and partition refinement. Proof generation uses two dense
-matrices and a shared expression DAG. That phase takes cubic work in the
-minimized state count before serialization, so size both the matrix storage
-and the work limit for the expected expressions.
+determinization, and partition refinement. Proof generation updates one square
+path matrix in place and shares expression nodes. Each step combines only
+reachable incoming and outgoing paths. Dense graphs can still require cubic
+work in the minimized state count. Size the matrix and work limits for the
+expected expressions.
 
 `Limits` controls graph size, parser and traversal stacks, proof and label
 bytes, synthetic entries, and charged work. The fixed storage capacities apply

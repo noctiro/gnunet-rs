@@ -18,11 +18,14 @@ uses this driver with its process startup, stop signals and readiness output.
 
 Every accepted MQ immediately subscribes to HELLO announcements. SIGN, DHKEM,
 legacy DH and FEED retain official request numbers and original-MQ FIFO ordering.
-Only FEED generates updates; there is no periodic identity/HELLO task.
+Only FEED generates updates; there is no periodic identity/HELLO task. The service
+encodes each announcement once. Subscriber queues retain that immutable frame
+with independent limits and write cursors, including unsent older announcements.
 
 `service::Limits` bounds clients, frame bytes, retained TX frames/bytes, address
-scratch/count and syscall slices. One fixed slot belongs to each admitted client;
-events use a reserved clients+1 queue. Partial frames survive canceled drives.
+scratch/count and syscall slices. Connection and event storage grows on admission.
+The service polls ready streams and reserves room to report retirement for every
+live stream. Partial frames survive canceled drives.
 Shutdown closes physical streams, erases pure service secrets, then releases the
 writer lease. Write progress describes local transfer, not remote processing.
 
@@ -75,21 +78,25 @@ must choose the same profile; invalid selections fail before private creation.
 The optional `client` feature adds `client::Client`, a movable, explicitly polled
 Rust PILS client. The caller supplies exclusively borrowed `Instance` storage,
 `EndpointSource` and the intended shared CLIENT/Resolver/clock context. Offline
-crypto requests own their bytes and IDs; capacity is bounded by both the runtime
-pending limit and the small metadata slot count. Payload storage uses the pure
-core's optional actual-length erased heap backing, rather than embedding a
-maximum-size frame array in every operation slot. The default service-only
-feature set does not enable this client or a hidden Resolver/task.
+crypto requests own their bytes and IDs; the runtime pending limit and the
+metadata slot count bound capacity. Each request is encoded into an exact-length
+heap buffer. FEED writes its HELLO block directly into that buffer. Announcement
+verification borrows canonical addresses from the input frame. It allocates
+normalization space only for unordered addresses and releases it when the MQ
+retires.
 
-The client uses the common `Framed<Origin>` owner for one original physical
-connection. Each positive native write is processed before reading another
-frame; full-write progress is reported to the original pure-core transmit lease. Partial output is immutable and drains after logical cancellation. Partial input,
-output, connection attempts and retry timers survive a dropped `drive` future. A `drive` deadline limits that wait only. Fatal framing/protocol/I/O errors retire
-the original physical stream and erase its buffers before invalidating the old
-MQ identity and registering a retry. A clock-port refusal preserves its actual
-cause and never fabricates a successful write, socket failure or operation
-completion. A complete secret frame can remain retained until a dispatch-time
-clock refusal is recovered; closing/dropping the owner erases that frame.
+The client passes a reference to the original immutable request buffer to
+`Framed<Origin>` without copying the payload. The writer charges the buffer
+capacity against its queue budget and keeps its own cursor, so partial output
+drains after logical cancellation. A full write completes the original transmit
+lease. Partial input, output, connection attempts and retry timers survive a
+dropped `drive` future. A `drive` deadline limits that wait only. Fatal framing,
+protocol and I/O errors close the stream and release its input and output state
+before invalidating the old MQ identity and registering a retry. A clock-port
+refusal preserves its actual cause and never fabricates a successful write,
+socket failure or operation completion. A complete secret frame can remain
+retained until a dispatch-time clock refusal is recovered; closing or dropping
+the owner erases that frame.
 
 Initial CLIENT native connection failures retry within the same logical MQ
 (first delay1ms, exponential cap15min). Established MQ loss reports retained
@@ -107,13 +114,14 @@ request bytes and wire RID after MQ loss, so a canceled operation cannot be
 mistaken for a newly admitted one. RID exhaustion is explicit; closing the old
 physical MQ and reporting pending work precedes construction of another owner.
 
-A verified HELLO is an observation from the selected ordered trusted MQ, not a
-global authority. DH/KEM replies contain no peer field; Exact binding is limited
-to that original MQ's verified announcement/response order. Signatures verify
-against their returned signer. A changed Exact key fails the original
-operation and erases the received secret; a mismatched local master key is
-explicitly unavailable until a caller supplies the matching one. Profiles are
-explicit, with no fallback between Reference029 and LSD0014 text semantics.
+A live `Client::announcement()` borrows the exact PILS frame and HELLO block with
+their verified identity and signature profile. Its coverage is the same as the
+selected profile; the original MQ must still be current. DH/KEM replies contain
+no peer field, so `Exact` binds to that MQ's verified message order. Signatures
+verify against their returned signer. A changed key fails the `Exact` operation
+and erases the received secret. Local key access requires a matching master key.
+Profiles are explicit, with no fallback between Reference029 and LSD0014 text
+semantics.
 
 ## Example
 

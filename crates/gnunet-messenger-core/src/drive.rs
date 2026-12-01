@@ -15,7 +15,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     ) -> Option<u64> {
         let node = room
             .find_node(&confirmation.message)
-            .and_then(|slot| room.nodes.get(slot).ok())?;
+            .and_then(|slot| room.history.get(slot).ok())?;
         if !node.complete
             || !node.semantic_applied
             || node.epoch != epoch.hash
@@ -106,7 +106,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let epoch_hash = row.current_epoch;
         let e = row.find_epoch(&epoch_hash).ok_or(Fault::NotReady)?;
         let epoch = row.epochs.get(e)?;
-        if !epoch.complete || !row.epoch_has_member(epoch, contact) {
+        if !epoch.is_complete() || !row.epoch_has_member(epoch, contact) {
             return Err(Error::Permission);
         }
         // A real outstanding provider/signature/whole-write echo remains the
@@ -130,7 +130,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         // Respond only to a real applied original appeal for an actual local
         // key. Replies are suppressed by retained actual sent ACCESS vertices,
         // so retiring a local operation cannot make its response disappear.
-        let appeal = row.nodes.iter().find_map(|(_, n)| {
+        let appeal = row.history.iter().find_map(|(_, n)| {
             if !n.semantic_applied
                 || n.semantic_kind != Kind::APPEAL
                 || n.epoch != epoch_hash
@@ -139,7 +139,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             {
                 return None;
             }
-            if row.nodes.iter().any(|(_, reply)| {
+            if row.history.iter().any(|(_, reply)| {
                 reply.local_sent
                     && reply.semantic_kind == Kind::ACCESS
                     && reply.references[0] == n.hash
@@ -149,7 +149,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             let Body::Appeal { event, .. } = n.body(&self.frames).ok()? else {
                 return None;
             };
-            let original = row.nodes.get(row.find_node(event)?).ok()?;
+            let original = row.history.get(row.find_node(event)?).ok()?;
             let Body::Announcement { identifier: id, .. } = original.body(&self.frames).ok()?
             else {
                 return None;
@@ -182,7 +182,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let epoch = row.epochs.get(e)?;
         // First recover keys required by actual current-epoch authenticated
         // ciphertext. Candidate selection alone never confers key authority.
-        let needed = row.nodes.iter().find_map(|(_, n)| {
+        let needed = row.history.iter().find_map(|(_, n)| {
             if n.epoch != epoch_hash
                 || n.auth.is_none()
                 || n.plaintext.is_some()

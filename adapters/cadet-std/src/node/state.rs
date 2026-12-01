@@ -1,5 +1,4 @@
 //! Actual inline CORE effect sink and bounded peer/application coordination.
-use super::loose::{Loose, Waiting};
 use super::observations::ChannelObservations;
 use super::types::{ChannelBuffers, DiscoveryOwner, Error, Limits, Refusal, Report, Signing};
 use crate::{connection as bridge, server};
@@ -15,15 +14,20 @@ use gnunet_cadet::{
 };
 use gnunet_crypto::Entropy;
 use gnunet_types::{Error as ProtocolError, MonoInstant};
-use gnunet_wire::official::cadet_peer::{ChannelMessage, PathPeers, PeerMessage};
-use std::time::Duration;
+use gnunet_wire::official::cadet_peer::{
+    ChannelMessage, ENCRYPTED_PREFIX, KX_AUTH_LEN, MAC_LEN, PathPeers, PeerMessage,
+};
+use std::{num::NonZeroU64, time::Duration};
 use tokio::time::Instant;
 
 mod channel;
+mod channel_slots;
+mod ctn;
 mod discovery;
+use channel_slots::Slots;
+use ctn::{Claim, Claims, Direction, Number, Waiting};
 
 #[cfg(test)]
-#[path = "state/tests.rs"]
 mod tests;
 
 #[derive(Clone, Copy)]
@@ -57,23 +61,56 @@ pub(super) struct Tunnel<'node, 'store, 'book> {
     ratchet_at: MonoInstant,
     pub(super) closing: bool,
 }
-pub(super) struct Channel<'app, 'node, 'store, 'bytes> {
-    pub(super) owner: Option<ChannelOwner<'node, 'store, 'bytes>>,
+
+impl Tunnel<'_, '_, '_> {
+    fn idle_deadline(&self, idle_micros: u64) -> Option<MonoInstant> {
+        self.used.0.checked_add(idle_micros).map(MonoInstant)
+    }
+}
+
+enum Endpoint<'app, 'node> {
+    Opening {
+        open: app::Open<'app>,
+        expires: MonoInstant,
+        hard: Instant,
+    },
+    Bound {
+        binding: app::Binding<'app, 'node>,
+        close: Option<app::Close<'app>>,
+        delivery: Option<app::PeerDelivery<'app, 'node>>,
+    },
+}
+
+impl<'app, 'node> Endpoint<'app, 'node> {
+    fn channel(&self) -> app::Channel<'app> {
+        match self {
+            Self::Opening { open, .. } => open.channel(),
+            Self::Bound { binding, .. } => binding.channel(),
+        }
+    }
+    fn bound(binding: app::Binding<'app, 'node>) -> Self {
+        Self::Bound {
+            binding,
+            close: None,
+            delivery: None,
+        }
+    }
+}
+
+struct Channel<'app, 'node, 'store, 'bytes> {
+    owner: Option<ChannelOwner<'node, 'store, 'bytes>>,
     observations: Option<ChannelObservations>,
     free: Option<ChannelBuffers<'store, 'bytes>>,
-    tunnel: usize,
-    crypto_generation: Option<controller::Generation<'node>>,
-    open: Option<(app::Open<'app>, MonoInstant)>,
-    open_hard: Option<Instant>,
-    binding: Option<app::Binding<'app, 'node>>,
+    number: Option<Number>,
+    // Scoped by `number`; the original tunnel allocation is checked before use.
+    crypto_epoch: Option<NonZeroU64>,
+    endpoint: Option<Endpoint<'app, 'node>>,
     admitted: [Option<app::Admitted<'app, 'node>>; 4],
-    delivery: Option<app::PeerDelivery<'app, 'node>>,
-    close: Option<app::Close<'app>>,
     closing: bool,
     lost: bool,
 }
 #[derive(Clone, Copy)]
-pub(super) enum Effect<'node, 'book> {
+enum Effect<'node, 'book> {
     Control {
         tunnel: usize,
         queued: QueuedControl<'node, 'book>,
@@ -85,13 +122,12 @@ pub(super) enum Effect<'node, 'book> {
         route: connection::Route<'book>,
     },
     Rejection {
-        tunnel: usize,
-        channel: u32,
+        number: Number,
         frame: Frame<'book>,
     },
 }
 impl<'book> Effect<'_, 'book> {
-    pub(super) fn frame(self) -> Frame<'book> {
+    fn frame(self) -> Frame<'book> {
         match self {
             Self::Control { queued, .. } => queued.frame(),
             Self::Channel { frame, .. } | Self::Rejection { frame, .. } => frame,
@@ -99,7 +135,7 @@ impl<'book> Effect<'_, 'book> {
     }
 }
 #[derive(Clone, Copy)]
-pub(super) struct Pending<'node, 'book> {
+struct Pending<'node, 'book> {
     effect: Effect<'node, 'book>,
     started: bool,
 }
@@ -110,28 +146,41 @@ struct Held<'book> {
     route: connection::Route<'book>,
     length: usize,
 }
-#[derive(Clone, Copy)]
-struct Used {
-    tunnel: u64,
-    channel: u32,
+
+pub(super) struct Deadlines {
+    pub(super) canonical: Option<MonoInstant>,
+    pub(super) native: Option<Instant>,
+    now: MonoInstant,
 }
 
+impl Deadlines {
+    fn add_canonical(&mut self, at: MonoInstant) {
+        // Due work is serviced before waiting. A blocked retry cannot hide a
+        // future independent deadline.
+        if at > self.now {
+            self.canonical = Some(self.canonical.map_or(at, |earlier| earlier.min(at)));
+        }
+    }
+
+    fn add_native(&mut self, at: Instant) {
+        self.native = Some(self.native.map_or(at, |earlier| earlier.min(at)));
+    }
+}
 pub(super) struct State<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E> {
     pub(super) server: &'server mut server::Server<'app, 'appstore, 'appbytes>,
     contexts: context::Registry<'node>,
     channel_domain: &'node peer::Instance,
     pub(super) tunnels: Vec<Tunnel<'node, 'store, 'book>>,
     channels: Vec<Channel<'app, 'node, 'store, 'bytes>>,
+    channel_slots: Slots,
+    ctns: Claims,
     pending: Vec<Option<Pending<'node, 'book>>>,
-    used: Vec<Option<Used>>,
-    loose: Loose<'node>,
-    loose_cursor: usize,
     pub(super) signs: Vec<Option<Signing<'book>>>,
     pub(super) monotime: Option<crate::signing::monotime::Range>,
     pub(super) monotime_notice: bool,
     pub(super) monotime_needed: bool,
     plaintext: &'store mut [u8],
-    ciphertext: &'store mut [u8],
+    outgoing_plaintext: &'store mut [u8],
     held: Option<Held<'book>>,
     pub(super) entropy: E,
     pub(super) source: identity_dh::Source<'node>,
@@ -142,7 +191,6 @@ pub(super) struct State<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'stor
     pub(super) closing: bool,
     cursor: usize,
     class: u8,
-    next_tick: MonoInstant,
     next_repair: u64,
 }
 fn fixed<T>(size: usize, make: impl FnMut() -> T) -> Result<Vec<T>, ProtocolError> {
@@ -193,14 +241,10 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 owner: None,
                 observations: None,
                 free: Some(free),
-                tunnel: 0,
-                crypto_generation: None,
-                open: None,
-                open_hard: None,
-                binding: None,
+                number: None,
+                crypto_epoch: None,
+                endpoint: None,
                 admitted: [None; 4],
-                delivery: None,
-                close: None,
                 closing: false,
                 lost: false,
             });
@@ -209,18 +253,17 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             server,
             contexts: storage.contexts,
             channel_domain: storage.channel_domain,
+            channel_slots: Slots::new(channels.len())?,
+            ctns: Claims::new(tunnels.len(), limits.used_channels)?,
             tunnels,
             channels,
             pending: fixed(limits.pending_frames, || None)?,
-            used: fixed(limits.used_channels, || None)?,
-            loose: Loose::new(limits.used_channels)?,
-            loose_cursor: 0,
             signs: fixed(limits.pending_frames, || None)?,
             monotime: None,
             monotime_notice: false,
             monotime_needed: false,
             plaintext: storage.plaintext,
-            ciphertext: storage.ciphertext,
+            outgoing_plaintext: storage.outgoing_plaintext,
             held: None,
             entropy,
             source,
@@ -231,7 +274,6 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             closing: false,
             cursor: 0,
             class: 0,
-            next_tick: now,
             next_repair: 1,
         })
     }
@@ -525,19 +567,37 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         }
         Ok(())
     }
-    fn channel_index(&self, tunnel: usize, wire: u32) -> Option<usize> {
-        self.channels.iter().position(|c| {
-            c.tunnel == tunnel
-                && c.owner
-                    .as_ref()
-                    .is_some_and(|o| o.scope().wire_id() == wire)
-        })
-    }
     fn app_index(&self, channel: app::Channel<'app>) -> Option<usize> {
-        self.channels.iter().position(|c| {
-            c.binding.is_some_and(|b| b.channel() == channel)
-                || c.open.is_some_and(|(o, _)| o.channel() == channel)
-        })
+        let slot = self.channel_slots.candidate(channel)?;
+        self.channels[slot]
+            .endpoint
+            .as_ref()
+            .is_some_and(|endpoint| endpoint.channel() == channel)
+            .then_some(slot)
+    }
+    fn install_channel(
+        &mut self,
+        slot: usize,
+        number: Number,
+        owner: ChannelOwner<'node, 'store, 'bytes>,
+        endpoint: Endpoint<'app, 'node>,
+        now: MonoInstant,
+    ) {
+        self.channel_slots.attach(slot, endpoint.channel());
+        let observations = ChannelObservations::new(owner.address(), number.allocation);
+        self.channels[slot] = Channel {
+            owner: Some(owner),
+            observations: Some(observations),
+            free: None,
+            number: Some(number),
+            crypto_epoch: None,
+            endpoint: Some(endpoint),
+            admitted: [None; 4],
+            closing: false,
+            lost: false,
+        };
+        self.tunnels[number.tunnel].used = now;
+        self.report.channels = self.report.channels.saturating_add(1);
     }
     fn prepare_ratchet(
         &mut self,
@@ -581,8 +641,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
     }
     fn queue_rejection<const P: usize>(
         &mut self,
-        tunnel: usize,
-        channel: u32,
+        number: Number,
         book: &mut Book<'book, '_, '_, P>,
         now: MonoInstant,
     ) -> Result<(), ProtocolError> {
@@ -591,131 +650,90 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             .iter()
             .position(Option::is_none)
             .ok_or(ProtocolError::Capacity)?;
+        let tunnel = number.tunnel;
         let next_ratchet = self.prepare_ratchet(tunnel, now)?;
         let owner = self.tunnels[tunnel]
             .owner
             .as_mut()
+            .filter(|owner| owner.scope().allocation() == number.allocation)
             .ok_or(ProtocolError::StaleGeneration)?;
         let ratchet = owner.crypto_snapshot().is_some_and(|s| s.ratchet_pending);
-        let sealed = owner.reject_channel(
-            owner.scope(),
-            channel,
-            book,
-            self.ciphertext,
-            &mut self.entropy,
-        )?;
+        self.ctns.begin_rejection(number)?;
         let frame =
-            book.queue_payload(sealed.route(), PeerMessage::decode(sealed.bytes())?, now)?;
+            match owner.reject_channel(owner.scope(), number.wire, book, now, &mut self.entropy) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    self.ctns.finish_rejection(number)?;
+                    return Err(error);
+                }
+            };
         self.ratchet_sealed(tunnel, ratchet, next_ratchet);
         self.pending[slot] = Some(Pending {
-            effect: Effect::Rejection {
-                tunnel,
-                channel,
-                frame,
-            },
+            effect: Effect::Rejection { number, frame },
             started: false,
         });
         Ok(())
     }
     fn incoming<const P: usize>(
         &mut self,
-        tunnel: usize,
-        channel: u32,
+        number: Number,
         challenge: [u8; 64],
         book: &mut Book<'book, '_, '_, P>,
         now: MonoInstant,
     ) -> Result<(), ProtocolError> {
-        let owner = self.tunnels[tunnel]
+        let scope = self.tunnels[number.tunnel]
             .owner
             .as_ref()
-            .ok_or(ProtocolError::StaleGeneration)?;
-        let scope = owner.scope();
-        let allocation = scope.allocation();
-        let remote = scope.peer();
-        let expected_side = if remote > self.server.local_peer() {
+            .filter(|owner| owner.scope().allocation() == number.allocation)
+            .ok_or(ProtocolError::StaleGeneration)?
+            .scope();
+        let expected_side = if scope.peer() > self.server.local_peer() {
             peer::NUMBER_SIDE_BIT
         } else {
             0
         };
-        if channel & !(peer::NUMBER_SIDE_BIT - 1) != expected_side {
+        if number.wire & !(peer::NUMBER_SIDE_BIT - 1) != expected_side {
             return Err(ProtocolError::Malformed);
         }
-        if let Some(index) = self.loose.position(scope, channel) {
-            let original = self.loose.rows[index].ok_or(ProtocolError::StaleGeneration)?;
-            if original.expired(now) {
-                self.report.loose_expired = self.report.loose_expired.saturating_add(1);
-                self.remove_loose(index);
-            } else {
-                // Duplicate OPEN cannot replace the original h_port or renew
-                // either first wait bound, even if its new bytes differ.
-                return Ok(());
-            }
+        if matches!(self.ctns.get(number), Some(Claim::Rejection(_))) {
+            return self.queue_rejection(number, book, now);
         }
-        if self
-            .used
-            .iter()
-            .flatten()
-            .any(|u| u.tunnel == allocation && u.channel == channel)
-            || self.channel_effect_pending(tunnel, channel)
-        {
-            return self.queue_rejection(tunnel, channel, book, now);
-        }
-        let used = self
-            .used
-            .iter()
-            .position(Option::is_none)
-            .ok_or(ProtocolError::Capacity)?;
         let Some(port) = self.server.resolve_port_challenge(&challenge) else {
-            // The authenticated original OPEN waits for an actual listener.
-            // Fixed metadata admission precedes its shared CTN lease; there is
-            // no payload owner, OPEN_ACK or negative wire frame yet.
-            self.loose
-                .admit(Waiting::new(tunnel, scope, channel, challenge, now)?)?;
+            self.ctns.wait(Waiting::new(number, challenge, now)?)?;
             self.report.loose_retained = self.report.loose_retained.saturating_add(1);
-            self.used[used] = Some(Used {
-                tunnel: allocation,
-                channel,
-            });
-            self.tunnels[tunnel].used = now;
+            self.tunnels[number.tunnel].used = now;
             return Ok(());
         };
-        self.bind_incoming(tunnel, channel, challenge, port, now, None)?;
-        self.used[used] = Some(Used {
-            tunnel: allocation,
-            channel,
-        });
+        self.ctns.reserve_channel(number, Direction::Incoming)?;
+        let slot = self.bind_incoming(number, challenge, port, now, None)?;
+        self.ctns.insert_channel(number, slot, Direction::Incoming);
         Ok(())
     }
     fn bind_incoming(
         &mut self,
-        tunnel: usize,
-        channel: u32,
+        number: Number,
         challenge: [u8; 64],
         port: [u8; 64],
         now: MonoInstant,
         bound: Option<(MonoInstant, Instant)>,
-    ) -> Result<(), ProtocolError> {
+    ) -> Result<usize, ProtocolError> {
         if bound.is_some_and(|(expires, hard)| now >= expires || Instant::now() >= hard) {
             return Err(ProtocolError::Deadline);
         }
-        let scope = self.tunnels[tunnel]
+        let scope = self.tunnels[number.tunnel]
             .owner
             .as_ref()
+            .filter(|owner| owner.scope().allocation() == number.allocation)
             .ok_or(ProtocolError::StaleGeneration)?
             .scope();
-        let allocation = scope.allocation();
         let remote = scope.peer();
-        let slot = self
-            .channels
-            .iter()
-            .position(|c| c.owner.is_none() && c.free.is_some())
-            .ok_or(ProtocolError::Capacity)?;
+        let slot = self.channel_slots.reserve()?;
         let buffers = self.channels[slot]
             .free
             .take()
             .ok_or(ProtocolError::Capacity)?;
         let address = peer::Address {
-            channel,
+            channel: number.wire,
             local_peer: self.server.local_peer(),
             remote_peer: remote,
             port,
@@ -747,138 +765,59 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 return Err(reason);
             }
         };
-        let record = &mut self.channels[slot];
-        record.owner = Some(peer);
-        record.observations = Some(ChannelObservations::new(address, allocation));
-        record.tunnel = tunnel;
-        record.crypto_generation = None;
-        record.binding = Some(binding);
-        record.closing = false;
-        record.lost = false;
-        self.tunnels[tunnel].used = now;
-        self.report.channels = self.report.channels.saturating_add(1);
-        Ok(())
-    }
-    fn channel_effect_pending(&self, tunnel: usize, channel: u32) -> bool {
-        self.pending
-            .iter()
-            .flatten()
-            .any(|pending| match pending.effect {
-                Effect::Channel { slot, attempt, .. } => {
-                    self.channels[slot].tunnel == tunnel && attempt.scope().wire_id() == channel
-                }
-                Effect::Rejection {
-                    tunnel: original,
-                    channel: ctn,
-                    ..
-                } => original == tunnel && ctn == channel,
-                Effect::Control { .. } => false,
-            })
-    }
-    fn release_used_if_idle(&mut self, tunnel: usize, channel: u32) {
-        let Some(allocation) = self.tunnels[tunnel]
-            .owner
-            .as_ref()
-            .map(|owner| owner.scope().allocation())
-        else {
-            return;
-        };
-        // Retiring owners remain authoritative until their actual native,
-        // receive/send and application lifetimes have fully drained. Pending
-        // negative responses similarly keep their original CTN reserved.
-        if self.channel_index(tunnel, channel).is_some()
-            || self.tunnels[tunnel]
-                .owner
-                .as_ref()
-                .is_some_and(|owner| self.loose.position(owner.scope(), channel).is_some())
-            || self.channel_effect_pending(tunnel, channel)
-        {
-            return;
-        }
-        for used in &mut self.used {
-            if used.is_some_and(|original| {
-                original.tunnel == allocation && original.channel == channel
-            }) {
-                *used = None;
-            }
-        }
-    }
-    fn remove_loose(&mut self, index: usize) {
-        let Some(original) = self.loose.rows[index].take() else {
-            return;
-        };
-        if self.tunnels[original.tunnel]
-            .owner
-            .as_ref()
-            .is_some_and(|owner| owner.scope() == original.scope)
-        {
-            self.release_used_if_idle(original.tunnel, original.channel);
-        } else {
-            // A retired context cannot authorize work on a replacement slot.
-            // Its old allocation is disjoint from every current CTN claim.
-            for used in &mut self.used {
-                if used.is_some_and(|used| {
-                    used.tunnel == original.scope.allocation() && used.channel == original.channel
-                }) {
-                    *used = None;
-                }
-            }
-        }
+        self.install_channel(slot, number, peer, Endpoint::bound(binding), now);
+        Ok(slot)
     }
     fn service_loose(&mut self, now: MonoInstant) -> Result<bool, ProtocolError> {
-        let count = self.loose.rows.len();
-        for offset in 0..count {
-            let index = (self.loose_cursor + offset) % count;
-            let Some(original) = self.loose.rows[index] else {
-                continue;
-            };
-            let current = self.tunnels[original.tunnel]
-                .owner
-                .as_ref()
-                .is_some_and(|owner| {
-                    owner.scope() == original.scope
-                        && original.scope.is_live()
+        for offset in 0..self.ctns.waiting_count() {
+            let (index, original) = self.ctns.waiting_after(offset);
+            let tunnel = &self.tunnels[original.number.tunnel];
+            let current = !tunnel.closing
+                && tunnel.owner.as_ref().is_some_and(|owner| {
+                    let scope = owner.scope();
+                    scope.allocation() == original.number.allocation
+                        && scope.is_live()
                         && !owner.snapshot().closed
-                        && !self.tunnels[original.tunnel].closing
                 });
-            if self.closing || !current || original.expired(now) {
-                if original.expired(now) {
+            let expired = original.expired(now);
+            if self.closing || !current || expired {
+                if expired {
                     self.report.loose_expired = self.report.loose_expired.saturating_add(1);
                 }
                 // Official closed-port timeout is local removal, not DESTROY.
-                self.remove_loose(index);
-                self.loose_cursor = (index + 1) % count;
+                self.ctns.forget_wait(index)?;
+                self.ctns.resume_waits_at(index);
                 return Ok(true);
             }
             let Some(port) = self.server.resolve_port_challenge(&original.challenge) else {
                 continue;
             };
+            let original = *original;
             match self.bind_incoming(
-                original.tunnel,
-                original.channel,
+                original.number,
                 original.challenge,
                 port,
                 now,
                 Some((original.expires, original.hard)),
             ) {
-                Ok(()) => {
+                Ok(slot) => {
                     // The same CTN lease now belongs to the actual peer owner.
                     self.report.loose_bound = self.report.loose_bound.saturating_add(1);
-                    self.loose.rows[index] = None;
-                    self.loose_cursor = (index + 1) % count;
+                    self.ctns.bind_wait(index, slot)?;
+                    self.ctns.resume_waits_at(index);
                     return Ok(true);
                 }
                 Err(ProtocolError::Capacity | ProtocolError::WouldBlock) => {}
                 Err(ProtocolError::Deadline) => {
                     self.report.loose_expired = self.report.loose_expired.saturating_add(1);
-                    self.remove_loose(index);
-                    self.loose_cursor = (index + 1) % count;
+                    self.ctns.forget_wait(index)?;
+                    self.ctns.resume_waits_at(index);
                     return Ok(true);
                 }
                 Err(reason) => return Err(reason),
             }
         }
-        self.loose_cursor = (self.loose_cursor + 1) % count;
+        self.ctns.advance_waits();
         Ok(false)
     }
     fn consume_held<const P: usize>(
@@ -917,33 +856,29 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 return Ok(true);
             }
         };
-        if !matches!(message, ChannelMessage::Open { .. })
-            && let Some(index) = self.loose.position(tunnel.scope(), channel)
-        {
-            let original = self.loose.rows[index].ok_or(ProtocolError::StaleGeneration)?;
+        let number = Number::new(held.tunnel, tunnel.scope(), channel);
+        let claim = self.ctns.get(number);
+        if let Some(Claim::Waiting(index)) = claim {
+            let original = self.ctns.waiting(index);
             if original.expired(now) {
-                // This original wait is gone. The current new input receives
-                // the ordinary unknown-channel disposition, without retaining
-                // a payload borrow across metadata/source mutation.
-                let reject = !matches!(
-                    message,
-                    ChannelMessage::Destroy { .. } | ChannelMessage::DataAck { .. }
-                );
+                // Process this message as new once the original wait expires.
                 self.report.loose_expired = self.report.loose_expired.saturating_add(1);
-                self.remove_loose(index);
-                if reject && let Err(reason) = self.queue_rejection(held.tunnel, channel, book, now)
-                {
-                    self.fail(remote, Some(channel), reason);
+                self.ctns.forget_wait(index)?;
+            } else {
+                if matches!(message, ChannelMessage::Destroy { .. }) {
+                    self.report.loose_destroyed = self.report.loose_destroyed.saturating_add(1);
+                    self.ctns.forget_wait(index)?;
                 }
-            } else if matches!(message, ChannelMessage::Destroy { .. }) {
-                self.report.loose_destroyed = self.report.loose_destroyed.saturating_add(1);
-                self.remove_loose(index);
+                // Duplicate OPEN cannot replace or extend this wait. No
+                // listener means there is no payload owner or flow ACK.
+                self.clear_held();
+                return Ok(true);
             }
-            // No listener means no application payload owner or flow ACK.
-            self.clear_held();
-            return Ok(true);
         }
-        if let Some(index) = self.channel_index(held.tunnel, channel) {
+        if let Some(Claim::Channel { slot: index, .. }) = claim {
+            if self.channels[index].number != Some(number) {
+                return Err(ProtocolError::StaleGeneration);
+            }
             let result = self.channels[index].receive(
                 index,
                 &self.pending,
@@ -974,7 +909,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 }
             }
         } else if let ChannelMessage::Open { h_port, .. } = message {
-            match self.incoming(held.tunnel, channel, h_port, book, now) {
+            match self.incoming(number, h_port, book, now) {
                 Ok(()) => {
                     self.clear_held();
                     Ok(true)
@@ -997,7 +932,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             if !matches!(
                 message,
                 ChannelMessage::Destroy { .. } | ChannelMessage::DataAck { .. }
-            ) && let Err(reason) = self.queue_rejection(held.tunnel, channel, book, now)
+            ) && let Err(reason) = self.queue_rejection(number, book, now)
             {
                 self.fail(peer, Some(channel), reason);
             }
@@ -1018,15 +953,51 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         if self.closing {
             return Ok(false);
         }
-        let hard = Instant::now()
-            .checked_add(Duration::from_micros(self.limits.opening_micros))
-            .ok_or(ProtocolError::Overflow)?;
         let Some(open) = self.server.next_open() else {
             return Ok(false);
         };
         let info = self.server.channel_info(open.channel())?;
-        let tunnel = match self.ensure_tunnel(info.peer, book, now) {
-            Ok(t) => t,
+        let available = (|| {
+            let hard = Instant::now()
+                .checked_add(Duration::from_micros(self.limits.opening_micros))
+                .ok_or(ProtocolError::Overflow)?;
+            let expires = MonoInstant(
+                now.0
+                    .checked_add(self.limits.opening_micros)
+                    .ok_or(ProtocolError::Overflow)?,
+            );
+            let slot = self.channel_slots.reserve()?;
+            let tunnel = self.ensure_tunnel(info.peer, book, now)?;
+            let tunnel_state = &mut self.tunnels[tunnel];
+            let scope = tunnel_state
+                .owner
+                .as_ref()
+                .ok_or(ProtocolError::NotReady)?
+                .scope();
+            let numbers = tunnel_state
+                .numbers
+                .as_mut()
+                .ok_or(ProtocolError::NotReady)?;
+            let number = loop {
+                let number = Number::new(tunnel, scope, numbers.allocate()?);
+                // Unknown input may already have queued a rejection for this CTN.
+                if self.ctns.get(number).is_none() {
+                    break number;
+                }
+            };
+            self.ctns.reserve_channel(number, Direction::Outgoing)?;
+            Ok((
+                slot,
+                number,
+                Endpoint::Opening {
+                    open,
+                    expires,
+                    hard,
+                },
+            ))
+        })();
+        let (slot, number, endpoint) = match available {
+            Ok(available) => available,
             Err(reason) => {
                 self.server.open_failed(open)?;
                 self.report.failed_opens = self.report.failed_opens.saturating_add(1);
@@ -1034,21 +1005,6 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 return Ok(true);
             }
         };
-        let Some(slot) = self
-            .channels
-            .iter()
-            .position(|c| c.owner.is_none() && c.free.is_some())
-        else {
-            self.server.open_failed(open)?;
-            self.report.failed_opens = self.report.failed_opens.saturating_add(1);
-            self.fail(info.peer, None, ProtocolError::Capacity);
-            return Ok(true);
-        };
-        let wire = self.tunnels[tunnel]
-            .numbers
-            .as_mut()
-            .ok_or(ProtocolError::NotReady)?
-            .allocate()?;
         let buffers = self.channels[slot]
             .free
             .take()
@@ -1056,7 +1012,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         let owner = match ChannelOwner::allocate(
             self.channel_domain,
             peer::Address {
-                channel: wire,
+                channel: number.wire,
                 local_peer: self.server.local_peer(),
                 remote_peer: info.peer,
                 port: info.port,
@@ -1070,33 +1026,15 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             Err(r) => {
                 self.channels[slot].free = Some(r.value);
                 self.server.open_failed(open)?;
-                self.fail(info.peer, Some(wire), r.reason);
+                self.report.failed_opens = self.report.failed_opens.saturating_add(1);
+                self.fail(info.peer, Some(number.wire), r.reason);
                 return Ok(true);
             }
         };
-        let observations = self.tunnels[tunnel]
-            .owner
-            .as_ref()
-            .map(|tunnel| ChannelObservations::new(owner.address(), tunnel.scope().allocation()));
-        let c = &mut self.channels[slot];
-        c.tunnel = tunnel;
-        c.crypto_generation = None;
-        c.owner = Some(owner);
-        c.observations = observations;
-        c.open = Some((
-            open,
-            MonoInstant(
-                now.0
-                    .checked_add(self.limits.opening_micros)
-                    .ok_or(ProtocolError::Overflow)?,
-            ),
-        ));
-        c.open_hard = Some(hard);
-        c.closing = false;
-        c.lost = false;
-        self.report.channels = self.report.channels.saturating_add(1);
-        self.drive_initial(tunnel, now)?;
-        let _ready = self.ensure_route(tunnel, book, now)?;
+        self.install_channel(slot, number, owner, endpoint, now);
+        self.ctns.insert_channel(number, slot, Direction::Outgoing);
+        self.drive_initial(number.tunnel, now)?;
+        let _ready = self.ensure_route(number.tunnel, book, now)?;
         Ok(true)
     }
     fn application(&mut self, now: MonoInstant) -> Result<bool, ProtocolError> {
@@ -1112,8 +1050,12 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             let index = self
                 .app_index(effect.channel())
                 .ok_or(ProtocolError::StaleGeneration)?;
-            self.channels[index].close = Some(effect);
-            self.channels[index].closing = true;
+            let c = &mut self.channels[index];
+            let Some(Endpoint::Bound { close, .. }) = &mut c.endpoint else {
+                return Err(ProtocolError::StaleGeneration);
+            };
+            *close = Some(effect);
+            c.closing = true;
             return Ok(true);
         }
         if let Some(effect) = self.server.next_receive_done() {
@@ -1121,13 +1063,15 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 .app_index(effect.channel())
                 .ok_or(ProtocolError::StaleGeneration)?;
             let c = &mut self.channels[index];
-            let delivery = c.delivery.ok_or(ProtocolError::StaleGeneration)?;
+            let Some(Endpoint::Bound { delivery, .. }) = &mut c.endpoint else {
+                return Err(ProtocolError::StaleGeneration);
+            };
             self.server.peer_receive_done(
                 effect,
-                delivery,
+                delivery.ok_or(ProtocolError::StaleGeneration)?,
                 c.owner.as_mut().ok_or(ProtocolError::StaleGeneration)?,
             )?;
-            c.delivery = None;
+            *delivery = None;
             self.report.receive_done = self.report.receive_done.saturating_add(1);
             return Ok(true);
         }
@@ -1138,9 +1082,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             let channel = &self.channels[index];
             !channel.closing
                 && !channel.lost
-                && channel
-                    .binding
-                    .is_some_and(|binding| binding.channel() == sending.effect.channel())
+                && matches!(channel.endpoint, Some(Endpoint::Bound { .. }))
                 && channel.admitted.iter().any(Option::is_none)
                 && channel.owner.as_ref().is_some_and(|owner| {
                     owner.phase() == peer::Phase::Ready && owner.available_send() != 0
@@ -1153,7 +1095,9 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             if c.closing {
                 return Ok(false);
             }
-            let binding = c.binding.ok_or(ProtocolError::NotReady)?;
+            let Some(Endpoint::Bound { binding, .. }) = &c.endpoint else {
+                return Err(ProtocolError::NotReady);
+            };
             let slot = c
                 .admitted
                 .iter()
@@ -1164,8 +1108,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 return Ok(false);
             }
             let effect = sending.effect;
-            let send = owner.queue_send(sending.payload, now)?;
-            let admitted = self.server.send_admitted(effect, binding, owner, send)?;
+            let admitted = self.server.admit_send(effect, *binding, owner, now)?;
             c.admitted[slot] = Some(admitted);
             self.report.admitted = self.report.admitted.saturating_add(1);
             return Ok(true);
@@ -1174,53 +1117,43 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
     }
     fn service_channel(&mut self, index: usize, now: MonoInstant) -> Result<bool, ProtocolError> {
         let c = &mut self.channels[index];
-        if c.owner.is_none() {
+        let Some(owner) = &mut c.owner else {
             return Ok(false);
-        }
+        };
         // Native expiry/source detach may already have retired the exact pure
         // application endpoint before this class gets its next turn. Do not
         // misapply a subsequently observed peer completion as fresh local credit.
-        if c.binding.is_some_and(|binding| {
-            self.server
-                .channel_info(binding.channel())
-                .is_ok_and(|info| info.phase == app::Phase::Closing)
-        }) {
-            c.closing = true;
+        if !c.closing {
+            c.closing = match &c.endpoint {
+                Some(Endpoint::Bound { binding, .. }) => self
+                    .server
+                    .channel_info(binding.channel())
+                    .is_ok_and(|info| info.phase == app::Phase::Closing),
+                Some(Endpoint::Opening {
+                    open,
+                    expires,
+                    hard,
+                }) => {
+                    now >= *expires
+                        || Instant::now() >= *hard
+                        || !self
+                            .server
+                            .channel_info(open.channel())
+                            .is_ok_and(|info| info.phase == app::Phase::Opening)
+                }
+                None => false,
+            };
         }
-        if c.open.is_some_and(|(_, deadline)| now >= deadline)
-            || c.open.is_some() && c.open_hard.is_some_and(|hard| Instant::now() >= hard)
-        {
-            c.closing = true;
-        }
-        if c.open.is_some_and(|(open, _)| {
-            !self
-                .server
-                .channel_info(open.channel())
-                .is_ok_and(|info| info.phase == app::Phase::Opening)
-        }) {
-            c.closing = true;
-        }
-        if c.owner
-            .as_ref()
-            .is_some_and(|o| o.phase() == peer::Phase::Closed)
-        {
+        if owner.phase() == peer::Phase::Closed {
             c.closing = true;
             c.lost = true;
         }
-        let owner = c.owner.as_mut().ok_or(ProtocolError::NotReady)?;
-        if !c.closing && c.binding.is_none() && owner.phase() == peer::Phase::Ready {
-            let (open, _) = c.open.ok_or(ProtocolError::StaleGeneration)?;
-            if !self
-                .server
-                .channel_info(open.channel())
-                .is_ok_and(|info| info.phase == app::Phase::Opening)
-            {
-                c.closing = true;
-                return Ok(true);
-            }
-            c.binding = Some(self.server.peer_opened(open, owner)?);
-            c.open = None;
-            c.open_hard = None;
+        if !c.closing
+            && owner.phase() == peer::Phase::Ready
+            && let Some(Endpoint::Opening { open, .. }) = c.endpoint
+        {
+            let binding = self.server.peer_opened(open, owner)?;
+            c.endpoint = Some(Endpoint::bound(binding));
             return Ok(true);
         }
         for slot in 0..c.admitted.len() {
@@ -1242,6 +1175,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             }
         }
         if c.closing {
+            let number = c.number.ok_or(ProtocolError::StaleGeneration)?;
             if owner.pending().is_some() {
                 return Ok(false);
             }
@@ -1249,7 +1183,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 if self.closing
                     || c.lost
                     || (owner.phase() == peer::Phase::Opening
-                        && self.tunnels[c.tunnel]
+                        && self.tunnels[number.tunnel]
                             .owner
                             .as_ref()
                             .is_none_or(|t| t.snapshot().confirmed.is_none()))
@@ -1270,45 +1204,61 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             if c.admitted.iter().any(Option::is_some) {
                 return Ok(false);
             }
-            if let Some((open, _)) = c.open.take() {
-                c.open_hard = None;
-                self.server.open_failed(open)?;
-                self.report.failed_opens = self.report.failed_opens.saturating_add(1);
-                return Ok(true);
-            }
-            if let Some(binding) = c.binding {
-                if c.close.is_none() {
-                    // Actual peer/tunnel loss precedes the local close effect.
-                    self.server.peer_lost(binding, owner)?;
-                    return Ok(true);
+            if let Some(endpoint) = &c.endpoint {
+                match endpoint {
+                    Endpoint::Opening { open, .. } => {
+                        self.server.open_failed(*open)?;
+                        self.report.failed_opens = self.report.failed_opens.saturating_add(1);
+                    }
+                    Endpoint::Bound {
+                        binding,
+                        close: Some(effect),
+                        ..
+                    } => {
+                        self.server.peer_closed(*effect, *binding, owner)?;
+                    }
+                    Endpoint::Bound {
+                        binding,
+                        close: None,
+                        ..
+                    } => {
+                        // Actual peer/tunnel loss precedes the local close effect.
+                        self.server.peer_lost(*binding, owner)?;
+                        return Ok(true);
+                    }
                 }
-                let effect = c.close.ok_or(ProtocolError::NotReady)?;
-                self.server.peer_closed(effect, binding, owner)?;
-                c.binding = None;
-                c.close = None;
-                c.delivery = None;
+                self.channel_slots.detach(index, endpoint.channel());
+                c.endpoint = None;
                 return Ok(true);
             }
             let owner = c.owner.take().ok_or(ProtocolError::NotReady)?;
-            let tunnel = c.tunnel;
-            let channel = owner.scope().wire_id();
-            c.free = Some(owner.into_buffers().map_err(|r| r.reason)?);
+            c.free = Some(match owner.into_buffers() {
+                Ok(buffers) => buffers,
+                Err(refused) => {
+                    c.owner = Some(refused.value);
+                    return Err(refused.reason);
+                }
+            });
+            // Only the actual buffer return releases the CTN and row for reuse.
+            self.ctns.retire_channel(number, index)?;
+            self.channel_slots.recycle(index);
+            c.number = None;
             if let Some(observations) = &mut c.observations {
                 observations.owner_returned = true;
             }
             c.closing = false;
             c.lost = false;
-            c.delivery = None;
-            // This old owner is actually gone, not merely Closing or locally
-            // detached. A subsequent authenticated OPEN may reuse its CTN.
-            self.release_used_if_idle(tunnel, channel);
             return Ok(true);
         }
-        if c.delivery.is_none() && owner.peek_delivery().is_some() {
-            let binding = c.binding.ok_or(ProtocolError::NotReady)?;
-            match self.server.receive_peer(binding, owner) {
-                Ok(delivery) => {
-                    c.delivery = Some(delivery);
+        if let Some(Endpoint::Bound {
+            binding, delivery, ..
+        }) = &mut c.endpoint
+            && delivery.is_none()
+            && owner.peek_delivery().is_some()
+        {
+            match self.server.receive_peer(*binding, owner) {
+                Ok(incoming) => {
+                    *delivery = Some(incoming);
                     return Ok(true);
                 }
                 Err(ProtocolError::Capacity | ProtocolError::WouldBlock) => {}
@@ -1327,45 +1277,41 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         book: &mut Book<'book, '_, '_, P>,
         now: MonoInstant,
     ) -> Result<bool, ProtocolError> {
-        let Some(owner) = self.channels[index].owner.as_ref() else {
+        let channel = &mut self.channels[index];
+        let Some(owner) = channel.owner.as_mut() else {
             return Ok(false);
         };
-        if owner.pending().is_some()
-            || (self.channels[index].closing && owner.phase() == peer::Phase::Closed)
-        {
+        if owner.pending().is_some() || (channel.closing && owner.phase() == peer::Phase::Closed) {
             return Ok(false);
         }
-        let tunnel = self.channels[index].tunnel;
-        let remote = owner.address().remote_peer;
-        let Some(route) = book.select(remote) else {
+        let number = channel.number.ok_or(ProtocolError::StaleGeneration)?;
+        let tunnel = number.tunnel;
+        let Some(controller) = self.tunnels[tunnel].owner.as_ref() else {
             return Ok(false);
         };
-        let Some(snapshot) = self.tunnels[tunnel]
-            .owner
-            .as_ref()
-            .map(Controller::snapshot)
-        else {
+        let scope = controller.scope();
+        if scope.allocation() != number.allocation {
+            return Err(ProtocolError::StaleGeneration);
+        }
+        let Some(epoch) = controller.outbound_epoch() else {
             return Ok(false);
         };
-        let Some(generation) = snapshot.confirmed.filter(|_| !snapshot.traffic_paused) else {
+        let reannounce =
+            !channel.closing && !owner.is_listener() && channel.crypto_epoch != Some(epoch);
+        if !reannounce && owner.next_wakeup().is_none_or(|at| at > now) {
+            return Ok(false);
+        }
+        let Some(route) = book.select(scope.peer()) else {
             return Ok(false);
         };
-        if !self.channels[index].closing
-            && self.channels[index].crypto_generation != Some(generation)
-        {
-            self.channels[index]
-                .owner
-                .as_mut()
-                .ok_or(ProtocolError::NotReady)?
-                .tunnel_up(now)?;
-            self.channels[index].crypto_generation = Some(generation);
+        if reannounce {
+            owner.tunnel_up(now)?;
+            channel.crypto_epoch = Some(epoch);
         }
         if !book.payload_capacity(
             route,
-            self.limits
-                .channel
-                .payload_bytes
-                .checked_add(124)
+            super::channel_plaintext_bytes(self.limits.channel.payload_bytes)?
+                .checked_add(ENCRYPTED_PREFIX + MAC_LEN)
                 .ok_or(ProtocolError::Overflow)?,
         )? {
             return Ok(false);
@@ -1375,34 +1321,19 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         };
         let next_ratchet = self.prepare_ratchet(tunnel, now)?;
         let application = self.channels[index]
-            .binding
-            .map(|b| b.channel())
-            .or_else(|| self.channels[index].open.map(|(o, _)| o.channel()));
+            .endpoint
+            .as_ref()
+            .map(Endpoint::channel);
         let owner = self.channels[index]
             .owner
             .as_mut()
             .ok_or(ProtocolError::NotReady)?;
-        // Plaintext staging is independent of retained inbound plaintext.
-        // Full DATA can exceed the small control stack buffer. Encode directly
-        // into the caller ciphertext staging suffix before separate AEAD output.
-        let needed = self
-            .limits
-            .channel
-            .payload_bytes
-            .checked_add(12)
-            .ok_or(ProtocolError::Overflow)?;
-        if self.ciphertext.len()
-            < needed
-                .checked_add(needed + 112)
-                .ok_or(ProtocolError::Overflow)?
-        {
-            return Err(ProtocolError::Capacity);
-        }
-        let (plain, encrypted) = self.ciphertext.split_at_mut(needed);
+        let plain = &mut *self.outgoing_plaintext;
         let Some(prepared) = owner.prepare_next(now, plain)? else {
             return Ok(false);
         };
         let attempt = prepared.attempt();
+        let used = prepared.bytes().len();
         let kind = prepared.bytes().get(2..4).ok_or(ProtocolError::Malformed)?;
         if let Some(application) = application
             && self
@@ -1413,7 +1344,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             // Consume this original attempt only; reliable DATA/OPEN retains
             // its existing payload/MID and bounded retry clock.
             owner.settle(attempt, peer::Emission::Dropped, now)?;
-            plain.fill(0);
+            plain[..used].fill(0);
             self.report.diagnostic_drops = self.report.diagnostic_drops.saturating_add(1);
             return Ok(true);
         }
@@ -1424,44 +1355,36 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         let ratchet = controller
             .crypto_snapshot()
             .is_some_and(|s| s.ratchet_pending);
-        let sealed = match controller.seal_channel(
+        let queued = match controller.queue_channel(
             controller.scope(),
             owner,
             prepared,
             book,
-            encrypted,
+            now,
             &mut self.entropy,
         ) {
             Ok(s) => s,
-            Err(r) => {
-                owner.discard_attempt(r.prepared.attempt())?;
+            Err(controller::RejectedChannel { reason, prepared }) => {
+                owner.discard_attempt(prepared.attempt())?;
+                plain[..used].fill(0);
                 return if matches!(
-                    r.reason,
-                    ProtocolError::NotReady | ProtocolError::WouldBlock
+                    reason,
+                    ProtocolError::NotReady | ProtocolError::WouldBlock | ProtocolError::Capacity
                 ) {
                     Ok(false)
                 } else {
-                    Err(r.reason)
+                    Err(reason)
                 };
             }
         };
-        let actual_route = sealed.route();
-        let frame =
-            match book.queue_payload(actual_route, PeerMessage::decode(sealed.bytes())?, now) {
-                Ok(frame) => frame,
-                Err(reason) => {
-                    owner.discard_attempt(attempt)?;
-                    return Err(reason);
-                }
-            };
-        plain.fill(0);
+        plain[..used].fill(0);
         self.ratchet_sealed(tunnel, ratchet, next_ratchet);
         self.pending[slot] = Some(Pending {
             effect: Effect::Channel {
                 slot: index,
                 attempt,
-                frame,
-                route: actual_route,
+                frame: queued.frame,
+                route: queued.route,
             },
             started: false,
         });
@@ -1473,19 +1396,19 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         book: &mut Book<'book, '_, '_, P>,
         now: MonoInstant,
     ) -> Result<bool, ProtocolError> {
+        let Some(owner) = self.tunnels[index].owner.as_ref() else {
+            return Ok(false);
+        };
+        if !owner.has_control_output() {
+            return Ok(false);
+        }
         let Some(slot) = self.pending.iter().position(Option::is_none) else {
             return Ok(false);
         };
-        let Some(owner) = self.tunnels[index].owner.as_mut() else {
-            return Ok(false);
-        };
-        if owner.snapshot().closed {
-            return Ok(false);
-        }
         let Some(route) = book.select(owner.scope().peer()) else {
             return Ok(false);
         };
-        if !book.payload_capacity(route, 168)? {
+        if !book.payload_capacity(route, KX_AUTH_LEN)? {
             return Ok(false);
         }
         let next_ratchet = self.prepare_ratchet(index, now)?;
@@ -1494,8 +1417,9 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             .as_mut()
             .ok_or(ProtocolError::NotReady)?;
         let ratchet = owner.crypto_snapshot().is_some_and(|s| s.ratchet_pending);
+        let mut control = [0; KX_AUTH_LEN];
         let Some(prepared) =
-            owner.prepare(owner.scope(), book, now, self.ciphertext, &mut self.entropy)?
+            owner.prepare(owner.scope(), book, now, &mut control, &mut self.entropy)?
         else {
             return Ok(false);
         };
@@ -1507,7 +1431,11 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             Ok(f) => f,
             Err(reason) => {
                 owner.reject_prepared(prepared)?;
-                return Err(reason);
+                return if matches!(reason, ProtocolError::Capacity | ProtocolError::WouldBlock) {
+                    Ok(false)
+                } else {
+                    Err(reason)
+                };
             }
         };
         let queued = match owner.queue_control(prepared, book, frame) {
@@ -1562,18 +1490,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         }
         for (index, tunnel) in self.tunnels.iter().enumerate() {
             if let Some(owner) = tunnel.owner.as_ref() {
-                let channels = self
-                    .channels
-                    .iter()
-                    .filter(|c| c.tunnel == index && c.owner.is_some())
-                    .count()
-                    + self
-                        .loose
-                        .rows
-                        .iter()
-                        .flatten()
-                        .filter(|row| row.scope == owner.scope())
-                        .count();
+                let channels = self.ctns.endpoint_count(index);
                 directory.tunnel(
                     owner.scope().peer(),
                     u32::try_from(channels).map_err(|_| ProtocolError::Overflow)?,
@@ -1595,17 +1512,16 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
     }
     pub(super) fn begin_close(&mut self) {
         self.closing = true;
-        for index in 0..self.loose.rows.len() {
-            self.remove_loose(index);
+        if let Err(error) = self.ctns.clear_waits() {
+            self.fault(error);
         }
         self.clear_held();
         self.plaintext.fill(0);
-        self.ciphertext.fill(0);
-        for c in &mut self.channels {
-            if c.owner.is_some() {
-                c.closing = true;
-                c.lost = true;
-            }
+        self.outgoing_plaintext.fill(0);
+        for slot in self.channel_slots.occupied_from(0) {
+            let c = &mut self.channels[slot];
+            c.closing = true;
+            c.lost = true;
         }
         for t in &mut self.tunnels {
             if let Some(o) = t.owner.as_mut() {
@@ -1621,11 +1537,10 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
     }
     pub(super) fn quiescent(&self) -> bool {
         self.pending.iter().all(Option::is_none)
-            && self.channels.iter().all(|c| c.owner.is_none())
+            && self.ctns.is_empty()
             && self.tunnels.iter().all(|t| t.owner.is_none())
             && self.signs.iter().all(Option::is_none)
             && self.held.is_none()
-            && self.loose.rows.iter().all(Option::is_none)
     }
     pub(super) fn transport_after(
         &self,
@@ -1634,35 +1549,37 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         if self.closing {
             return None;
         }
-        for index in cursor..self.channels.len() {
+        for index in self.channel_slots.occupied_from(cursor) {
             let c = &self.channels[index];
-            let tunnel = &self.tunnels[c.tunnel];
-            if c.closing || tunnel.closing || c.owner.is_none() {
+            let Some(number) = c.number else {
+                continue;
+            };
+            let tunnel = &self.tunnels[number.tunnel];
+            if c.closing || tunnel.closing {
                 continue;
             }
             let Some(tunnel_owner) = tunnel.owner.as_ref() else {
                 continue;
             };
             let scope = tunnel_owner.scope();
-            let (channel, opening) = if let Some((open, expires)) = c.open {
-                let Some(hard) = c.open_hard else {
-                    continue;
-                };
-                (
+            let (channel, opening) = match &c.endpoint {
+                Some(Endpoint::Opening {
+                    open,
+                    expires,
+                    hard,
+                }) => (
                     open.channel(),
                     Some((
                         super::Discovery {
-                            owner: DiscoveryOwner::Open(open),
+                            owner: DiscoveryOwner::Open(*open),
                             peer: scope.peer(),
-                            expires,
+                            expires: *expires,
                         },
                         hard.into_std(),
                     )),
-                )
-            } else if let Some(binding) = c.binding {
-                (binding.channel(), None)
-            } else {
-                continue;
+                ),
+                Some(Endpoint::Bound { binding, .. }) => (binding.channel(), None),
+                None => continue,
             };
             if self
                 .server
@@ -1703,67 +1620,68 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
         }
         None
     }
-    pub(super) fn native_deadline(&self) -> Option<Instant> {
-        self.loose
-            .native_deadline()
-            .into_iter()
-            .chain(self.tunnels.iter().filter_map(|tunnel| {
-                tunnel
-                    .repair
-                    .filter(|repair| repair.route.is_some())
-                    .map(|repair| repair.hard)
-            }))
-            .min()
-    }
-    pub(super) fn next_deadline(&self) -> Option<MonoInstant> {
-        let mut result = Some(
-            self.loose
-                .next_deadline()
-                .map_or(self.next_tick, |at| at.min(self.next_tick)),
-        );
-        for t in &self.tunnels {
-            if let Some(o) = &t.owner
-                && let Some(at) = o.next_deadline()
-            {
-                result = Some(result.map_or(at, |r| r.min(at)));
-            }
-            if let Some(repair) = t.repair.filter(|repair| repair.route.is_some()) {
-                result = Some(result.map_or(repair.expires, |r| r.min(repair.expires)));
-            }
+    pub(super) fn deadlines<const P: usize>(
+        &self,
+        book: &Book<'book, '_, '_, P>,
+        now: MonoInstant,
+    ) -> Deadlines {
+        let mut deadlines = Deadlines {
+            canonical: None,
+            native: None,
+            now,
+        };
+        if let Some(at) = book.next_maintenance() {
+            deadlines.add_canonical(at);
         }
-        for c in &self.channels {
+        self.ctns.wait_deadlines(&mut deadlines);
+        for (index, tunnel) in self.tunnels.iter().enumerate() {
+            let Some(owner) = tunnel.owner.as_ref().filter(|_| !tunnel.closing) else {
+                continue;
+            };
+            if let Some(at) = owner.next_deadline() {
+                deadlines.add_canonical(at);
+            }
+            if self.ctns.endpoint_count(index) == 0
+                && let Some(at) = tunnel.idle_deadline(self.limits.idle_micros)
+            {
+                deadlines.add_canonical(at);
+            }
+            if let Some(at) = owner.keepalive_deadline(book) {
+                deadlines.add_canonical(at);
+            }
+            self.repair_deadlines(index, book, &mut deadlines);
+        }
+        for slot in self.channel_slots.occupied_from(0) {
+            let c = &self.channels[slot];
             if !c.closing
-                && let Some((_, at)) = c.open
+                && let Some(Endpoint::Opening { expires, hard, .. }) = c.endpoint
             {
-                result = Some(result.map_or(at, |r| r.min(at)));
+                deadlines.add_canonical(expires);
+                deadlines.add_native(hard);
             }
-            if let Some(at) = c.owner.as_ref().and_then(|o| o.next_wakeup()) {
-                result = Some(result.map_or(at, |r| r.min(at)));
+            if let Some(at) = c.owner.as_ref().and_then(ChannelOwner::next_wakeup) {
+                deadlines.add_canonical(at);
             }
         }
-        result
+        deadlines
     }
     pub(super) fn maintain<const P: usize>(
         &mut self,
         book: &mut Book<'book, '_, '_, P>,
         now: MonoInstant,
     ) -> Result<bool, ProtocolError> {
-        // One actionable original wait precedes continuously ready route ticks
+        // One actionable original wait precedes due route maintenance
         // or authenticated input. Admission into this table happens only below,
         // so at most its fixed occupancy can delay those other classes.
         if self.service_loose(now)? {
             return Ok(true);
         }
-        if now >= self.next_tick {
-            self.next_tick = MonoInstant(
-                now.0
-                    .checked_add(self.limits.route_tick_micros)
-                    .ok_or(ProtocolError::Overflow)?,
-            );
-            match book.tick(now) {
-                Ok(_) | Err(ProtocolError::Capacity) => {}
-                Err(e) => return Err(e),
-            }
+        if book.next_maintenance().is_some_and(|at| at <= now) {
+            book.tick(now)?;
+            return Ok(true);
+        }
+        if let Some(route) = book.releasable_route() {
+            book.release_route(route)?;
             return Ok(true);
         }
         for slot in 0..self.pending.len() {
@@ -1776,8 +1694,8 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                         .as_ref()
                         .is_none_or(|o| !o.queued_needed(queued)),
                     Effect::Channel { slot, .. } => self.closing || self.channels[slot].lost,
-                    Effect::Rejection { tunnel, .. } => {
-                        self.closing || self.tunnels[tunnel].closing
+                    Effect::Rejection { number, .. } => {
+                        self.closing || self.tunnels[number.tunnel].closing
                     }
                 };
                 if cancel {
@@ -1797,18 +1715,7 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
             let worked = match class {
                 0 => self.application(now)?,
                 1 => self.outgoing(book, now)?,
-                2 => {
-                    let mut worked = false;
-                    for n in 0..self.channels.len() {
-                        let i = (self.cursor + n) % self.channels.len();
-                        if self.service_channel(i, now)? || self.output_channel(i, book, now)? {
-                            self.cursor = (i + 1) % self.channels.len();
-                            worked = true;
-                            break;
-                        }
-                    }
-                    worked
-                }
+                2 => self.maintain_channels(book, now)?,
                 _ => {
                     let mut worked = false;
                     for i in 0..self.tunnels.len() {
@@ -1818,15 +1725,12 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                         let scope = owner.scope();
                         let snapshot = owner.snapshot();
                         let no_dh = owner.pending_identity_dh().is_none();
-                        let no_channels = !self
-                            .channels
-                            .iter()
-                            .any(|c| c.owner.is_some() && c.tunnel == i)
-                            && !self.loose.contains(scope);
+                        let no_channels = self.ctns.endpoint_count(i) == 0;
                         if !self.tunnels[i].closing
                             && no_channels
-                            && now.0.saturating_sub(self.tunnels[i].used.0)
-                                >= self.limits.idle_micros
+                            && self.tunnels[i]
+                                .idle_deadline(self.limits.idle_micros)
+                                .is_some_and(|at| now >= at)
                         {
                             self.tunnels[i]
                                 .owner
@@ -1857,9 +1761,9 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                             if no_channels
                                 && !book.peer_has_work(peer)
                                 && !self.pending.iter().flatten().any(|p| match p.effect {
-                                    Effect::Control { tunnel, .. }
-                                    | Effect::Rejection { tunnel, .. } => tunnel == i,
-                                    Effect::Channel { slot, .. } => self.channels[slot].tunnel == i,
+                                    Effect::Control { tunnel, .. } => tunnel == i,
+                                    Effect::Rejection { number, .. } => number.tunnel == i,
+                                    Effect::Channel { .. } => false,
                                 })
                                 && snapshot.pending.is_none()
                                 && no_dh
@@ -1873,27 +1777,17 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                                 self.tunnels[i].peer = None;
                                 self.tunnels[i].numbers = None;
                                 self.tunnels[i].repair = None;
-                                for u in &mut self.used {
-                                    if u.is_some_and(|u| u.tunnel == scope.allocation()) {
-                                        *u = None;
-                                    }
-                                }
                                 worked = true;
                                 break;
                             }
                             continue;
                         }
-                        let _event = self.tunnels[i]
+                        let event = self.tunnels[i]
                             .owner
                             .as_mut()
                             .ok_or(ProtocolError::NotReady)?
                             .tick(scope, now)?;
-                        if self.tunnels[i].reset.pending()
-                            || self
-                                .channels
-                                .iter()
-                                .any(|c| c.owner.is_some() && c.tunnel == i)
-                        {
+                        if self.tunnels[i].reset.pending() || self.ctns.channel_count(i) != 0 {
                             self.drive_initial(i, now)?;
                             let _ready = self.ensure_route(i, book, now)?;
                         }
@@ -1920,6 +1814,10 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                                 Err(e) => return Err(e),
                             }
                         }
+                        if !matches!(event, controller::Event::Idle) {
+                            worked = true;
+                            break;
+                        }
                     }
                     worked
                 }
@@ -1929,11 +1827,29 @@ impl<'node, 'book, 'server, 'app, 'appstore, 'appbytes, 'store, 'bytes, E: Entro
                 return Ok(true);
             }
         }
-        if let Some(route) = book.retired_route() {
-            match book.release_route(route) {
-                Ok(()) => return Ok(true),
-                Err(ProtocolError::WouldBlock) => {}
-                Err(e) => return Err(e),
+        Ok(false)
+    }
+
+    fn maintain_channels<const P: usize>(
+        &mut self,
+        book: &mut Book<'book, '_, '_, P>,
+        now: MonoInstant,
+    ) -> Result<bool, ProtocolError> {
+        let capacity = self.channels.len();
+        for range in [self.cursor..capacity, 0..self.cursor] {
+            if range.is_empty() {
+                continue;
+            }
+            let mut sweep = self.channel_slots.sweep_from(range.start);
+            while let Some(slot) = sweep
+                .next(&self.channel_slots)
+                .filter(|&slot| slot < range.end)
+            {
+                if self.service_channel(slot, now)? || self.output_channel(slot, book, now)? {
+                    let next = slot + 1;
+                    self.cursor = if next == capacity { 0 } else { next };
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -2173,21 +2089,12 @@ impl<
                     };
                     o.settle(attempt, emission, now).map(|_| ())
                 }),
-            Effect::Rejection { .. } => Ok(()),
+            Effect::Rejection { number, .. } => self.ctns.finish_rejection(number),
         };
         if let Err(e) = result {
             self.fault(e)
         } else {
             self.pending[index] = None;
-            if let Effect::Rejection {
-                tunnel, channel, ..
-            } = pending.effect
-            {
-                // An actual terminal Book/native callback, including failure,
-                // retires only this original response. Other pending originals
-                // or a still-owned channel keep the CTN reserved.
-                self.release_used_if_idle(tunnel, channel);
-            }
         }
     }
 }

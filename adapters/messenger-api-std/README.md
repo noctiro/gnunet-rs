@@ -4,11 +4,11 @@
 
 ## Public interface
 
-Crypto scheduling observes actual Core transitions into `AwaitingEpoch` and
-actual key/epoch changes. `pending_decryption` enumerates only retained,
-authenticated ciphertext needing plaintext. Each observation arms finite
-round-robin work; an idle established room does not rescan unrelated deferred
-graph nodes or rely on another message to wake an earlier ciphertext.
+The core schedules authenticated ciphertext as it enters `AwaitingEpoch`.
+The adapter drives one attempt at a time in active rooms. A new recipient key
+wakes pending PRIVATE messages in that room; a changed epoch or group key
+wakes pending SECRET messages for that epoch. An unsuccessful attempt waits
+without polling the room history.
 
 - Actual CREATE whole-write readiness, OPEN/ENTRY/SYNC/GET and asynchronous notifications; original Source/Binding/native Epoch/Operation/queue/exposure mappings. The native partial-write head follows native admission order, independently of cross-room draft order.
 - Current JOIN/ID initialization with generated/retained HPKE keys, typed public send, official automatic SECRET wrapping when a epoch key exists, explicit SECRET, recipient PRIVATE plus separately encrypted sender TRANSCRIPT, names, subscriptions/renewal, deletion, cached messages and resumable authorized history. Public send uses the official public client YES-only kind gate; protocol control has its dedicated operations. Private rooms wait for a key rather than silently falling back to plaintext.
@@ -19,11 +19,24 @@ graph nodes or rely on another message to wake an earlier ciphertext.
   Settled-job DESTROY retains its actual local whole-write report before close.
 - One handle identity per shared MQ. `change_identity` draws replacement HPKE keys, emits old-session-signed KEY in every active room, and commits the selected owner only after matching session transitions. Stale drafts and histories keep original public attribution. Explicit secret-owner retirement is bounded and refuses active dependencies.
 - Automatic full-room epoch distribution over ANNOUNCEMENT/APPEAL/ACCESS and key distribution for admitted GROUP proposals. Explicit epoch entropy, announcement, appeal, access, authorization, revolution and GROUP proposal operations use the same providers. AUTHORIZATION reconstructs its producer tag and checks the carried HMAC before key release. State changes require the original source, membership, group/event and provider checks.
-- Optional NAMESTORE epoch lookup, encrypted HPKE/epoch storage, whole-zone finite monitor, original native operation/epoch/RID/zone comparison and fixed room/source/public snapshot. Explicit caller RecordSecret64 is independent of IDENTITY private hashes. Flags0 records restore historical Revoked capability directly; they grant no future send or old membership. Native result codes and record metadata remain available as actual `RecordProgress`, never fsync/publication receipts. Initial/rotated own recipient keys are genuinely sealed and submitted after the member transition. Epoch stores are explicitly callable; a watch applies records for the room/source snapshot captured at watch admission.
+- Optional NAMESTORE epoch lookup, encrypted HPKE and epoch storage, and a finite
+  whole-zone monitor. The caller supplies a `RecordSecret` independent of the
+  IDENTITY private key. After a JOIN or KEY echo, the host reserves core storage
+  before submitting the encrypted recipient key. Backpressure leaves the same
+  key pending for retry. `RecordProgress` reports the original native response;
+  it does not attest to durability or publication. A watch applies records to
+  its captured room, source, and identity. Flags0 records restore historical
+  Revoked capability without granting future send or membership rights.
 - Actual NAMESTORE room entry/details advertisement with explicit zone/label/flags/expiration, shared `record_text` codec reexport, and independent finite original-query GNS room-entry/details discovery. Discovery stops physically on its first loss/refusal/retry/expiry and never replays retained native intent. `enter_advertised` prepares the ENTRY. The selected GNS service owns GNS validation; this wrapper does not claim to authenticate zone blocks itself.
 - Fixed original logical and native hard targets, hard wake registration before canonical coherence, no-clock shutdown/cancel, bounded round-robin/provider/decrypt work and retained input backpressure, exact first loss plus independent native/record/core cleanup facts. Explicit reconnect restores retained room intent through fresh sources and operations. Old user SEND/STORE and uncertain physical bytes remain failed or retired. Caller must retire caller-owned terminal receipts to release finite capacity.
 
 Usage contract: create the external native `Instance` owners and EndpointSource values from the existing process Resolver/CLIENT/RuntimeClock. All configured ports must share the same clock Arc. Supply an owned IDENTITY SecretKey (or explicit public anonymous identity), entropy E, and only if local encrypted records are desired an explicit opaque RecordSecret. Poll `Api::progress`, consume state/IO observations, retire terminal operation rows, and use `can_reconnect`/`reconnect` after consuming a recoverable loss. NAMESTORE monitors are finite original snapshots: stop/start a fresh monitor after adding/reopening rooms or changing zone identity; old replies cannot be adopted by replacements. Crypto and cached historical keys are owned/zeroizing; diagnostics redact sensitive content.
+
+Message authors and private recipients are attributed by `ContactId`. Use
+`resolve_contact`, `contact_public` and `contact_name` for current contact
+metadata. The client keeps a bounded local cache; the service owns the durable
+archive. Call `forget_room` after its sources and operations retire to free the
+client's retained room state.
 
 ## Protocol progress
 

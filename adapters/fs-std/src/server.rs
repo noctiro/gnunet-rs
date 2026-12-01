@@ -6,6 +6,7 @@
 mod admin;
 pub mod cadet;
 pub mod cadet_server;
+mod clients;
 /// Non-anonymous FS UBLOCK searches over original DHT GET owners.
 pub mod dht;
 /// Official CORE FS137/138 GAP source/routing adapter.
@@ -18,9 +19,13 @@ pub mod ports;
 mod provider_failure;
 mod routing;
 use crate::index::Index;
+use clients::{Clients, Dependency};
 use gnunet_fs::{
     Content, Location,
-    service::{ClientId, LocalResult, Lookup, PeerResult, QueryId, Route, Service, SkipReason},
+    service::{
+        ClientId, LocalResult, Lookup, PeerResult, PreparedReply, QueryId, Route, Service,
+        SkipReason,
+    },
 };
 pub use gnunet_service_runtime::credentials::UnixAccess;
 use gnunet_service_runtime::{
@@ -31,9 +36,9 @@ use gnunet_service_runtime::{
 };
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{
-    AbsoluteTime,
-    datastore::{Data, Response as StoreResponse},
-    fs::{ClientPut, Request, Response, Search},
+    AbsoluteTime, MAX_MESSAGE_SIZE,
+    datastore::{DATA_LEN, Data, Response as StoreResponse},
+    fs::{CLIENT_PUT_PREFIX, ClientPut, Request, Response, Search},
     fs_cadet,
 };
 pub use index_worker::{IndexResolver, Resolution};
@@ -256,7 +261,8 @@ pub trait PeerRouter {
     }
     /// Retain these exact inputs or return Idle only when no peer effect began.
     /// Refused/Err retain original failure/cleanup and forbid automatic fallback.
-    /// `route` is never a private GNUnet wire field; copy retained inputs.
+    /// `route` is an increasing local correlation value and may have gaps.
+    /// It never appears in GNUnet frames. Copy inputs that outlive this call.
     fn start(
         &mut self,
         route: u64,
@@ -403,10 +409,16 @@ pub struct Report {
     /// Retired does not substitute for Quiesced or erase source uncertainty.
     pub peer_shutdown: Option<PeerShutdown>,
 }
-struct Peer<'id> {
-    client: ClientId<'id>,
-    framed: Framed<u64>,
-    control: bool,
+impl Report {
+    fn remember_fatal(&mut self, cause: &Arc<Error>) -> bool {
+        if !cause.fatal() {
+            return false;
+        }
+        if self.failure.is_none() {
+            self.failure = Some(cause.clone());
+        }
+        true
+    }
 }
 #[derive(Clone, Copy)]
 enum AdminKind {
@@ -446,12 +458,17 @@ enum PeerReply {
         metadata: LocalDeliveryMetadata,
     },
 }
+struct RetainedPeerReply<'id> {
+    route: Route<'id>,
+    frame: PeerReply,
+    ended: bool,
+}
 /// Caller-driven FS sockets, query state and original dependency owners.
 /// Index work is serialized on one bounded native thread; no payload collection
 /// or list snapshot is buffered. One globally serialized list walks entries in
 /// order while excluding index mutations, retaining only its current frame.
 pub struct Server<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter> {
-    peers: Vec<Option<Peer<'id>>>,
+    clients: Clients<'id>,
     protocol: Service<'id, 'slots, 'seen>,
     store: S,
     signer: L,
@@ -462,7 +479,6 @@ pub struct Server<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRo
     unix: UnixAccess,
     clock: Arc<dyn RuntimeClock>,
     accept: AcceptState,
-    cursor: usize,
     listener_cursor: usize,
     class_cursor: u8,
     lookup: Option<Lookup<'id>>,
@@ -472,11 +488,7 @@ pub struct Server<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRo
     maintenance: Option<Pending>,
     sign_client: Option<ClientId<'id>>,
     signed: Option<Location>,
-    routes: Vec<(u64, Route<'id>)>,
-    query_scratch: Vec<QueryId<'id>>,
-    route_serial: u64,
-    peer_reply: Option<(u64, PeerReply)>,
-    peer_reply_ended: bool,
+    peer_reply: Option<RetainedPeerReply<'id>>,
     peer_failed: bool,
     peer_shutdown_requested: bool,
     tick: Pin<Box<Sleep>>,
@@ -519,25 +531,17 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         limits
             .validate()
             .map_err(|e| Arc::new(Error::Protocol(e)))?;
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Arc::new(Error::Protocol(ProtocolError::Capacity)))?;
-        peers.resize_with(limits.clients, || None);
-        let mut routes = Vec::new();
-        routes
-            .try_reserve_exact(limits.route_slots)
-            .map_err(|_| Arc::new(Error::Protocol(ProtocolError::Capacity)))?;
+        if protocol.owned_routes() != 0 {
+            return Err(Arc::new(Error::Protocol(ProtocolError::Conflict)));
+        }
+        let clients = Clients::new(limits.clients, protocol.client_capacity())
+            .map_err(|error| Arc::new(Error::Protocol(error)))?;
         let next = Instant::now()
             .checked_add(limits.rescan_interval)
             .ok_or_else(|| Arc::new(Error::Protocol(ProtocolError::Overflow)))?;
-        let mut query_scratch = Vec::new();
-        query_scratch
-            .try_reserve_exact(protocol.query_capacity())
-            .map_err(|_| Arc::new(Error::Protocol(ProtocolError::Capacity)))?;
         let worker = Worker::start(ports.index, limits.index_queue)?;
         Ok(Self {
-            peers,
+            clients,
             protocol,
             store: ports.datastore,
             signer: ports.signer,
@@ -548,7 +552,6 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             unix,
             clock: ports.clock,
             accept: AcceptState::default(),
-            cursor: 0,
             listener_cursor: 0,
             class_cursor: 0,
             lookup: None,
@@ -558,11 +561,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             maintenance: None,
             sign_client: None,
             signed: None,
-            routes,
-            query_scratch,
-            route_serial: 0,
             peer_reply: None,
-            peer_reply_ended: false,
             peer_failed: false,
             peer_shutdown_requested: false,
             tick: Box::pin(tokio::time::sleep_until(next)),
@@ -604,55 +603,38 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         }
     }
     fn fault(&mut self, client: Option<u64>, cause: Arc<Error>, observe: &mut impl FnMut(Event)) {
-        if cause.fatal() {
-            if self.report.failure.is_none() {
-                self.report.failure = Some(cause.clone());
-            }
+        if self.report.remember_fatal(&cause) {
             self.request_shutdown();
         }
         observe(Event::Fault { client, cause });
     }
-    fn peer(&self, client: ClientId<'id>) -> Option<usize> {
-        self.peers
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.client == client))
-    }
     fn live(&self, lookup: Lookup<'id>) -> bool {
-        self.peer(lookup.client()).is_some() && self.protocol.descriptor(lookup.query_id()).is_ok()
+        self.clients.contains(lookup.client())
+            && self.protocol.descriptor(lookup.query_id()).is_ok()
     }
     fn ready(&self, client: ClientId<'id>) -> bool {
-        self.peer(client).is_some_and(|i| {
-            self.peers[i]
-                .as_ref()
-                .is_some_and(|p| p.framed.queued_frames() == 0)
-        })
+        self.clients.output_available(client)
     }
-    fn close_peer(&mut self, index: usize, observe: &mut impl FnMut(Event)) {
-        let Some(mut peer) = self.peers[index].take() else {
+    fn close_client(&mut self, client: ClientId<'id>, observe: &mut impl FnMut(Event)) {
+        let Some(mut peer) = self.clients.remove(client) else {
             return;
         };
         peer.framed.retire();
         self.accept.client_closed();
         self.report.closed = self.report.closed.saturating_add(1);
         observe(Event::ClientClosed(peer.client.value()));
-        let mut i = 0;
-        while i < self.routes.len() {
-            if self.routes[i].1.client() == peer.client {
-                let (serial, _) = self.routes.swap_remove(i);
-                if let Err(e) = self.router.cancel(serial) {
-                    self.fault(
-                        Some(peer.client.value()),
-                        Arc::new(Error::Route(e)),
-                        observe,
-                    );
-                }
-            } else {
-                i += 1;
-            }
+        if self
+            .peer_reply
+            .as_ref()
+            .is_some_and(|reply| reply.route.client() == peer.client)
+        {
+            self.peer_reply = None;
         }
         // The shared signer retains/drains the original operation. Closing
         // this FS peer cannot permanently disable signing for other clients.
-        if let Err(e) = self.protocol.disconnect(peer.client) {
+        if let Err(e) = self.cancel_routes(observe, |protocol, cancel| {
+            protocol.disconnect_with_routes(peer.client, cancel)
+        }) {
             self.fault(
                 Some(peer.client.value()),
                 Arc::new(Error::Protocol(e)),
@@ -660,21 +642,26 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             );
         }
     }
-    fn close_client(&mut self, client: ClientId<'id>, observe: &mut impl FnMut(Event)) {
-        if let Some(index) = self.peer(client) {
-            self.close_peer(index, observe);
-        }
-    }
     fn queue(&mut self, client: ClientId<'id>, frame: OwnedFrame) -> Result<(), Arc<Error>> {
-        let index = self
-            .peer(client)
-            .ok_or_else(|| Arc::new(Error::Protocol(ProtocolError::Stale)))?;
-        let peer = self.peers[index]
-            .as_mut()
-            .ok_or_else(|| Arc::new(Error::Protocol(ProtocolError::Stale)))?;
-        peer.framed
-            .enqueue_owned(frame, client.value(), Class::Ordinary)
-            .map_err(|r| Arc::new(Error::Protocol(r.reason)))
+        self.clients
+            .enqueue(client, frame)
+            .map_err(|error| Arc::new(Error::Protocol(error)))
+    }
+    fn queue_reply(
+        &mut self,
+        reply: PreparedReply<'id>,
+        mut frame: OwnedFrame,
+        original_prefix: usize,
+    ) -> Result<(), Arc<Error>> {
+        // Admission of the original block precedes cursor and seen changes.
+        frame
+            .replace_prefix(original_prefix, reply.prefix(), MAX_MESSAGE_SIZE)
+            .map_err(|error| Arc::new(Error::Protocol(error)))?;
+        self.queue(reply.client(), frame)?;
+        self.protocol
+            .commit_reply(reply)
+            .map_err(|error| Arc::new(Error::Protocol(error)))?;
+        Ok(())
     }
     fn release_done(
         &mut self,
@@ -688,24 +675,27 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         {
             return Ok(());
         }
-        let mut i = 0;
-        while i < self.routes.len() {
-            if self.routes[i].1.query_id() == query {
-                let (serial, route) = self.routes.swap_remove(i);
-                if let Err(e) = self.router.cancel(serial) {
-                    self.fault(
-                        Some(route.client().value()),
-                        Arc::new(Error::Route(e)),
-                        observe,
-                    );
-                }
-            } else {
-                i += 1;
+        let route = self
+            .protocol
+            .release(query)
+            .map_err(|e| Arc::new(Error::Protocol(e)))?;
+        if let Some(route) = route {
+            if self
+                .peer_reply
+                .as_ref()
+                .is_some_and(|reply| reply.route == route)
+            {
+                self.peer_reply = None;
+            }
+            if let Err(e) = self.router.cancel(route.value()) {
+                self.fault(
+                    Some(route.client().value()),
+                    Arc::new(Error::Route(e)),
+                    observe,
+                );
             }
         }
-        self.protocol
-            .release(query)
-            .map_err(|e| Arc::new(Error::Protocol(e)))
+        Ok(())
     }
     fn now(&self) -> Result<AbsoluteTime, Arc<Error>> {
         self.clock
@@ -716,10 +706,10 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
     fn poll_peer(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        slot: usize,
         observe: &mut impl FnMut(Event),
     ) -> Poll<()> {
-        let Some(peer) = self.peers[index].as_mut() else {
+        let Some((peer, turn)) = self.clients.poll_parts(slot) else {
             return Poll::Pending;
         };
         let client = peer.client;
@@ -734,7 +724,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             }
             Poll::Ready(Err(e)) => {
                 self.fault(Some(client.value()), Arc::new(Error::Io(e)), observe);
-                self.close_peer(index, observe);
+                self.close_client(client, observe);
                 return Poll::Ready(());
             }
         }
@@ -751,12 +741,12 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(Ok(ReadStep::Progress { .. })) => Poll::Ready(()),
                 Poll::Ready(Ok(ReadStep::Eof)) => {
-                    self.close_peer(index, observe);
+                    self.close_client(client, observe);
                     Poll::Ready(())
                 }
                 Poll::Ready(Err(error)) => {
                     self.fault(Some(client.value()), Arc::new(Error::Io(error)), observe);
-                    self.close_peer(index, observe);
+                    self.close_client(client, observe);
                     Poll::Ready(())
                 }
             };
@@ -770,11 +760,20 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 }
                 Err(e) => {
                     self.fault(Some(client.value()), Arc::new(Error::Protocol(e)), observe);
-                    self.close_peer(index, observe);
+                    self.close_client(client, observe);
                     return Poll::Ready(());
                 }
             };
-            if !matches!(request, Request::Search(_)) && peer.framed.queued_frames() != 0 {
+            let dependency = match request {
+                Request::Search(_) => None,
+                Request::LocSign { .. } => Some((Dependency::Signer, self.sign_client.is_none())),
+                Request::IndexStart { .. } | Request::IndexList | Request::Unindex { .. } => {
+                    Some((Dependency::Index, self.admin.is_none()))
+                }
+            };
+            if let Some((dependency, idle)) = dependency
+                && (peer.framed.queued_frames() != 0 || !turn.acquire(dependency, idle))
+            {
                 return Poll::Pending;
             }
             let result = match request {
@@ -790,39 +789,32 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                     key,
                     query,
                     file_length,
-                } => {
-                    if self.sign_client.is_some() {
-                        return Poll::Pending;
-                    }
-                    peer.framed
-                        .reserve(112, Class::Ordinary)
-                        .map_err(|e| Arc::new(Error::Protocol(e)))
-                        .and_then(|()| {
-                            self.signer
-                                .start(
-                                    Content {
-                                        key,
-                                        query,
-                                        size: file_length,
-                                    },
-                                    expiration,
-                                )
-                                .map_err(|e| Arc::new(Error::Port(e)))
-                        })
-                        .map(|()| {
-                            self.sign_client = Some(client);
-                            peer.control = true;
-                        })
-                }
+                } => peer
+                    .framed
+                    .reserve(112, Class::Ordinary)
+                    .map_err(|e| Arc::new(Error::Protocol(e)))
+                    .and_then(|()| {
+                        self.signer
+                            .start(
+                                Content {
+                                    key,
+                                    query,
+                                    size: file_length,
+                                },
+                                expiration,
+                            )
+                            .map_err(|e| Arc::new(Error::Port(e)))
+                    })
+                    .map(|()| {
+                        self.sign_client = Some(client);
+                        peer.control = true;
+                    }),
                 Request::IndexStart {
                     device,
                     inode,
                     file_id,
                     filename,
                 } => {
-                    if self.admin.is_some() {
-                        return Poll::Pending;
-                    }
                     let mut path = Vec::new();
                     let prepared = path
                         .try_reserve_exact(filename.len())
@@ -856,9 +848,6 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                         })
                 }
                 Request::IndexList => {
-                    if self.admin.is_some() {
-                        return Poll::Pending;
-                    }
                     self.admin = Some(Admin {
                         client,
                         kind: AdminKind::List,
@@ -869,38 +858,31 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                     peer.control = true;
                     Ok(())
                 }
-                Request::Unindex { file_id } => {
-                    if self.admin.is_some() {
-                        return Poll::Pending;
-                    }
-                    peer.framed
-                        .reserve(4, Class::Ordinary)
-                        .map_err(|e| Arc::new(Error::Protocol(e)))
-                        .and_then(|()| self.worker.submit(Task::Remove(file_id)))
-                        .map(|job| {
-                            self.admin = Some(Admin {
-                                client,
-                                kind: AdminKind::Remove,
-                                after: None,
-                                pending: Some(job),
-                                output: None,
-                            });
-                            peer.control = true;
-                            self.report.index_operations =
-                                self.report.index_operations.saturating_add(1);
-                        })
-                }
+                Request::Unindex { file_id } => peer
+                    .framed
+                    .reserve(4, Class::Ordinary)
+                    .map_err(|e| Arc::new(Error::Protocol(e)))
+                    .and_then(|()| self.worker.submit(Task::Remove(file_id)))
+                    .map(|job| {
+                        self.admin = Some(Admin {
+                            client,
+                            kind: AdminKind::Remove,
+                            after: None,
+                            pending: Some(job),
+                            output: None,
+                        });
+                        peer.control = true;
+                        self.report.index_operations =
+                            self.report.index_operations.saturating_add(1);
+                    }),
             };
             match result {
                 Ok(()) => {
-                    if let Some(p) = &mut self.peers[index] {
-                        p.framed.release_frame();
-                    }
-                    cx.waker().wake_by_ref();
+                    peer.framed.release_frame();
                 }
                 Err(error) => {
                     self.fault(Some(client.value()), error, observe);
-                    self.close_peer(index, observe);
+                    self.close_client(client, observe);
                 }
             }
             return Poll::Ready(());
@@ -909,15 +891,40 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(ReadStep::Progress { .. })) => Poll::Ready(()),
             Poll::Ready(Ok(ReadStep::Eof)) => {
-                self.close_peer(index, observe);
+                self.close_client(client, observe);
                 Poll::Ready(())
             }
             Poll::Ready(Err(e)) => {
                 self.fault(Some(client.value()), Arc::new(Error::Io(e)), observe);
-                self.close_peer(index, observe);
+                self.close_client(client, observe);
                 Poll::Ready(())
             }
         }
+    }
+    fn poll_clients(&mut self, cx: &mut Context<'_>, observe: &mut impl FnMut(Event)) -> Poll<()> {
+        if self.clients.last().is_none() {
+            return Poll::Pending;
+        }
+        self.clients.begin(cx.waker(), |dependency| {
+            !self.closing
+                && match dependency {
+                    Dependency::Index => self.admin.is_none(),
+                    Dependency::Signer => self.sign_client.is_none(),
+                }
+        });
+        while let Some((slot, wake)) = self.clients.pop() {
+            if self
+                .poll_peer(&mut Context::from_waker(&wake), slot, observe)
+                .is_ready()
+            {
+                self.clients.reschedule(slot);
+                return Poll::Ready(());
+            }
+        }
+        if self.clients.has_ready() {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
     }
     fn poll_accept(
         &mut self,
@@ -925,12 +932,13 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         listeners: &[Listener<'_>],
         observe: &mut impl FnMut(Event),
     ) -> Poll<Progress> {
-        if self.closing || !self.accept.ready() {
+        if self.closing
+            || !self.accept.ready()
+            || self.clients.is_full()
+            || self.protocol.next_client_slot().is_none()
+        {
             return Poll::Pending;
         }
-        let Some(slot) = self.peers.iter().position(Option::is_none) else {
-            return Poll::Pending;
-        };
         for offset in 0..listeners.len() {
             let index = (self.listener_cursor + offset) % listeners.len();
             match listeners[index].poll_canonical_connection(cx) {
@@ -969,19 +977,10 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                             return Poll::Ready(Progress::Activity);
                         }
                     };
-                    let client = match self.protocol.connect() {
-                        Ok(c) => c,
-                        Err(e) => {
-                            drop(framed);
-                            self.fault(None, Arc::new(Error::Protocol(e)), observe);
-                            return Poll::Ready(Progress::Activity);
-                        }
-                    };
-                    self.peers[slot] = Some(Peer {
-                        client,
-                        framed,
-                        control: false,
-                    });
+                    if let Err(error) = self.clients.attach(&mut self.protocol, framed) {
+                        self.fault(None, Arc::new(Error::Protocol(error)), observe);
+                        return Poll::Ready(Progress::Activity);
+                    }
                     self.report.accepted = self.report.accepted.saturating_add(1);
                     return Poll::Ready(Progress::Accepted);
                 }
@@ -1028,8 +1027,8 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                     return Poll::Pending;
                 }
             }
-            for i in 0..self.peers.len() {
-                self.close_peer(i, observe);
+            while let Some(client) = self.clients.last() {
+                self.close_client(client, observe);
             }
             // Retain an already-admitted exact REMOVE through its finite
             // original deadline. Closing its MQ must not erase uncertainty.
@@ -1060,7 +1059,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 self.peer_reply = None;
                 self.sign_client = None;
                 self.signed = None;
-                self.routes.clear();
+                self.protocol.park_peer_routes(None, |_| {});
                 self.ports_closed = true;
             }
             if self.admin.is_none() && self.local.is_none() && self.maintenance.is_none() {
@@ -1072,23 +1071,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         if self.tick.as_mut().poll(cx).is_pending() {
             return Poll::Pending;
         }
-        // Only copy small authorities, never file lists or result payloads.
-        let mut ids = std::mem::take(&mut self.query_scratch);
-        ids.clear();
-        ids.extend(self.protocol.query_ids());
-        for query in ids.iter().copied() {
-            if !self.routes.iter().any(|(_, r)| r.query_id() == query) {
-                match self.protocol.retry_route(query) {
-                    Ok(()) | Err(ProtocolError::InvalidInput | ProtocolError::WouldBlock) => {}
-                    Err(e) => self.fault(None, Arc::new(Error::Protocol(e)), observe),
-                }
-            }
-            match self.protocol.rescan(query) {
-                Ok(()) | Err(ProtocolError::InvalidInput | ProtocolError::WouldBlock) => {}
-                Err(e) => self.fault(None, Arc::new(Error::Protocol(e)), observe),
-            }
-        }
-        self.query_scratch = ids;
+        self.protocol.rescan_queries();
         if self.maintenance.is_none() {
             match self.worker.submit(Task::CollectGarbage) {
                 Ok(job) => {
@@ -1148,18 +1131,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 2 => self.poll_admin(cx, observe).map(|()| Progress::Activity),
                 3 => self.poll_sign(cx, observe).map(|()| Progress::Activity),
                 4 => self.poll_routes(cx, observe).map(|()| Progress::Activity),
-                5 => {
-                    let mut ready = Poll::Pending;
-                    for offset in 0..self.peers.len() {
-                        let i = (self.cursor + offset) % self.peers.len();
-                        if self.poll_peer(cx, i, observe).is_ready() {
-                            self.cursor = (i + 1) % self.peers.len();
-                            ready = Poll::Ready(Progress::Activity);
-                            break;
-                        }
-                    }
-                    ready
-                }
+                5 => self.poll_clients(cx, observe).map(|()| Progress::Activity),
                 _ => self.poll_accept(cx, listeners, observe),
             };
             if let Poll::Ready(p) = progress {
@@ -1207,9 +1179,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
 }
 impl<S: StorePort, L: LocationSigner, R: PeerRouter> Drop for Server<'_, '_, '_, S, L, R> {
     fn drop(&mut self) {
-        for peer in self.peers.iter_mut().flatten() {
-            peer.framed.retire();
-        }
+        self.clients.retire_all();
         let _store = self.store.close();
         self.signer.close();
         let _peers = self.router.close();

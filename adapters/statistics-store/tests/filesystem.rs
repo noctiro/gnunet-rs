@@ -216,7 +216,9 @@ fn actual_snapshot_matches_original_c_save_and_exports_for_c_inject()
         2,
     )?;
     update(&mut core, a, 5, 3)?;
-    assert_eq!(store.save(&core, &mut [0; 64])?.records, 3);
+    // The staging buffer spans part of the official stream, including a
+    // boundary between the second and third records.
+    assert_eq!(store.save(&core, &mut [0; 41])?.records, 3);
     assert_eq!(
         fs::read(destination)?,
         include_bytes!("fixtures/snapshot.bin")

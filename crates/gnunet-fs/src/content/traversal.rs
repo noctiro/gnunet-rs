@@ -1,6 +1,7 @@
 //! Authenticated nodes and caller-driven bounded depth-first range traversal.
 use super::{
-    BlockKey, CHK_BYTES, Content, Layout, MAX_TREE_LEVELS, Node, TAG_BYTES, open_data, read_key,
+    BlockKey, CHK_BYTES, Content, Layout, MAX_TREE_LEVELS, Node, TAG_BYTES, open_data,
+    open_data_in_place, read_key,
 };
 use core::ops::Range;
 use gnunet_types::Error;
@@ -47,14 +48,30 @@ impl NodeRef {
         ciphertext: &[u8],
         output: &'a mut [u8],
     ) -> Result<OpenedNode<'a>, Error> {
-        if ciphertext.len() != self.node.plaintext_bytes() + TAG_BYTES {
-            return Err(Error::Malformed);
-        }
+        self.check_size(ciphertext.len())?;
         let plaintext = open_data(self.key, ciphertext, output)?;
         Ok(OpenedNode {
             reference: self,
             plaintext,
         })
+    }
+
+    /// Authenticate and decrypt the exact owned node in place. A successful
+    /// parent authenticates child references, not their contents.
+    pub fn open_in_place(self, block: &mut [u8]) -> Result<OpenedNode<'_>, Error> {
+        self.check_size(block.len())?;
+        let plaintext = open_data_in_place(self.key, block)?;
+        Ok(OpenedNode {
+            reference: self,
+            plaintext,
+        })
+    }
+
+    fn check_size(self, len: usize) -> Result<(), Error> {
+        if len != self.node.plaintext_bytes() + TAG_BYTES {
+            return Err(Error::Malformed);
+        }
+        Ok(())
     }
 }
 

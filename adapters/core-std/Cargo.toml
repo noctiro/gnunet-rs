@@ -7,13 +7,13 @@ license.workspace = true
 
 [dependencies]
 gnunet-service-startup.workspace = true
-gnunet-core.workspace = true
-gnunet-wire.workspace = true
+gnunet-core = { workspace = true, features = ["alloc"] }
+gnunet-wire = { workspace = true, features = ["shared-frame"] }
 gnunet-client.workspace = true
 gnunet-crypto.workspace = true
 gnunet-pils = { path = "../../crates/gnunet-pils", default-features = false }
 gnunet-pils-host = { path = "../pils-std", default-features = false }
-gnunet-hello.workspace = true
+gnunet-hello = { workspace = true, features = ["alloc"] }
 gnunet-types.workspace = true
 gnunet-config.workspace = true
 gnunet-service-runtime.workspace = true

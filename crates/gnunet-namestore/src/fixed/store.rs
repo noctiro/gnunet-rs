@@ -1,6 +1,6 @@
 //! Scoped STORE preparation, durable after-image publication and settlement.
 
-use super::{Body, Hint, Inventory, Label, LabelScratch, Owner, Row, RowRef, checked_time, query};
+use super::{Body, Hint, Inventory, Label, LabelScratch, Owner, Row, RowRef, checked_time};
 use crate::{Code, RecordType, SecretKey, SecretKeyView, policy};
 use gnunet_gnsrecord::{RECORD_HEADER_LEN, validate_authoritative_iter};
 use gnunet_types::Error;
@@ -450,11 +450,15 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
                 .map(|row| row.records.view())
                 .transpose()?,
         };
-        if set.records.count() == 0 && !previous.map_or(Ok(false), has_ordinary_records)? {
+        if set.records.count() == 0
+            && !previous.map_or(Ok(false), |records| {
+                policy::has_non_tombstone(records.records())
+            })?
+        {
             return Ok(Some(Code::RECORD_NOT_FOUND));
         }
         let expiry = previous.map_or(Ok(0), |records| {
-            query::public_expiry(label.bytes(), records, now, &mut stage.indices)
+            policy::public_expiry(label.bytes(), records.records(), now, &mut stage.indices)
         })?;
 
         let existed = previous.is_some();
@@ -588,15 +592,6 @@ impl<const R: usize, const D: usize> Owner<'_, R, D> {
     }
 }
 
-pub(super) fn has_ordinary_records(records: Records<'_>) -> Result<bool, Error> {
-    for item in records.records().iter() {
-        if item?.record_type != RecordType::TOMBSTONE {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn prepare_body<const D: usize>(
     label: &[u8],
     records: Records<'_>,
@@ -628,7 +623,7 @@ fn prepare_body<const D: usize>(
             }
         }
     }
-    let expires = query::expiration_at_offsets(writer.records(), &mut indices[..used], now)?;
+    let expires = policy::expiration_at_offsets(writer.records(), &mut indices[..used], now)?;
     if floor > expires && floor >= now {
         writer.push(policy::tombstone(floor))?;
     }

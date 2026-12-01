@@ -2,5 +2,9 @@
   "version": "6.1.0.31",
   "api": 23,
   "archive": "https://mirrors.huaweicloud.com/openharmony/os/6.1-Release/ohos-sdk-windows_linux-public.tar.gz",
-  "sha256": "b833b75a64ee46bbd7880921abbb49b733ec5c8171b6684c9b524d57f624cee0"
+  "sha256": "b833b75a64ee46bbd7880921abbb49b733ec5c8171b6684c9b524d57f624cee0",
+  "applicationTools": {
+    "archive": "https://repo.huaweicloud.com/harmonyos/ohpm/5.1.0/commandline-tools-linux-x64-5.1.0.840.zip",
+    "sha256": "1dcefa4741dc289277560b2802040e0c45b433898d8db453d711d5376e0478f1"
+  }
 }

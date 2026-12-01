@@ -9,11 +9,12 @@ use std::{io, time::Duration};
 /// Explicit independent native/source limits, never new protocol fields.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Fixed original logical/debt metadata slots.
+    /// Maximum original logical/debt rows. A dedicated monitor needs only one.
     pub operations: usize,
     /// Maximum incoming/outgoing official frame size.
     pub frame_bytes: usize,
-    /// Total original request/filter bytes retained outside the physical FIFO.
+    /// Total charged original START bytes. STORE stays charged through queueing
+    /// until the whole request is written or retired.
     pub source_bytes: usize,
     /// Retained immutable physical output records and bytes.
     pub output: Budget,
@@ -57,9 +58,6 @@ impl Limits {
         {
             return Err(ProtocolError::Capacity);
         }
-        self.operations
-            .checked_add(1)
-            .ok_or(ProtocolError::Capacity)?;
         Ok(())
     }
 }
@@ -167,7 +165,7 @@ pub enum RecordPhase {
     /// Live monitor notification after this MQ's actual SYNC.
     Live,
 }
-/// An original opaque cache record copied before logical credit is consumed.
+/// An original opaque cache record owned before logical credit is consumed.
 pub struct Observation<'a> {
     pub(crate) epoch: Epoch<'a>,
     pub(crate) operation: Operation<'a>,

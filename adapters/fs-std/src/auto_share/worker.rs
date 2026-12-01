@@ -14,6 +14,7 @@ use crate::{
     },
 };
 use std::{
+    ffi::OsStr,
     fs::File,
     path::PathBuf,
     sync::{
@@ -25,10 +26,39 @@ use std::{
 };
 use tokio::sync::oneshot;
 pub(super) struct NamedTask {
-    pub name: Vec<u8>,
-    pub task: publication::Task,
-    pub uri: Vec<u8>,
-    pub target: Vec<u8>,
+    pub binding: TaskRef,
+    pub task: publication::ParkedTask,
+    pub phase: publication::Phase,
+    pub uncertain: bool,
+}
+impl NamedTask {
+    pub fn park(binding: TaskRef, task: publication::Task) -> Self {
+        let status = task.status();
+        Self {
+            binding,
+            task: task.park(),
+            phase: status.phase,
+            uncertain: super::runner::uncertain(status),
+        }
+    }
+    fn prepared(
+        name: Vec<u8>,
+        task: publication::ParkedTask,
+        uri: Vec<u8>,
+        target: Vec<u8>,
+    ) -> Self {
+        Self {
+            binding: TaskRef {
+                name,
+                id: *task.task_id(),
+                uri,
+                target,
+            },
+            task,
+            phase: publication::Phase::Ready,
+            uncertain: false,
+        }
+    }
 }
 pub(super) struct Group {
     pub tasks: Vec<NamedTask>,
@@ -61,6 +91,7 @@ pub(super) struct Load {
 }
 enum Job {
     Load(Box<Load>),
+    Activate(Box<publication::ParkedTask>),
     Scan {
         root: PathBuf,
         root_id: crate::FileIdentity,
@@ -76,6 +107,7 @@ enum Job {
 enum Value {
     Scan(Snapshot),
     Group(Group),
+    Task(Box<publication::Task>),
     Size(u64),
 }
 struct Request {
@@ -154,7 +186,7 @@ fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<G
         keywords,
         content_uri,
         metadata,
-        directory_sync: _,
+        ..
     } = prepared;
     let mut tasks = Vec::new();
     tasks
@@ -165,12 +197,12 @@ fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<G
                 .ok_or(Error::Binding("prepared task count overflow"))?,
         )
         .map_err(|_| Error::Binding("prepared task table allocation"))?;
-    tasks.push(NamedTask {
-        name: b"content".to_vec(),
-        task: content,
-        uri: content_uri.clone(),
-        target: content_uri.clone(),
-    });
+    tasks.push(NamedTask::prepared(
+        b"content".to_vec(),
+        content.park(),
+        content_uri.clone(),
+        content_uri.clone(),
+    ));
     for keyword in keywords {
         let name = keyword.name.as_os_str().as_encoded_bytes();
         super::component(name)?;
@@ -190,18 +222,18 @@ fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<G
         ) {
             return Err(Error::Binding("prepared keyword artifact mismatch"));
         }
-        tasks.push(NamedTask {
-            name: owned,
-            task: keyword.task,
-            uri: keyword.uri,
-            target: keyword.target,
-        });
+        tasks.push(NamedTask::prepared(
+            owned,
+            keyword.task,
+            keyword.uri,
+            keyword.target,
+        ));
     }
     let mut retained = Vec::new();
     retained
         .try_reserve_exact(metadata.len())
         .map_err(|_| Error::Binding("metadata binding allocation"))?;
-    for artifact in &metadata {
+    for artifact in metadata {
         super::component(artifact.name.as_os_str().as_encoded_bytes())?;
         if artifact.relative.is_absolute()
             || artifact
@@ -217,25 +249,15 @@ fn prepare(request: Preparation, buffers: &mut Buffers, stop: &Stop) -> Result<G
         ) {
             return Err(Error::Binding("prepared metadata target mismatch"));
         }
-        let _parsed = gnunet_fs::metadata::decode_uncompressed(
-            &artifact.wire,
-            gnunet_fs::metadata::Limits {
-                max_coded_bytes: request.policy.metadata.max_metadata_bytes,
-                max_plain_bytes: request.policy.metadata.max_metadata_bytes,
-                max_entries: request.policy.metadata.max_metadata_items,
-            },
-            gnunet_fs::metadata::Mode::Strict,
-        )
-        .map_err(|_| Error::Binding("prepared metadata encoding"))?;
-        let mut hash = gnunet_crypto::Hash512State::new();
-        hash.update(&artifact.wire);
+        let hash = artifact.digest();
+        let bytes = artifact.wire_bytes();
         retained.push(MetadataRef {
-            name: artifact.name.as_os_str().as_encoded_bytes().to_vec(),
+            name: artifact.name.into_os_string().into_encoded_bytes(),
             relative: crate::input_tree::protocol_path(&artifact.relative)
                 .map_err(super::ScanError::from)?,
-            target: artifact.target.clone(),
-            hash: hash.finish(),
-            bytes: artifact.wire.len(),
+            target: artifact.target,
+            hash,
+            bytes,
         });
     }
     if !matches!(
@@ -283,6 +305,10 @@ impl Worker {
                     } else {
                         match request.job {
                             Job::Load(job) => load(*job, &cancellation).map(Value::Group),
+                            Job::Activate(task) => task
+                                .activate()
+                                .map(|task| Value::Task(Box::new(task)))
+                                .map_err(Error::Task),
                             Job::Scan {
                                 root,
                                 root_id,
@@ -378,6 +404,15 @@ impl Worker {
         match self.call(Job::Load(Box::new(request))).await? {
             Value::Group(group) => Ok(group),
             _ => Err(Error::Binding("wrong restore worker result")),
+        }
+    }
+    pub async fn activate(
+        &mut self,
+        task: publication::ParkedTask,
+    ) -> Result<publication::Task, Error> {
+        match self.call(Job::Activate(Box::new(task))).await? {
+            Value::Task(task) => Ok(*task),
+            _ => Err(Error::Binding("wrong original task activation result")),
         }
     }
     pub async fn size(&mut self, path: PathBuf, limits: Limits) -> Result<u64, Error> {
@@ -506,17 +541,15 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
     let root = InputDir::open(&request.path).map_err(super::ScanError::from)?;
     let original = identity(root.descriptor())?;
     let members = restore_members(&request, &root, stop)?;
-    // A restored group may retain many WALs. Charge the whole original collection
-    // before any Task allocates its decoded record/plan tables.
+    let directory = gnunet_native::filesystem::Directory::from_file(root.descriptor())?;
+    // Bound aggregate recovery work and record indexes before loading any plan.
     let mut wal_total = 0u64;
     for t in &request.tasks {
         if stop.requested() {
             return Err(super::ScanError::Stopped.into());
         }
-        let dir = InputDir::open(request.path.join(super::component(&t.name)?))
-            .map_err(super::ScanError::from)?;
-        let file = gnunet_native::filesystem::Directory::from_file(dir.descriptor())?
-            .open_file(std::ffi::OsStr::new("records.wal"))?;
+        let dir = directory.open_directory(super::component(&t.name)?.as_ref())?;
+        let file = dir.open_file(OsStr::new("records.wal"))?;
         let m = file.metadata()?;
         if !m.is_file() {
             return Err(Error::Binding("restored task WAL not regular"));
@@ -524,69 +557,41 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
         wal_total = wal_total
             .checked_add(m.len())
             .filter(|n| *n <= request.limits.preparation.max_group_plan_bytes as u64)
-            .ok_or(Error::Binding("restored group WAL memory budget"))?;
+            .ok_or(Error::Binding("restored group WAL budget"))?;
     }
     let mut tasks = Vec::new();
     tasks
         .try_reserve_exact(request.tasks.len())
         .map_err(|_| Error::Binding("restore task allocation"))?;
-    for (index, t) in request.tasks.into_iter().enumerate() {
-        if stop.requested() {
-            return Err(super::ScanError::Stopped.into());
-        }
-        let task = publication::Task::open(
-            request.path.join(super::component(&t.name)?),
-            request.limits.publication.storage,
-        )
-        .map_err(Error::Task)?;
-        if task.task_id() != &t.id {
-            return Err(Error::Binding("restored task id not original"));
-        }
-        let root_content = match &task.manifest().plan.artifact {
-            publication::plan::Artifact::File(c)
-            | publication::plan::Artifact::IndexedFile { content: c, .. } => Some(*c),
-            publication::plan::Artifact::Tree(tree) => Some(tree.root),
-            publication::plan::Artifact::Keywords {
-                query_uri,
-                target_uri,
-                ..
-            } if index > 0 && query_uri == &t.uri && target_uri == &t.target => None,
-            _ => return Err(Error::Binding("restored task artifact mismatch")),
-        };
-        if let Some(content) = root_content
-            && (index != 0
-                || t.name != b"content"
-                || t.uri != request.uri
-                || t.target != request.uri
-                || !matches!(gnunet_fs::Uri::parse(&request.uri,request.limits.publication.plan.ublock.uri)?,gnunet_fs::Uri::Content(c) if c==content))
-        {
-            return Err(Error::Binding("restored content CHK mismatch"));
-        }
-        tasks.push(NamedTask {
-            name: t.name,
-            task,
-            uri: t.uri,
-            target: t.target,
-        });
-    }
-    if tasks.is_empty() {
-        return Err(Error::Binding("restored group has no content"));
-    }
-    let objects = match &tasks[0].task.manifest().plan.artifact {
-        publication::plan::Artifact::File(_) | publication::plan::Artifact::IndexedFile { .. } => 1,
-        publication::plan::Artifact::Tree(tree) => tree.objects.len(),
+    let mut bindings = request.tasks.into_iter();
+    let root_ref = bindings
+        .next()
+        .ok_or(Error::Binding("restored group has no content"))?;
+    let content_task = open_task(&directory, &root_ref, request.limits, stop)?;
+    let artifact = &content_task.manifest().plan.artifact;
+    let (content, objects) = match artifact {
+        publication::plan::Artifact::File(c)
+        | publication::plan::Artifact::IndexedFile { content: c, .. } => (*c, 1),
+        publication::plan::Artifact::Tree(tree) => (tree.root, tree.objects.len()),
         _ => return Err(Error::Binding("missing restored content")),
     };
+    if root_ref.name != b"content"
+        || root_ref.uri != request.uri
+        || root_ref.target != request.uri
+        || !matches!(gnunet_fs::Uri::parse(&request.uri, request.limits.publication.plan.ublock.uri)?, gnunet_fs::Uri::Content(c) if c == content)
+    {
+        return Err(Error::Binding("restored content CHK mismatch"));
+    }
     if request.metadata.len() != objects {
         return Err(Error::Binding("incomplete original metadata collection"));
     }
-    for m in &request.metadata {
+    let mut bytes = Vec::new();
+    for (ordinal, m) in request.metadata.iter().enumerate() {
         if stop.requested() {
             return Err(super::ScanError::Stopped.into());
         }
         metadata_relative(&m.relative)?;
-        let file = gnunet_native::filesystem::Directory::from_file(root.descriptor())?
-            .open_file(super::component(&m.name)?.as_ref())?;
+        let file = directory.open_file(super::component(&m.name)?.as_ref())?;
         let stat = file.metadata()?;
         if !stat.is_file()
             || stat.len() != m.bytes as u64
@@ -594,14 +599,16 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
         {
             return Err(Error::Binding("restored metadata length/type"));
         }
-        let mut bytes = Vec::new();
+        let read_limit = m
+            .bytes
+            .checked_add(1)
+            .ok_or(Error::Binding("restored metadata length overflow"))?;
+        bytes.clear();
         bytes
-            .try_reserve_exact(m.bytes + 1)
+            .try_reserve_exact(read_limit)
             .map_err(|_| Error::Binding("metadata restore allocation"))?;
-        file.take(m.bytes as u64 + 1).read_to_end(&mut bytes)?;
-        let mut hash = gnunet_crypto::Hash512State::new();
-        hash.update(&bytes);
-        if bytes.len() != m.bytes || hash.finish() != m.hash {
+        file.take(read_limit as u64).read_to_end(&mut bytes)?;
+        if bytes.len() != m.bytes || gnunet_crypto::hash512(&bytes) != m.hash {
             return Err(Error::Binding("restored metadata bytes not original"));
         }
         gnunet_fs::metadata::decode_uncompressed(
@@ -619,20 +626,34 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
                 gnunet_fs::Uri::Content(c) => c,
                 _ => return Err(Error::Binding("restored metadata target CHK")),
             };
-        let matches = match &tasks[0].task.manifest().plan.artifact {
+        // Prepared artifact descriptors and the original manifest share postorder.
+        let matches = match artifact {
             publication::plan::Artifact::File(c)
             | publication::plan::Artifact::IndexedFile { content: c, .. } => {
                 m.relative.is_empty() && *c == content
             }
             publication::plan::Artifact::Tree(tree) => tree
                 .objects
-                .iter()
-                .any(|o| o.path == m.relative && o.content == content),
+                .get(ordinal)
+                .is_some_and(|o| o.path == m.relative && o.content == content),
             _ => false,
         };
         if !matches {
             return Err(Error::Binding("restored metadata object binding"));
         }
+    }
+    drop(bytes);
+    tasks.push(NamedTask::park(root_ref, content_task));
+    for reference in bindings {
+        let task = open_task(&directory, &reference, request.limits, stop)?;
+        if !matches!(
+            &task.manifest().plan.artifact,
+            publication::plan::Artifact::Keywords { query_uri, target_uri, .. }
+                if query_uri == &reference.uri && target_uri == &reference.target
+        ) {
+            return Err(Error::Binding("restored task artifact mismatch"));
+        }
+        tasks.push(NamedTask::park(reference, task));
     }
     // No member may have appeared/disappeared while the original recovery set
     // was opened; child WAL recovery does not change the immediate group names.
@@ -647,4 +668,22 @@ fn load(request: Load, stop: &Stop) -> Result<Group, Error> {
         bytes: request.bytes,
         metadata: request.metadata,
     })
+}
+
+fn open_task(
+    parent: &gnunet_native::filesystem::Directory,
+    reference: &TaskRef,
+    limits: Limits,
+    stop: &Stop,
+) -> Result<publication::Task, Error> {
+    if stop.requested() {
+        return Err(super::ScanError::Stopped.into());
+    }
+    let name = super::component(&reference.name)?;
+    let task = publication::Task::open_at(parent.as_file(), &name, limits.publication.storage)
+        .map_err(Error::Task)?;
+    if task.task_id() != &reference.id {
+        return Err(Error::Binding("restored task id not original"));
+    }
+    Ok(task)
 }

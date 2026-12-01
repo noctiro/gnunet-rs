@@ -271,6 +271,29 @@ pub struct ClientPut<'a> {
     pub block: &'a [u8],
 }
 
+impl ClientPut<'_> {
+    /// Encode the fixed response prefix for a separately owned block. The
+    /// common header declares the length including that unchanged block.
+    ///
+    /// # Errors
+    /// Invalid fields, an oversized block or inadequate output leave it unchanged.
+    pub fn encode_prefix(self, output: &mut [u8]) -> Result<usize, Error> {
+        let size = Response::Put(self).encoded_len()?;
+        let prefix = output.get_mut(..CLIENT_PUT_PREFIX).ok_or(Error::Capacity)?;
+        MessageHeader::from_total_size(mt::FS_PUT, size)?.encode(prefix)?;
+        self.write_fields(prefix);
+        Ok(CLIENT_PUT_PREFIX)
+    }
+
+    fn write_fields(self, output: &mut [u8]) {
+        output[4..8].copy_from_slice(&self.block_type.value().to_be_bytes());
+        output[8..16].copy_from_slice(&self.expiration.to_be_bytes());
+        output[16..24].copy_from_slice(&self.last_transmission.to_be_bytes());
+        output[24..28].copy_from_slice(&self.num_transmissions.to_be_bytes());
+        output[28..32].copy_from_slice(&self.respect_offered.to_be_bytes());
+    }
+}
+
 /// A local service response. Unknown well-framed future codes are retained;
 /// known local requests and P2P GET cannot be decoded as responses.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -373,11 +396,7 @@ impl<'a> Response<'a> {
         let b = prepare(kind, n, output)?;
         match self {
             Self::Put(put) => {
-                b[4..8].copy_from_slice(&put.block_type.value().to_be_bytes());
-                b[8..16].copy_from_slice(&put.expiration.to_be_bytes());
-                b[16..24].copy_from_slice(&put.last_transmission.to_be_bytes());
-                b[24..28].copy_from_slice(&put.num_transmissions.to_be_bytes());
-                b[28..32].copy_from_slice(&put.respect_offered.to_be_bytes());
+                put.write_fields(b);
                 b[CLIENT_PUT_PREFIX..].copy_from_slice(put.block);
             }
             Self::LocSignature {

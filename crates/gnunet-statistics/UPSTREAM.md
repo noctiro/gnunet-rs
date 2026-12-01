@@ -4,7 +4,8 @@ Baseline: GNUnet v0.29.1, commit
 `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`. The authoritative implementation
 is `src/service/statistics/gnunet-service-statistics.c`; IPC structures are in
 `statistics.h`. This crate implements their business state with explicit finite
-capacities, without allocation, unsafe code, sockets or filesystem I/O.
+capacities and no unsafe code, sockets or filesystem I/O. Fixed tables require
+no heap allocation; allocated deployments grow within configured limits.
 
 ## Reference behavior
 
@@ -24,11 +25,15 @@ flag bits, and moves its row to the front of its subsystem's list.
 
 GET's empty subsystem/name are independent wildcards. It returns unset rows too,
 in the C implementation's newest-subsystem-first and current row-list order,
-then exactly one END. The iterator borrows the state; a host transport must
-finish or abandon enumeration before the next mutation. WATCH uses exact names,
-including empty names, and connection-local IDs starting at zero. Duplicate
-watches are separate subscriptions. Nonzero values notify immediately; zero
-values do not. The first SET of an unset watched row notifies even for zero.
+then exactly one END. The allocation-free iterator borrows the state until it
+finishes. Allocated deployments can freeze the ordered results for a connection:
+each entry stores the original wire UID and value and borrows the stable row
+name when encoded. END admission or disconnect releases the snapshot.
+
+WATCH uses exact names, including empty names, and connection-local IDs
+starting at zero. Duplicate watches are separate subscriptions. Nonzero values
+notify immediately; zero values do not. The first SET of an unset watched row
+notifies even for zero.
 Subsequent equal values are suppressed independently for each subscription.
 Changing only persistence produces no notification.
 

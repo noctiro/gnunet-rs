@@ -1,164 +1,136 @@
 //! Persistent bounded stream cursors. No submitted byte is owned by a future.
-use crate::{HostError, Limits};
-use gnunet_resolver_service_core::owner::ClientId;
+use crate::Limits;
+use gnunet_resolver_service_core::owner::Output;
 pub(crate) use gnunet_service_runtime::connection::Connection as Stream;
+use gnunet_service_runtime::framing::{FrameReadError, FrameReader, ReadStep};
 use gnunet_types::Error;
-use gnunet_wire::official::MessageHeader;
 use std::{
+    collections::VecDeque,
     io,
-    pin::Pin,
-    task::{Context, Poll},
-    time::Duration,
+    task::{Context, Poll, ready},
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    time::Instant,
-};
-fn interrupted<T>(p: Poll<io::Result<T>>, cx: &Context<'_>) -> Poll<io::Result<T>> {
-    match p {
-        Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-        p => p,
-    }
-}
-pub(crate) fn bytes(n: usize, initialize: bool) -> Result<Vec<u8>, Error> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
-    if initialize {
-        v.resize(n, 0)
-    }
-    Ok(v)
-}
+
+const IDLE_TX_REUSE_BYTES: usize = 4 * 1024;
+
 pub(crate) enum Step {
-    Activity,
-    Frame,
+    Progress { frame_ready: bool },
+    BufferedFrame,
     Eof,
 }
 pub(crate) struct Session {
-    pub stream: Stream,
-    pub client: ClientId,
-    pub rx: Vec<u8>,
-    pub used: usize,
-    pub expected: usize,
-    pub tx: Vec<u8>,
-    pub sent: usize,
-    pub idle: Option<Instant>,
+    rx: FrameReader,
+    // Responses lose their effect identity on admission. Only the FIFO bytes
+    // remain, so a ring needs neither a frame allocation nor a cursor per reply.
+    tx: VecDeque<u8>,
 }
 impl Session {
-    pub fn new(stream: Stream, client: ClientId, l: Limits) -> Result<Self, Error> {
+    pub fn new(stream: Stream, l: Limits) -> Result<Self, Error> {
         Ok(Self {
-            stream,
-            client,
-            rx: bytes(l.max_frame_bytes, true)?,
-            used: 0,
-            expected: 4,
-            tx: bytes(l.max_pending_bytes, false)?,
-            sent: 0,
-            idle: deadline(l.idle_timeout)?,
+            rx: FrameReader::new(stream, l.max_frame_bytes, l.io_slice_bytes)?,
+            tx: VecDeque::new(),
         })
     }
     pub fn pending(&self) -> usize {
-        self.tx.len() - self.sent
+        self.tx.len()
     }
-    pub fn queue(&mut self, b: &[u8], max: usize) -> bool {
-        let left = self.pending();
-        if b.len() > max.saturating_sub(left) {
-            return false;
-        }
-        if self.sent != 0 {
-            self.tx.copy_within(self.sent.., 0);
-            self.tx.truncate(left);
-            self.sent = 0;
-        }
-        self.tx.extend_from_slice(b);
-        true
+    pub fn queue(&mut self, output: &Output<'_>, limits: Limits) -> Result<(), Error> {
+        output.with_wire_slices(|slices| {
+            let size = slices.into_iter().map(<[u8]>::len).sum::<usize>();
+            if size > limits.max_frame_bytes || size > limits.max_pending_bytes {
+                return Err(Error::TooLarge);
+            }
+            let pending = self.tx.len();
+            if size > limits.max_pending_bytes.saturating_sub(pending) {
+                return Err(Error::WouldBlock);
+            }
+            let needed = pending + size;
+            let capacity = self.tx.capacity();
+            if needed > capacity {
+                let target = needed
+                    .max(capacity.saturating_mul(2))
+                    .min(limits.max_pending_bytes);
+                self.tx
+                    .try_reserve_exact(target - pending)
+                    .map_err(|_| Error::Capacity)?;
+            }
+            for slice in slices {
+                self.tx.extend(slice);
+            }
+            Ok(())
+        })
     }
-    pub fn reset(&mut self) {
-        self.used = 0;
-        self.expected = 4;
+    pub fn frame(&self) -> Option<&[u8]> {
+        self.rx.frame()
     }
-    pub fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-        l: Limits,
-        dispatch: bool,
-    ) -> Poll<Result<Step, HostError>> {
-        if self.idle.is_some_and(|at| Instant::now() >= at) {
-            return Poll::Ready(Err(Error::Timeout.into()));
-        }
-        if self.pending() != 0 {
-            let end = self
-                .tx
-                .len()
-                .min(self.sent.saturating_add(l.io_slice_bytes));
-            match interrupted(
-                Pin::new(&mut self.stream).poll_write(cx, &self.tx[self.sent..end]),
-                cx,
-            ) {
-                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
-                Poll::Ready(Ok(n)) => {
-                    self.sent += n;
-                    if self.sent == self.tx.len() {
-                        self.tx.clear();
-                        self.sent = 0;
-                    }
-                    self.idle = deadline(l.idle_timeout)?;
-                    return Poll::Ready(Ok(Step::Activity));
+    pub fn release_frame(&mut self) {
+        self.rx.release();
+    }
+    pub fn poll(&mut self, cx: &mut Context<'_>, io_bytes: usize) -> Poll<io::Result<Step>> {
+        if !self.tx.is_empty() {
+            match self.poll_write(cx, io_bytes) {
+                Poll::Ready(Ok(())) => {
+                    return Poll::Ready(Ok(Step::Progress { frame_ready: false }));
                 }
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {}
             }
         }
-        if self.used == self.expected {
-            return if dispatch {
-                Poll::Ready(Ok(Step::Frame))
-            } else {
-                Poll::Pending
-            };
+        if self.frame().is_some() {
+            return Poll::Ready(Ok(Step::BufferedFrame));
         }
-        let end = self
-            .expected
-            .min(self.used.saturating_add(l.io_slice_bytes));
-        let mut b = ReadBuf::new(&mut self.rx[self.used..end]);
-        match interrupted(Pin::new(&mut self.stream).poll_read(cx, &mut b), cx) {
-            Poll::Ready(Ok(())) => {
-                let n = b.filled().len();
-                if n == 0 {
-                    return if self.used == 0 {
-                        Poll::Ready(Ok(Step::Eof))
-                    } else {
-                        Poll::Ready(Err(Error::Truncated.into()))
-                    };
-                }
-                self.used += n;
-                self.idle = deadline(l.idle_timeout)?;
-                if self.used == 4 {
-                    let h = MessageHeader::decode(&self.rx[..4])?;
-                    if h.size() > self.rx.len() {
-                        return Poll::Ready(Err(Error::Capacity.into()));
-                    }
-                    self.expected = h.size();
-                }
-                Poll::Ready(Ok(if self.used == self.expected && dispatch {
-                    Step::Frame
-                } else {
-                    Step::Activity
+        match self.rx.poll_read(cx) {
+            Poll::Ready(Ok(ReadStep::Progress { complete, .. })) => {
+                Poll::Ready(Ok(Step::Progress {
+                    frame_ready: complete,
                 }))
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
-            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(ReadStep::Eof)) => Poll::Ready(Ok(Step::Eof)),
+            Poll::Ready(Err(FrameReadError::Io(error)))
+                if error.kind() == io::ErrorKind::Interrupted =>
+            {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error.into())),
+            Poll::Pending => {
+                if self.tx.is_empty()
+                    && self.rx.used() == 0
+                    && self.tx.capacity() > IDLE_TX_REUSE_BYTES
+                {
+                    self.tx = VecDeque::new();
+                }
+                Poll::Pending
+            }
         }
     }
-}
-fn deadline(d: Duration) -> Result<Option<Instant>, Error> {
-    if d == Duration::MAX {
-        Ok(None)
-    } else {
-        Instant::now()
-            .checked_add(d)
-            .map(Some)
-            .ok_or(Error::Overflow)
+
+    fn poll_write(&mut self, cx: &mut Context<'_>, budget: usize) -> Poll<io::Result<()>> {
+        let stream = self.rx.connection();
+        ready!(stream.poll_write_ready(cx))?;
+        let (first, second) = self.tx.as_slices();
+        let first = &first[..first.len().min(budget)];
+        let second = &second[..second.len().min(budget - first.len())];
+        let result = if second.is_empty() {
+            stream.try_write(first)
+        } else {
+            stream.try_write_vectored(&[io::IoSlice::new(first), io::IoSlice::new(second)])
+        };
+        match result {
+            Ok(0) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+            Ok(n) => {
+                drop(self.tx.drain(..n));
+                Poll::Ready(Ok(()))
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Err(error) => Poll::Ready(Err(error)),
+        }
     }
 }

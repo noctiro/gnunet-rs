@@ -2,10 +2,10 @@
 
 `gnunet-namecache-client-host` implements the active v0.29.1 local NAMECACHE API
 on shared CLIENT endpoint selection, the caller's canonical RuntimeClock and
-retained Framed I/O. Construction reserves finite metadata and a clock listener;
+retained Framed I/O. Construction sets finite limits and subscribes to the clock;
 it does not open a socket, Resolver, key file, network search, thread or task.
 
-## operations and validation
+## Operations and validation
 
 `Client::lookup(query, until)`, `cache(block, until)` and `delete(query, until)`
 produce the LOOKUP_BLOCK, BLOCK_CACHE and BLOCK_DELETE requests. Every
@@ -17,24 +17,24 @@ added. Unknown/canceled/duplicate RIDs are consumed and ignored as in the C API.
 A lookup with outer expiration0 is the official actual-miss sentinel, including
 when it carries an ignored tail. This is separate from timeout, EOF, resource
 failure, malformed data and signature failure. A nonzero-expiration response is
-accepted only after `gnunet_namecache::verify_lookup` validates:
+accepted only after the client validates:
 
 - the complete encrypted block framing and official carried-key signature;
 - the exact original query against the block's derived public-key hash;
 - signed inner expiration equal to the original response expiration.
 
-Only then is the ciphertext copied once into the returned owned `Block`. Its
-constructor is private. It provides bytes, original query and expiration without
-decrypting or exposing a zone secret. The signature proves the carried key's
-signature, not authority for a caller's zone/label or authenticated transport. Expiry filtering belongs to the consumer; the reference cache may return blocks
-pending its periodic expiration. This client does not add current-time expiry
-filtering or invent an authenticated naming result.
+The returned `Block` takes the receive allocation when transferable and copies
+only the ciphertext otherwise. `Block::into_signed` transfers its ciphertext
+and signature proof together. The consumer still checks zone/name authority
+and current-time expiry before opening records.
 
-`cache` checks the complete block signature before submitting its immutable
-ciphertext frame. Outer expiration0 matches the official C producer; the active
-service ignores that outer field and obtains expiry from the block. Cache and
-delete outcomes preserve the signed32-bit result, including unknown
-positive/negative values. A local write is no service success or fsync proof.
+`cache` and `cache_shared` check the complete block signature before submission.
+`cache_signed` accepts a `SignedFrame` whose immutable ciphertext has already
+passed that check. The shared APIs can send the official CACHE prefix and
+existing ciphertext allocation as one frame. The outer expiration is zero, as in the C producer;
+the service obtains expiry from the block. Cache and delete preserve the
+original signed 32-bit result. A local write does not establish service success
+or durable storage.
 
 ## Bounded ownership and cancellation
 
@@ -82,20 +82,24 @@ independent close-errno/remote-revocation receipt, and this API invents neither.
 
 | Resource | Default | Ownership |
 |---|---:|---|
-| Live requests/drains/undelivered completions |32|fixed preallocated metadata rows|
-| Total outbound pending/physical immutable bytes |256KiB|allocated on request admission|
+| Live requests, drains and undelivered completions |32|metadata grows with admitted originals|
+| Total pending and queued outbound capacity |256 KiB|CACHE is charged at retained allocation capacity; LOOKUP and DELETE reserve their wire length|
 | Complete encrypted block |63KiB|official public API maximum; exact wire codec remains broader|
 | Native complete RX frame |65535bytes|one retained input frame|
 | Physical output queue |1frame|original bytes retained through full write|
 | Native syscall quantum |65535bytes|explicit configurable nonzero limit|
 | Partial suffix retirement grace |5s|first native hard deadline|
 
-The client does not preallocate a large payload per request/peer. Response buffers
-are bounded by one input frame and one fallible owned block copy, transferred to
-the caller. Unknown RID bodies incur no block signature verification. Source
-bytes, frame size, and block limits reject admissions before exposure; permanent
-input/resource errors stop the source rather than parking a head frame forever
-or faking a miss. Pending results are bounded by the same operation rows.
+LOOKUP and DELETE keep their query in the operation row and encode directly
+into the physical queue. The client selects a sole request directly and builds
+the RID and deadline indexes when requests first overlap. A shared CACHE
+charges the prefix and entire ciphertext allocation, including unused capacity.
+If that exceeds the remaining source budget but the wire length fits, the
+client attempts a compact frame copy. The charge lasts through a partial write.
+
+Pending lookup results count against the operation limit. Transferable replies
+retain at most the configured RX frame capacity each. Unknown RIDs are discarded
+before signature verification.
 
 ## Tests
 

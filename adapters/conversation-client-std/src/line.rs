@@ -4,7 +4,7 @@ use crate::{
 };
 use gnunet_client_host::{EndpointSource, channel::Channel};
 use gnunet_service_runtime::clock::Alarm;
-use gnunet_service_runtime::framing::OwnedFrame;
+use gnunet_service_runtime::framing::{Framed, OwnedFrame};
 use gnunet_types::Error as Fault;
 use std::{
     collections::VecDeque,
@@ -234,7 +234,7 @@ impl Line {
             pending_loss: None,
             audio: crate::audio::Quota::new(limits.audio_frames, limits.audio_retained_bytes),
         };
-        if line.retained_bytes()? > limits.retained_bytes {
+        if line.storage_commitment_bytes()? > limits.retained_bytes {
             return Err(Fault::Capacity.into());
         }
         line.check()?;
@@ -306,7 +306,21 @@ impl Line {
     /// shared CLIENT port objects, allocator headers, OS and caller observations
     /// are separate. This is not an exact process RSS measurement.
     pub fn retained_bytes(&self) -> Result<usize, Error> {
-        let mut sum = 0usize;
+        let framing = self
+            .channel
+            .framing()
+            .map_or(Ok(0), Framed::retained_storage_bytes)?;
+        self.storage_bytes(framing)
+    }
+    fn storage_commitment_bytes(&self) -> Result<usize, Error> {
+        let framing = self
+            .channel
+            .framing()
+            .map_or(Ok(0), Framed::storage_commitment_bytes)?;
+        self.storage_bytes(framing)
+    }
+    fn storage_bytes(&self, framing: usize) -> Result<usize, Error> {
+        let mut sum = framing;
         for n in [
             self.pending.capacity().checked_mul(size_of::<Pending>()),
             self.rows.capacity().checked_mul(size_of::<Option<Row>>()),
@@ -332,11 +346,6 @@ impl Line {
                     .checked_add(frame.retained_bytes())
                     .ok_or(Fault::Overflow)?;
             }
-        }
-        if let Some(frame) = self.channel.framing() {
-            sum = sum
-                .checked_add(frame.retained_storage_bytes()?)
-                .ok_or(Fault::Overflow)?;
         }
         sum = sum
             .checked_add(self.audio.snapshot().ok_or(Fault::Conflict)?.1)

@@ -8,7 +8,7 @@ pub mod clock_source;
 #[path = "support/assertions.rs"]
 mod support;
 use clock_source::Adjustable;
-use gnunet_client::resolver::{Reply as WireReply, Request};
+use gnunet_client::resolver::{RESPONSE_LEN, Reply as WireReply, Request};
 use gnunet_client_host::ConnectError;
 use gnunet_config::Configuration;
 use gnunet_resolver_broker::{
@@ -323,14 +323,14 @@ fn tcp_reverse_uses_raw_ip_and_name_callback_cancel_suppresses_end() -> Result {
             assert_eq!(&bytes[4..12], &[0, 0, 0, 1, 0, 0, 0, 2]);
             assert_eq!(&bytes[16..], &[127, 0, 0, 1]);
             let q = Request::decode(Frame::decode(&bytes)?, profile()?)?;
-            s.write_all(
-                &[
-                    response(q.id(), WireReply::Hostname(b"fixture.local"))?,
-                    response(q.id(), WireReply::End)?,
-                ]
-                .concat(),
-            )
-            .await?;
+            let mut padded = vec![b'x'; 6000];
+            let name = b"fixture.local";
+            padded[..name.len()].copy_from_slice(name);
+            let mut name_frame = response(q.id(), WireReply::Hostname(&padded))?;
+            // The C-string callback exposes only the prefix before the first NUL.
+            name_frame[RESPONSE_LEN + name.len()] = 0;
+            s.write_all(&[name_frame, response(q.id(), WireReply::End)?].concat())
+                .await?;
             match timeout(Duration::from_secs(1), s.read(&mut [0])).await? {
                 Ok(0) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}

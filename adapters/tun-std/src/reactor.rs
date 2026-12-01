@@ -1,12 +1,14 @@
 //! One original immutable packet write and one bounded RX buffer; no hidden task.
-use crate::{Epoch, Info, Mode, OwnedTun, PacketError, Version, decode, prefix, version};
+use crate::receive::ReceiveSlot;
+use crate::transmit::{Framing, Output};
+use crate::{Epoch, Info, OwnedPacket, OwnedTun, PacketError, ReadEvent};
+use gnunet_wire::official::FrameInput;
 use std::{
     future::{Future, poll_fn},
     io,
-    pin::Pin,
     task::{Context, Poll},
 };
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 mod registration;
 pub use registration::Refusal as RegistrationFailure;
 use registration::{Input, Registered};
@@ -105,57 +107,6 @@ impl Loss {
         let _unchanged = self;
     }
 }
-/// Unchanged actual packet and original source, normalized without extra protocol.
-pub struct Received {
-    pub(crate) epoch: Epoch,
-    pub(crate) mode: Mode,
-    pub(crate) version: Version,
-    pub(crate) frame: Vec<u8>,
-}
-impl Received {
-    /// Original verified source.
-    #[must_use]
-    pub const fn epoch(&self) -> &Epoch {
-        &self.epoch
-    }
-    /// Structurally validated raw packet version; checksums remain unverified.
-    #[must_use]
-    pub const fn version(&self) -> Version {
-        self.version
-    }
-    /// Complete raw IP bytes for VPN/EXIT core packet parsing.
-    #[must_use]
-    pub fn bytes(&self) -> &[u8] {
-        &self.frame[self.mode.prefix_len()..]
-    }
-    /// Transfer the original native frame allocation without copying or stripping
-    /// its prefix. Read `bytes`/`native_bytes` before transfer to retain the raw
-    /// IP offset; the caller assumes buffer erasure and subsequent ownership.
-    #[must_use]
-    pub fn into_native_bytes(self) -> Vec<u8> {
-        self.frame
-    }
-    /// Exact actual native frame, including its original framing prefix.
-    #[must_use]
-    pub fn native_bytes(&self) -> &[u8] {
-        &self.frame
-    }
-}
-/// Actual read observation. Expired writes remain local unsent outcomes.
-pub enum ReadEvent {
-    /// One actual complete normalized packet.
-    Packet(Received),
-    /// One consumed packet rejected by explicit framing policy.
-    Rejected(PacketError),
-    /// Original queued packet expired with no write exposure.
-    WriteExpired(WriteId),
-    /// Original packet-source retirement happened before this observation.
-    Lost(Loss),
-    /// This caller's finite wait ended; no source/packet success is inferred.
-    WaitDeadline,
-    /// Original source is already closed.
-    Closed,
-}
 /// Why an immutable queued packet was never submitted to the kernel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unsent {
@@ -191,23 +142,14 @@ pub enum WriteEvent {
     /// This one caller wait ended, leaving the original packet retained.
     WaitDeadline,
 }
-struct Pending {
-    id: WriteId,
-    frame: Vec<u8>,
-    raw: usize,
-    until: Instant,
-    alarm: Pin<Box<Sleep>>,
-}
 /// Caller-driven async registration over exactly one verified OwnedTun. Dropping
 /// read/write futures preserves the source, complete RX framing and immutable TX.
 pub struct AsyncTun {
     io: Option<Registered>,
     info: Info,
     epoch: Epoch,
-    rx: Vec<u8>,
-    maximum: usize,
-    next: u64,
-    pending: Option<Pending>,
+    rx: ReceiveSlot,
+    tx: Output,
     #[cfg(target_os = "freebsd")]
     pub(crate) freebsd_recovery_enabled: bool,
 }
@@ -233,11 +175,7 @@ impl AsyncTun {
             let cap = maximum
                 .checked_add(info.mode.prefix_len() + 1)
                 .ok_or_else(|| io::Error::other("TUN read capacity overflow"))?;
-            let mut rx = Vec::new();
-            rx.try_reserve_exact(cap)
-                .map_err(|_| io::Error::other("TUN read allocation"))?;
-            rx.resize(cap, 0);
-            Ok(rx)
+            ReceiveSlot::new(cap)
         })();
         let rx = match prepared {
             Ok(rx) => rx,
@@ -249,14 +187,13 @@ impl AsyncTun {
                 return Err(refusal);
             }
         };
+        let tx = Output::new(Framing::Native(info.mode), maximum);
         Ok(Self {
             io: Some(registered),
             info,
             epoch,
             rx,
-            maximum,
-            next: 0,
-            pending: None,
+            tx,
             #[cfg(target_os = "freebsd")]
             freebsd_recovery_enabled: false,
         })
@@ -286,7 +223,12 @@ impl AsyncTun {
     /// Configured maximum raw IP bytes accepted by this original device queue.
     #[must_use]
     pub const fn packet_capacity(&self) -> usize {
-        self.maximum
+        self.tx.maximum()
+    }
+    /// Required leading space for transferring a raw IP allocation in place.
+    #[must_use]
+    pub const fn write_headroom(&self) -> usize {
+        self.tx.headroom()
     }
     /// Original physical device lifetime.
     #[must_use]
@@ -376,63 +318,29 @@ impl AsyncTun {
     /// Reserve exactly one immutable complete packet and finite original deadline.
     /// A WouldBlock capacity rejection admits no new packet or native bytes.
     pub fn queue(&mut self, raw: &[u8], until: Instant) -> io::Result<WriteId> {
+        self.queue_input(raw.into(), until)
+    }
+    /// Admit one complete IP input, taking compatible backing storage in place.
+    /// `write_headroom` gives the appropriate prefix space for this attachment.
+    /// A borrowed or incompatible input is copied into one reusable native buffer.
+    /// Refusal leaves the input, write identity and native queue unchanged.
+    pub fn queue_input(&mut self, raw: FrameInput<'_>, until: Instant) -> io::Result<WriteId> {
         if self.io.is_none() {
             return Err(io::Error::new(io::ErrorKind::NotConnected, "TUN closed"));
         }
-        if self.pending.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "original packet retained",
-            ));
-        }
-        if Instant::now() >= until {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "packet queue deadline",
-            ));
-        }
-        if raw.len() > self.maximum {
-            return Err(PacketError::TooLarge.into());
-        }
-        let v = version(raw).map_err(io::Error::from)?;
-        let size = raw.len() + self.info.mode.prefix_len();
-        let mut frame = Vec::new();
-        frame
-            .try_reserve_exact(size)
-            .map_err(|_| io::Error::other("TUN packet allocation"))?;
-        let p = prefix(self.info.mode, v);
-        frame.extend_from_slice(&p[..self.info.mode.prefix_len()]);
-        frame.extend_from_slice(raw);
-        let next = self
-            .next
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("TUN write identity exhausted"))?;
-        let id = WriteId {
-            epoch: self.epoch.clone(),
-            serial: next,
-            helper_prefix: 0,
-        };
-        self.pending = Some(Pending {
-            id: id.clone(),
-            frame,
-            raw: raw.len(),
-            until,
-            alarm: Box::pin(tokio::time::sleep_until(until)),
-        });
-        self.next = next;
-        Ok(id)
+        self.tx.queue(&self.epoch, raw, until)
     }
     /// Cancel only a still-retained original packet. Every retained write has
     /// admitted zero bytes: positive short writes retire the FD synchronously.
     pub fn cancel(&mut self, id: &WriteId) -> io::Result<WriteEvent> {
-        if self.pending.as_ref().is_none_or(|p| &p.id != id) {
+        if self.tx.original().is_none_or(|p| &p.id != id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "stale original packet",
             ));
         }
         let p = self
-            .pending
+            .tx
             .take()
             .ok_or_else(|| io::Error::other("missing original packet"))?;
         if let Some(io) = &mut self.io {
@@ -448,15 +356,11 @@ impl AsyncTun {
         })
     }
     fn expired(&mut self, cx: &mut Context<'_>) -> Option<WriteId> {
-        if self
-            .pending
-            .as_mut()
-            .is_some_and(|p| Instant::now() >= p.until || p.alarm.as_mut().poll(cx).is_ready())
-        {
+        if self.tx.expired(cx) {
             if let Some(io) = &mut self.io {
                 io.reset_write_wait();
             }
-            self.pending.take().map(|p| p.id)
+            self.tx.take().map(|p| p.id)
         } else {
             None
         }
@@ -465,8 +369,8 @@ impl AsyncTun {
         // Retirement is visible before unregistering callbacks or invoking
         // provider cleanup, including reentrant wake code on that path.
         self.epoch.0.alive.set(false);
-        let pending = self.pending.take().map(|p| p.id);
-        self.rx.fill(0);
+        let pending = self.tx.retire();
+        self.rx.retire();
         #[cfg(all(unix, not(target_os = "freebsd")))]
         let close_error = self.io.take().and_then(|io| io.into_inner().close().err());
         #[cfg(target_os = "freebsd")]
@@ -572,6 +476,7 @@ impl AsyncTun {
     }
     /// Perform at most one actual native read per poll. Oversized/truncated IP,
     /// nonzero PI flags and native family mismatches are explicit consumed rejects.
+    /// A packet loan holds the read slot until dropped, without blocking writes or close.
     pub fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<ReadEvent> {
         if let Some(id) = self.expired(cx) {
             return Poll::Ready(ReadEvent::WriteExpired(id));
@@ -579,7 +484,8 @@ impl AsyncTun {
         let Some(io) = &mut self.io else {
             return Poll::Ready(ReadEvent::Closed);
         };
-        let result = io.read(cx, &mut self.rx);
+        let mut buffer = std::task::ready!(self.rx.poll_buffer(cx));
+        let result = io.read(cx, buffer.bytes_mut());
         let result = match result {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(value) => value,
@@ -595,24 +501,19 @@ impl AsyncTun {
             #[cfg(windows)]
             Ok(Input::Oversize) => return Poll::Ready(ReadEvent::Rejected(PacketError::TooLarge)),
         };
-        if n > self.maximum + self.info.mode.prefix_len() {
+        if n > self.tx.maximum() + self.info.mode.prefix_len() {
             return Poll::Ready(ReadEvent::Rejected(PacketError::TooLarge));
         }
-        let (v, _) = match decode(self.info.mode, &self.rx[..n]) {
-            Ok(value) => value,
-            Err(error) => return Poll::Ready(ReadEvent::Rejected(error)),
-        };
-        let mut frame = Vec::new();
-        if frame.try_reserve_exact(n).is_err() {
-            return Poll::Ready(ReadEvent::Lost(self.retire(LossCause::Capacity)));
-        }
-        frame.extend_from_slice(&self.rx[..n]);
-        Poll::Ready(ReadEvent::Packet(Received {
-            epoch: self.epoch.clone(),
-            mode: self.info.mode,
-            version: v,
-            frame,
-        }))
+        Poll::Ready(match buffer.packet(&self.epoch, self.info.mode, 0..n) {
+            Ok(packet) => ReadEvent::Packet(packet),
+            Err(error) => ReadEvent::Rejected(error),
+        })
+    }
+    /// Poll for a packet in compact independent storage, releasing read credit on
+    /// each return. Failure to allocate after a packet read retires the source.
+    pub fn poll_read_owned(&mut self, cx: &mut Context<'_>) -> Poll<ReadEvent<OwnedPacket>> {
+        self.poll_read(cx)
+            .map(|event| event.into_owned_or_loss(|| self.retire(LossCause::Capacity)))
     }
     /// Perform at most one original whole-packet write per poll. Never splice or
     /// resume a positive short packet suffix on any device/source.
@@ -626,11 +527,11 @@ impl AsyncTun {
         let Some(io) = &mut self.io else {
             return Poll::Ready(WriteEvent::Closed);
         };
-        let Some(p) = &self.pending else {
+        let Some((_, frame)) = self.tx.pending() else {
             return Poll::Ready(WriteEvent::Idle);
         };
-        let expected = p.frame.len();
-        let result = io.write(cx, &p.frame);
+        let expected = frame.len();
+        let result = io.write(cx, frame);
         let result = match result {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(value) => value,
@@ -645,10 +546,10 @@ impl AsyncTun {
             Ok(n) if n != expected => Poll::Ready(WriteEvent::Lost(
                 self.retire(LossCause::ShortWrite { bytes: n, expected }),
             )),
-            Ok(_) => match self.pending.take() {
+            Ok(_) => match self.tx.take() {
                 Some(p) => Poll::Ready(WriteEvent::Written {
                     write: p.id,
-                    raw_bytes: p.raw,
+                    raw_bytes: p.raw_bytes,
                 }),
                 None => Poll::Ready(WriteEvent::Closed),
             },
@@ -657,7 +558,7 @@ impl AsyncTun {
     /// Wait for one bounded original read observation. Cancellation preserves
     /// all owner state; the supplied absolute deadline is never restarted.
     pub async fn read(&mut self, until: Instant) -> ReadEvent {
-        let mut alarm = Box::pin(tokio::time::sleep_until(until));
+        let mut alarm = std::pin::pin!(tokio::time::sleep_until(until));
         poll_fn(|cx| {
             if alarm.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(ReadEvent::WaitDeadline);
@@ -669,7 +570,7 @@ impl AsyncTun {
     /// Wait for original packet settlement within this one observation deadline.
     /// WaitDeadline leaves the original immutable packet and queue deadline intact.
     pub async fn write(&mut self, until: Instant) -> WriteEvent {
-        let mut alarm = Box::pin(tokio::time::sleep_until(until));
+        let mut alarm = std::pin::pin!(tokio::time::sleep_until(until));
         poll_fn(|cx| {
             if alarm.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(WriteEvent::WaitDeadline);

@@ -89,7 +89,7 @@ pub enum Admission {
 pub struct Limits {
     /// Maximum retained original MQ allocations, including closing clients.
     pub clients: usize,
-    /// Original backend credits; another equally sized retirement table is reserved.
+    /// Original backend tasks, including tasks waiting for cancellation.
     pub jobs: usize,
     /// Maximum distinct key/position/type queries in one search.
     pub branches: usize,

@@ -34,7 +34,7 @@ impl Source {
         let mut receive = Vec::new();
         receive
             .try_reserve_exact(RECEIVE_BYTES)
-            .map_err(io::Error::other)?;
+            .map_err(|error| io::Error::new(io::ErrorKind::OutOfMemory, error))?;
         receive.resize(RECEIVE_BYTES, 0);
         let socket = RegisteredIo::new(socket).map_err(|failure| failure.error)?;
         Ok(Self { socket, receive })

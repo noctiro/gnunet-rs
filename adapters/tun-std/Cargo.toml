@@ -6,12 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 [dependencies]
 gnunet-native.workspace = true
-tokio = { workspace = true, features = ["net", "time", "rt", "process", "io-util"] }
+gnunet-wire = { workspace = true, features = ["alloc"] }
+tokio = { workspace = true, features = ["time", "rt"] }
+zeroize = { workspace = true, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
 gnunet-crypto.workspace = true
 libc.workspace = true
 nix = { workspace = true, features = ["signal", "process", "fs", "ioctl"] }
 socket2.workspace = true
+tokio = { workspace = true, features = ["net", "process", "io-util"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

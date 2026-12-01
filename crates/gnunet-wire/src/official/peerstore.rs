@@ -55,6 +55,38 @@ pub struct Envelope<'a> {
     /// Original borrowed data.
     pub record: Record<'a>,
 }
+
+impl Envelope<'_> {
+    /// Encode the STORE header and field lengths for this canonical record.
+    ///
+    /// Append the subsystem and key with their terminal NULs, then the value,
+    /// to produce the same bytes as encoding a complete STORE.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid strings or a record too large for an official frame.
+    pub fn store_prefix(self) -> Result<[u8; RECORD_PREFIX], Error> {
+        let length = Request::Store(self).encoded_len()?;
+        self.encode_prefix(mt::PEERSTORE_STORE, length)
+    }
+
+    /// Encode the RECORD prefix for a canonical record tail.
+    ///
+    /// # Errors
+    ///
+    /// Refuses invalid strings or a record too large for an official frame.
+    pub fn record_prefix(self) -> Result<[u8; RECORD_PREFIX], Error> {
+        let length = Response::Record(self).encoded_len()?;
+        self.encode_prefix(mt::PEERSTORE_RECORD, length)
+    }
+
+    fn encode_prefix(self, ty: MessageType, length: usize) -> Result<[u8; RECORD_PREFIX], Error> {
+        let mut prefix = [0; RECORD_PREFIX];
+        MessageHeader::from_total_size(ty, length)?.encode(&mut prefix)?;
+        write_envelope_prefix(self, &mut prefix)?;
+        Ok(prefix)
+    }
+}
 /// Iterator creation; its implicit first round has one record of credit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Iteration<'a> {
@@ -224,7 +256,7 @@ fn write_string(b: &mut [u8], at: usize, s: Option<&[u8]>) -> usize {
         }
     }
 }
-fn write_envelope(e: Envelope<'_>, b: &mut [u8]) -> Result<(), Error> {
+fn write_envelope_prefix(e: Envelope<'_>, b: &mut [u8]) -> Result<(), Error> {
     b[4..36].copy_from_slice(&e.record.peer);
     b[36..44].copy_from_slice(&e.record.expiry.to_be_bytes());
     b[44..48].copy_from_slice(&e.rid.to_be_bytes());
@@ -233,7 +265,11 @@ fn write_envelope(e: Envelope<'_>, b: &mut [u8]) -> Result<(), Error> {
     b[54..56].copy_from_slice(&(e.record.value.len() as u16).to_be_bytes());
     b[56..58].copy_from_slice(&(string_len(e.record.subsystem)? as u16).to_be_bytes());
     b[58..60].copy_from_slice(&e.reserved.to_be_bytes());
-    let at = write_string(b, 60, e.record.subsystem);
+    Ok(())
+}
+fn write_envelope(e: Envelope<'_>, b: &mut [u8]) -> Result<(), Error> {
+    write_envelope_prefix(e, b)?;
+    let at = write_string(b, RECORD_PREFIX, e.record.subsystem);
     let at = write_string(b, at, e.record.key);
     b[at..].copy_from_slice(e.record.value);
     Ok(())

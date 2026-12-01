@@ -312,7 +312,8 @@
       "status": "core_implemented_host_pending",
       "verification": null,
       "implementation": [
-        "cache::Cache::{insert,lookup,matches}"
+        "cache::index::Dynamic::{find,lookup}",
+        "cache::Cache::lookup"
       ],
       "test_references": [
         "tests/cache.rs::bucket_insertion_ignores_ascii_case_while_lookup_and_owner_remain_exact"
@@ -329,7 +330,7 @@
       "verification": null,
       "implementation": [
         "owner::Resolver::dns_result",
-        "cache::Cache::insert"
+        "cache::Cache::insert_packet"
       ],
       "test_references": [
         "tests/lifecycle.rs::forward_query_literal_wire_echo_all_sections_order_and_owned_packet_storage",
@@ -347,7 +348,7 @@
       "verification": null,
       "implementation": [
         "owner::Resolver::dns_result",
-        "cache::Cache::{insert,lookup}"
+        "cache::Cache::{insert_packet,lookup}"
       ],
       "test_references": [
         "tests/cache.rs::section_prepend_keeps_duplicates_class_and_reverse_section_order",
@@ -417,7 +418,7 @@
       "verification": null,
       "implementation": [
         "owner::Resolver::{request,dns_result}",
-        "cache::Cache::insert"
+        "cache::Cache::insert_packet"
       ],
       "test_references": [
         "tests/lifecycle.rs::first_any_zero_records_ends_without_aaaa_or_negative_cache",
@@ -795,7 +796,7 @@
         "Cargo.toml"
       ],
       "test_references": [],
-      "assertion": "No allocator/std/FFI/socket/system DNS/privateprotocol in pure production. MetadataJSON binds exact no-default local dependencies and thumbv6m check.",
+      "assertion": "The default core requires no allocator, std, FFI, sockets, or system DNS. The optional alloc feature supports growable cache tables and payload backing. The no-default dependency and thumbv6m checks cover the allocation-free profile.",
       "remaining": "Resolverhost remains separate from DNS interception/TUN/admin helper; none introduced."
     }
   ],

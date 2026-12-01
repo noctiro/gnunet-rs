@@ -271,19 +271,16 @@ struct ActiveLookup<'id> {
 /// Dedicated existing official DATASTORE client, retaining its actual GET token.
 /// Normal MQ loss settles that token before a later explicit start may reconnect.
 /// Faulty setup/driver invariants are physically closed and require a new port.
-pub struct Datastore<'id, 'slots, 'buffers> {
-    client: DatastoreClient<'id, 'slots, 'buffers>,
+pub struct Datastore<'id, 'slots> {
+    client: DatastoreClient<'id, 'slots>,
     timeout: Timeout,
     active: Option<ActiveLookup<'id>>,
     closed: bool,
 }
-impl<'id, 'slots, 'buffers> Datastore<'id, 'slots, 'buffers> {
+impl<'id, 'slots> Datastore<'id, 'slots> {
     /// Consume one independent idle client and its finite per-lookup timeout.
     /// This opens no socket and creates no Resolver, task or replacement clock.
-    pub fn new(
-        client: DatastoreClient<'id, 'slots, 'buffers>,
-        timeout: Timeout,
-    ) -> Result<Self, Error> {
+    pub fn new(client: DatastoreClient<'id, 'slots>, timeout: Timeout) -> Result<Self, Error> {
         if client.pending() != 0 || client.retained_replies() != (0, 0) {
             return Err(ProtocolError::Conflict.into());
         }
@@ -378,7 +375,7 @@ impl<'id, 'slots, 'buffers> Datastore<'id, 'slots, 'buffers> {
         cause
     }
 }
-impl StorePort for Datastore<'_, '_, '_> {
+impl StorePort for Datastore<'_, '_> {
     fn state(&self) -> StoreState {
         if self.closed {
             StoreState::Closed

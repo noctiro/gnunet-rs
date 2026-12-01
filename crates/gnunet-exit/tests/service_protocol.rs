@@ -86,14 +86,33 @@ fn shared_hash_selects_actual_transport_and_never_rebinds_old_tuple() -> Result<
             Err(Error::Conflict)
         ));
     }
-    // UDP deliberately comes first: a hash-only first-entry lookup cannot pass
-    // both real protocol selections. One shared Target/CADET port is retained.
-    let services = [udp, tcp];
+    // Separate the two transports with unrelated unsorted ports. Both must
+    // resolve to the original shared hash without picking an arbitrary endpoint.
+    let earlier = Service {
+        port: [0x12; 64],
+        ..tcp
+    };
+    let later = Service {
+        port: [0x73; 64],
+        ..udp
+    };
+    let services = [later, udp, earlier, tcp];
     let mut engine = Engine::new(config(&services), Limits::default())?;
     let source = engine.attached()?;
-    let tun = engine.tun_attached()?;
+    let tun = engine.tun_attached(0)?;
+    assert!(matches!(
+        engine.accept(
+            &source,
+            [0; 32],
+            Target::Service([0x42; 64]),
+            MonoInstant(1)
+        ),
+        Err(Error::NotFound)
+    ));
     let tcp_flow = engine.accept(&source, [1; 32], Target::Service(hash), MonoInstant(1))?;
     let udp_flow = engine.accept(&source, [2; 32], Target::Service(hash), MonoInstant(2))?;
+    assert_eq!(engine.info(&tcp_flow)?.target, Target::Service(hash));
+    assert_eq!(engine.info(&udp_flow)?.target, Target::Service(hash));
     let mut entropy = ModelEntropy(3);
     let mut header = [0; 20];
     header[2..4].copy_from_slice(&9999u16.to_be_bytes());

@@ -1,10 +1,14 @@
 //! TRANSPORT's original remaining-wire-byte budget over shared framing.
 use gnunet_service_runtime::{
     connection::Connection,
-    framing::{Accounting, Budget, Class, Framed as Shared, Limits, OwnedFrame, ReadStep},
+    framing::{
+        Accounting, Budget, Class, FrameInput, FrameStorage, Framed as Shared, HEADER_LEN, Limits,
+        MAX_MESSAGE_SIZE, OwnedFrame, ReadStep, ReceiveLayout, ReceiveStorage,
+    },
 };
-use gnunet_transport::dv_bridge::SendId;
+use gnunet_transport::{CORE_SEND_HEADROOM, dv_bridge::SendId};
 use gnunet_types::Error;
+use gnunet_wire::official::message_type::{TRANSPORT_INCOMING_MSG, TRANSPORT_SEND};
 use std::collections::VecDeque;
 use std::{
     io,
@@ -25,16 +29,16 @@ pub(crate) struct Framed {
 }
 impl Framed {
     pub(crate) fn new(connection: Connection, capacity: usize) -> Result<Self, Error> {
-        if capacity < 65535 {
+        if capacity < MAX_MESSAGE_SIZE {
             return Err(Error::Capacity);
         }
         // At most one original head may be partial. Every remaining complete
-        // official frame needs at least4 bytes, so this adds no new concurrency cap.
-        let frames = capacity / 4 + 1;
-        let mut io = Shared::new(
+        // official frame needs a full header, so this adds no concurrency cap.
+        let frames = capacity / HEADER_LEN + 1;
+        let mut io = Shared::with_receive_storage(
             connection,
             Limits {
-                frame_bytes: 65535,
+                frame_bytes: MAX_MESSAGE_SIZE,
                 ordinary: Budget {
                     frames,
                     bytes: capacity,
@@ -43,10 +47,20 @@ impl Framed {
                 accounting: Accounting::Remaining,
                 io_slice_bytes: 32 * 1024,
             },
+            ReceiveStorage::TransferSelected(&[
+                ReceiveLayout {
+                    message_type: TRANSPORT_SEND,
+                    headroom: CORE_SEND_HEADROOM,
+                },
+                ReceiveLayout {
+                    message_type: TRANSPORT_INCOMING_MSG,
+                    headroom: 0,
+                },
+            ]),
         )?;
         // Reserve the first metadata allocation before the domain admits this
         // physical client. Later metadata growth is explicitly fallible.
-        io.reserve(4, Class::Ordinary)?;
+        io.reserve(HEADER_LEN, Class::Ordinary)?;
         Ok(Self {
             io,
             tags: VecDeque::new(),
@@ -64,17 +78,11 @@ impl Framed {
         self.reserve(bytes)?;
         self.tags.try_reserve(1).map_err(|_| Error::Capacity)
     }
-    pub(crate) fn queue_frame(
-        &mut self,
-        frame: OwnedFrame,
-    ) -> Result<(), gnunet_types::Rejected<OwnedFrame>> {
-        self.queue_tagged(frame, None)
-    }
     pub(crate) fn queue_tagged(
         &mut self,
-        frame: OwnedFrame,
+        frame: FrameStorage,
         send: Option<SendId>,
-    ) -> Result<(), gnunet_types::Rejected<OwnedFrame>> {
+    ) -> Result<(), gnunet_types::Rejected<FrameStorage>> {
         if let Err(reason) = self.reserve(frame.len()) {
             return Err(gnunet_types::Rejected {
                 reason,
@@ -92,7 +100,7 @@ impl Framed {
         // reserve() already checked this cursor before any actual enqueue.
         let end = self.queued + frame.len() as u64;
         self.io
-            .enqueue_owned(frame, (), Class::Ordinary)
+            .enqueue_frame(frame, (), Class::Ordinary)
             .map_err(|rejected| gnunet_types::Rejected {
                 reason: rejected.reason,
                 value: rejected.value.0,
@@ -108,7 +116,7 @@ impl Framed {
         Ok(())
     }
     pub(crate) fn queue_owned(&mut self, bytes: Vec<u8>) -> Result<(), Error> {
-        self.queue_frame(OwnedFrame::new(bytes))
+        self.queue_tagged(OwnedFrame::new(bytes).into(), None)
             .map_err(|rejected| rejected.reason)
     }
     /// Checked actual cumulative byte cursor, without per-frame sidecars.
@@ -121,6 +129,12 @@ impl Framed {
     }
     pub(crate) fn frame(&self) -> Option<&[u8]> {
         self.io.frame()
+    }
+    pub(crate) fn with_frame_input<R>(
+        &mut self,
+        use_frame: impl FnOnce(FrameInput<'_>) -> R,
+    ) -> Option<R> {
+        self.io.with_frame_input(use_frame)
     }
     pub(crate) fn release(&mut self) {
         self.io.release_frame();

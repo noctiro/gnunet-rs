@@ -85,13 +85,11 @@ pub fn exercise_exit_prefix(
 /// Compile PEERSTORE admission and original source cleanup with caller storage.
 pub fn exercise_peerstore_service<'bytes>(
     instance: &mut gnunet::peerstore::Instance,
-    clients: &mut [gnunet::peerstore::ClientSlot],
+    clients: &mut [gnunet::peerstore::ClientSlot<'bytes>],
     operations: &mut [gnunet::peerstore::OperationSlot<'bytes>],
-    messages: &mut [gnunet::peerstore::MessageSlot<'bytes>],
     limits: gnunet::peerstore::Limits,
 ) -> Result<(), Error> {
-    let mut service =
-        gnunet::peerstore::Service::new(instance, clients, operations, messages, limits)?;
+    let mut service = gnunet::peerstore::Service::new(instance, clients, operations, limits)?;
     let client = service.attach()?;
     let _loss = service.detach(client)?;
     Ok(())
@@ -247,7 +245,6 @@ pub fn exercise_fs_directory(output: &mut [u8; 24]) -> Result<(), gnunet::fs::di
         content.uri(),
         dir::InlineBuffers {
             keys: &mut [],
-            index: &mut [],
             encoded: &mut encoded,
         },
         16,
@@ -568,14 +565,19 @@ pub fn exercise_native_pack(output: &mut [u8; 128]) -> Result<usize, Error> {
 pub fn exercise_resolver_service() -> Result<(), Error> {
     use gnunet::resolver_service::{
         cache::CacheBuffers,
-        owner::{Buffers, ClientSlot, Effect, EffectSlot, LookupSlot, Resolver},
-        pool::BlobSlot,
-        storage::Limits,
+        owner::{
+            Buffers, ClientSlot, Effect, EffectSlot, LookupSlot, QUERY_BYTES, QuestionBuffers,
+            Resolver,
+        },
+        pool::{BlobSlot, BlobStorage, ByteStorage},
+        storage::{BoundedStorage, Limits},
     };
     struct Storage {
         clients: [ClientSlot; 1],
         lookups: [LookupSlot; 1],
         effects: [EffectSlot; 1],
+        question_slots: [BlobSlot; QuestionBuffers::slots_for(1, 1)],
+        question_bytes: [u8; QuestionBuffers::slots_for(1, 1) * QUERY_BYTES],
         cleanups: [Option<gnunet::resolver_service::owner::QueryCancellation>; 1],
         blobs: [BlobSlot; 8],
         bytes: [u8; 256],
@@ -586,6 +588,8 @@ pub fn exercise_resolver_service() -> Result<(), Error> {
                 clients: [ClientSlot::EMPTY; 1],
                 lookups: [LookupSlot::EMPTY; 1],
                 effects: [EffectSlot::EMPTY; 1],
+                question_slots: [BlobSlot::EMPTY; QuestionBuffers::slots_for(1, 1)],
+                question_bytes: [0; QuestionBuffers::slots_for(1, 1) * QUERY_BYTES],
                 cleanups: [None; 1],
                 blobs: [BlobSlot::EMPTY; 8],
                 bytes: [0; 256],
@@ -594,16 +598,16 @@ pub fn exercise_resolver_service() -> Result<(), Error> {
         fn buffers(&mut self) -> Buffers<'_> {
             Buffers {
                 clients: &mut self.clients,
-                lookups: &mut self.lookups,
-                cache: CacheBuffers {
-                    hosts: &mut [],
-                    buckets: &mut [],
-                    records: &mut [],
-                },
-                effects: &mut self.effects,
+                lookups: BoundedStorage::fixed(&mut self.lookups),
+                cache: CacheBuffers::fixed(&mut [], &mut [], &mut []),
+                effects: BoundedStorage::fixed(&mut self.effects),
+                questions: Some(QuestionBuffers::fixed(
+                    &mut self.question_slots,
+                    &mut self.question_bytes,
+                )),
                 cleanups: &mut self.cleanups,
-                blobs: &mut self.blobs,
-                bytes: &mut self.bytes,
+                blobs: BlobStorage::fixed(&mut self.blobs),
+                bytes: ByteStorage::fixed(&mut self.bytes),
             }
         }
     }
@@ -619,13 +623,15 @@ pub fn exercise_resolver_service() -> Result<(), Error> {
         1,
     )?;
     let mut scratch = owner.make_scratch(staging.buffers())?;
-    let _client = owner.connect()?;
-    owner.shutdown(&mut scratch)?;
+    let client = owner.connect()?;
+    owner.disconnect(client)?;
+    owner.shutdown();
     let ticket = owner.take_effect()?.ok_or(Error::NotReady)?;
     if owner.effect(ticket)? != Effect::Stop {
         return Err(Error::Malformed);
     }
     owner.release_effect(ticket)?;
+    owner.restart(&mut scratch)?;
     Ok(())
 }
 
@@ -817,7 +823,7 @@ pub fn exercise_nse_service(instance: &mut gnunet::nse::owner::Instance) -> Resu
     gnunet::wire::nse::encode_start(&mut start)?;
     let subscriber = owner.subscribe(&start)?;
     if let Some(notification) = owner.next_notification(0)? {
-        owner.notified(&notification)?;
+        owner.notified(notification.id())?;
     }
     owner.unsubscribe(subscriber)?;
     owner.close();

@@ -1,8 +1,13 @@
 //! Allocated bounded inventory/scheduling. Only explicit verified HELLOs enter it.
 use crate::{Advertisement, BODY_BYTES, Error, MIN_CONNECTIONS};
 use alloc::{rc::Rc, vec::Vec};
-use gnunet_hello::{AbsoluteTime, Hello, SignatureCoverage, SignatureProfile};
+use gnunet_resources::{try_reserve_bounded, validate_array_capacity};
+use inventory::Inventory;
 use zeroize::Zeroizing;
+
+mod inventory;
+pub use inventory::HelloFrame;
+
 const SECOND: u64 = 1_000_000;
 const HOUR: u64 = 3_600 * SECOND;
 
@@ -121,7 +126,6 @@ pub struct Fetch {
     /// Original advertisement metadata for a test, otherwise configured/known URL.
     pub advertiser: Option<Advertiser>,
     entry: u64,
-    testing: bool,
 }
 /// Actual round observations. Separate local validity from real storage receipts.
 #[derive(Clone, Copy, Debug, Default)]
@@ -159,93 +163,18 @@ pub struct Learned {
 struct Entry {
     serial: u64,
     data: Learned,
-    configured: bool,
-    accepted: bool,
     persist: bool,
-    advertiser: Option<Advertiser>,
 }
 
-/// One complete original HELLO, admitted only by actual signature verification.
-pub struct HelloFrame {
-    peer: [u8; 32],
-    expires: u64,
-    checked: u64,
-    coverage: SignatureCoverage,
-    bytes: Vec<u8>,
-    uri: Vec<u8>,
+enum CandidateSlot {
+    ReservedAppend,
+    ReplaceLearned,
 }
-impl HelloFrame {
-    /// Verify exact original bytes using the existing HELLO parser/signature
-    /// implementation. The chosen profile's coverage is retained unchanged.
-    pub fn verify(
-        input: &[u8],
-        scratch: &mut [u8],
-        limits: gnunet_hello::Limits,
-        profile: SignatureProfile,
-        now: u64,
-    ) -> Result<Self, Error> {
-        let parsed = Hello::parse_message(input, None, scratch, limits)?;
-        let checked = parsed.verify_at(profile, AbsoluteTime::from_micros(now))?;
-        if parsed.expiration().as_micros() <= now {
-            return Err(Error::Timeout);
-        }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(input.len())
-            .map_err(|_| Error::Capacity)?;
-        bytes.extend_from_slice(input);
-        let length = parsed.url_len()?;
-        let mut uri = Vec::new();
-        uri.try_reserve_exact(length).map_err(|_| Error::Capacity)?;
-        uri.resize(length, 0);
-        let actual = parsed.write_url(&mut uri)?.len();
-        uri.truncate(actual);
-        Ok(Self {
-            peer: *parsed.peer().as_bytes(),
-            expires: parsed.expiration().as_micros(),
-            checked: now,
-            coverage: checked.coverage(),
-            bytes,
-            uri,
-        })
-    }
-    /// Original exact message.
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-    /// Derived official GNUnet HELLO URI; immutable after the original check.
-    pub fn uri(&self) -> &[u8] {
-        &self.uri
-    }
-    fn retained_bytes(&self) -> usize {
-        self.bytes.capacity().saturating_add(self.uri.capacity())
-    }
-    /// Verified public identity.
-    pub const fn peer(&self) -> [u8; 32] {
-        self.peer
-    }
-    /// Original signed expiration, not extended by cache/store time.
-    pub const fn expires(&self) -> u64 {
-        self.expires
-    }
-    /// Actual check observation time.
-    pub const fn checked_at(&self) -> u64 {
-        self.checked
-    }
-    /// Exact signature coverage; MetadataOnly never authenticates addresses.
-    pub const fn coverage(&self) -> SignatureCoverage {
-        self.coverage
-    }
-}
-impl core::fmt::Debug for HelloFrame {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("HelloFrame")
-            .field("peer", &self.peer)
-            .field("expires", &self.expires)
-            .field("coverage", &self.coverage)
-            .field("bytes", &self.bytes.len())
-            .finish()
-    }
+
+struct Candidate {
+    entry: Entry,
+    advertiser: Advertiser,
+    slot: CandidateSlot,
 }
 
 /// Bounded scheduling and verified inventory; native effects remain caller-owned.
@@ -254,12 +183,12 @@ pub struct Core {
     modes: Modes,
     domain: Rc<()>,
     serial: u64,
+    // The configured prefix stays fixed; learned rows append or replace in the suffix.
     entries: Vec<Entry>,
-    hellos: Vec<HelloFrame>,
-    hello_bytes: usize,
-    revision: u64,
+    configured: usize,
+    inventory: Inventory,
     active: Option<Fetch>,
-    candidate: Option<Entry>,
+    candidate: Option<Candidate>,
     next_check: u64,
     delay: u64,
     learn_after: u64,
@@ -269,8 +198,8 @@ pub struct Core {
     dirty: u64,
 }
 impl Core {
-    /// Reserve all fixed metadata rows. Configured URLs are independent explicit
-    /// input and are never implicitly loaded from another process's key/store.
+    /// Start with the explicit configured URLs and an empty HELLO inventory.
+    /// Additional rows are allocated within the limits when they are admitted.
     pub fn new(limits: Limits, modes: Modes, configured: &[Uri], now: u64) -> Result<Self, Error> {
         if limits.urls == 0
             || limits.learned == 0
@@ -287,14 +216,9 @@ impl Core {
         {
             return Err(Error::InvalidInput);
         }
+        validate_array_capacity::<Entry>(limits.urls)?;
+        let inventory = Inventory::new(limits.hellos)?;
         let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(limits.urls)
-            .map_err(|_| Error::Capacity)?;
-        let mut hellos = Vec::new();
-        hellos
-            .try_reserve_exact(limits.hellos)
-            .map_err(|_| Error::Capacity)?;
         let mut serial = 0u64;
         for uri in configured {
             if entries
@@ -304,6 +228,7 @@ impl Core {
                 continue;
             }
             serial = serial.checked_add(1).ok_or(Error::Overflow)?;
+            try_reserve_bounded(&mut entries, limits.urls, 1)?;
             entries.push(Entry {
                 serial,
                 data: Learned {
@@ -314,10 +239,7 @@ impl Core {
                     last_used: 0,
                     hello_count: 0,
                 },
-                configured: true,
-                accepted: true,
                 persist: false,
-                advertiser: None,
             });
         }
         Ok(Self {
@@ -325,10 +247,9 @@ impl Core {
             modes,
             domain: Rc::new(()),
             serial,
+            configured: entries.len(),
             entries,
-            hellos,
-            hello_bytes: 0,
-            revision: 0,
+            inventory,
             active: None,
             candidate: None,
             next_check: now,
@@ -346,7 +267,7 @@ impl Core {
     }
     /// Current inventory revision; a snapshot must also respect original expiries.
     pub const fn revision(&self) -> u64 {
-        self.revision
+        self.inventory.revision()
     }
     /// Learned-history revision; only an actual worker receipt can call it durable.
     pub const fn learned_revision(&self) -> u64 {
@@ -355,17 +276,15 @@ impl Core {
     /// Borrow only currently valid verified entries. Clock rollback never revives
     /// a physically pruned entry or retags a future check as a past verification.
     pub fn hellos(&self, now: u64) -> impl Iterator<Item = &HelloFrame> {
-        self.hellos
-            .iter()
-            .filter(move |h| h.checked <= now && now < h.expires)
+        self.inventory.live(now)
     }
     /// Minimum current cache expiry, including rows not yet physically pruned.
     pub fn next_expiry(&self) -> Option<u64> {
-        self.hellos.iter().map(|h| h.expires).min()
+        self.inventory.next_expiry()
     }
     /// Current count, for bounded response preflight.
     pub fn hello_count(&self) -> usize {
-        self.hellos.len()
+        self.inventory.len()
     }
     /// Historical retry interval; this is not a live timer or provider result.
     pub const fn retry_delay(&self) -> u64 {
@@ -384,58 +303,15 @@ impl Core {
     }
     /// Remove a peer after an actual empty/deleted monitor record.
     pub fn remove(&mut self, peer: [u8; 32]) -> Result<bool, Error> {
-        let Some(index) = self.hellos.iter().position(|h| h.peer == peer) else {
-            return Ok(false);
-        };
-        let revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
-        let old = self.hellos.swap_remove(index);
-        self.hello_bytes = self
-            .hello_bytes
-            .checked_sub(old.retained_bytes())
-            .ok_or(Error::Overflow)?;
-        self.revision = revision;
-        Ok(true)
+        self.inventory.remove(peer)
     }
     /// Admit one actual newly verified monitor record, atomically against limits.
     pub fn accept(&mut self, frame: HelloFrame, now: u64) -> Result<bool, Error> {
-        if frame.checked > now || frame.expires <= now {
-            return Err(Error::Stale);
-        }
-        let old = self.hellos.iter().position(|h| h.peer == frame.peer);
-        if old.is_some_and(|i| self.hellos[i].bytes == frame.bytes) {
-            return Ok(false);
-        }
-        let old_bytes = old.map_or(0, |i| self.hellos[i].retained_bytes());
-        let charge = self
-            .hello_bytes
-            .checked_sub(old_bytes)
-            .and_then(|n| n.checked_add(frame.retained_bytes()))
-            .ok_or(Error::Overflow)?;
-        if charge > self.limits.hello_bytes
-            || old.is_none() && self.hellos.len() >= self.limits.hellos
-        {
-            return Err(Error::Capacity);
-        }
-        let revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
-        if let Some(i) = old {
-            self.hellos[i] = frame
-        } else {
-            self.hellos.push(frame)
-        }
-        self.hello_bytes = charge;
-        self.revision = revision;
-        Ok(true)
+        self.inventory.accept(frame, now, &self.limits)
     }
     /// Physically forget expired records. It is safe to call without HTTP progress.
     pub fn expire(&mut self, now: u64) -> Result<bool, Error> {
-        if !self.hellos.iter().any(|h| h.expires <= now) {
-            return Ok(false);
-        }
-        let revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
-        self.hellos.retain(|h| h.expires > now);
-        self.hello_bytes = self.hellos.iter().map(HelloFrame::retained_bytes).sum();
-        self.revision = revision;
-        Ok(true)
+        self.inventory.expire(now)
     }
     /// Restore historical public metadata after actual qualified load. No old
     /// provider or signature-check authority is restored. Configured duplicates win.
@@ -450,19 +326,15 @@ impl Core {
         {
             return Ok(false);
         }
-        if self.entries.len() >= self.limits.urls
-            || self.entries.iter().filter(|e| !e.configured).count() >= self.limits.learned
-        {
+        if self.learned_full() {
             return Err(Error::Capacity);
         }
         let serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
+        try_reserve_bounded(&mut self.entries, self.limits.urls, 1)?;
         self.entries.push(Entry {
             serial,
             data,
-            configured: false,
-            accepted: true,
             persist: true,
-            advertiser: None,
         });
         self.serial = serial;
         Ok(true)
@@ -487,29 +359,45 @@ impl Core {
         {
             return Ok(false);
         }
-        if self.entries.len() >= self.limits.urls && !self.entries.iter().any(|e| !e.configured) {
-            return Err(Error::Capacity);
-        }
+        let slot = if self.learned_full() {
+            if self.entries.len() == self.configured {
+                return Err(Error::Capacity);
+            }
+            CandidateSlot::ReplaceLearned
+        } else {
+            CandidateSlot::ReservedAppend
+        };
         let serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
-        self.candidate = Some(Entry {
-            serial,
-            data: Learned {
-                uri,
-                quality: 10_000,
-                times_used: 0,
-                created: now,
-                last_used: 0,
-                hello_count: 0,
+        if matches!(slot, CandidateSlot::ReservedAppend) {
+            // Restore is excluded until this candidate is settled.
+            try_reserve_bounded(&mut self.entries, self.limits.urls, 1)?;
+        }
+        self.candidate = Some(Candidate {
+            entry: Entry {
+                serial,
+                data: Learned {
+                    uri,
+                    quality: 10_000,
+                    times_used: 0,
+                    created: now,
+                    last_used: 0,
+                    hello_count: 0,
+                },
+                persist,
             },
-            configured: false,
-            accepted: false,
-            persist,
-            advertiser: Some(origin),
+            advertiser: origin,
+            slot,
         });
         self.serial = serial;
         self.learn_after = now.saturating_add(3 * SECOND).min(u64::MAX - 1);
         Ok(true)
     }
+
+    fn learned_full(&self) -> bool {
+        self.entries.len() >= self.limits.urls
+            || self.entries.len() - self.configured >= self.limits.learned
+    }
+
     /// Prepare one fresh bounded download intent. Native admission is explicit;
     /// call `abandon` if resource reservation fails before any network effect.
     pub fn next(
@@ -526,38 +414,25 @@ impl Core {
         {
             return Ok(None);
         }
-        let choice = if self.candidate.is_some() {
-            None
+        let (entry, advertiser) = if let Some(candidate) = &self.candidate {
+            (Some(&candidate.entry), Some(candidate.advertiser))
         } else {
-            let learned = self
-                .entries
-                .iter()
-                .filter(|e| !e.configured && e.accepted)
-                .count();
-            let use_learned = self.modes.learning && learned != 0 && self.alternate;
+            let (configured, learned) = self.entries.split_at(self.configured);
+            let use_learned = self.modes.learning && !learned.is_empty() && self.alternate;
             self.alternate = !self.alternate;
-            let count = self
-                .entries
-                .iter()
-                .filter(|e| e.accepted && e.configured != use_learned)
-                .count();
-            if count == 0 {
-                self.entries.iter().position(|e| e.accepted)
+            let (rows, cursor) = if use_learned {
+                (learned, &mut self.learned_cursor)
             } else {
-                let cursor = if use_learned {
-                    &mut self.learned_cursor
-                } else {
-                    &mut self.configured_cursor
-                };
-                let target = *cursor % count;
+                (configured, &mut self.configured_cursor)
+            };
+            let entry = if rows.is_empty() {
+                self.entries.first()
+            } else {
+                let target = *cursor % rows.len();
                 *cursor = cursor.wrapping_add(1);
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| e.accepted && e.configured != use_learned)
-                    .nth(target)
-                    .map(|(i, _)| i)
-            }
+                rows.get(target)
+            };
+            (entry, None)
         };
         let delay = self.delay;
         self.delay = if self.delay == 0 {
@@ -575,11 +450,7 @@ impl Core {
         .min(self.limits.max_backoff_micros)
         .min(u64::MAX - 1);
         self.next_check = now.saturating_add(delay.max(SECOND)).min(u64::MAX - 1);
-        let entry = if let Some(candidate) = &self.candidate {
-            candidate
-        } else if let Some(index) = choice {
-            &self.entries[index]
-        } else {
+        let Some(entry) = entry else {
             return Ok(None);
         };
         let serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
@@ -593,9 +464,8 @@ impl Core {
                 .saturating_add(self.limits.operation_micros)
                 .min(daemon_until)
                 .min(u64::MAX - 1),
-            advertiser: entry.advertiser,
+            advertiser,
             entry: entry.serial,
-            testing: !entry.accepted,
         };
         self.serial = serial;
         self.active = Some(fetch.clone());
@@ -616,33 +486,28 @@ impl Core {
             .as_ref()
             .filter(|f| &f.job == job)
             .ok_or(Error::Stale)?;
-        let testing = fetch.testing;
+        let testing = fetch.advertiser.is_some();
         let serial = fetch.entry;
         let valid = outcome.complete && outcome.invalid == 0;
         let dirty = self.dirty.checked_add(1).ok_or(Error::Overflow)?;
         if testing {
-            if self.candidate.as_ref().is_none_or(|e| e.serial != serial) {
-                return Err(Error::Stale);
-            }
+            let candidate = self
+                .candidate
+                .as_ref()
+                .filter(|candidate| candidate.entry.serial == serial)
+                .ok_or(Error::Stale)?;
             if valid {
-                let full = self.entries.len() >= self.limits.urls
-                    || self.entries.iter().filter(|e| !e.configured).count() >= self.limits.learned;
-                let replace = if full {
-                    Some(
+                let replace = match candidate.slot {
+                    CandidateSlot::ReservedAppend => None,
+                    CandidateSlot::ReplaceLearned => Some(
                         self.entries
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, e)| !e.configured)
-                            .min_by_key(|(_, e)| e.data.quality)
-                            .map(|(i, _)| i)
+                            .iter_mut()
+                            .skip(self.configured)
+                            .min_by_key(|entry| entry.data.quality)
                             .ok_or(Error::Capacity)?,
-                    )
-                } else {
-                    None
+                    ),
                 };
-                let mut entry = self.candidate.take().ok_or(Error::Stale)?;
-                entry.accepted = true;
-                entry.advertiser = None;
+                let mut entry = self.candidate.take().ok_or(Error::Stale)?.entry;
                 entry.data.times_used = 1;
                 entry.data.last_used = now;
                 entry.data.hello_count = outcome.verified;
@@ -650,8 +515,8 @@ impl Core {
                     .data
                     .quality
                     .saturating_add(100 + u64::from(outcome.verified));
-                if let Some(index) = replace {
-                    self.entries[index] = entry
+                if let Some(existing) = replace {
+                    *existing = entry
                 } else {
                     self.entries.push(entry)
                 }
@@ -685,7 +550,8 @@ impl Core {
     pub fn learned(&self) -> impl Iterator<Item = &Learned> {
         self.entries
             .iter()
-            .filter(|e| !e.configured && e.accepted && e.persist)
+            .skip(self.configured)
+            .filter(|e| e.persist)
             .map(|e| &e.data)
     }
     /// Retire a failed original job without a coherent current clock. No success,
@@ -697,7 +563,7 @@ impl Core {
             .filter(|f| &f.job == job)
             .ok_or(Error::Stale)?;
         let serial = fetch.entry;
-        let testing = fetch.testing;
+        let testing = fetch.advertiser.is_some();
         let dirty = self.dirty.checked_add(1).ok_or(Error::Overflow)?;
         if testing {
             self.candidate = None

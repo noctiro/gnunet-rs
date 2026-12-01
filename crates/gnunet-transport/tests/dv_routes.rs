@@ -130,6 +130,324 @@ fn initial_route<'id>(
 }
 
 #[test]
+fn renewing_a_route_reuses_its_generation_until_the_new_expiry() -> Result<(), Error> {
+    let local = peer(&EddsaPrivateKey::from_seed([21; 32]));
+    let origin = EddsaPrivateKey::from_seed([22; 32]);
+    let first = EddsaPrivateKey::from_seed([23; 32]);
+    let second = EddsaPrivateKey::from_seed([24; 32]);
+    let first_frame = signed_learn(local, &origin, &[&first], 7, 1)?;
+    let second_frame = signed_learn(local, &origin, &[&second], 7, 1)?;
+    let proof = Learn::decode(&first_frame)?.verify(local, peer(&first))?;
+    let replacement = Learn::decode(&second_frame)?.verify(local, peer(&second))?;
+    let instance = Instance::new();
+    let mut slots = [RouteSlot::empty()];
+    let mut probes = [ProbeSlot::empty()];
+    let mut sources = [SourceSlot::empty()];
+    let mut routes = Routes::new(
+        &instance,
+        local,
+        &mut slots,
+        &mut probes,
+        &mut sources,
+        Limits {
+            route_lifetime: Duration(100),
+            ..Limits::default()
+        },
+    )?;
+    let (_, original, first_expiry) = initial_route(&mut routes, proof, MonoInstant(1))?;
+    assert_eq!(first_expiry, MonoInstant(101));
+    assert!(matches!(
+        routes.accept(proof, true, MonoInstant(50))?,
+        Admission::Routes { changed: 1, .. }
+    ));
+    assert_eq!(routes.expired_probe(first_expiry)?, None);
+    assert_eq!(
+        routes.route(original, first_expiry)?.until,
+        MonoInstant(150)
+    );
+
+    let expiry = MonoInstant(150);
+    assert!(matches!(
+        routes.accept(replacement, true, expiry)?,
+        Admission::Routes { changed: 1, .. }
+    ));
+    let current = routes
+        .select(peer(&origin), SendPolicy::Bidirectional, expiry, |_| true)?
+        .ok_or(Error::NotFound)?;
+    assert_ne!(current.id, original);
+    assert_eq!(current.path, &[peer(&second), peer(&origin)]);
+    assert!(matches!(
+        routes.route(original, expiry),
+        Err(Error::StaleGeneration)
+    ));
+    assert_eq!(
+        routes.expired_probe(MonoInstant(expiry.0 - 1)),
+        Err(Error::TimeUncertain)
+    );
+    Ok(())
+}
+
+#[test]
+fn reusing_an_expired_slot_keeps_the_surviving_routes_original_handle() -> Result<(), Error> {
+    let local = peer(&EddsaPrivateKey::from_seed([31; 32]));
+    let a = EddsaPrivateKey::from_seed([32; 32]);
+    let b = EddsaPrivateKey::from_seed([33; 32]);
+    let first = EddsaPrivateKey::from_seed([34; 32]);
+    let second = EddsaPrivateKey::from_seed([35; 32]);
+    let a_frame = signed_learn(local, &a, &[&first], 7, 1)?;
+    let b_frame = signed_learn(local, &b, &[&second], 9, 1)?;
+    let a_proof = Learn::decode(&a_frame)?.verify(local, peer(&first))?;
+    let b_proof = Learn::decode(&b_frame)?.verify(local, peer(&second))?;
+    let instance = Instance::new();
+    let mut slots = [RouteSlot::empty(), RouteSlot::empty()];
+    let mut probes = [ProbeSlot::empty()];
+    let mut sources = [SourceSlot::empty(), SourceSlot::empty()];
+    let mut routes = Routes::new(
+        &instance,
+        local,
+        &mut slots,
+        &mut probes,
+        &mut sources,
+        Limits {
+            route_lifetime: Duration(100),
+            ..Limits::default()
+        },
+    )?;
+    let (_, original_a, expiry) = initial_route(&mut routes, a_proof, MonoInstant(1))?;
+    let (_, original_b, _) = initial_route(&mut routes, b_proof, MonoInstant(10))?;
+
+    assert_eq!(
+        routes.route(original_b, expiry)?.path,
+        &[peer(&second), peer(&b)]
+    );
+    assert!(routes.targets().eq([peer(&b)]));
+    assert!(matches!(
+        routes.accept(a_proof, true, expiry)?,
+        Admission::Routes { changed: 1, .. }
+    ));
+    let new_a = routes
+        .select(peer(&a), SendPolicy::Bidirectional, expiry, |_| true)?
+        .ok_or(Error::NotFound)?
+        .id;
+    assert_ne!(new_a, original_a);
+    assert!(matches!(
+        routes.route(original_a, expiry),
+        Err(Error::StaleGeneration)
+    ));
+
+    assert_eq!(routes.neighbour_lost(peer(&second)), 1);
+    assert!(routes.targets().eq([peer(&a)]));
+    assert!(matches!(
+        routes.route(original_b, expiry),
+        Err(Error::StaleGeneration)
+    ));
+    assert_eq!(routes.route(new_a, expiry)?.path, &[peer(&first), peer(&a)]);
+    Ok(())
+}
+
+#[test]
+fn an_expired_probe_remains_due_until_retired_and_cannot_alias_its_replacement() -> Result<(), Error>
+{
+    let instance = Instance::new();
+    let mut slots = [RouteSlot::empty()];
+    let mut probes = [ProbeSlot::empty(), ProbeSlot::empty()];
+    let mut sources = [SourceSlot::empty()];
+    let mut routes = Routes::new(
+        &instance,
+        PeerId([1; 32]),
+        &mut slots,
+        &mut probes,
+        &mut sources,
+        Limits {
+            probe_lifetime: Duration(10),
+            ..Limits::default()
+        },
+    )?;
+    let first = routes.begin_probe([2; 32], 1, MonoInstant(1))?;
+    let pending = routes.begin_probe([3; 32], 2, MonoInstant(3))?;
+    routes.retire_probe(first)?;
+    assert_eq!(routes.expired_probe(MonoInstant(11))?, None);
+    assert_eq!(routes.expired_probe(MonoInstant(12))?, None);
+    assert_eq!(routes.expired_probe(MonoInstant(13))?, Some(pending));
+    assert_eq!(routes.expired_probe(MonoInstant(14))?, Some(pending));
+    routes.retire_probe(pending)?;
+
+    let replacement = routes.begin_probe([4; 32], 3, MonoInstant(14))?;
+    assert_eq!(
+        routes.probe_written(first, MonoInstant(14)),
+        Err(Error::StaleGeneration)
+    );
+    assert_eq!(routes.retire_probe(first), Err(Error::StaleGeneration));
+    routes.probe_written(replacement, MonoInstant(14))?;
+    assert_eq!(routes.expired_probe(MonoInstant(23))?, None);
+    assert_eq!(routes.expired_probe(MonoInstant(24))?, Some(replacement));
+    Ok(())
+}
+
+#[test]
+fn full_target_replaces_only_a_worse_path_without_touching_other_targets() -> Result<(), Error> {
+    let local = peer(&EddsaPrivateKey::from_seed([27; 32]));
+    let origin = EddsaPrivateKey::from_seed([28; 32]);
+    let first = EddsaPrivateKey::from_seed([29; 32]);
+    let second = EddsaPrivateKey::from_seed([30; 32]);
+    let target = peer(&origin);
+    let longer = signed_learn(local, &origin, &[&first, &second], 7, 3)?;
+    let shorter = signed_learn(local, &origin, &[&first], 7, 1)?;
+    let equal = signed_learn(local, &origin, &[&second], 7, 1)?;
+    let longer = Learn::decode(&longer)?.verify(local, peer(&second))?;
+    let shorter = Learn::decode(&shorter)?.verify(local, peer(&first))?;
+    let equal = Learn::decode(&equal)?.verify(local, peer(&second))?;
+    let instance = Instance::new();
+    let mut slots = [RouteSlot::empty(), RouteSlot::empty()];
+    let mut probes = [ProbeSlot::empty()];
+    let mut sources = [SourceSlot::empty()];
+    let mut routes = Routes::new(
+        &instance,
+        local,
+        &mut slots,
+        &mut probes,
+        &mut sources,
+        Limits {
+            paths_per_target: 1,
+            ..Limits::default()
+        },
+    )?;
+    let now = MonoInstant(1);
+    let Admission::Source(SourceWork::Load { source, .. }) = routes.accept(longer, true, now)?
+    else {
+        return Err(Error::Conflict);
+    };
+    routes.source_loaded(source, Some(7))?;
+    assert!(matches!(
+        routes.accept(longer, true, now)?,
+        Admission::Routes { changed: 2, .. }
+    ));
+    let other = routes
+        .best(peer(&first), false, now, |_| true)?
+        .ok_or(Error::NotFound)?
+        .id;
+    let old = routes
+        .best(target, false, now, |_| true)?
+        .ok_or(Error::NotFound)?
+        .id;
+    assert!(matches!(
+        routes.accept(shorter, true, now)?,
+        Admission::Routes { changed: 1, .. }
+    ));
+    assert!(matches!(
+        routes.accept(equal, true, now)?,
+        Admission::Routes { changed: 0, .. }
+    ));
+    assert!(matches!(
+        routes.route(old, now),
+        Err(Error::StaleGeneration)
+    ));
+    assert_eq!(
+        routes.route(other, now)?.path,
+        &[peer(&second), peer(&first)]
+    );
+    assert_eq!(
+        routes
+            .best(target, false, now, |_| true)?
+            .ok_or(Error::NotFound)?
+            .path,
+        &[peer(&first), target]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_route_view_preserves_alternative_order_and_changes_on_real_lease_updates() -> Result<(), Error>
+{
+    let local = peer(&EddsaPrivateKey::from_seed([36; 32]));
+    let origin = EddsaPrivateKey::from_seed([37; 32]);
+    let first = EddsaPrivateKey::from_seed([38; 32]);
+    let second = EddsaPrivateKey::from_seed([39; 32]);
+    let target = peer(&origin);
+    let first_hop = peer(&first);
+    let second_hop = peer(&second);
+    let first_frame = signed_learn(local, &origin, &[&first], 11, 1)?;
+    let second_frame = signed_learn(local, &origin, &[&second], 11, 1)?;
+    let first_proof = Learn::decode(&first_frame)?.verify(local, first_hop)?;
+    let second_proof = Learn::decode(&second_frame)?.verify(local, second_hop)?;
+    let instance = Instance::new();
+    let mut storage = Storage::new();
+    let mut other_storage = Storage::new();
+    let mut routes = storage.book(&instance, local)?;
+    let mut other = other_storage.book(&instance, local)?;
+    let now = MonoInstant(1);
+    let empty = routes.view(now)?.revision().ok_or(Error::Conflict)?;
+    assert_ne!(other.view(now)?.revision(), Some(empty));
+
+    let (source, original, expiry) = initial_route(&mut routes, first_proof, now)?;
+    let first_revision = routes.view(now)?.revision().ok_or(Error::Conflict)?;
+    assert_ne!(first_revision, empty);
+    assert!(matches!(
+        routes.accept(first_proof, true, now)?,
+        Admission::Routes { changed: 1, .. }
+    ));
+    assert_eq!(routes.view(now)?.revision(), Some(first_revision));
+    assert!(matches!(
+        routes.accept(second_proof, true, now)?,
+        Admission::Routes { changed: 1, .. }
+    ));
+
+    let candidates = routes.view(MonoInstant(2))?;
+    let added = candidates.revision().ok_or(Error::Conflict)?;
+    assert_ne!(added, first_revision);
+    let selected = candidates
+        .candidates(SendPolicy::Bidirectional, |_| true)
+        .filter(|candidate| candidate.target() == &target)
+        .min_by(|a, b| a.cmp_preference(b))
+        .ok_or(Error::NotFound)?
+        .route();
+    assert_eq!(selected.id, original);
+    let fallback = candidates
+        .candidates(SendPolicy::Bidirectional, |peer| peer == second_hop)
+        .next()
+        .ok_or(Error::NotFound)?
+        .route();
+    assert_eq!(fallback.path, &[second_hop, target]);
+    assert_ne!(fallback.id, original);
+    assert_eq!(
+        candidates
+            .select(target, SendPolicy::Bidirectional, |peer| peer == second_hop)
+            .ok_or(Error::NotFound)?
+            .id,
+        fallback.id
+    );
+    assert!(
+        candidates
+            .candidates(SendPolicy::Confirmed, |_| true)
+            .next()
+            .is_none()
+    );
+
+    let renew = MonoInstant(20);
+    assert_eq!(routes.view(renew)?.revision(), Some(added));
+    assert!(matches!(
+        routes.accept(first_proof, true, renew)?,
+        Admission::Routes { changed: 1, .. }
+    ));
+    let renewed = routes.view(renew)?.revision().ok_or(Error::Conflict)?;
+    assert_ne!(renewed, added);
+    let after_expiry = routes.view(expiry)?;
+    let expired = after_expiry.revision().ok_or(Error::Conflict)?;
+    assert_ne!(expired, renewed);
+    assert!(
+        after_expiry
+            .candidates(SendPolicy::Bidirectional, |_| true)
+            .map(|candidate| candidate.route().id)
+            .eq([original])
+    );
+    routes.source_lost(source)?;
+    let retired = routes.view(expiry)?;
+    assert_ne!(retired.revision(), Some(expired));
+    assert!(retired.targets().next().is_none());
+    Ok(())
+}
+
+#[test]
 fn pending_and_committed_refresh_preserve_the_original_route_until_new_accept() -> Result<(), Error>
 {
     let local = peer(&EddsaPrivateKey::from_seed([1; 32]));
@@ -144,6 +462,7 @@ fn pending_and_committed_refresh_preserve_the_original_route_until_new_accept() 
     let mut storage = Storage::new();
     let mut routes = storage.book(&instance, local)?;
     let (source, original, until) = initial_route(&mut routes, old, MonoInstant(1))?;
+    let original_revision = routes.view(MonoInstant(1))?.revision();
     assert_eq!(until, MonoInstant(101));
     assert_eq!(
         routes.accept(newer, true, MonoInstant(20))?,
@@ -186,6 +505,7 @@ fn pending_and_committed_refresh_preserve_the_original_route_until_new_accept() 
             .is_none()
     );
     routes.source_committed(source, 11)?;
+    assert_eq!(routes.view(MonoInstant(23))?.revision(), original_revision);
     assert_eq!(routes.route(original, MonoInstant(23))?.until, until);
     assert_eq!(
         routes.accept(old, true, MonoInstant(24)),

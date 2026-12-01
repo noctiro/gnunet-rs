@@ -16,8 +16,16 @@ pub(crate) struct Anchor {
     pub native: Instant,
     pub hard: Instant,
 }
-impl Bound {
-    pub fn new(clock: &dyn RuntimeClock, life: Duration) -> Result<Self, Error> {
+
+/// Immutable targets for work whose native wake is registered by its owner.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Targets {
+    pub until: u64,
+    pub hard: Instant,
+}
+
+impl Targets {
+    pub fn after(clock: &dyn RuntimeClock, life: Duration) -> Result<Self, Error> {
         let started = Instant::now();
         let hard = started.checked_add(life).ok_or(Fault::Overflow)?;
         if life.is_zero() || life.as_micros() >= u128::from(u64::MAX) {
@@ -31,28 +39,25 @@ impl Bound {
             .checked_add(u64::try_from(life.as_micros()).map_err(|_| Fault::Overflow)?)
             .filter(|n| *n != u64::MAX)
             .ok_or(Fault::Overflow)?;
-        Ok(Self::targets(until, hard))
+        Ok(Self { until, hard })
     }
-    pub fn targets(until: u64, hard: Instant) -> Self {
-        Self {
-            until,
-            hard,
-            alarm: Box::pin(tokio::time::sleep_until(hard)),
-        }
-    }
-    pub fn for_job(until: u64, anchor: Anchor) -> Result<Self, Error> {
+
+    pub fn for_put(until: u64, anchor: Anchor) -> Result<Self, Error> {
         let remaining = until.checked_sub(anchor.now).ok_or(Fault::Deadline)?;
         let hard = anchor
             .native
             .checked_add(Duration::from_micros(remaining))
-            .ok_or(Fault::Overflow)?
-            .min(anchor.hard);
-        Ok(Self::targets(until, hard))
+            .ok_or(Fault::Overflow)?;
+        Ok(Self { until, hard })
     }
-    pub fn poll_native(&mut self, cx: &mut Context<'_>) -> bool {
-        Instant::now() >= self.hard || self.alarm.as_mut().poll(cx).is_ready()
+
+    pub fn for_job(until: u64, anchor: Anchor) -> Result<Self, Error> {
+        let mut targets = Self::for_put(until, anchor)?;
+        targets.hard = targets.hard.min(anchor.hard);
+        Ok(targets)
     }
-    pub fn check(&self, clock: &dyn RuntimeClock) -> Result<Anchor, Error> {
+
+    pub fn check(self, clock: &dyn RuntimeClock) -> Result<Anchor, Error> {
         if Instant::now() >= self.hard {
             return Err(Fault::Deadline.into());
         }
@@ -66,6 +71,36 @@ impl Bound {
             native,
             hard: self.hard,
         })
+    }
+
+    pub fn with_alarm(self) -> Bound {
+        Bound::targets(self.until, self.hard)
+    }
+}
+
+impl Bound {
+    pub fn new(clock: &dyn RuntimeClock, life: Duration) -> Result<Self, Error> {
+        Ok(Targets::after(clock, life)?.with_alarm())
+    }
+    pub fn targets(until: u64, hard: Instant) -> Self {
+        Self {
+            until,
+            hard,
+            alarm: Box::pin(tokio::time::sleep_until(hard)),
+        }
+    }
+    pub fn for_job(until: u64, anchor: Anchor) -> Result<Self, Error> {
+        Ok(Targets::for_job(until, anchor)?.with_alarm())
+    }
+    pub fn poll_native(&mut self, cx: &mut Context<'_>) -> bool {
+        Instant::now() >= self.hard || self.alarm.as_mut().poll(cx).is_ready()
+    }
+    pub fn check(&self, clock: &dyn RuntimeClock) -> Result<Anchor, Error> {
+        Targets {
+            until: self.until,
+            hard: self.hard,
+        }
+        .check(clock)
     }
 }
 pub(crate) fn duration(value: Duration) -> Result<u64, Error> {

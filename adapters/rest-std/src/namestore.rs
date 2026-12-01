@@ -217,16 +217,22 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
         }
         // All sets must fit ONE actual STORE frame before any mutation is admitted.
         // Import never silently commits a prefix and returns an all-or-nothing claim.
-        let mut encoded = Json::new(self.limits.bytes)?;
+        let mut views = Vec::new();
+        views
+            .try_reserve_exact(sets.len())
+            .map_err(|_| Fault::Capacity)?;
+        let mut body_bytes = 0usize;
         for set in &sets {
             let view = set.view()?;
-            let mut frame = bytes(view.encoded_len()?)?;
-            view.encode(&mut frame)?;
-            encoded.raw(&frame)?;
+            body_bytes = body_bytes
+                .checked_add(view.encoded_len()?)
+                .ok_or(Fault::Overflow)?;
+            if body_bytes > self.limits.bytes {
+                return Err(Fault::Capacity.into());
+            }
+            views.push(view);
         }
-        let count = u16::try_from(sets.len()).map_err(|_| Fault::TooLarge)?;
-        let records = ipc::RecordSets::new(&encoded.bytes, count)?;
-        let op = client.store(&key, records, true, until)?;
+        let op = client.store_sets(&key, &views, true, until)?.operation;
         let reply = ns_reply(&mut client, op, hard).await?;
         match reply.view()? {
             ipc::Response::Generic { code: 0, .. } => Ok(Response::empty(204)),

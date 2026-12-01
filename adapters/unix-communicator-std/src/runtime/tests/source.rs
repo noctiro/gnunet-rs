@@ -4,8 +4,7 @@ use super::*;
 fn snapshot(runtime: &Runtime<'_>) -> Vec<(u32, *const u8, usize, u64, Instant, SendOutcome)> {
     runtime
         .queues
-        .iter()
-        .flatten()
+        .values()
         .filter_map(|queue| {
             queue.send.as_ref().map(|send| {
                 (

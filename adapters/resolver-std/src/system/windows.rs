@@ -61,7 +61,7 @@ unsafe impl Send for Original {}
 // completion code reads the original result only after native writes end.
 unsafe impl Sync for Original {}
 
-pub(super) struct Request {
+pub(crate) struct Request {
     original: Arc<Original>,
     reply: oneshot::Receiver<Outcome>,
 }

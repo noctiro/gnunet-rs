@@ -996,7 +996,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             }
             self.control.dead = true;
             self.output = None;
-            self.input = None;
+            self.input = TunInput::default();
             Some(loss)
         } else {
             None
@@ -1054,7 +1054,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         let discoveries = self
             .links
             .iter()
-            .flatten()
             .filter(|l| l.discovery.is_some_and(|d| d.queued))
             .count();
         if failure.is_none() && self.control.control_close_error.is_some() {

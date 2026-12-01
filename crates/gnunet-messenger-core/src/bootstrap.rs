@@ -57,7 +57,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let Some(slot) = room.find_node(&original.binding.message) else {
             return Ok(false);
         };
-        let node = room.nodes.get(slot)?;
+        let node = room.history.get(slot)?;
         let Some(auth) = node.auth else {
             return Ok(false);
         };
@@ -150,7 +150,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         {
             return Ok(());
         }
-        let node = room.nodes.get(
+        let node = room.history.get(
             room.find_node(&original.binding.message)
                 .ok_or(Fault::NotReady)?,
         )?;

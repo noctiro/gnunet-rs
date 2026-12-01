@@ -4,7 +4,7 @@ use super::super::{
     publish::payload_bytes_wide,
 };
 use super::plan::{
-    self as arenas, DirectoryPlan, Frame, Ledger, add_u64, add_usize, allocation, metadata,
+    self as arenas, DirectoryWorkspace, Frame, Ledger, add_u64, add_usize, metadata,
 };
 use super::{
     InputDir, SourceError, StoredTree, TreeBudget, TreeEvent, TreeProgress, TreePublishCause,
@@ -79,8 +79,6 @@ struct Runner<'a, C> {
     control: C,
     progress: TreeProgress,
     ledger: Ledger,
-    wire: Vec<u8>,
-    root_metadata: Vec<u8>,
     time: TimeLimit,
 }
 fn hash_source(hash: &mut Hash512State, path: &Path, stamp: Stamp) {
@@ -89,13 +87,13 @@ fn hash_source(hash: &mut Hash512State, path: &Path, stamp: Stamp) {
     hash.update(&bytes);
     stamp.hash(hash);
 }
-fn fresh<'id, 'slots, 'buffers>(
+fn fresh<'id, 'slots>(
     identity: &'id mut Instance,
-    slots: &'slots mut [Slot<'buffers>],
+    slots: &'slots mut [Slot],
     reservations: &'slots mut [ReservationSlot],
     source: EndpointSource,
     options: TreePublishOptions,
-) -> Result<Client<'id, 'slots, 'buffers>, NetworkError> {
+) -> Result<Client<'id, 'slots>, NetworkError> {
     let core = ProtocolClient::new(identity, slots, reservations, options.protocol)?;
     Client::new(core, source, options.native).map_err(Into::into)
 }
@@ -124,6 +122,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
         path: PathBuf,
         parent_slot: Option<usize>,
         expected: Option<Stamp>,
+        root_metadata: &[u8],
     ) -> Result<Frame, Box<Failed>> {
         arenas::frame(
             file,
@@ -133,7 +132,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             self.options.limits,
             &mut self.progress.entries,
             &mut self.ledger,
-            &self.root_metadata,
+            root_metadata,
         )
         .map_err(|error| Failed::at(&path, error))
     }
@@ -384,7 +383,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             .map_err(NetworkError::from)
             .map_err(|e| Failed::at(path, e))?;
         let mut identity = Instance::new();
-        let mut slots = [Slot::new(&mut self.wire)];
+        let mut slots = [Slot::new()];
         let mut reservations = [ReservationSlot::default(); 1];
         let store = fresh(
             &mut identity,
@@ -477,7 +476,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             .map_err(NetworkError::from)
             .map_err(|e| Failed::at(path, e))?;
         let mut identity = Instance::new();
-        let mut slots = [Slot::new(&mut self.wire)];
+        let mut slots = [Slot::new()];
         let mut reservations = [ReservationSlot::default(); 1];
         let store = fresh(
             &mut identity,
@@ -636,7 +635,11 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
         }
         Ok(())
     }
-    async fn run(&mut self, input: &InputDir) -> Result<StoredTree, Box<Failed>> {
+    async fn run(
+        &mut self,
+        input: &InputDir,
+        root_metadata: &[u8],
+    ) -> Result<StoredTree, Box<Failed>> {
         let path = PathBuf::new();
         self.check(&path, TreeStage::Directory).await?;
         let file = input
@@ -644,7 +647,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             .try_clone()
             .map_err(SourceError::from)
             .map_err(|e| Failed::at(&path, e))?;
-        let root = self.frame(file, path, None, None)?;
+        let root = self.frame(file, path, None, None, root_metadata)?;
         let mut hash = Hash512State::new();
         hash.update(b"gnunet-rs native tree source v2\0");
         hash_source(&mut hash, &root.path, root.source.stamp);
@@ -653,6 +656,7 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             .try_reserve(self.options.limits.max_depth.saturating_add(1))
             .map_err(|_| Failed::at(&root.path, ProtocolError::Capacity))?;
         frames.push(root);
+        let mut directory = DirectoryWorkspace::default();
         while !frames.is_empty() {
             let last = frames.len() - 1;
             if frames[last].next < frames[last].source.names.len() {
@@ -677,7 +681,8 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
                 frames[last].next += 1;
                 if kind == Kind::Directory {
                     self.check(&path, TreeStage::Directory).await?;
-                    let frame = self.frame(file, path, Some(index), Some(expected))?;
+                    let frame =
+                        self.frame(file, path, Some(index), Some(expected), root_metadata)?;
                     hash_source(&mut hash, &frame.path, frame.source.stamp);
                     frames.push(frame);
                     continue;
@@ -727,20 +732,16 @@ impl<C: for<'event> FnMut(TreeEvent<'event>) -> Control> Runner<'_, C> {
             self.ledger.names -= frame.source.names_bytes;
             frame.source.names_bytes = 0;
             frame.source.names = Vec::new();
-            // Share exact official record preparation and placement with
-            // immutable durable tree preparation.
-            let root_bytes = std::mem::take(&mut self.root_metadata);
-            let mut prepared =
-                DirectoryPlan::prepare(&mut frame.entries, &root_bytes, self.options.limits)
+            let mut done = {
+                let mut prepared = directory
+                    .prepare(&frame.entries, root_metadata, self.options.limits, &[])
                     .map_err(|error| Failed::at(&path, error))?;
-            let plan = prepared.plan().map_err(|error| Failed::at(&path, error))?;
-            let options = self
-                .admit(plan.report().wire_bytes, true)
-                .map_err(|e| Failed::at(&path, e))?;
-            let result = self.directory(&plan, &path, options).await;
-            drop(prepared);
-            self.root_metadata = root_bytes;
-            let mut done = result?;
+                let plan = prepared.plan().map_err(|error| Failed::at(&path, error))?;
+                let options = self
+                    .admit(plan.report().wire_bytes, true)
+                    .map_err(|e| Failed::at(&path, e))?;
+                self.directory(&plan, &path, options).await?
+            };
             let bytes = done.progress.encoded_bytes;
             self.completion(&path, TreeStage::Directory, &mut done, bytes, None)?;
             frame
@@ -785,8 +786,8 @@ impl Buffers {
     /// and directory entry has the official MIME item. No payload is retained
     /// across files, and no FULL_DATA inline hint is invented.
     ///
-    /// Each object explicitly creates one dedicated DATASTORE client using the
-    /// caller's duplicated EndpointSource and one reused frame allocation. Its
+    /// Each object creates a dedicated DATASTORE client from a duplicate of the
+    /// caller's EndpointSource. The publisher reuses encoding buffers. Its
     /// possibly weighted PUTs are submitted once. Caller control can journal
     /// actual completed CHKs; failure retains the exact current ACK prefix and
     /// original cause without an unbounded in-memory receipt list.
@@ -848,7 +849,7 @@ impl Buffers {
         control: impl for<'event> FnMut(TreeEvent<'event>) -> Control,
         indexed: Option<(&Path, EndpointSource)>,
     ) -> Result<StoredTree, Box<TreePublishFailure>> {
-        let initial = (|| -> Result<(Vec<u8>, Vec<u8>, TimeLimit), TreePublishCause> {
+        let initial = (|| -> Result<(Vec<u8>, TimeLimit), TreePublishCause> {
             if options.protocol.max_pending != 1
                 || options.protocol.max_frame_bytes > 65535
                 || options.protocol.max_frame_bytes == 0
@@ -860,14 +861,13 @@ impl Buffers {
                 options.publish.deadline,
                 options.publish.native_deadline,
             )?;
-            let wire = allocation(options.protocol.max_frame_bytes)?;
             let root = metadata(&[dir::MIME_ITEM], options.limits.max_metadata_bytes)?;
             if root.len() > options.limits.max_retained_metadata_bytes {
                 return Err(TreePublishCause::Limit(TreeBudget::Metadata));
             }
-            Ok((wire, root, time))
+            Ok((root, time))
         })();
-        let (wire, root_metadata, time) = initial.map_err(|cause| {
+        let (root_metadata, time) = initial.map_err(|cause| {
             Box::new(TreePublishFailure {
                 path: PathBuf::new(),
                 progress: TreeProgress::default(),
@@ -887,15 +887,13 @@ impl Buffers {
             control,
             progress: TreeProgress::default(),
             ledger: Ledger::default(),
-            wire,
-            root_metadata,
             time,
         };
         let result = async {
             if let Some((root, fs_source)) = indexed {
                 runner.bind_indexed_root(input, root, fs_source).await?;
             }
-            runner.run(input).await
+            runner.run(input, &root_metadata).await
         }
         .await;
         result.map_err(|failure| {

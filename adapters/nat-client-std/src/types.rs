@@ -1,5 +1,6 @@
 use crate::{Error, ipc};
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::{HEADER_LEN, MAX_MESSAGE_SIZE};
 use std::{
     fmt, io,
     sync::atomic::{AtomicU64, Ordering},
@@ -121,7 +122,7 @@ pub struct Deadlines {
 pub struct Limits {
     /// Retained pending original writes, including REGISTER/query.
     pub writes: usize,
-    /// Aggregate immutable source frames (physical FIFO included once).
+    /// Aggregate immutable source frames, including the retained initial snapshot.
     pub source_bytes: usize,
     /// Maximum complete official frame.
     pub frame_bytes: usize,
@@ -146,9 +147,9 @@ impl Default for Limits {
         Self {
             writes: 32,
             source_bytes: 256 * 1024,
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             addresses: 256,
-            io_slice_bytes: 65535,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             capacity_retry: Duration::from_millis(100),
             input_lifetime: Duration::from_secs(30),
             write_lifetime: Duration::from_secs(30),
@@ -156,12 +157,18 @@ impl Default for Limits {
     }
 }
 impl Limits {
+    pub(crate) fn initial_frame_limit(self) -> usize {
+        self.frame_bytes
+            .min(self.source_bytes)
+            .min(MAX_MESSAGE_SIZE)
+    }
+
     pub(crate) fn validate(self) -> Result<(), Fault> {
         if self.writes == 0
             || self.writes > 4096
-            || self.source_bytes < 4
+            || self.source_bytes < HEADER_LEN
             || self.frame_bytes < 40
-            || self.frame_bytes > 65535
+            || self.frame_bytes > MAX_MESSAGE_SIZE
             || self.addresses > 65536
             || self.io_slice_bytes == 0
             || self.capacity_retry.is_zero()

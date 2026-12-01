@@ -1,10 +1,14 @@
 //! Bounded communicator session/reversal registry. Metadata never fabricates a
 //! socket, NAT request, transport queue, or completed native operation.
-use crate::session::{Phase, Scope, Session};
+use crate::{
+    session::{Phase, Scope, Session},
+    storage::Slots,
+};
 use core::{
     fmt,
     hash::{Hash, Hasher},
     net::{IpAddr, SocketAddr},
+    num::NonZeroUsize,
     str::FromStr,
 };
 use gnunet_crypto::EddsaPublicKey;
@@ -171,14 +175,24 @@ impl Address {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
-    Free,
+    Free(Option<NonZeroUsize>),
     Connect,
     ReversalPlanned,
-    ReversalWaiting,
+    ReversalWaiting(u64),
     Prepared,
     Proto,
     Session,
 }
+impl State {
+    fn live(self) -> bool {
+        !matches!(self, Self::Free(_))
+    }
+
+    fn pending_reversal(self) -> bool {
+        matches!(self, Self::ReversalPlanned | Self::ReversalWaiting(_))
+    }
+}
+
 /// Caller-owned metadata. Generations never wrap within the owning scope.
 pub struct Slot {
     generation: u64,
@@ -187,23 +201,21 @@ pub struct Slot {
     address: [u8; ADDRESS_CAPACITY],
     length: usize,
     numeric: Option<Address>,
-    deadline: u64,
     outbound_key: bool,
     // Exact original pending parent, never an IP-only source association.
     reversal_parent: Option<(usize, u64)>,
 }
 impl Slot {
-    /// Empty storage, only initialized/cleared by an exclusive new registry scope.
+    /// Empty storage for a caller-provided registry.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             generation: 0,
-            state: State::Free,
+            state: State::Free(None),
             target: None,
             address: [0; ADDRESS_CAPACITY],
             length: 0,
             numeric: None,
-            deadline: u64::MAX,
             outbound_key: false,
             reversal_parent: None,
         }
@@ -238,7 +250,11 @@ pub enum Pending {
 /// every old transport completion; all later generations reject the old tickets.
 pub struct Registry<'a> {
     scope: &'a Scope,
-    slots: &'a mut [Slot],
+    slots: Slots<'a, Slot>,
+    initialized: usize,
+    free: Option<NonZeroUsize>,
+    occupied: usize,
+    pending: usize,
     disable_v6: bool,
 }
 impl<'a> Registry<'a> {
@@ -246,21 +262,41 @@ impl<'a> Registry<'a> {
     /// scope; independent same-valued markers are distinguished by pointer identity.
     #[must_use]
     pub fn new(scope: &'a mut Scope, slots: &'a mut [Slot], disable_v6: bool) -> Self {
-        for s in slots.iter_mut() {
-            *s = Slot::new();
-        }
+        Self::with_slots(scope, Slots::borrowed(slots), disable_v6)
+    }
+
+    /// Start a registry that grows only when a connection or reversal needs a slot.
+    /// The limit includes both physical sessions and pending reversal parents.
+    ///
+    /// # Errors
+    /// Returns [`Error::Capacity`] if the configured slot layout cannot fit in memory.
+    #[cfg(feature = "alloc")]
+    pub fn owned(scope: &'a mut Scope, limit: usize, disable_v6: bool) -> Result<Self, Error> {
+        Ok(Self::with_slots(scope, Slots::owned(limit)?, disable_v6))
+    }
+
+    fn with_slots(scope: &'a mut Scope, slots: Slots<'a, Slot>, disable_v6: bool) -> Self {
         Self {
             scope,
             slots,
+            initialized: 0,
+            free: None,
+            occupied: 0,
+            pending: 0,
             disable_v6,
         }
     }
+
+    fn rows(&self) -> &[Slot] {
+        &self.slots[..self.initialized]
+    }
+
     fn current(&self, id: Instance<'_>) -> bool {
         core::ptr::eq(self.scope, id.scope)
             && self
-                .slots
+                .rows()
                 .get(id.slot)
-                .is_some_and(|s| s.generation == id.generation && s.state != State::Free)
+                .is_some_and(|s| s.generation == id.generation && s.state.live())
     }
     fn slot(&self, id: Instance<'_>) -> Result<&Slot, Error> {
         if !self.current(id) {
@@ -274,6 +310,34 @@ impl<'a> Registry<'a> {
         }
         Ok(&mut self.slots[id.slot])
     }
+
+    fn transition(&mut self, index: usize, state: State) {
+        let previous = core::mem::replace(&mut self.slots[index].state, state);
+        match (previous.live(), state.live()) {
+            (false, true) => self.occupied += 1,
+            (true, false) => self.occupied -= 1,
+            _ => {}
+        }
+        match (previous.pending_reversal(), state.pending_reversal()) {
+            (false, true) => self.pending += 1,
+            (true, false) => self.pending -= 1,
+            _ => {}
+        }
+    }
+
+    fn release(&mut self, index: usize) {
+        debug_assert!(self.slots[index].state.live());
+        // A retired maximum generation is a tombstone, not a reusable slot.
+        let next = if self.slots[index].generation < u64::MAX {
+            let next = self.free;
+            self.free = NonZeroUsize::new(index + 1);
+            next
+        } else {
+            None
+        };
+        self.transition(index, State::Free(next));
+    }
+
     fn reserve(
         &mut self,
         target: Option<EddsaPublicKey>,
@@ -284,27 +348,45 @@ impl<'a> Registry<'a> {
         if raw.len() > ADDRESS_CAPACITY {
             return Err(Error::Capacity);
         }
-        let i = self
-            .slots
-            .iter()
-            .position(|s| s.state == State::Free && s.generation < u64::MAX)
-            .ok_or(Error::Capacity)?;
-        let s = &mut self.slots[i];
-        let next = s.generation.checked_add(1).ok_or(Error::Capacity)?;
-        s.address.fill(0);
-        s.address[..raw.len()].copy_from_slice(raw);
-        s.length = raw.len();
-        s.target = target;
-        s.numeric = Some(numeric);
-        s.deadline = u64::MAX;
-        s.generation = next;
-        s.state = state;
-        s.outbound_key = state == State::Connect;
-        s.reversal_parent = None;
+        let (slot, generation, next) = if let Some(id) = self.free {
+            let index = id.get() - 1;
+            let s = &self.slots[index];
+            let State::Free(next) = s.state else {
+                return Err(Error::Conflict);
+            };
+            (
+                index,
+                s.generation.checked_add(1).ok_or(Error::Capacity)?,
+                next,
+            )
+        } else {
+            (self.initialized, 1, None)
+        };
+        let mut address = [0; ADDRESS_CAPACITY];
+        address[..raw.len()].copy_from_slice(raw);
+        self.slots.initialize(
+            slot,
+            self.slots.limit(),
+            Slot {
+                generation,
+                state: State::Free(None),
+                target,
+                address,
+                length: raw.len(),
+                numeric: Some(numeric),
+                outbound_key: state == State::Connect,
+                reversal_parent: None,
+            },
+        )?;
+        if slot == self.initialized {
+            self.initialized += 1;
+        }
+        self.free = next;
+        self.transition(slot, state);
         Ok(Instance {
             scope: self.scope,
-            slot: i,
-            generation: next,
+            slot,
+            generation,
         })
     }
     /// Reserve one source outbound request. Duplicate connected/in-construction
@@ -321,13 +403,13 @@ impl<'a> Registry<'a> {
         }
         let reversal = numeric.reversal()?;
         for s in self
-            .slots
+            .rows()
             .iter()
-            .filter(|s| s.state != State::Free && s.target == Some(target))
+            .filter(|s| s.state.live() && s.target == Some(target))
         {
             if (s.outbound_key && s.address[..s.length] == *raw)
                 || (reversal
-                    && matches!(s.state, State::ReversalPlanned | State::ReversalWaiting)
+                    && s.state.pending_reversal()
                     && s.numeric
                         .is_some_and(|a| a.socket().ip() == numeric.socket().ip()))
             {
@@ -360,33 +442,27 @@ impl<'a> Registry<'a> {
     /// Commit actual native connect admission (success or EINPROGRESS), never a
     /// merely constructed/unpolled future. Full peer authentication is still pending.
     pub fn connected(&mut self, id: Instance<'_>) -> Result<(), Error> {
-        let s = self.slot_mut(id)?;
-        if s.state != State::Connect {
+        if self.slot(id)?.state != State::Connect {
             return Err(Error::Stale);
         }
-        s.state = State::Prepared;
+        self.transition(id.slot, State::Prepared);
         Ok(())
     }
     /// Start the ten-second timer only after the actual NAT MQ admitted the request.
     pub fn reversal_admitted(&mut self, id: Instance<'_>, now: u64) -> Result<(), Error> {
-        let s = self.slot_mut(id)?;
-        if s.state != State::ReversalPlanned {
+        if self.slot(id)?.state != State::ReversalPlanned {
             return Err(Error::Stale);
         }
         let deadline = now
             .checked_add(REVERSAL_US)
             .filter(|v| *v != u64::MAX)
             .ok_or(Error::Overflow)?;
-        s.state = State::ReversalWaiting;
-        s.deadline = deadline;
+        self.transition(id.slot, State::ReversalWaiting(deadline));
         Ok(())
     }
     /// Number of reserved parent intents, independent of physical Sessions.
-    pub fn pending_reversals(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|slot| matches!(slot.state, State::ReversalPlanned | State::ReversalWaiting))
-            .count()
+    pub const fn pending_reversals(&self) -> usize {
+        self.pending
     }
     /// Check the unique unsubmitted original intent. Waiting requests cannot be
     /// submitted a second time on either the original or a replacement NAT MQ.
@@ -401,7 +477,7 @@ impl<'a> Registry<'a> {
     /// or authentication success. Foreign or reused generations are rejected.
     pub fn reversal_current(&self, id: Instance<'_>) -> Result<(), Error> {
         let s = self.slot(id)?;
-        if !matches!(s.state, State::ReversalPlanned | State::ReversalWaiting)
+        if !s.state.pending_reversal()
             || !s
                 .numeric
                 .is_some_and(|a| a.socket().is_ipv4() && a.socket().port() == 0)
@@ -420,7 +496,7 @@ impl<'a> Registry<'a> {
         now: u64,
     ) -> Result<Instance<'a>, Error> {
         let p = self.slot(parent)?;
-        if p.state != State::ReversalWaiting || now >= p.deadline {
+        if !matches!(p.state, State::ReversalWaiting(until) if now < until) {
             return Err(Error::Deadline);
         }
         let remote = Address::parse(raw)?;
@@ -460,30 +536,32 @@ impl<'a> Registry<'a> {
         }
         let remote = c.numeric.ok_or(Error::Stale)?.socket().ip();
         let p = self.slot(parent)?;
-        if p.state != State::ReversalWaiting || now >= p.deadline {
+        if !matches!(p.state, State::ReversalWaiting(until) if now < until) {
             return Err(Error::Deadline);
         }
         if p.target != Some(peer) || p.numeric.is_none_or(|a| a.socket().ip() != remote) {
             return Err(Error::Authentication);
         }
-        self.slots[parent.slot].state = State::Free;
+        self.release(parent.slot);
         Ok(())
     }
     /// Release only an original unbound planned/waiting request. No native NAT
     /// cancellation, socket close or other same-IP peer cancellation is implied.
     pub fn cancel_reversal(&mut self, id: Instance<'_>) -> Result<(), Error> {
         self.reversal_current(id)?;
-        self.slots[id.slot].state = State::Free;
+        self.release(id.slot);
         Ok(())
     }
     /// Retire unbound requests when the whole original Pool closes. Actual NAT
     /// source retirement remains the enclosing owner's separate obligation.
     pub fn cancel_reversals(&mut self) -> usize {
-        let mut count = 0;
-        for slot in &mut *self.slots {
-            if matches!(slot.state, State::ReversalPlanned | State::ReversalWaiting) {
-                slot.state = State::Free;
-                count += 1;
+        let count = self.pending;
+        for index in 0..self.initialized {
+            if self.pending == 0 {
+                break;
+            }
+            if self.slots[index].state.pending_reversal() {
+                self.release(index);
             }
         }
         count
@@ -496,16 +574,15 @@ impl<'a> Registry<'a> {
         remote: IpAddr,
     ) -> Result<Instance<'a>, Error> {
         let i = self
-            .slots
+            .rows()
             .iter()
             .position(|s| {
-                s.state == State::ReversalWaiting
+                matches!(s.state, State::ReversalWaiting(_))
                     && s.target == Some(peer)
                     && s.numeric.is_some_and(|a| a.socket().ip() == remote)
             })
             .ok_or(Error::NotFound)?;
-        self.slots[i].state = State::Prepared;
-        self.slots[i].deadline = u64::MAX;
+        self.transition(i, State::Prepared);
         Ok(Instance {
             scope: self.scope,
             slot: i,
@@ -515,25 +592,28 @@ impl<'a> Registry<'a> {
     /// Expire one real scheduled source reversal timer. No native socket or callback
     /// exists for this pending NAT request, so no fictitious close effect is emitted.
     pub fn expire(&mut self, now: u64) -> Option<Instance<'a>> {
-        let i = self.slots.iter().position(|s| {
-            s.state == State::ReversalWaiting && s.deadline != u64::MAX && now >= s.deadline
-        })?;
+        if self.pending == 0 {
+            return None;
+        }
+        let i = self
+            .rows()
+            .iter()
+            .position(|s| matches!(s.state, State::ReversalWaiting(until) if now >= until))?;
         let id = Instance {
             scope: self.scope,
             slot: i,
             generation: self.slots[i].generation,
         };
-        self.slots[i].state = State::Free;
+        self.release(i);
         Some(id)
     }
     /// Abort only an unbound native admission after the host physically dropped its
     /// own original failed attempt/socket. Live session cleanup cannot use this port.
     pub fn failed(&mut self, id: Instance<'_>) -> Result<(), Error> {
-        let s = self.slot_mut(id)?;
-        if s.state == State::Session {
+        if self.slot(id)?.state == State::Session {
             return Err(Error::Conflict);
         }
-        s.state = State::Free;
+        self.release(id.slot);
         Ok(())
     }
     /// Copy only the session's actually signature-verified initial identity into
@@ -553,11 +633,11 @@ impl<'a> Registry<'a> {
     /// Release a physical session slot only after actual native/service cleanup and
     /// every original transport completion drained in that exact session.
     pub fn retire(&mut self, session: &Session<'_>) -> Result<(), Error> {
-        let s = self.slot_mut(session.instance())?;
-        if s.state != State::Session || session.phase() != Phase::Closed {
+        let id = session.instance();
+        if self.slot(id)?.state != State::Session || session.phase() != Phase::Closed {
             return Err(Error::WouldBlock);
         }
-        s.state = State::Free;
+        self.release(id.slot);
         Ok(())
     }
     /// Current exact address/peer metadata; borrowing it prevents slot mutation.
@@ -572,14 +652,15 @@ impl<'a> Registry<'a> {
     /// Reserve the unique constructor right after actual connect/accept admission.
     /// Copying Instance cannot mint a second right. No socket is fabricated here.
     pub fn session(&mut self, id: Instance<'a>) -> Result<Admission<'a>, Error> {
-        let s = self.slot_mut(id)?;
+        let s = self.slot(id)?;
         if !matches!(s.state, State::Prepared | State::Proto) {
             return Err(Error::NotReady);
         }
-        s.state = State::Session;
+        let target = s.target;
+        self.transition(id.slot, State::Session);
         Ok(Admission {
             instance: id,
-            target: s.target,
+            target,
         })
     }
     /// Cancel the original unused/returned constructor right after physically
@@ -589,7 +670,8 @@ impl<'a> Registry<'a> {
         &mut self,
         admission: Admission<'a>,
     ) -> Result<(), gnunet_types::Rejected<Admission<'a>>> {
-        let s = match self.slot_mut(admission.instance) {
+        let id = admission.instance;
+        let s = match self.slot(id) {
             Ok(s) => s,
             Err(reason) => {
                 return Err(gnunet_types::Rejected {
@@ -604,13 +686,13 @@ impl<'a> Registry<'a> {
                 value: admission,
             });
         }
-        s.state = State::Free;
+        self.release(id.slot);
         Ok(())
     }
     /// Number of actual reserved/live bounded metadata slots, not authenticated peers.
     #[must_use]
-    pub fn occupied(&self) -> usize {
-        self.slots.iter().filter(|s| s.state != State::Free).count()
+    pub const fn occupied(&self) -> usize {
+        self.occupied
     }
 }
 
@@ -626,16 +708,22 @@ mod tests {
         let mut scope = Scope::new();
         let mut slots = [Slot::new(), Slot::new()];
         let mut r = Registry::new(&mut scope, &mut slots, false);
-        r.slots[0].generation = u64::MAX;
-        r.slots[1].generation = u64::MAX - 1;
+        let last = r.accepted(b"tcp-127.0.0.1:4")?;
+        r.failed(last)?;
+        r.slots[last.slot].generation = u64::MAX - 1;
         let id = r.accepted(b"tcp-127.0.0.1:5")?;
-        assert_eq!(id.slot, 1);
+        assert_eq!(id.slot, last.slot);
         assert_eq!(id.generation, u64::MAX);
         r.failed(id)?;
-        assert_eq!(r.accepted(b"tcp-127.0.0.1:6"), Err(Error::Capacity));
+        let other = r.accepted(b"tcp-127.0.0.1:6")?;
+        assert_ne!(other.slot, id.slot);
+        assert_eq!(r.accepted(b"tcp-127.0.0.1:7"), Err(Error::Capacity));
+        r.failed(other)?;
         assert_eq!(r.occupied(), 0);
-        assert_eq!(r.slots[0].generation, u64::MAX);
-        assert_eq!(r.slots[1].generation, u64::MAX);
+        let recycled = r.accepted(b"tcp-127.0.0.1:8")?;
+        assert_eq!(recycled.slot, other.slot);
+        assert_eq!(recycled.generation, other.generation + 1);
+        assert_eq!(r.target(id), Err(Error::Stale));
         Ok(())
     }
 }

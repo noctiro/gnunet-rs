@@ -4,7 +4,7 @@
 use gnunet_namestore::{Code, Filter, SecretKeyView};
 use gnunet_namestore_host::{
     database,
-    server::{Limits, Ports, Progress, Server},
+    server::{Client, Event, Limits, Ports, Progress, Server},
     worker::Worker,
 };
 use gnunet_native::filesystem::Directory;
@@ -24,7 +24,7 @@ use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
     error::Error,
     future::{Future, poll_fn},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     task::Poll,
     time::Duration,
@@ -48,7 +48,7 @@ impl Drop for Temporary {
         let _cleanup = std::fs::remove_dir_all(&self.0);
     }
 }
-fn listen(path: &std::path::Path) -> std::io::Result<LocalListener> {
+fn listen(path: &Path) -> std::io::Result<LocalListener> {
     #[cfg(unix)]
     {
         LocalListener::bind(path)
@@ -60,6 +60,52 @@ fn listen(path: &std::path::Path) -> std::io::Result<LocalListener> {
         socket.listen(16)?;
         LocalListener::from_bound_socket(socket)
     }
+}
+fn options(directory: PathBuf) -> Result<database::Options, Failure> {
+    let limits = gnunet_namestore::Limits {
+        rows: 8,
+        zones: 2,
+        image_bytes: 4096,
+        retained_bytes: 262144,
+        records_per_set: 8,
+        record_bytes: 128,
+        batch: 4,
+        ..gnunet_namestore::Limits::default()
+    };
+    Ok(database::Options::new(directory, limits, 4096)?)
+}
+fn ports() -> Ports {
+    Ports {
+        options: ServiceOptions::default(),
+        unix: UnixAccess {
+            match_uid: cfg!(unix),
+            match_gid: false,
+        },
+        clock: Arc::new(SystemClock),
+    }
+}
+async fn drive_alongside<T>(
+    server: &mut Server<'_>,
+    listeners: &[Listener<'_>],
+    future: impl Future<Output = Result<T, Failure>>,
+    mut observe: impl FnMut(Event),
+) -> Result<T, Failure> {
+    let mut future = std::pin::pin!(future);
+    poll_fn(|cx| {
+        if let Poll::Ready(done) = future.as_mut().poll(cx) {
+            return Poll::Ready(done);
+        }
+        match server.poll(cx, listeners, None, &mut observe) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
+            Poll::Ready(Ok(Progress::Activity)) => {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+            Poll::Ready(Ok(_)) => Poll::Ready(Err("unexpected service stop".into())),
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await
 }
 async fn send(s: &mut Stream, r: Request<'_>) -> Result<(), Failure> {
     let mut b = Zeroizing::new(vec![0; r.encoded_len()?]);
@@ -344,18 +390,8 @@ fn actual_mock_batch_monitor_editor_worker_and_restart() -> Result<(), Failure> 
             let directory = temporary.0.join("store");
             let listener = listen(&path)?;
             let listeners = [Listener::Unix(&listener)];
-            let pure = gnunet_namestore::Limits {
-                rows: 8,
-                zones: 2,
-                image_bytes: 4096,
-                retained_bytes: 262144,
-                records_per_set: 8,
-                record_bytes: 128,
-                batch: 4,
-                ..gnunet_namestore::Limits::default()
-            };
-            let options = database::Options::new(directory, pure, 4096)?;
-            let (core, store) = options.open()?.recover()?.into_parts();
+            let options = options(directory)?;
+            let (core, store) = options.recover()?.into_parts();
             let generation = store.generation();
             let mut worker = Worker::start(store)?;
             let mut server = Server::new(
@@ -373,32 +409,11 @@ fn actual_mock_batch_monitor_editor_worker_and_restart() -> Result<(), Failure> 
                     iterators: 2,
                     ..Limits::default()
                 },
-                Ports {
-                    options: ServiceOptions::default(),
-                    unix: UnixAccess {
-                        match_uid: cfg!(unix),
-                        match_gid: false,
-                    },
-                    clock: Arc::new(SystemClock),
-                },
+                ports(),
             )?;
-            let mut peer = std::pin::pin!(actor(path));
             let result = tokio::time::timeout(
                 Duration::from_secs(8),
-                poll_fn(|cx| {
-                    if let Poll::Ready(done) = peer.as_mut().poll(cx) {
-                        return Poll::Ready(done);
-                    }
-                    match server.poll(cx, &listeners, None, &mut |_| {}) {
-                        Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
-                        Poll::Ready(Ok(Progress::Activity)) => {
-                            cx.waker().wake_by_ref();
-                            Poll::Pending
-                        }
-                        Poll::Ready(Ok(_)) => Poll::Ready(Err("unexpected service stop".into())),
-                        Poll::Pending => Poll::Pending,
-                    }
-                }),
+                drive_alongside(&mut server, &listeners, actor(path), |_| {}),
             )
             .await;
             let stopped = server.shutdown(|_| {}).await;
@@ -413,7 +428,7 @@ fn actual_mock_batch_monitor_editor_worker_and_restart() -> Result<(), Failure> 
             drop(server);
             // Only production Store/recovery interpret the newly created public-mock
             // body. No helper opens, hashes, prints, or peeks its persisted bytes.
-            let (core, reopened) = options.open()?.recover()?.into_parts();
+            let (core, reopened) = options.recover()?.into_parts();
             assert_eq!(reopened.generation(), 5);
             assert_eq!(core.snapshot()?.rows().len(), 2);
             let mut mock = Zeroizing::new([0x42; 36]);
@@ -430,6 +445,214 @@ fn actual_mock_batch_monitor_editor_worker_and_restart() -> Result<(), Failure> 
                 &[192, 0, 2, 2]
             );
             drop(reopened);
+            Ok(())
+        })
+}
+
+async fn connect(
+    server: &mut Server<'_>,
+    listener: &LocalListener,
+    path: &Path,
+) -> Result<(Stream, Client), Failure> {
+    let stream = Stream::connect(path).await?;
+    let accepted = poll_fn(|cx| Listener::Unix(listener).poll_canonical_connection(cx)).await?;
+    let client = server
+        .admit(accepted, &mut |_| {})?
+        .ok_or("client rejected")?;
+    Ok((stream, client))
+}
+
+async fn notification_backpressure(
+    server: &mut Server<'_>,
+    listener: &LocalListener,
+    path: &Path,
+) -> Result<(), Failure> {
+    let mut mock = Zeroizing::new([0x42; 36]);
+    mock[..4].copy_from_slice(&KeyType::Eddsa.value().to_be_bytes());
+    let key = SecretKeyView::new(&*mock)?;
+    let mut raw = Zeroizing::new([0; 32]);
+    raw[..8].copy_from_slice(&u64::MAX.to_be_bytes());
+    raw[8..10].copy_from_slice(&4u16.to_be_bytes());
+    raw[12..16].copy_from_slice(&1u32.to_be_bytes());
+    raw[16..20].copy_from_slice(&[192, 0, 2, 1]);
+    let mut changed = Zeroizing::new(*raw);
+    changed[19] = 2;
+    let (alpha, beta) = (CString::new(b"alpha")?, CString::new(b"beta")?);
+    let set = |label, records| StoreSet {
+        label,
+        records,
+        reserved: 0,
+    };
+
+    let (mut rpc, writer) = connect(server, listener, path).await?;
+    let seed = Records::new(&*raw, 1)?;
+    store(&mut rpc, 1, key, &[set(alpha, seed), set(beta, seed)], true).await?;
+    code(
+        &drive_alongside(server, &[], frame(&mut rpc), |_| {}).await?,
+        1,
+        0,
+    )?;
+
+    let (mut retired, retired_id) = connect(server, listener, path).await?;
+    let (mut survivor, survivor_id) = connect(server, listener, path).await?;
+    let start = |iterate_first| Request::MonitorStart {
+        zone: Some(key),
+        iterate_first,
+        filter: 0,
+    };
+    for peer in [&mut survivor, &mut retired] {
+        send(peer, start(1)).await?;
+        record(
+            &drive_alongside(server, &[], frame(peer), |_| {}).await?,
+            b"alpha",
+            1,
+        )?;
+    }
+
+    // Each monitor is blocked on its second initial record. A hint commit
+    // fills its sole change slot before the STORE can offer another revision.
+    send(
+        &mut rpc,
+        Request::EditBegin {
+            rid: 2,
+            zone: key,
+            label: alpha,
+            hint: CString::new(b"editor")?,
+            reserved: 0,
+        },
+    )
+    .await?;
+    let edit = drive_alongside(server, &[], frame(&mut rpc), |_| {}).await?;
+    assert!(matches!(
+        Response::decode(&edit)?,
+        Response::Edit {
+            rid: 2,
+            code: 0,
+            ..
+        }
+    ));
+    assert_eq!(server.report().committed, 2);
+
+    let updated = Records::new(&*changed, 1)?;
+    store(&mut rpc, 3, key, &[set(alpha, updated)], true).await?;
+    let mut events = Vec::new();
+    while server.report().committed < 3 {
+        assert!(matches!(
+            server.drive(&[], None, |e| events.push(e)).await?,
+            Progress::Activity
+        ));
+    }
+    let store_result = |event: &Event| matches!(event, Event::Result { client, request: 3, .. } if *client == writer);
+    assert!(!events.iter().any(store_result));
+
+    server.close(&retired_id, &mut |e| events.push(e))?;
+    drop(retired);
+    let (mut replacement, _) = connect(server, listener, path).await?;
+    send(&mut replacement, start(0)).await?;
+    let sync = drive_alongside(server, &[], frame(&mut replacement), |e| events.push(e)).await?;
+    assert!(matches!(Response::decode(&sync)?, Response::MonitorSync));
+
+    let credit = Request::MonitorNext {
+        limit: 1,
+        reserved: 0,
+    };
+    send(&mut survivor, credit).await?;
+    drive_alongside(
+        server,
+        &[],
+        async {
+            record(&frame(&mut survivor).await?, b"beta", 1)?;
+            assert!(matches!(
+                Response::decode(&frame(&mut survivor).await?)?,
+                Response::MonitorSync
+            ));
+            Ok(())
+        },
+        |e| events.push(e),
+    )
+    .await?;
+    assert!(!events.iter().any(store_result));
+
+    send(&mut survivor, credit).await?;
+    drive_alongside(
+        server,
+        &[],
+        async {
+            record(&frame(&mut survivor).await?, b"alpha", 2)?;
+            code(&frame(&mut rpc).await?, 3, 0)
+        },
+        |e| events.push(e),
+    )
+    .await?;
+    let queued = events
+        .iter()
+        .position(
+            |event| matches!(event, Event::Queued { client, write: 4 } if *client == survivor_id),
+        )
+        .ok_or("missing survivor queue admission")?;
+    let result = events
+        .iter()
+        .position(store_result)
+        .ok_or("missing STORE result")?;
+    assert!(queued < result);
+
+    // The replacement has credit for the next revision and no old records.
+    send(&mut survivor, credit).await?;
+    store(&mut rpc, 4, key, &[set(beta, updated)], true).await?;
+    drive_alongside(
+        server,
+        &[],
+        async {
+            record(&frame(&mut survivor).await?, b"beta", 2)?;
+            record(&frame(&mut replacement).await?, b"beta", 2)?;
+            code(&frame(&mut rpc).await?, 4, 0)
+        },
+        |_| {},
+    )
+    .await
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Assert that the durable worker shuts down cleanly"
+)]
+fn full_monitor_backlog_retries_only_for_the_original_sources() -> Result<(), Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let temporary = Temporary::new()?;
+            let path = temporary.0.join("ipc");
+            let listener = listen(&path)?;
+            let (core, store) = options(temporary.0.join("store"))?.recover()?.into_parts();
+            let generation = store.generation();
+            let mut worker = Worker::start(store)?;
+            let mut server = Server::new(
+                core,
+                &mut worker,
+                generation,
+                Limits {
+                    clients: 3,
+                    frame_bytes: 512,
+                    output_bytes: 512,
+                    snapshot_body_bytes: 4096,
+                    streams: gnunet_namestore::StreamLimits {
+                        changes: 1,
+                        scan_rows: 16,
+                    },
+                    ..Limits::default()
+                },
+                ports(),
+            )?;
+            let result = tokio::time::timeout(
+                Duration::from_secs(8),
+                notification_backpressure(&mut server, &listener, &path),
+            )
+            .await;
+            let stopped = server.shutdown(|_| {}).await;
+            result??;
+            assert!(stopped.failure.is_none());
             Ok(())
         })
 }

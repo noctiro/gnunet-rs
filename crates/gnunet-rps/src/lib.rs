@@ -16,7 +16,7 @@ pub use sampler::{ClientSampler, Random, Rank, SampleInfo, Sampler};
 #[cfg(feature = "alloc")]
 pub use service::{
     Action, Client, Completion, Config, Effect, EffectId, GroupId, Instance, Limits, PeerOutput,
-    Service, Terminal,
+    Retirement, RetirementCursor, Service, Terminal,
 };
 
 /// Authenticated GNUnet EdDSA peer identity, never a hostname.

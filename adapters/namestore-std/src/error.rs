@@ -43,6 +43,12 @@ impl From<Fault> for Error {
     }
 }
 
+impl From<backend::Failure> for Error {
+    fn from(error: backend::Failure) -> Self {
+        Self::Storage(Arc::new(error))
+    }
+}
+
 impl From<io::Error> for Error {
     fn from(error: io::Error) -> Self {
         Self::Io(error)

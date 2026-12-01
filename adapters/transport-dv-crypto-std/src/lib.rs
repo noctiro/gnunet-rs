@@ -9,7 +9,7 @@ pub mod learn;
 use gnunet_pils::client::{Completion, Identity, KeyTarget, OperationId};
 use gnunet_pils_host::client::Client;
 use gnunet_transport::PeerId;
-use gnunet_transport_dv_crypto::{OpenRequest, Opened, PreparedSeal, Sealed, Token};
+use gnunet_transport_dv_crypto::{OpenBuffers, OpenRequest, Opened, PreparedSeal, Sealed, Token};
 use gnunet_types::Error as Protocol;
 use zeroize::Zeroize;
 /// Exact admission/completion error. No secret result has Debug formatting.
@@ -203,10 +203,8 @@ impl<'source, 'id, 'packet, 'pils> OpenJob<'source, 'id, 'packet, 'pils> {
         self,
         completion: &Completion<'pils>,
         now: u64,
-        scratch: &mut [u8],
-        out: &'out mut [u8],
+        buffers: OpenBuffers<'_, 'out>,
     ) -> Result<Opened<'source, 'id, 'out>, Error> {
-        let work = Wipe(scratch);
         if completion.operation() != self.operation {
             return Err(Protocol::Stale.into());
         }
@@ -215,7 +213,7 @@ impl<'source, 'id, 'packet, 'pils> OpenJob<'source, 'id, 'packet, 'pils> {
                 context(*identity, self.identity, now)?;
                 Ok(self
                     .request
-                    .open_with_shared_secret(key.as_bytes(), now, &mut *work.0, out)?)
+                    .open_with_shared_secret(key.as_bytes(), now, buffers)?)
             }
             Completion::Failed { reason, .. } => Err(Error::Rejected(*reason)),
             _ => Err(Protocol::Malformed.into()),

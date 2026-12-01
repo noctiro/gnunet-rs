@@ -1,4 +1,5 @@
 use gnunet_reclaim::business;
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     accepted::SocketEvent,
     clock::RuntimeClock,
@@ -48,28 +49,35 @@ impl From<gnunet_client_host::ConnectError> for Error {
 pub(super) struct Domain {
     pub _private: u8,
 }
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct ClientId {
+    pub(super) slot: PackedSlot,
+    pub(super) serial: u64,
+}
 /// Private generational original accepted-MQ identity; no wire field is added.
 #[derive(Clone)]
 pub struct Client {
     pub(super) domain: Rc<Domain>,
-    pub(super) serial: u64,
+    pub(super) id: ClientId,
 }
 impl PartialEq for Client {
     fn eq(&self, o: &Self) -> bool {
-        Rc::ptr_eq(&self.domain, &o.domain) && self.serial == o.serial
+        Rc::ptr_eq(&self.domain, &o.domain) && self.id == o.id
     }
 }
 impl Eq for Client {}
 impl std::fmt::Debug for Client {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ReclaimClient").field(&self.serial).finish()
+        f.debug_tuple("ReclaimClient")
+            .field(&self.id.serial)
+            .finish()
     }
 }
 impl Client {
     /// Diagnostic value only, not an authority constructor or wire RID.
     #[must_use]
     pub const fn value(&self) -> u64 {
-        self.serial
+        self.id.serial
     }
 }
 /// Explicit actual runtime/dependency sources. All three clocks must be the same

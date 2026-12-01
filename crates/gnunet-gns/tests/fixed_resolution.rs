@@ -5,7 +5,7 @@
 use gnunet_crypto::gns::{EdkeySecret, PkeySecret};
 use gnunet_gns::fixed::{Effect, EffectKind, Instance, Resolver};
 use gnunet_gns::{BoxRegistry, Error, Lookup, Origin, Policy, RecordData, RecordFlags, RecordType};
-use gnunet_gnscrypto::{Label, ZoneSecret};
+use gnunet_gnscrypto::{Block, Label, ZoneSecret};
 use gnunet_gnsrecord::{RecordSet, serialize};
 use std::num::NonZeroU16;
 
@@ -58,7 +58,6 @@ fn signed_pkey_delegation_and_edkey_shadow_keep_exact_get_and_reply_owner() -> R
     assert!(matches!(kind, EffectKind::Revocation { zone: actual } if actual == zone));
     resolver.revoked(id, false)?;
     let Effect { id, kind, .. } = resolver.effect(query)?.ok_or(Error::NotReady)?;
-    assert!(matches!(kind, EffectKind::Cache { label: "café", .. }));
     let mut block_wire = [0; 512];
     let delegation = block(
         &root,
@@ -71,6 +70,9 @@ fn signed_pkey_delegation_and_edkey_shadow_keep_exact_get_and_reply_owner() -> R
         )],
         &mut block_wire,
     )?;
+    assert!(
+        matches!(kind, EffectKind::Cache { key } if key == Block::decode(delegation)?.query()?)
+    );
     let mut plaintext = [0; 256];
     let mut reply = [0; 256];
     resolver.cached(id, Some(delegation), 100, &mut plaintext, &mut reply)?;
@@ -84,7 +86,6 @@ fn signed_pkey_delegation_and_edkey_shadow_keep_exact_get_and_reply_owner() -> R
     let cache = resolver.effect(query)?.ok_or(Error::NotReady)?.id;
     resolver.cached(cache, None, 100, &mut plaintext, &mut reply)?;
     let Effect { id, kind, .. } = resolver.effect(query)?.ok_or(Error::NotReady)?;
-    assert!(matches!(kind, EffectKind::Remote { zone, label: "www", .. } if zone == target));
 
     let malformed = block(
         &child,
@@ -92,6 +93,9 @@ fn signed_pkey_delegation_and_edkey_shadow_keep_exact_get_and_reply_owner() -> R
         &[record(RecordType::A, 200, RecordFlags::NONE, &[0, 1, 2])],
         &mut block_wire,
     )?;
+    assert!(
+        matches!(kind, EffectKind::Remote { key } if key == Block::decode(malformed)?.query()?)
+    );
     assert!(!resolver.remote_block(id, malformed, 100, &mut plaintext, &mut reply)?);
     assert_eq!(resolver.effect(query)?.ok_or(Error::NotReady)?.id, id);
     let shadow = record(RecordType::A, 200, RecordFlags::SHADOW, &[192, 0, 2, 1]);
@@ -199,7 +203,9 @@ fn signed_box_and_sbox_use_named_numeric_and_literal_selection() -> Result<(), E
         let id = resolver.effect(query)?.ok_or(Error::NotReady)?.id;
         resolver.revoked(id, false)?;
         let Effect { id, kind, .. } = resolver.effect(query)?.ok_or(Error::NotReady)?;
-        assert!(matches!(kind, EffectKind::Cache { label: "site", .. }));
+        assert!(
+            matches!(kind, EffectKind::Cache { key } if key == Block::decode(ciphertext)?.query()?)
+        );
         resolver.cached(id, Some(ciphertext), 100, &mut plaintext, &mut reply)?;
         let outcome = resolver
             .outcome(query)?

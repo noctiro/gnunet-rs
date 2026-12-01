@@ -32,6 +32,17 @@ pub(crate) fn retry_interrupted<T>(
     }
 }
 impl Stream {
+    pub(crate) fn poll_has_input(&self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let mut byte = [std::mem::MaybeUninit::uninit()];
+        let result = match self {
+            #[cfg(unix)]
+            Self::Unix(s) => poll_unix_peek(s, cx, &mut byte),
+            #[cfg(windows)]
+            Self::Unix(s) => s.poll_peek(cx, &mut ReadBuf::uninit(&mut byte)),
+            Self::Tcp(s) => s.poll_peek(cx, &mut ReadBuf::uninit(&mut byte)),
+        };
+        retry_interrupted(result, cx).map_ok(|count| count != 0)
+    }
     pub(crate) fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
             #[cfg(any(unix, windows))]
@@ -54,6 +65,24 @@ impl Stream {
         }
     }
 }
+
+#[cfg(unix)]
+fn poll_unix_peek(
+    stream: &UnixStream,
+    cx: &mut Context<'_>,
+    byte: &mut [std::mem::MaybeUninit<u8>; 1],
+) -> Poll<io::Result<usize>> {
+    loop {
+        std::task::ready!(stream.poll_read_ready(cx))?;
+        match stream.try_io(tokio::io::Interest::READABLE, || {
+            socket2::SockRef::from(stream).peek(byte)
+        }) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            result => return Poll::Ready(result),
+        }
+    }
+}
+
 impl AsyncRead for Stream {
     fn poll_read(
         self: Pin<&mut Self>,

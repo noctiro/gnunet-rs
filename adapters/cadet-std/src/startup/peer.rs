@@ -1,4 +1,4 @@
-//! Actual optional CORE/PILS peer composition; all backing stores stay outside Node.
+//! CORE/PILS peer composition and its bounded native storage.
 mod config;
 mod discovery;
 mod lifecycle;
@@ -8,7 +8,7 @@ use crate::startup::{
     foreground::{Diagnostics, Failures, Stage},
     identity::{self, Dependencies, IdentityUpdate},
     readiness::Announcement,
-    settings::Settings as ApplicationSettings,
+    settings::{Settings as ApplicationSettings, pool},
 };
 use crate::{
     connection::{self as bridge, Bridge},
@@ -23,7 +23,7 @@ use config::{CORE_PEERS, FRAME_BYTES, PATH_PEERS, PILS_OPERATIONS, SENDS};
 use gnunet_cadet::{
     connection::{self as pure_connection, Book},
     peer,
-    tunnel::{self, context, controller, identity_dh as pure_dh},
+    tunnel::{context, controller, identity_dh as pure_dh},
 };
 use gnunet_client_host::EndpointSource;
 use gnunet_crypto::Entropy as EntropyPort;
@@ -60,16 +60,6 @@ impl EntropyPort for Entropy {
     fn fill(&mut self, bytes: &mut [u8]) -> Result<(), ProtocolError> {
         getrandom::fill(bytes).map_err(|_| ProtocolError::Entropy)
     }
-}
-fn pool<T>(length: usize, mut value: impl FnMut() -> T) -> Result<Vec<T>, ProtocolError> {
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(length)
-        .map_err(|_| ProtocolError::Capacity)?;
-    for _ in 0..length {
-        result.push(value());
-    }
-    Ok(result)
 }
 fn hello() -> HelloLimits {
     HelloLimits {
@@ -204,27 +194,24 @@ async fn generation<'p>(
     let mut book_domain = pure_connection::Instance::new();
     let mut neighbors = pool(CORE_PEERS, pure_connection::NeighborSlot::default)?;
     let mut routes = pool(limits.routes, pure_connection::RouteSlot::<PATH_PEERS>::new)?;
+    let mut cid_order = pool(limits.routes, u32::default)?;
+    let mut endpoint_order = pool(limits.routes, u32::default)?;
+    let mut route_work = pool(limits.routes, pure_connection::RouteWorkSlot::new)?;
     let mut origins = pool(limits.origins, pure_connection::OriginSlot::default)?;
-    let mut frame_bytes = pool(
-        limits
-            .frames
-            .checked_mul(FRAME_BYTES)
-            .ok_or(ProtocolError::Overflow)?,
-        || 0_u8,
-    )?;
-    let mut frames = Vec::new();
-    frames
-        .try_reserve_exact(limits.frames)
-        .map_err(|_| ProtocolError::Capacity)?;
-    for bytes in frame_bytes.as_chunks_mut::<FRAME_BYTES>().0 {
-        frames.push(pure_connection::FrameSlot::new(bytes));
-    }
+    let mut frames = pool(limits.frames, || {
+        pure_connection::FrameSlot::lazy(FRAME_BYTES)
+    })?;
     let now = timebase.sample()?.monotonic;
     let book = Book::new(
         &mut book_domain,
         local,
         &mut neighbors,
-        &mut routes,
+        pure_connection::RouteStorage::new(
+            &mut routes,
+            &mut cid_order,
+            &mut endpoint_order,
+            &mut route_work,
+        )?,
         &mut origins,
         &mut frames,
         now,
@@ -239,7 +226,7 @@ async fn generation<'p>(
         )
         .map_err(|rejected| rejected.reason)?;
     let mut core_domain = gnunet_core_client_host::Instance::new();
-    let mut core_peers = pool(CORE_PEERS + SENDS, bridge::PeerSlot::new)?;
+    let mut core_peers = pool(CORE_PEERS, bridge::PeerSlot::new)?;
     let mut core_sends = pool(SENDS, bridge::SendSlot::new)?;
     let bridge = Bridge::<CORE_PEERS, SENDS>::new(
         &mut core_domain,
@@ -250,59 +237,13 @@ async fn generation<'p>(
         limits.bridge,
         timebase.clone(),
     )?;
-    let per_tunnel = limits
-        .skipped
-        .checked_mul(4)
-        .ok_or(ProtocolError::Overflow)?;
-    let mut keys = pool(
-        limits
-            .tunnels
-            .checked_mul(per_tunnel)
-            .ok_or(ProtocolError::Overflow)?,
-        tunnel::SkippedSlot::new,
-    )?;
-    let mut tunnels = Vec::new();
-    tunnels
-        .try_reserve_exact(limits.tunnels)
-        .map_err(|_| ProtocolError::Capacity)?;
-    for key in keys.chunks_exact_mut(per_tunnel) {
-        let (a, rest) = key.split_at_mut(limits.skipped);
-        let (b, rest) = rest.split_at_mut(limits.skipped);
-        let (c, d) = rest.split_at_mut(limits.skipped);
-        tunnels.push(controller::Stores {
-            first: tunnel::Storage {
-                skipped: a,
-                staging: b,
-            },
-            second: tunnel::Storage {
-                skipped: c,
-                staging: d,
-            },
-        });
-    }
+    let tunnels = pool(limits.tunnels, || controller::Stores::lazy(limits.skipped))?;
     let slots = limits
         .channels
         .checked_mul(limits.window)
         .ok_or(ProtocolError::Overflow)?;
-    let bytes = slots
-        .checked_mul(limits.payload)
-        .ok_or(ProtocolError::Overflow)?;
-    let mut outgoing = pool(bytes, || 0_u8)?;
-    let mut incoming = pool(bytes, || 0_u8)?;
-    let mut sends = Vec::new();
-    let mut receives = Vec::new();
-    sends
-        .try_reserve_exact(slots)
-        .map_err(|_| ProtocolError::Capacity)?;
-    receives
-        .try_reserve_exact(slots)
-        .map_err(|_| ProtocolError::Capacity)?;
-    for bytes in outgoing.chunks_exact_mut(limits.payload) {
-        sends.push(peer::SendSlot::new(bytes));
-    }
-    for bytes in incoming.chunks_exact_mut(limits.payload) {
-        receives.push(peer::ReceiveSlot::new(bytes));
-    }
+    let mut sends = pool(slots, || peer::SendSlot::lazy(limits.payload))?;
+    let mut receives = pool(slots, || peer::ReceiveSlot::lazy(limits.payload))?;
     let mut channels = Vec::new();
     channels
         .try_reserve_exact(limits.channels)
@@ -314,7 +255,7 @@ async fn generation<'p>(
         channels.push(node::ChannelBuffers { sends, receives });
     }
     let mut plaintext = pool(limits.plaintext_bytes, || 0_u8)?;
-    let mut ciphertext = pool(limits.ciphertext_bytes, || 0_u8)?;
+    let mut outgoing_plaintext = pool(limits.plaintext_bytes, || 0_u8)?;
     let mut node = Node::new(
         node::Parts {
             server,
@@ -328,7 +269,7 @@ async fn generation<'p>(
             tunnels,
             channels,
             plaintext: &mut plaintext,
-            ciphertext: &mut ciphertext,
+            outgoing_plaintext: &mut outgoing_plaintext,
         },
         limits.node,
         Entropy,

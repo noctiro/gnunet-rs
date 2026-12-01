@@ -152,10 +152,38 @@ fn manifest(plan: Plan) -> Manifest {
 }
 fn start(path: &std::path::Path, manifest: Manifest) -> TestResult<(Store, State)> {
     let mut store = Store::create(path, store::Limits::default())?;
-    let (kind, body) = codec::encode_event(&Event::Manifest(Box::new(manifest)))?;
+    let (kind, body) = codec::encode_manifest(&codec::CheckedManifest::new(manifest)?)?;
     store.append(kind, &body)?;
     let state = State::load(&mut store)?;
     Ok((store, state))
+}
+
+#[test]
+fn fresh_open_checks_the_plan_even_with_valid_wal_framing() -> TestResult {
+    let temporary = Temporary::new()?;
+    let path = temporary.0.join("task");
+    let plan = keyword_plan()?;
+    let key = plan.puts[0].key;
+    let (kind, mut body) = codec::encode_manifest(&codec::CheckedManifest::new(manifest(plan))?)?;
+    let offset = body
+        .windows(key.len())
+        .position(|bytes| bytes == key)
+        .ok_or("missing original keyword query")?;
+    body[offset] ^= 1;
+    let mut store = Store::create(&path, store::Limits::default())?;
+    store.append(kind, &body)?;
+    drop(store);
+
+    let failure = super::super::Task::open(&path, store::Limits::default())
+        .err()
+        .ok_or("fresh open accepted an invalid query binding")?;
+    assert!(matches!(
+        &failure.cause,
+        Some(super::super::Cause::Model(ModelError::Plan(
+            plan::Error::Binding
+        )))
+    ));
+    Ok(())
 }
 
 #[test]
@@ -221,10 +249,9 @@ fn all_artifacts_roundtrip_and_actual_nonnegative_receipts_alone_advance_the_pre
 {
     for plan in [file_plan()?, keyword_plan()?, namespace_plan()?] {
         let original = manifest(plan);
-        let (kind, bytes) = codec::encode_event(&Event::Manifest(Box::new(original.clone())))?;
-        let Event::Manifest(decoded) = codec::decode_event(kind, &bytes)? else {
-            return Err("manifest lost".into());
-        };
+        let (kind, bytes) =
+            codec::encode_manifest(&codec::CheckedManifest::new(original.clone())?)?;
+        let decoded = codec::decode_manifest(kind, &bytes)?.into_inner();
         assert_eq!(decoded.plan.puts, original.plan.puts);
         assert_eq!(decoded.blocks.priority, 17);
         assert_eq!(decoded.blocks.anonymity, 3);
@@ -264,7 +291,7 @@ fn all_artifacts_roundtrip_and_actual_nonnegative_receipts_alone_advance_the_pre
         }
         let mut trailing = bytes;
         trailing.push(0);
-        assert!(codec::decode_event(kind, &trailing).is_err());
+        assert!(codec::decode_manifest(kind, &trailing).is_err());
     }
     let temporary = Temporary::new()?;
     let path = temporary.0.join("task");

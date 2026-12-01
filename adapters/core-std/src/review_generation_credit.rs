@@ -7,7 +7,7 @@ async fn review_same_identity_late_old_send_ok_is_not_extra_new_credit()
     let b = (1u8..=100)
         .map(|n| Identity::from_seed([n; 32]))
         .find(|b| {
-            Session::<1024>::new(&a, b.public_key(), WordOrder::Little, b"")
+            PeerSession::new(&a, b.public_key(), WordOrder::Little, b"")
                 .is_ok_and(|s| s.phase() == Phase::Ready)
         })
         .ok_or("no initiator test identity")?;

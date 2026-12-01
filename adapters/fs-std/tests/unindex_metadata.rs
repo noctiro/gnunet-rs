@@ -54,12 +54,12 @@ impl Drop for Temporary {
         let _cleanup = fs::remove_dir_all(&self.0);
     }
 }
-fn native<'a, 's, 'b>(
+fn native<'a, 's>(
     instance: &'a mut Instance,
-    slots: &'s mut [Slot<'b>],
+    slots: &'s mut [Slot],
     reservations: &'s mut [ReservationSlot],
     source: EndpointSource,
-) -> std::result::Result<Client<'a, 's, 'b>, gnunet_datastore_host::Error> {
+) -> std::result::Result<Client<'a, 's>, gnunet_datastore_host::Error> {
     Client::new(
         ProtocolClient::new(
             instance,
@@ -122,8 +122,7 @@ fn selected_provider_failure_preserves_its_cause_before_any_native_mutation() ->
             let fs_source = EndpointSource::unix(fs_path);
             let store_source = EndpointSource::unix_with_clock(store_path, fs_source.clock());
             let mut instance = Instance::new();
-            let mut bytes = vec![0; 65535];
-            let mut slots = [Slot::new(&mut bytes)];
+            let mut slots = [Slot::new()];
             let mut reservations = [];
             let client = native(&mut instance, &mut slots, &mut reservations, store_source)?;
             let mut options = unindex::Options::new(
@@ -220,8 +219,7 @@ fn durable_resume_keeps_selected_settings_and_reuses_the_first_keyword_set() -> 
         let fs_source = EndpointSource::unix(fs_path.clone());
         let clock = fs_source.clock();
         let mut instance = Instance::new();
-        let mut bytes = vec![0; 65535];
-        let mut slots = [Slot::new(&mut bytes)];
+        let mut slots = [Slot::new()];
         let mut reservations = [];
         let client = native(&mut instance, &mut slots, &mut reservations,
             EndpointSource::unix_with_clock(store_path.clone(), clock.clone()))?;
@@ -253,8 +251,7 @@ fn durable_resume_keeps_selected_settings_and_reuses_the_first_keyword_set() -> 
         assert_eq!(task.manifest().metadata.snapshot()?, original_settings);
         assert!(!task.manifest().metadata.format_extraction_enabled());
         let mut instance = Instance::new();
-        let mut bytes = vec![0; 65535];
-        let mut slots = [Slot::new(&mut bytes)];
+        let mut slots = [Slot::new()];
         let mut reservations = [];
         let client = native(&mut instance, &mut slots, &mut reservations,
             EndpointSource::unix_with_clock(store_path, clock.clone()))?;

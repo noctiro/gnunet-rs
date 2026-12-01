@@ -1,7 +1,6 @@
 //! Bounded caller-driven native CADET direct-neighbor coordinator.
 //! Actual CORE, PILS, KX, reliable channels and application MQs have distinct
 //! original effects; no discovery backend, task, thread or fake ACK is created.
-mod loose;
 mod observations;
 mod state;
 mod types;
@@ -13,6 +12,9 @@ use gnunet_service_runtime::{
     service::{Listener, ShutdownMode},
 };
 use gnunet_types::{Error as ProtocolError, MonoInstant};
+use gnunet_wire::official::cadet_peer::{
+    CHANNEL_DATA_PREFIX, CHANNEL_OPEN_LEN, ENCRYPTED_PREFIX, MAC_LEN,
+};
 pub use observations::{AckInput, ChannelInputOutcome, ChannelObservations, DataInput, FirstLast};
 use std::{
     future::{Future, poll_fn},
@@ -26,6 +28,13 @@ pub use types::{
     ChannelBuffers, Close, Discovery, DiscoveryStatus, Error, Limits, NativeStage, Parts,
     PeerClose, Refusal, Report, Signing, Step, Storage, TransportDemand,
 };
+
+pub(crate) fn channel_plaintext_bytes(payload_bytes: usize) -> Result<usize, ProtocolError> {
+    payload_bytes
+        .checked_add(CHANNEL_DATA_PREFIX)
+        .map(|data_bytes| data_bytes.max(CHANNEL_OPEN_LEN))
+        .ok_or(ProtocolError::Overflow)
+}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Applications {
@@ -135,7 +144,7 @@ impl<
             || limits.used_channels == 0
             || limits.opening_micros == 0
             || limits.idle_micros == 0
-            || limits.route_tick_micros == 0
+            || limits.repair_backoff_micros == 0
             || limits.ratchet_messages == 0
             || limits.ratchet_micros == 0
             || storage.tunnels.is_empty()
@@ -152,27 +161,19 @@ impl<
         {
             return Err(ProtocolError::InvalidInput.into());
         }
-        let plain = limits
-            .channel
-            .payload_bytes
-            .checked_add(12)
-            .ok_or(ProtocolError::Overflow)?;
-        let frame = plain.checked_add(112).ok_or(ProtocolError::Overflow)?;
-        let staging = plain
-            .checked_mul(2)
-            .and_then(|p| p.checked_add(112))
+        let plain = channel_plaintext_bytes(limits.channel.payload_bytes)?;
+        let frame = plain
+            .checked_add(ENCRYPTED_PREFIX + MAC_LEN)
             .ok_or(ProtocolError::Overflow)?;
         if frame > parts.book.frame_capacity()
             || frame > connection::MAX_PEER_FRAME
             || limits.tunnel.crypto.plaintext_bytes < plain
             || storage.plaintext.len() < plain
-            || storage.ciphertext.len() < staging
+            || storage.outgoing_plaintext.len() < plain
         {
             return Err(ProtocolError::TooLarge.into());
         }
-        for store in &storage.tunnels {
-            store.validate(limits.tunnel.crypto)?;
-        }
+        limits.tunnel.crypto.validate()?;
         for buffers in &storage.channels {
             buffers.validate(limits.channel)?;
         }
@@ -681,16 +682,16 @@ impl<
                 return result;
             }
         }
-        let target = self
-            .state
-            .next_deadline()
+        let deadlines = self.state.deadlines(&self.book, now);
+        let target = deadlines
+            .canonical
             .into_iter()
             .chain(self.dh.next_deadline())
             .chain(self.bridge.next_deadline())
             .filter(|target| *target > now)
             .min();
         let mut wake = deadline;
-        if let Some(hard) = self.state.native_deadline() {
+        if let Some(hard) = deadlines.native {
             wake = Some(wake.map_or(hard, |old| old.min(hard)));
         }
         if let Some(target) = target {

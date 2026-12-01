@@ -850,7 +850,7 @@ fn manual_reconnect_returns_pending_feed_ownership_before_later_close() -> Resul
         let id = identity(&mut client).await?;
         let mut scratch = [0; 256];
         let builder = gnunet_hello::HelloBuilder::new(&mut scratch, hello());
-        let feed = client.feed_addresses(&builder)?;
+        let feed = client.feed_addresses(builder.address_set())?;
         assert!(matches!(
             client.drive(None).await?,
             Progress::Activity {

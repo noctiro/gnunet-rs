@@ -77,18 +77,13 @@ fn replication_probability_and_ttl_boundaries_are_explicit() -> Result<(), Error
 }
 #[test]
 fn greedy_selection_is_distinct_filtered_and_original_session_bound() -> Result<(), Error> {
-    let peers: Vec<_> = (1..=30)
-        .map(|i| Candidate {
-            origin: i,
-            identity: [i; 32],
-        })
-        .collect();
-    let target = routing::peer_key(&peers[7].identity);
+    let peers: Vec<_> = (1..=30).map(|i| Candidate::new(i, &[i; 32])).collect();
+    let target = peers[7].key();
     let mut visited = PeerBloom::empty();
-    visited.insert_key(&target);
+    visited.insert_key(target);
     let p = routing::plan(
         &[0; 32],
-        &target,
+        target,
         &peers,
         visited,
         Estimate::new(2.0)?,
@@ -105,16 +100,10 @@ fn greedy_selection_is_distinct_filtered_and_original_session_bound() -> Result<
     assert_eq!(selected.len(), sorted.len());
     let mut expected: Vec<_> = peers.iter().filter(|p| p.origin != 8).collect();
     // A larger bucket cap includes every candidate, allowing an independent full sort.
-    expected.sort_by(|a, b| {
-        routing::distance_cmp(
-            &routing::peer_key(&a.identity),
-            &routing::peer_key(&b.identity),
-            &target,
-        )
-    });
+    expected.sort_by(|a, b| routing::distance_cmp(a.key(), b.key(), target));
     let p = routing::plan(
         &[0; 32],
-        &target,
+        target,
         &peers,
         visited,
         Estimate::new(2.0)?,
@@ -124,10 +113,10 @@ fn greedy_selection_is_distinct_filtered_and_original_session_bound() -> Result<
         &mut Stream(7),
     )?;
     assert_eq!(p.selected().next(), Some(expected[0].origin));
-    assert!(!routing::am_closest(&[0; 32], &target, &peers, None, 64));
+    assert!(!routing::am_closest(&[0; 32], target, &peers, None, 64));
     assert!(routing::am_closest(
         &[0; 32],
-        &target,
+        target,
         &peers,
         Some(&PeerBloom::from_bytes([255; 128])),
         64
@@ -136,29 +125,24 @@ fn greedy_selection_is_distinct_filtered_and_original_session_bound() -> Result<
 }
 #[test]
 fn first_bucket_membership_limit_and_random_selection_keep_bloom_semantics() -> Result<(), Error> {
-    let peers: Vec<_> = (1..=40)
-        .map(|i| Candidate {
-            origin: i,
-            identity: [i; 32],
-        })
-        .collect();
+    let peers: Vec<_> = (1..=40).map(|i| Candidate::new(i, &[i; 32])).collect();
     let local = routing::peer_key(&[0; 32]);
     let (first, later) = peers
         .iter()
         .enumerate()
         .find_map(|(i, first)| {
-            let index = routing::bucket(&local, &routing::peer_key(&first.identity));
+            let index = routing::bucket(&local, first.key());
             peers[i + 1..]
                 .iter()
-                .find(|p| routing::bucket(&local, &routing::peer_key(&p.identity)) == index)
+                .find(|p| routing::bucket(&local, p.key()) == index)
                 .map(|later| (first, later))
         })
         .ok_or(Error::InvalidInput)?;
     let candidates = [*first, *later];
-    let target = routing::peer_key(&later.identity);
+    let target = later.key();
     let p = routing::plan(
         &[0; 32],
-        &target,
+        target,
         &candidates,
         PeerBloom::empty(),
         Estimate::new(0.5)?,
@@ -170,7 +154,7 @@ fn first_bucket_membership_limit_and_random_selection_keep_bloom_semantics() -> 
     assert_eq!(p.selected().collect::<Vec<_>>(), vec![first.origin]);
     let p = routing::plan(
         &[0; 32],
-        &target,
+        target,
         &peers,
         PeerBloom::empty(),
         Estimate::new(4.0)?,
@@ -185,17 +169,48 @@ fn first_bucket_membership_limit_and_random_selection_keep_bloom_semantics() -> 
     Ok(())
 }
 #[test]
+fn random_walk_picks_uniform_ranks_from_the_current_eligible_set() -> Result<(), Error> {
+    struct Draws<'a>(&'a [u64]);
+    impl Entropy for Draws<'_> {
+        fn fill(&mut self, out: &mut [u8]) -> Result<(), Error> {
+            let (word, rest) = self.0.split_first().ok_or(Error::Entropy)?;
+            let out: &mut [u8; 8] = out.try_into().map_err(|_| Error::InvalidInput)?;
+            *out = word.to_be_bytes();
+            self.0 = rest;
+            Ok(())
+        }
+    }
+    let local = [0; 32];
+    let peers = [1, 2, 3, 4, 5].map(|i| Candidate::new(i, &[i; 32]));
+    let mut visited = PeerBloom::empty();
+    visited.insert_key(peers[1].key());
+    // The first rank selects 5 from [1, 3, 4, 5]. For [1, 3, 4], zero is
+    // outside the unbiased range; the next draw selects 3.
+    let mut entropy = Draws(&[u64::MAX, 3, 0, 4]);
+    let result = routing::plan(
+        &local,
+        &[0; 64],
+        &peers,
+        visited,
+        Estimate::new(1.0)?,
+        0,
+        2,
+        peers.len(),
+        &mut entropy,
+    )?;
+    assert!(result.selected().eq([5, 3]));
+    assert!(entropy.0.is_empty());
+    let mut expected = visited;
+    for key in [&routing::peer_key(&local), peers[4].key(), peers[2].key()] {
+        expected.insert_key(key);
+    }
+    assert_eq!(result.bloom(), &expected);
+    Ok(())
+}
+
+#[test]
 fn entropy_failure_and_ttl_never_mutate_original_filter() -> Result<(), Error> {
-    let peers = [
-        Candidate {
-            origin: 1,
-            identity: [1; 32],
-        },
-        Candidate {
-            origin: 2,
-            identity: [2; 32],
-        },
-    ];
+    let peers = [Candidate::new(1, &[1; 32]), Candidate::new(2, &[2; 32])];
     let b = PeerBloom::empty();
     assert!(matches!(
         routing::plan(

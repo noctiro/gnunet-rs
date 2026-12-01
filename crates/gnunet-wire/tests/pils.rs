@@ -6,7 +6,7 @@
 use gnunet_types::Error;
 use gnunet_wire::official::{
     SignaturePurpose,
-    pils::{PeerUpdate, Request, Response},
+    pils::{PeerUpdate, Request, Response, prepare_feed},
 };
 #[test]
 fn source_offsets_and_all_request_shapes_roundtrip() -> Result<(), Error> {
@@ -33,12 +33,12 @@ fn source_offsets_and_all_request_shapes_roundtrip() -> Result<(), Error> {
         assert_eq!(Request::decode(&out[..n])?, request);
         assert!(out[n..].iter().all(|b| *b == 0xa5));
         match request {
+            Request::Feed { .. } => assert_eq!(&out[4..n], b"\0\0\0\x05block"),
             Request::Sign { .. } => assert_eq!(&out[4..8], &[0x11, 0x22, 0x33, 0x44]),
             Request::Decapsulate { .. } | Request::Ecdh { .. } => {
                 assert_eq!(n, 40);
                 assert_eq!(&out[36..40], &[0x11, 0x22, 0x33, 0x44]);
             }
-            _ => {}
         }
     }
     Ok(())
@@ -95,6 +95,7 @@ fn inconsistent_lengths_truncation_and_output_refusal_are_atomic() -> Result<(),
     assert_eq!(PeerUpdate::decode(&out[..n]), Err(Error::Malformed));
     let mut short = [0xa5; 76];
     assert_eq!(update.encode(&mut short), Err(Error::Capacity));
+    assert_eq!(prepare_feed(69, &mut short), Err(Error::Capacity));
     assert_eq!(short, [0xa5; 76]);
     let mut purpose = [0; 48];
     SignaturePurpose::new(35, 41)?.encode(&mut purpose)?;

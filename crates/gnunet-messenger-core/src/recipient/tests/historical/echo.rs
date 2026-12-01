@@ -135,7 +135,7 @@ fn authenticated_join_echo_before_write_callback_waits_for_the_same_full_write()
     assert!(core.bootstrap_join_observed(source, operation)?);
     assert!(core.source_joined(source)?);
     assert!(core.joined(room)?);
-    let node = core.rooms.get(source.room)?.nodes.get(
+    let node = core.rooms.get(source.room)?.history.get(
         core.rooms
             .get(source.room)?
             .find_node(&hash)
@@ -207,7 +207,7 @@ fn same_hash(echo_first: bool) -> Result<(), Error> {
     }
     assert!(core.bootstrap_join_observed(source, operation)?);
     assert!(core.source_joined(source)?);
-    let node = core.rooms.get(source.room)?.nodes.get(
+    let node = core.rooms.get(source.room)?.history.get(
         core.rooms
             .get(source.room)?
             .find_node(&hash)

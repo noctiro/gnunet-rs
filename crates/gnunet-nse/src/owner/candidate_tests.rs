@@ -39,10 +39,11 @@ fn pending<'i>(instance: &'i mut Instance) -> Result<Service<'i, 2, 0>, Error> {
     service.current = 2000;
     service.next = 3000;
     service.identity = Some(identity);
-    service.history[service.index] = Some(Entry {
+    let local = Entry {
         frame: frame(2000, 4, identity.key),
         local_unsigned: true,
-    });
+    };
+    service.history.start(identity, local, None);
     Ok(service)
 }
 fn receive<'i>(
@@ -76,7 +77,7 @@ fn unproven_local_rank_does_not_block_current_candidates_including_zero() -> Res
             Received::Equal
         );
         assert_eq!(service.best().ok_or(Error::NotReady)?.origin, [3; 32]);
-        assert_eq!(service.count, 0); // Count/summary policy is intentionally separate.
+        assert_eq!(service.summary()?.mean.to_bits(), 0);
     }
     Ok(())
 }
@@ -121,17 +122,16 @@ fn qualified_local_promotion_keeps_ties_and_original_issued_effects() -> Result<
         };
         local.frame.proof = [7; 8];
         let remote = frame(2000, remote_bits, [3; 32]);
-        service.history[service.index] = Some(Entry {
-            frame: remote,
-            local_unsigned: false,
-        });
+        service
+            .history
+            .accept(identity, RecentRound::Current, remote);
         let send_peer = service.connect_peer([2; 32])?;
         let sign_peer = service.connect_peer([4; 32])?;
-        let send = Transmission {
+        let send = Output {
             id: service.fresh()?,
-            peer: send_peer,
             epoch: identity.epoch,
             frame: remote,
+            phase: Phase::Sending { admitted: true },
         };
         let sign = SignRequest {
             id: service.fresh()?,
@@ -141,22 +141,23 @@ fn qualified_local_promotion_keeps_ties_and_original_issued_effects() -> Result<
         };
         let send_at = service.peer_index(send_peer)?;
         let sign_at = service.peer_index(sign_peer)?;
-        service.peers[send_at].as_mut().ok_or(Error::Stale)?.pending = Some(Pending::Send {
-            request: send,
-            issued: true,
-            admitted: true,
-        });
-        service.peers[sign_at].as_mut().ok_or(Error::Stale)?.pending = Some(Pending::Sign {
-            request: sign,
-            issued: true,
-            cancelled: false,
-        });
+        service.peers.edit(send_at, |p| {
+            p.output = Some(send);
+        })?;
+        service.peers.edit(sign_at, |p| {
+            p.output = Some(Output {
+                id: sign.id,
+                epoch: sign.epoch,
+                frame: sign.frame,
+                phase: Phase::Signing,
+            });
+        })?;
         let cursors = (
             service.peer_cursor,
             service.sign_cursor,
             service.send_cursor,
         );
-        service.prefer_current_local(local, identity);
+        service.history.confirm(identity, local);
         let best = service.best().ok_or(Error::NotReady)?;
         assert_eq!(best.matching_bits, remote_bits.max(4));
         assert_eq!(
@@ -167,30 +168,24 @@ fn qualified_local_promotion_keeps_ties_and_original_issued_effects() -> Result<
                 remote.origin
             }
         );
-        let Some(Pending::Send {
-            request,
-            issued,
-            admitted,
-        }) = service.peers[send_at].ok_or(Error::Stale)?.pending
-        else {
-            return Err(Error::Conflict);
-        };
-        assert!(issued && admitted);
-        assert_eq!(request.id, send.id);
-        assert_eq!(request.epoch, send.epoch);
-        assert_eq!(request.frame, send.frame);
-        let Some(Pending::Sign {
-            request,
-            issued,
-            cancelled,
-        }) = service.peers[sign_at].ok_or(Error::Stale)?.pending
-        else {
-            return Err(Error::Conflict);
-        };
-        assert!(issued && !cancelled);
-        assert_eq!(request.id, sign.id);
-        assert_eq!(request.epoch, sign.epoch);
-        assert_eq!(request.frame, sign.frame);
+        let writing = service
+            .peers
+            .get(send_at)
+            .and_then(|p| p.output)
+            .ok_or(Error::Conflict)?;
+        assert!(matches!(writing.phase, Phase::Sending { admitted: true }));
+        assert_eq!(writing.id, send.id);
+        assert_eq!(writing.epoch, send.epoch);
+        assert_eq!(writing.frame, send.frame);
+        let signing = service
+            .peers
+            .get(sign_at)
+            .and_then(|p| p.output)
+            .ok_or(Error::Conflict)?;
+        assert!(matches!(signing.phase, Phase::Signing));
+        assert_eq!(signing.id, sign.id);
+        assert_eq!(signing.epoch, sign.epoch);
+        assert_eq!(signing.frame, sign.frame);
         assert_eq!(
             (
                 service.peer_cursor,

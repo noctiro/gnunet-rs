@@ -28,6 +28,7 @@ mod ingest;
 mod key_controls;
 mod lease;
 mod message_index;
+mod operation;
 mod outgoing;
 mod room_history;
 mod room_queues;
@@ -42,7 +43,10 @@ pub use engine::*;
 pub use epoch::members::EpochMemberCell;
 pub use gnunet_messenger::{SensitiveBuffer, carrier, crypto, wire};
 pub use graph::{CommittedServiceOriginal, History, HistoryCell, HistoryWorkspace, MessageRef};
-pub use room_history::{HistoryNodeCell, RoomHistoryStorage};
+pub use room_history::{
+    HistoryMaintenanceCell, HistoryNodeCell, RetainedCursor, RetainedId, RetainedPosition,
+    RoomHistoryStorage,
+};
 pub use room_queues::{RoomPeerCell, RoomQueueStorage};
 pub use room_ring::{RingNeighbor, RingRole, ServiceConnection, ServiceRoomRing};
 pub use room_storage::ServiceRoomStorage;
@@ -61,9 +65,12 @@ pub use state::RejectedInput;
 
 mod service;
 pub use service::{
-    ServiceAttribution, ServiceBootstrap, ServiceHistoryItem, ServiceLocalOriginal,
-    ServiceRequestAuthority, ServiceRequestOriginal, ServiceState,
+    ServiceAttribution, ServiceBootstrap, ServiceHistoryItem, ServiceLocalHistory,
+    ServiceLocalHistoryMatch, ServiceLocalOriginal, ServiceRequestAnswer, ServiceRequestAuthority,
+    ServiceRequestOriginal, ServiceState,
 };
+#[cfg(feature = "alloc")]
+pub use service::{ServiceBootstrapOriginal, ServiceDetachedAnswer};
 mod service_admission;
 pub use service_admission::{
     ClientSend, EntryRoute, EntryStep, EntryTarget, LocalEntry, LocalRequest, LocalRoomAdmission,
@@ -81,9 +88,14 @@ pub mod archive;
 
 mod client_layout;
 mod committed_archive;
+#[cfg(feature = "alloc")]
+pub use committed_archive::ArchiveRead;
 pub use committed_archive::CommittedArchive;
 #[cfg(feature = "alloc")]
 mod recipient;
 pub use client_layout::{ClientLayout, EpochRecordTarget, ShortLayout};
 #[cfg(feature = "alloc")]
-pub use recipient::{RecipientAttribution, RecipientEvidence};
+pub use recipient::{
+    DecryptionStep, RecipientAttribution, RecipientEvidence, RecipientKeyAdmission,
+    RejectedRecipientKey,
+};

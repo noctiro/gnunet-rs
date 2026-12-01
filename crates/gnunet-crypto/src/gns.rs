@@ -4,7 +4,7 @@
 //! Byte helpers preserve raw FS labels; this layer performs no normalization.
 //! PKEY is ECDSA on Edwards25519 with RFC6979/SHA512; EDKEY is an expanded
 //! Ed25519 scalar and nonce prefix. Neither is a private protocol envelope.
-use crate::{Entropy, hash256_parts, hash512, hash512_parts, hkdf_gnunet, kdf::hmac512};
+use crate::{Entropy, hash256_parts, hash512, hash512_parts, hkdf_gnunet, hmac512_parts};
 use crypto_bigint::{Choice, CtEq, CtSelect, U256, const_monty_params};
 use curve25519_dalek::{
     edwards::{CompressedEdwardsY, EdwardsPoint},
@@ -338,21 +338,21 @@ impl Rfc6979 {
             k: Zeroizing::new([0; 64]),
             v: Zeroizing::new([1; 64]),
         };
-        result.k = hmac512(
+        result.k = hmac512_parts(
             result.k.as_ref(),
             &[result.v.as_ref(), &[0], x.as_ref(), h.as_ref()],
         );
-        result.v = hmac512(result.k.as_ref(), &[result.v.as_ref()]);
-        result.k = hmac512(
+        result.v = hmac512_parts(result.k.as_ref(), &[result.v.as_ref()]);
+        result.k = hmac512_parts(
             result.k.as_ref(),
             &[result.v.as_ref(), &[1], x.as_ref(), h.as_ref()],
         );
-        result.v = hmac512(result.k.as_ref(), &[result.v.as_ref()]);
+        result.v = hmac512_parts(result.k.as_ref(), &[result.v.as_ref()]);
         result
     }
     fn next(&mut self) -> Result<Scalar, Error> {
         for _ in 0..128 {
-            self.v = hmac512(self.k.as_ref(), &[self.v.as_ref()]);
+            self.v = hmac512_parts(self.k.as_ref(), &[self.v.as_ref()]);
             let mut candidate = Zeroizing::new([0; 32]);
             bits2bytes(&self.v, &mut candidate);
             candidate.reverse();
@@ -367,8 +367,8 @@ impl Rfc6979 {
         Err(Error::Entropy)
     }
     fn reject(&mut self) {
-        self.k = hmac512(self.k.as_ref(), &[self.v.as_ref(), &[0]]);
-        self.v = hmac512(self.k.as_ref(), &[self.v.as_ref()]);
+        self.k = hmac512_parts(self.k.as_ref(), &[self.v.as_ref(), &[0]]);
+        self.v = hmac512_parts(self.k.as_ref(), &[self.v.as_ref()]);
     }
 }
 

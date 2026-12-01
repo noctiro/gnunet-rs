@@ -6,6 +6,8 @@ let node: NativeNode | undefined;
 
 function handle(request: Request): Reply {
   switch (request.command) {
+    case Command.Probe:
+      return { id: request.id };
     case Command.Start:
       if (node !== undefined || request.options === undefined) {
         throw new Error('GNUnet Worker requires one node and valid options');

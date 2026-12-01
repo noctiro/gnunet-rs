@@ -45,10 +45,12 @@ impl Status {
     /// Reversal client helper unavailable.
     pub const HELPER_NAT_CLIENT_NOT_FOUND: Self = Self(19);
 }
-/// Actual GNUNET_NAT_Type, retaining raw0 returned by this pin's active daemon.
+/// Actual GNUNET_NAT_Type or an unrecognized raw value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NatType(pub i32);
 impl NatType {
+    /// The active reference daemon sends zero when it only proposes settings.
+    pub const UNCLASSIFIED: Self = Self(0);
     /// Direct external connectivity established.
     pub const NO_NAT: Self = Self(1);
     /// NAT detected without successful traversal.

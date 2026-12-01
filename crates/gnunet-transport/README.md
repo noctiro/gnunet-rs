@@ -26,6 +26,11 @@ The [service or application guide](../../adapters/transport-service-std/README.m
 and startup. The [API reference](API.md) documents constructor inputs, limits,
 cancellation and cleanup requirements.
 
+For direct CORE and DV output, hold one immutable `fingerprint::Original` or
+`fingerprint::Buffer` from [`gnunet-crypto`](../gnunet-crypto/README.md). Pass its
+view to `Link` on each attempt until the complete frame enters the carrier.
+Fragment retries reuse the cached content digest. Whole CORE frames skip hashing.
+
 The HELLO book accepts standalone imports with the official address-binding
 signature profile. The [direct CORE peer](../gnunet-direct-peer/README.md#discover-peer-addresses)
 can also attribute a normal-profile HELLO to its own authenticated sender.

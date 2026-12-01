@@ -1,10 +1,14 @@
 pub mod burst;
+mod clients;
 pub mod dv_bridge;
+#[cfg(test)]
+mod frame_ownership_tests;
 mod retirement;
 use crate::framed::Framed;
+use clients::{Client, ClientSlot, Clients, DvWake, ReadStatus};
 use gnunet_crypto::Entropy;
 use gnunet_service_runtime::service::Listener;
-use gnunet_service_runtime::{connection::Connection, framing::OwnedFrame};
+use gnunet_service_runtime::{connection::Connection, framing::FrameStorage};
 use gnunet_transport::p2p::DvFrame;
 use gnunet_transport::{
     ClientId, Engine, Output, PeerId, QueueRejection, ReceiveOutcome, Signer, Times, WorkDeferral,
@@ -96,30 +100,18 @@ enum OutputState {
     // Yield to the Bridge's exact original cancellation before any old write.
     Retiring,
 }
-struct Client {
-    id: ClientId,
-    io: Framed,
-    lease: Instant,
-    input: Option<Instant>,
-    output: Option<Instant>,
-    monitor: bool,
-    // First positive RX byte fixes the original local DV source until the
-    // frame can be classified. Incomplete input keeps that original tag.
-    dv_rx_source: Option<gnunet_transport::dv_bridge::Source>,
-}
 /// Caller-driven process-level TRANSPORT IPC host, with fair socket directions.
 /// Dropped step futures retain all original buffers/cursors/connection owners.
 pub struct Server {
     native_retirement: Option<NativeRetirement>,
-    dv_deadlines: Vec<dv_bridge::Deadline>,
     burst_deadline: Option<burst::Guard>,
     discovery: crate::discovery::Pending,
     engine: Engine,
-    clients: Vec<Client>,
+    clients: Clients,
     cursor: usize,
     maximum: usize,
     pending_bytes: usize,
-    pending_frame: Option<(ClientId, OwnedFrame)>,
+    pending_frame: Option<(ClientId, FrameStorage)>,
     pending_validated: Option<Validated>,
     settled_step: Option<Step>,
     monitor_retirements: std::collections::VecDeque<gnunet_transport::monitor::Retirement>,
@@ -133,7 +125,7 @@ impl Server {
     pub fn new(engine: Engine, maximum: usize, pending_bytes: usize) -> Result<Self, Error> {
         Self::new_with_native(engine, maximum, pending_bytes, NativeLimits::default())
     }
-    /// Reserve actual finite native resources; creates no socket/task/timer.
+    /// Set finite native bounds without opening sockets or starting tasks or timers.
     pub fn new_with_native(
         engine: Engine,
         maximum: usize,
@@ -144,17 +136,13 @@ impl Server {
         if maximum == 0 || pending_bytes < 65535 {
             return Err(Error::InvalidInput);
         }
-        let mut clients = Vec::new();
-        clients
-            .try_reserve_exact(maximum)
-            .map_err(|_| Error::Capacity)?;
+        let clients = Clients::new(maximum)?;
         let mut monitor_retirements = std::collections::VecDeque::new();
         monitor_retirements
             .try_reserve_exact(maximum)
             .map_err(|_| Error::Capacity)?;
         Ok(Self {
             native_retirement: None,
-            dv_deadlines: Vec::new(),
             burst_deadline: None,
             discovery: crate::discovery::Pending::default(),
             engine,
@@ -348,20 +336,10 @@ impl Server {
             .checked_add(self.native.lifetime)
             .ok_or(Error::Overflow)?;
         let io = Framed::new(connection, self.pending_bytes)?;
-        let id = self.engine.accept()?;
-        self.clients.push(Client {
-            id: id.clone(),
-            io,
-            lease,
-            input: None,
-            output: None,
-            monitor: false,
-            dv_rx_source: None,
-        });
-        Ok(id)
+        self.clients.admit(&mut self.engine, io, lease)
     }
-    fn close(&mut self, index: usize) -> Result<(), Error> {
-        let client = self.clients.remove(index);
+    fn close(&mut self, index: ClientSlot) -> Result<(), Error> {
+        let client = self.clients.remove(index).ok_or(Error::Stale)?;
         if self
             .pending_frame
             .as_ref()
@@ -381,11 +359,7 @@ impl Server {
     }
     /// Physical accepted-source retirement; no clock sample or fake callback.
     pub fn close_client(&mut self, id: &ClientId) -> Result<(), Error> {
-        let index = self
-            .clients
-            .iter()
-            .position(|c| c.id == *id)
-            .ok_or(Error::Stale)?;
+        let index = self.clients.slot_of(id).ok_or(Error::Stale)?;
         self.close(index)
     }
     /// Apply the replacement after the original output fence has settled.
@@ -419,7 +393,8 @@ impl Server {
         if self.engine.dv_source_accepting() {
             return Poll::Pending;
         }
-        for index in (0..self.clients.len()).rev() {
+        for rank in (0..self.clients.len()).rev() {
+            let index = self.clients.slot_at(rank).ok_or(Error::Stale)?;
             if self.engine.is_core_client(&self.clients[index].id)? {
                 self.close(index)?;
             }
@@ -432,17 +407,19 @@ impl Server {
         if let Poll::Ready(Err(error)) = prepared {
             return Poll::Ready(Err(error));
         }
-        let clients = self.clients.len();
-        let mut pending = prepared.is_pending() || self.engine.dv_source_active();
+        let pending = prepared.is_pending()
+            || self.engine.dv_source_active()
+            || self
+                .clients
+                .iter()
+                .any(|client| client.io.queued_frames() != 0);
         let mut observer = dv_bridge::NoObserver;
-        for _ in 0..clients {
-            let index = self.cursor % clients;
-            self.cursor = index + 1;
-            if self.clients[index].io.queued_frames() == 0 {
-                continue;
-            }
+        self.clients.begin_writes(cx.waker());
+        while let Some(index) = self.clients.next_write() {
             if self.clients[index].io.tagged_sends().next().is_some() {
-                pending = true;
+                // The original bridge must settle this writer. Keep its
+                // readiness available when the regular driver resumes.
+                self.clients.schedule_write(index);
                 continue;
             }
             match self.poll_native_write(cx, index, &mut observer) {
@@ -451,7 +428,7 @@ impl Server {
                     return Poll::Pending;
                 }
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => pending = true,
+                Poll::Pending => {}
             }
         }
         if pending {
@@ -474,7 +451,7 @@ impl Server {
             return Ok(None);
         };
         let id = original.client.clone();
-        let index = self.clients.iter().position(|c| c.id == id);
+        let index = self.clients.slot_of(&id);
         self.monitor_retirements.push_back(original);
         if let Some(index) = index {
             self.close(index)?;
@@ -496,58 +473,32 @@ impl Server {
             self.close_client(&id)?;
             return Ok(Some(NativeGuardEvent::SourceRetired(id)));
         }
-        if let Some((id, cause)) = self.dv_expired(now) {
-            if let RetirementCause::DvDeadline {
-                work: DvRetirementWork::Transfer { id: transfer, .. },
-                ..
-            } = &cause
-            {
-                if matches!(
-                    self.dv_cancel_transfer_pre_native(transfer)?,
-                    gnunet_transport::dv_bridge::TransferCancellation::Unsent { .. }
-                ) {
-                    return Ok(Some(NativeGuardEvent::TransferUnsent(transfer.clone())));
-                }
-                // The same native target ends this original logical Job even
-                // when canonical tick has not run yet. Known packet results
-                // and an unsent suffix are not unknown physical source debt.
-                self.engine.dv_cancel_transfer(transfer)?;
-                if let Some(outcome) = self.dv_finish_settled_transfer(transfer)? {
-                    return Ok(Some(NativeGuardEvent::TransferSettled {
-                        id: transfer.clone(),
-                        outcome,
-                    }));
-                }
+        let dv_due = match self.clients.dv_wake(&self.engine, now)? {
+            DvWake::Idle => None,
+            DvWake::At(at) => Some(at),
+            DvWake::Expired { client, cause } => {
+                return self.dv_retire_expired(client, cause).map(Some);
             }
-            let index = self
-                .clients
-                .iter()
-                .position(|c| c.id == id)
-                .ok_or(Error::Stale)?;
-            self.close_observed(index, cause)?;
-            return Ok(Some(NativeGuardEvent::SourceRetired(id)));
-        }
-        if let Some(i) = self.clients.iter().position(|c| {
-            now >= c.lease
-                || c.input.is_some_and(|at| now >= at)
-                || c.output.is_some_and(|at| now >= at)
-        }) {
+        };
+        if let Some(i) = self.clients.first_expired(now) {
             let id = self.clients[i].id.clone();
             self.close_observed(i, RetirementCause::NativeDeadline)?;
             return Ok(Some(NativeGuardEvent::SourceRetired(id)));
         }
         let due = self
             .clients
-            .iter()
-            .flat_map(|c| Some(c.lease).into_iter().chain(c.input).chain(c.output))
-            .chain(self.dv_next_deadline())
+            .native_target()
+            .into_iter()
+            .chain(dv_due)
             .chain(self.burst_next_deadline())
             .min();
         if let Some(at) = due {
             let alarm = self
                 .alarm
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(at)));
-            alarm.as_mut().reset(at);
+            if alarm.deadline() != at {
+                alarm.as_mut().reset(at);
+            }
             if alarm.as_mut().poll(cx).is_ready() {
                 cx.waker().wake_by_ref();
             }
@@ -617,7 +568,7 @@ impl Server {
             if self.pending_frame.is_none() {
                 match self.engine.output() {
                     Some(Output::Frame { client, bytes }) => {
-                        self.pending_frame = Some((client, OwnedFrame::new(bytes)))
+                        self.pending_frame = Some((client, bytes))
                     }
                     Some(Output::Validated {
                         peer,
@@ -637,7 +588,7 @@ impl Server {
             let Some((client, frame)) = self.pending_frame.as_ref() else {
                 break;
             };
-            let Some(index) = self.clients.iter().position(|c| c.id == *client) else {
+            let Some(index) = self.clients.slot_of(client) else {
                 drop(self.pending_frame.take());
                 continue;
             };
@@ -659,9 +610,9 @@ impl Server {
                 }
             }
             let reserved = if tag.is_some() {
-                self.clients[index].io.reserve_tagged(frame.len())
+                self.clients.io_mut(index).reserve_tagged(frame.len())
             } else {
-                self.clients[index].io.reserve(frame.len())
+                self.clients.io_mut(index).reserve(frame.len())
             };
             match reserved {
                 Ok(()) => {}
@@ -683,7 +634,7 @@ impl Server {
                 // allocation refusal. No engine replay or false delivery occurs.
                 Err(error) => return Err(error),
             }
-            let output = match self.clients[index].output {
+            let output = match self.clients[index].output() {
                 Some(at) => Some(at),
                 None => Some(
                     Instant::now()
@@ -701,7 +652,7 @@ impl Server {
             let Some((client, frame)) = self.pending_frame.take() else {
                 return Err(Error::Stale);
             };
-            if let Err(rejected) = self.clients[index].io.queue_tagged(frame, tag.clone()) {
+            if let Err(rejected) = self.clients.queue(index, frame, tag.clone()) {
                 self.pending_frame = Some((client, rejected.value));
                 return Err(rejected.reason);
             }
@@ -709,7 +660,7 @@ impl Server {
                 let end = self.clients[index].io.queued_cursor();
                 self.burst_queued(&client, end)?;
             }
-            self.clients[index].output = output;
+            self.clients.set_output(index, output);
             if let Some(tag) = &tag
                 && let Some(parent) = self.engine.dv_chunk_queued(tag)?
                 && let Err(error) = observer.queued(&parent)
@@ -881,7 +832,7 @@ impl Server {
     /// without pumping new business Jobs; it never overwrites a settled result.
     fn receive_frame<S: Signer, E: Entropy>(
         &mut self,
-        index: usize,
+        index: ClientSlot,
         times: Times,
         signer: &mut S,
         entropy: &mut E,
@@ -890,7 +841,7 @@ impl Server {
     ) -> Result<Option<Step>, Error> {
         let frame = self.clients[index].io.frame().ok_or(Error::NotReady)?;
         let dv_input = dv_bridge::classify_dv(frame);
-        let origin = self.clients[index].dv_rx_source.as_ref();
+        let origin = self.clients[index].dv_rx_source();
         let current = self.engine.dv_current_source();
         if dv_input == Some(DvFrame::Direct) && origin.is_some() && origin != current {
             self.close_observed(index, RetirementCause::DvSourceRetired)?;
@@ -909,10 +860,7 @@ impl Server {
                 self.close_observed(index, RetirementCause::DvSourceRetired)?;
                 return Ok(Some(Step::Progress));
             };
-            let hard = self.clients[index]
-                .input
-                .unwrap_or(self.clients[index].lease)
-                .min(self.clients[index].lease);
+            let hard = self.clients[index].input_hard();
             let native = Instant::now();
             if native >= hard {
                 self.close_observed(index, RetirementCause::NativeDeadline)?;
@@ -939,17 +887,13 @@ impl Server {
             .header()
             .message_type();
         if !maintenance && self.tolerant && !known_ipc(message_type) {
-            self.clients[index].io.release();
-            self.clients[index].input = None;
-            self.clients[index].dv_rx_source = None;
+            self.clients.release_input(index);
             return Ok(Some(Step::Progress));
         }
         if message_type == gnunet_wire::official::message_type::TRANSPORT_BURST_FINISHED
             && !self.burst_callback_allowed(&id)
         {
-            self.clients[index].io.release();
-            self.clients[index].input = None;
-            self.clients[index].dv_rx_source = None;
+            self.clients.release_input(index);
             return Ok(Some(Step::Progress));
         }
         let monitor = message_type == gnunet_wire::official::message_type::TRANSPORT_MONITOR_START;
@@ -965,38 +909,44 @@ impl Server {
                             .receive_links_at(&id, frame, times, signer, links)
                     }),
             )
-        } else if let Some((source, until, absolute_until)) = dv_bound {
-            let input = gnunet_transport::dv_bridge::NativeInput {
-                source: &source,
-                owner: &id,
-                bytes: frame,
-                until,
-                absolute_until,
-            };
-            if maintenance {
-                self.engine
-                    .receive_dv_maintenance_at(input, times, signer, entropy)
-                    .transpose()
-            } else {
-                Some(self.engine.receive_dv_at(input, times, signer, entropy))
-            }
-        } else if maintenance {
-            self.engine
-                .receive_maintenance_at(&id, frame, times, signer, entropy)
-                .transpose()
         } else {
-            Some(self.engine.receive_at(&id, frame, times, signer, entropy))
+            let engine = &mut self.engine;
+            self.clients
+                .io_mut(index)
+                .with_frame_input(|frame| {
+                    if let Some((source, until, absolute_until)) = dv_bound {
+                        let input = gnunet_transport::dv_bridge::NativeInput {
+                            source: &source,
+                            owner: &id,
+                            frame,
+                            until,
+                            absolute_until,
+                        };
+                        if maintenance {
+                            engine
+                                .receive_dv_maintenance_at(input, times, signer, entropy)
+                                .transpose()
+                        } else {
+                            Some(engine.receive_dv_at(input, times, signer, entropy))
+                        }
+                    } else if maintenance {
+                        engine
+                            .receive_maintenance_from_at(&id, frame, times, signer, entropy)
+                            .transpose()
+                    } else {
+                        Some(engine.receive_from_at(&id, frame, times, signer, entropy))
+                    }
+                })
+                .ok_or(Error::NotReady)?
         };
         let Some(result) = result else {
             return Ok(None);
         };
-        self.clients[index].io.release();
-        self.clients[index].input = None;
-        self.clients[index].dv_rx_source = None;
+        self.clients.release_input(index);
         let step = match result {
             Ok(ReceiveOutcome::Accepted) => {
                 if monitor {
-                    self.clients[index].monitor = true;
+                    self.clients.mark_monitor(index);
                 }
                 Step::Progress
             }
@@ -1005,10 +955,7 @@ impl Server {
             Ok(ReceiveOutcome::WorkDeferred(reason)) => Step::WorkDeferred(reason),
             Err(reason) if matches!(message_type.value(), 1250 | 1255) => {
                 self.close(index)?;
-                Step::MonitorRetired(gnunet_transport::monitor::Retirement {
-                    client: id.clone(),
-                    reason,
-                })
+                Step::MonitorRetired(gnunet_transport::monitor::Retirement { client: id, reason })
             }
             // The complete input has been consumed once. These local
             // failures are supervision causes, never malformed-peer
@@ -1026,24 +973,22 @@ impl Server {
     fn poll_native_write(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        index: ClientSlot,
         observer: &mut dyn dv_bridge::NativeObserver,
     ) -> Poll<Result<(), Error>> {
         let engine = &mut self.engine;
         let mut progress_error = None;
-        let actual = self.clients[index]
-            .io
-            .poll_write_observed(cx, |id, bytes, complete| {
-                let parent = engine.dv_chunk_parent(id);
-                if let Err(error) = engine.dv_ipc_progress(id, bytes, complete) {
-                    progress_error.get_or_insert(error);
-                }
-                if let Some(parent) = parent
-                    && let Err(error) = observer.exposed(&parent, bytes)
-                {
-                    progress_error.get_or_insert(error);
-                }
-            });
+        let actual = self.clients.poll_write(index, |id, bytes, complete| {
+            let parent = engine.dv_chunk_parent(id);
+            if let Err(error) = engine.dv_ipc_progress(id, bytes, complete) {
+                progress_error.get_or_insert(error);
+            }
+            if let Some(parent) = parent
+                && let Err(error) = observer.exposed(&parent, bytes)
+            {
+                progress_error.get_or_insert(error);
+            }
+        });
         if let Some(error) = progress_error {
             if let Err(cleanup) = self.close(index) {
                 observer.cleanup(cleanup);
@@ -1053,13 +998,12 @@ impl Server {
         match actual {
             Poll::Ready(Ok(progress)) => {
                 if self.clients[index].io.queued_frames() == 0 {
-                    self.clients[index].output = None;
+                    self.clients.set_output(index, None);
                 } else if progress.completed_frames > 0 {
-                    self.clients[index].output = Some(
-                        Instant::now()
-                            .checked_add(self.native.output)
-                            .ok_or(Error::Overflow)?,
-                    );
+                    let hard = Instant::now()
+                        .checked_add(self.native.output)
+                        .ok_or(Error::Overflow)?;
+                    self.clients.set_output(index, Some(hard));
                 }
                 self.poll_native_guard(cx)?;
                 Poll::Ready(Ok(()))
@@ -1153,15 +1097,24 @@ impl Server {
         if !maintenance && let Some(step) = self.settled_step.take() {
             return Poll::Ready(Ok(step));
         }
-        let directions = self.clients.len() * 2 + 1;
-        for _ in 0..directions {
-            if let Some(id) = self.burst_expired(Instant::now())? {
+        let (reads, writes) = self.clients.begin_turn(cx.waker());
+        // Walk one bounded turn of listener, ready input and ready output.
+        let accepts = !maintenance && self.clients.len() < self.maximum && listener.is_some();
+        let mut remaining = [accepts, reads, writes];
+        while remaining.contains(&true) {
+            let direction = self.cursor;
+            self.cursor = (direction + 1) % remaining.len();
+            if !remaining[direction] {
+                continue;
+            }
+            if self.burst_deadline.is_some()
+                && let Some(id) = self.burst_expired(Instant::now())?
+            {
                 self.close_client(&id)?;
                 return Poll::Ready(Ok(Step::Progress));
             }
-            let slot = self.cursor % directions;
-            self.cursor = (self.cursor + 1) % directions;
-            if slot == 0 {
+            if direction == 0 {
+                remaining[direction] = false;
                 if !maintenance
                     && self.clients.len() < self.maximum
                     && let Some(listener) = listener
@@ -1178,15 +1131,18 @@ impl Server {
                 }
                 continue;
             }
-            let index = (slot - 1) / 2;
-            if index >= self.clients.len() {
-                continue;
-            }
-            if slot % 2 == 1 {
+            if direction == 1 {
+                let Some(index) = self.clients.next_read() else {
+                    remaining[direction] = false;
+                    continue;
+                };
                 if self.clients[index].io.frame().is_some() {
-                    let Some(step) =
-                        self.receive_frame(index, times, signer, entropy, observer, maintenance)?
-                    else {
+                    let received =
+                        self.receive_frame(index, times, signer, entropy, observer, maintenance);
+                    if !matches!(received, Ok(Some(_))) {
+                        self.clients.block_retained_input(index);
+                    }
+                    let Some(step) = received? else {
                         continue;
                     };
                     if maintenance {
@@ -1212,42 +1168,29 @@ impl Server {
                     // same bounded rotation. No new business head is consumed.
                     continue;
                 }
-                match self.clients[index].io.poll_read_status(cx) {
-                    Poll::Ready(Ok(gnunet_service_runtime::framing::ReadStep::Progress {
-                        bytes,
-                        complete,
-                    })) => {
-                        let client = &mut self.clients[index];
-                        if bytes > 0 && client.input.is_none() {
-                            client.dv_rx_source = self.engine.dv_current_source().cloned();
-                        }
-                        let held_dv = complete
-                            && client.io.frame().and_then(dv_bridge::classify_dv).is_some();
-                        if complete && !held_dv {
-                            client.input = None;
-                            client.dv_rx_source = None;
-                        } else if bytes > 0 && client.input.is_none() {
-                            client.input = Some(
-                                Instant::now()
-                                    .checked_add(self.native.input)
-                                    .ok_or(Error::Overflow)?,
-                            );
-                        }
+                match self.clients.poll_read(
+                    index,
+                    self.native.input,
+                    self.engine.dv_current_source(),
+                )? {
+                    Poll::Ready(ReadStatus::Progress) => {
                         self.poll_native_guard(cx)?;
                         return Poll::Ready(Ok(Step::Progress));
                     }
-                    Poll::Ready(Ok(gnunet_service_runtime::framing::ReadStep::Eof)) => {
-                        self.close(index)?;
-                        return Poll::Ready(Ok(Step::Progress));
-                    }
-                    Poll::Ready(Err(_)) => {
+                    Poll::Ready(ReadStatus::Closed) => {
                         self.close(index)?;
                         return Poll::Ready(Ok(Step::Progress));
                     }
                     Poll::Pending => {}
                 }
-            } else if let Poll::Ready(result) = self.poll_native_write(cx, index, observer) {
-                return Poll::Ready(result.map(|()| Step::Progress));
+            } else {
+                let Some(index) = self.clients.next_write() else {
+                    remaining[direction] = false;
+                    continue;
+                };
+                if let Poll::Ready(result) = self.poll_native_write(cx, index, observer) {
+                    return Poll::Ready(result.map(|()| Step::Progress));
+                }
             }
         }
         Poll::Pending
@@ -1307,8 +1250,8 @@ impl Server {
         self.timer_step = None;
         self.alarm = None;
         self.discovery.0 = None;
-        while !self.clients.is_empty() {
-            if let Err(error) = self.close(self.clients.len() - 1) {
+        while let Some(slot) = self.clients.last() {
+            if let Err(error) = self.close(slot) {
                 first.get_or_insert(error);
             }
         }
@@ -1350,6 +1293,8 @@ mod framing_resource_tests {
         reason = "Actual retained-effect and physical-close assertions with fallible setup"
     )]
     use super::*;
+    use gnunet_service_runtime::framing::OwnedFrame;
+    use std::{sync::Arc, task::Wake};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[tokio::test(flavor = "current_thread")]
     async fn pending_original_effect_is_wiped_on_matching_close_and_shutdown_without_ack()
@@ -1362,9 +1307,9 @@ mod framing_resource_tests {
         let second = server.admit(b)?;
         server.pending_frame = Some((
             second.clone(),
-            OwnedFrame::new(vec![0, 8, 0, 99, 0x71, 0x71, 0x71, 0x71]),
+            OwnedFrame::new(vec![0, 8, 0, 99, 0x71, 0x71, 0x71, 0x71]).into(),
         ));
-        server.close(0)?;
+        server.close_client(&first)?;
         assert!(
             server
                 .pending_frame
@@ -1399,6 +1344,16 @@ mod framing_resource_tests {
             Err(Error::Entropy)
         }
     }
+    #[derive(Default)]
+    struct ReadWake(tokio::sync::Notify);
+    impl Wake for ReadWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
     struct StoreGate {
         ready: bool,
         waker: Option<std::task::Waker>,
@@ -1430,9 +1385,10 @@ mod framing_resource_tests {
         let mut server = Server::new(engine, 1, 65535)?;
         let (native, mut remote) = crate::test_support::pair().await?;
         let id = server.admit(native)?;
+        let slot = server.clients.slot_of(&id).ok_or(Error::Stale)?;
         let source = server.dv_attach_source(local)?;
         let original = [0, 4, 4, 230];
-        server.pending_frame = Some((id, OwnedFrame::new(original.to_vec())));
+        server.pending_frame = Some((id, OwnedFrame::new(original.to_vec()).into()));
         remote.write_all(&original).await?;
         let mut store = StoreGate {
             ready: true,
@@ -1458,8 +1414,11 @@ mod framing_resource_tests {
         poll_fn(|cx| server.poll_identity_outputs(cx, &mut store)).await?;
         assert_eq!(actual, original);
         assert!(server.pending_frame.is_none());
-        assert!(server.clients[0].io.frame().is_none());
-        assert_eq!(server.clients[0].io.written_cursor(), original.len() as u64);
+        assert!(server.clients[slot].io.frame().is_none());
+        assert_eq!(
+            server.clients[slot].io.written_cursor(),
+            original.len() as u64
+        );
         Ok(())
     }
     /// The private barrier/result markers deliberately isolate host ownership;
@@ -1482,6 +1441,7 @@ mod framing_resource_tests {
         )?;
         let (native, mut remote) = crate::test_support::pair().await?;
         let id = server.admit(native)?;
+        let slot = server.clients.slot_of(&id).ok_or(Error::Stale)?;
         let mut register = [0; 16];
         register[..2].copy_from_slice(&16u16.to_be_bytes());
         register[2..4].copy_from_slice(&1211u16.to_be_bytes());
@@ -1527,7 +1487,7 @@ mod framing_resource_tests {
                 );
                 match result {
                     Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(_)) if server.clients[0].io.frame().is_some() => {
+                    Poll::Ready(Ok(_)) if server.clients[slot].io.frame().is_some() => {
                         Poll::Ready(Ok(()))
                     }
                     Poll::Ready(Ok(_)) => {
@@ -1551,7 +1511,7 @@ mod framing_resource_tests {
             .await?,
             Step::Progress
         );
-        assert!(server.clients[0].io.frame().is_none());
+        assert!(server.clients[slot].io.frame().is_none());
         assert_eq!(server.engine.snapshot().ignored_local_callbacks, 0);
         let mut callback = [0; 52];
         callback[..2].copy_from_slice(&52u16.to_be_bytes());
@@ -1641,8 +1601,12 @@ mod framing_resource_tests {
         )?;
         let (connection, mut application) = crate::test_support::pair().await?;
         let application_id = server.admit(connection)?;
-        let application_lease = server.clients[0].lease;
-        // Drive the actual empty Unix MQ beyond the configured partial-input
+        let application_slot = server
+            .clients
+            .slot_of(&application_id)
+            .ok_or(Error::Stale)?;
+        let application_lease = server.clients[application_slot].lease();
+        // Drive the actual empty socket beyond the configured partial-input
         // interval. Neither an INIT nor fabricated role declaration is sent.
         assert!(
             tokio::time::timeout(
@@ -1653,8 +1617,8 @@ mod framing_resource_tests {
             .is_err()
         );
         assert_eq!(server.engine.snapshot().clients, 1);
-        assert_eq!(server.clients[0].lease, application_lease);
-        assert!(server.clients[0].input.is_none());
+        assert_eq!(server.clients[application_slot].lease(), application_lease);
+        assert!(server.clients[application_slot].input().is_none());
         assert!(server.take_native_retirement().is_none());
         let mut preference = [0; 44];
         gnunet_transport::application::Preference {
@@ -1663,7 +1627,23 @@ mod framing_resource_tests {
             bandwidth: 0,
         }
         .encode(false, &mut preference)?;
+        // A new owner must be notified by the parked read without polling the
+        // server again or relying on its deadline timer.
+        let wake = Arc::new(ReadWake::default());
+        assert!(
+            server
+                .poll_step(
+                    &mut Context::from_waker(&wake.clone().into()),
+                    None,
+                    100,
+                    &mut signer,
+                    &mut entropy,
+                    &mut store,
+                )
+                .is_pending()
+        );
         application.write_all(&preference).await?;
+        tokio::time::timeout(Duration::from_secs(1), wake.0.notified()).await?;
         tokio::time::timeout(Duration::from_secs(1), async {
             while server.engine.snapshot().application_suggestions == 0 {
                 server
@@ -1674,18 +1654,21 @@ mod framing_resource_tests {
         })
         .await??;
         assert_eq!(server.engine.snapshot().application_suggestions, 1);
-        assert_eq!(server.clients[0].id, application_id);
-        assert_eq!(server.clients[0].lease, application_lease);
-        assert!(server.clients[0].input.is_none());
+        assert_eq!(server.clients[application_slot].id, application_id);
+        assert_eq!(server.clients[application_slot].lease(), application_lease);
+        assert!(server.clients[application_slot].input().is_none());
 
         let (connection, mut partial) = crate::test_support::pair().await?;
         let partial_id = server.admit(connection)?;
-        let partial_lease = server.clients[1].lease;
+        let partial_slot = server.clients.slot_of(&partial_id).ok_or(Error::Stale)?;
+        let partial_lease = server.clients[partial_slot].lease();
         partial.write_all(&preference[..1]).await?;
         server
             .step(None, 100, &mut signer, &mut entropy, &mut store)
             .await?;
-        let original = server.clients[1].input.ok_or(Error::NotReady)?;
+        let original = server.clients[partial_slot]
+            .input()
+            .ok_or(Error::NotReady)?;
         tokio::time::sleep_until(
             original
                 .checked_sub(native.input / 2)
@@ -1696,8 +1679,8 @@ mod framing_resource_tests {
         server
             .step(None, 100, &mut signer, &mut entropy, &mut store)
             .await?;
-        assert_eq!(server.clients[1].input, Some(original));
-        assert_eq!(server.clients[1].lease, partial_lease);
+        assert_eq!(server.clients[partial_slot].input(), Some(original));
+        assert_eq!(server.clients[partial_slot].lease(), partial_lease);
         // Actual header progress is not a new timeout. The old native target
         // closes only that physical source, retaining the valid application.
         tokio::time::sleep_until(original).await;
@@ -1717,13 +1700,66 @@ mod framing_resource_tests {
         );
         assert_eq!(server.engine.snapshot().clients, 1);
         assert_eq!(server.engine.snapshot().application_suggestions, 1);
-        assert_eq!(server.clients[0].id, application_id);
-        assert_eq!(server.clients[0].lease, application_lease);
+        assert_eq!(server.clients[application_slot].id, application_id);
+        assert_eq!(server.clients[application_slot].lease(), application_lease);
         server.shutdown()?;
         assert_eq!(
             tokio::time::timeout(Duration::from_secs(1), application.read(&mut byte)).await??,
             0
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_deadlines_keep_admission_order_and_leave_no_bound_in_reused_slots()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let local = PeerId([0x45; 32]);
+        let engine = Engine::new(local, gnunet_transport::Limits::default())?;
+        let mut foreign = Engine::new(local, gnunet_transport::Limits::default())?;
+        let foreign_id = foreign.accept()?;
+        let (socket, _first) = crate::test_support::pair().await?;
+        let (other, _second) = crate::test_support::pair().await?;
+        let mut server = Server::new(engine, 2, 65535)?;
+        let first = server.admit(socket)?;
+        let first_slot = server.clients.slot_of(&first).ok_or(Error::Stale)?;
+        let second = server.admit(other)?;
+        let second_slot = server.clients.slot_of(&second).ok_or(Error::Stale)?;
+        assert_eq!(first.diagnostic(), foreign_id.diagnostic());
+        assert_eq!(server.close_client(&foreign_id), Err(Error::Stale));
+        assert_eq!(server.engine.close(&foreign_id), Err(Error::Stale));
+
+        let now = Instant::now();
+        let earlier = now
+            .checked_sub(Duration::from_secs(2))
+            .ok_or(Error::Overflow)?;
+        let later = now
+            .checked_sub(Duration::from_secs(1))
+            .ok_or(Error::Overflow)?;
+        server.clients.start_input(first_slot, later, None);
+        server.clients.set_output(second_slot, Some(earlier));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            server.poll_native_guard(&mut cx)?,
+            Some(NativeGuardEvent::SourceRetired(id)) if id == first
+        ));
+        let retired = server.take_native_retirement().ok_or(Error::NotReady)?;
+        assert_eq!(retired.input, Some(later));
+
+        let (socket, _replacement) = crate::test_support::pair().await?;
+        let replacement = server.admit(socket)?;
+        let replacement_slot = server.clients.slot_of(&replacement).ok_or(Error::Stale)?;
+        assert_eq!(server.close_client(&first), Err(Error::Stale));
+        assert!(matches!(
+            server.poll_native_guard(&mut cx)?,
+            Some(NativeGuardEvent::SourceRetired(id)) if id == second
+        ));
+        let retired = server.take_native_retirement().ok_or(Error::NotReady)?;
+        assert_eq!(retired.output, Some(earlier));
+        server.clients.set_output(replacement_slot, Some(earlier));
+        server.clients.set_output(replacement_slot, None);
+        assert!(server.poll_native_guard(&mut cx)?.is_none());
+        assert_eq!(server.clients[replacement_slot].id, replacement);
+        server.shutdown()?;
         Ok(())
     }
 }

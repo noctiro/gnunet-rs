@@ -113,7 +113,6 @@ unsafe fn run(mode: Mode) -> Result<ExitCode, Failure> {
                 clock,
                 settings,
                 inherited,
-                mode,
                 reports.clone(),
             ))
     })();

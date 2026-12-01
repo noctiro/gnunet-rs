@@ -1,13 +1,14 @@
 use crate::{
     archive::ArchiveOriginalRange,
     epoch::members::{MemberArena, Snapshot},
-    room_history::{HistoryIndex, HistoryNodeCell, HistoryNodes, HistoryQueue, RoomHistory},
+    room_history::{RoomHistory, WorkState},
     room_queues::RoomQueues,
-    room_storage::{FixedRoomCapacities, RoomPartition, RoomParts},
+    room_storage::{RoomPartition, RoomParts, RoomStorageLayout},
     room_tables::{
-        EpochCell, MissingCell, OperationCell, RoomTable, RoomTables, SessionCell, SourceCell,
+        EpochCell, MissingCell, OperationCell, RoomTables, SessionCell, SourceCell,
         SubscriptionCell,
     },
+    slots::bounded::BoundedTable,
     *,
 };
 use core::{fmt, num::NonZeroU64};
@@ -21,16 +22,21 @@ use {
 };
 
 mod alias_storage;
-pub(crate) use alias_storage::AliasBuckets;
 pub use alias_storage::EpochAliasCell;
+pub(crate) use alias_storage::{AliasBuckets, AliasInsertion};
 mod contact_table;
 pub use contact_table::ContactCell;
-pub(crate) use contact_table::ContactTable;
+pub(crate) use contact_table::{ContactPlan, ContactTable};
 mod event;
 pub(crate) use event::QueuedEvent;
 mod event_queue;
 pub use event_queue::EventCell;
-pub(crate) use event_queue::EventQueue;
+pub(crate) use event_queue::{EventQueue, VacantEvent};
+mod session;
+pub(crate) use session::{
+    Authentication, Owner, SessionKey, SessionReadBounds, SessionRow, SessionSigner,
+    SessionTransition,
+};
 mod signer_table;
 pub(crate) use signer_table::SignerTable;
 mod frames;
@@ -238,7 +244,7 @@ pub enum Event<'id> {
     /// An actual member-session transition occurred.
     MemberChanged(MemberSession<'id>, SessionPhase),
     /// An actual contact key/name transition occurred.
-    ContactChanged(Contact<'id>),
+    ContactChanged(ContactId<'id>),
     /// An actual original message transition occurred.
     MessageChanged(Room<'id>, Hash, MessagePhase),
     /// A newly accepted remote `MISS` was applied in service mode. Requested
@@ -252,7 +258,7 @@ pub enum Event<'id> {
     /// No admitted key capability is present.
     Missing(Room<'id>, Hash),
     /// An actual member-lineage discourse interval changed.
-    SubscriptionChanged(Room<'id>, Contact<'id>, ShortHash),
+    SubscriptionChanged(Room<'id>, ContactId<'id>, ShortHash),
     /// An actual immutable membership snapshot became available.
     EpochChanged(Room<'id>, Hash),
     /// An actual epoch/group key state changed.
@@ -391,84 +397,7 @@ pub(crate) struct ContactRow {
     pub local: bool,
     /// Original canonical value.
     pub canonical: bool,
-    /// Maximum live room generations.
-    pub rooms: usize,
 }
-pub(crate) struct SessionRow {
-    /// Exact original contact slot generation.
-    pub contact: Slot,
-    /// Original id value.
-    pub id: ShortHash,
-    /// Original authorized public signing key; no secret key is returned.
-    pub public: PublicKey,
-    /// Original hpke value.
-    pub hpke: PublicKey,
-    /// Original lineage value.
-    pub lineage: u64,
-    /// Original generation value.
-    pub generation: u64,
-    /// Original known from value.
-    pub known_from: u64,
-    /// Original phase value.
-    pub phase: SessionPhase,
-    /// Original first bound value.
-    pub first_bound: Hash,
-    /// Original last bound value.
-    pub last_bound: Hash,
-    /// Original successor value.
-    pub successor: Option<Slot>,
-    /// Original completed at value.
-    pub completed_at: Option<u64>,
-    /// Restored history is not a current authenticated session.
-    pub archived: bool,
-    /// Actual phase accepted in the committed historical image.
-    pub historical_phase: SessionPhase,
-}
-impl SessionRow {
-    pub(crate) fn has_live_authority(&self) -> bool {
-        !self.archived && matches!(self.phase, SessionPhase::Active | SessionPhase::Closing)
-    }
-
-    /// Historical closing ancestry can finish without restoring a live member.
-    pub(crate) fn needs_completion(&self) -> bool {
-        self.phase == SessionPhase::Closing
-            || self.archived && self.historical_phase == SessionPhase::Closing
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct Owner {
-    /// Exact original contact slot generation.
-    pub contact: Slot,
-    /// Original lineage value.
-    pub lineage: u64,
-    /// Original generation value.
-    pub generation: u64,
-}
-#[derive(Clone, Copy)]
-#[cfg(feature = "alloc")]
-pub(crate) enum RecipientKeyOrigin {
-    Member(MemberRecipient),
-    Zone(PublicKey),
-    Ambiguous,
-}
-#[cfg(feature = "alloc")]
-pub(crate) struct RecipientKey {
-    pub secret: EcdheSecret,
-    pub origin: RecipientKeyOrigin,
-}
-#[derive(Clone, Copy)]
-pub(crate) struct Authentication {
-    /// Original owner value.
-    pub owner: Option<Owner>,
-    /// Original session value.
-    pub session: Option<Slot>,
-    /// Original authorized public signing key; no secret key is returned.
-    pub public: PublicKey,
-    /// Original peer value.
-    pub peer: Option<[u8; 32]>,
-}
-
 /// One original source observation. Coordinates captured from live ingress can
 /// recover their brand; restored coordinates remain historical.
 pub(crate) struct NodeOrigin {
@@ -603,8 +532,8 @@ pub(crate) struct Node {
     pub timestamp: u64,
     /// Original sequence value.
     pub sequence: u64,
-    /// Original queued value.
-    pub queued: bool,
+    /// Current ownership of the generation in the resident work buffer.
+    pub work: WorkState,
     /// History-only projection. In SERVICE, reattached route controls also
     /// set this; only meta.requested witnesses the actual current response.
     pub requested: bool,
@@ -650,16 +579,21 @@ impl Node {
     /// Whether the accepted graph facts are settled independently of original
     /// custody. Also applies before recovery installs the original bytes.
     pub(crate) fn graph_row_is_settled(&self) -> bool {
+        self.semantic_applied && self.graph_work_is_finished()
+    }
+
+    /// A signed vertex with no pending work can keep supporting its descendants
+    /// even when the semantic handler rejected it.
+    pub(crate) fn graph_work_is_finished(&self) -> bool {
         #[cfg(feature = "alloc")]
         if self.plaintext.is_some() || self.recipient.is_some() {
             return false;
         }
         self.auth.is_some()
-            && self.semantic_applied
             && self.complete
             && self.epoch_indexed
             && self.sequence != 0
-            && !self.queued
+            && self.work == WorkState::Idle
             && !self.resume_pending
             && self.kind == self.semantic_kind
             && self.discourse.is_none()
@@ -789,8 +723,8 @@ impl PeerRow {
     }
 }
 pub(crate) struct Subscription {
-    /// Exact generation of the author in the Core's contact table.
-    pub contact: Slot,
+    /// Stable identity of the original author.
+    pub contact: ContactKey,
     /// Original discourse value.
     pub discourse: ShortHash,
     /// Original lineage value.
@@ -811,7 +745,7 @@ pub(crate) struct Subscription {
 #[cfg(feature = "alloc")]
 pub(crate) struct Confirmation {
     /// Exact contact generation that signed the original confirmation.
-    pub contact: Slot,
+    pub contact: ContactKey,
     /// Original message value.
     pub message: Hash,
     /// Original verified mac value.
@@ -867,10 +801,8 @@ pub(crate) struct EpochRow {
     pub parents: [Hash; 2],
     /// Original mutation value.
     pub mutation: crate::epoch::EpochMutation,
-    /// Contacts in this snapshot, including their original slot generations.
-    pub members: Snapshot,
-    /// Original complete value.
-    pub complete: bool,
+    /// A resolved snapshot, including the contacts' original slot generations.
+    pub members: Option<Snapshot>,
     /// Original groups value.
     #[cfg(feature = "alloc")]
     pub groups: Slots<GroupRow>,
@@ -897,8 +829,7 @@ impl EpochRow {
         hash: Hash,
         parents: [Hash; 2],
         mutation: crate::epoch::EpochMutation,
-        members: Snapshot,
-        complete: bool,
+        members: Option<Snapshot>,
         revision: u64,
     ) -> Self {
         Self {
@@ -906,7 +837,6 @@ impl EpochRow {
             parents,
             mutation,
             members,
-            complete,
             revision,
             #[cfg(feature = "alloc")]
             groups: Slots::empty(),
@@ -921,6 +851,10 @@ impl EpochRow {
             #[cfg(feature = "alloc")]
             best_group: None,
         }
+    }
+
+    pub(crate) const fn is_complete(&self) -> bool {
+        self.members.is_some()
     }
 
     pub(crate) fn has_client_secrets(&self) -> bool {
@@ -1068,11 +1002,6 @@ pub(crate) struct OperationRow {
     /// Original charged bytes value.
     pub charged_bytes: usize,
 }
-/// Fixed bounded hash index; original first-write value survives late nodes.
-pub(crate) struct EpochAlias {
-    pub key: Hash,
-    pub epoch: Hash,
-}
 /// Original automated GROUP attempt held through native retirement or echo.
 #[derive(Clone, Copy)]
 #[cfg(feature = "alloc")]
@@ -1113,23 +1042,17 @@ pub(crate) struct RoomRow<'id> {
     /// Original last message value.
     pub last_message: Hash,
     /// Original sources value.
-    pub sources: RoomTable<'id, SourceRow, SourceCell>,
+    pub sources: BoundedTable<'id, SourceRow, SourceCell>,
     /// Original sessions value.
-    pub sessions: RoomTable<'id, SessionRow, SessionCell>,
-    /// Original nodes value.
-    pub nodes: HistoryNodes<'id>,
-    /// Message slots ordered by their retained node's exact original hash.
-    pub index: HistoryIndex<'id>,
-    /// Original frontier, peer/recipient state and completion work.
+    pub sessions: BoundedTable<'id, SessionRow, SessionCell>,
+    /// Resident records, message index, ready queue and frontier.
+    pub history: RoomHistory<'id>,
+    /// Peer/recipient state and completion work.
     pub queues: RoomQueues<'id>,
-    /// SERVICE aliases use fixed cells or grow once on the owned path.
+    /// SERVICE first-write epoch hints.
     pub epoch_aliases: AliasBuckets<'id>,
-    /// Number of occupied first-write buckets.
-    pub epoch_alias_count: usize,
-    /// Ready message slots, with at most one entry per live node.
-    pub ready: HistoryQueue<'id>,
     /// Original epochs value.
-    pub epochs: RoomTable<'id, EpochRow, EpochCell>,
+    pub epochs: BoundedTable<'id, EpochRow, EpochCell>,
     pub member_arena: MemberArena<'id>,
     #[cfg(feature = "alloc")]
     pub automatic_proposal: Option<AutomaticProposal>,
@@ -1140,15 +1063,17 @@ pub(crate) struct RoomRow<'id> {
     #[cfg(feature = "alloc")]
     pub derivation: crate::epoch::derivation::DerivationCursor,
     /// Original subscriptions value.
-    pub subscriptions: RoomTable<'id, Subscription, SubscriptionCell>,
+    pub subscriptions: BoundedTable<'id, Subscription, SubscriptionCell>,
     /// Original operations value.
-    pub operations: RoomTable<'id, OperationRow, OperationCell>,
+    pub operations: BoundedTable<'id, OperationRow, OperationCell>,
     /// Original missing value.
-    pub missing: RoomTable<'id, MissingRow, MissingCell>,
+    pub missing: BoundedTable<'id, MissingRow, MissingCell>,
     /// Original sequence value.
     pub sequence: u64,
     /// Original lineage value.
     pub lineage: u64,
+    /// Selected durable facts still refer to this room generation.
+    pub has_detached_facts: bool,
     /// Original room capability flags in their declared creator layout.
     pub capabilities: RoomCapabilities,
 }
@@ -1165,7 +1090,7 @@ impl<'id> RoomRow<'id> {
             key,
             public,
             profile,
-            RoomParts::owned(limits)?,
+            RoomParts::owned(limits, Mode::Service)?,
         ))
     }
 
@@ -1177,12 +1102,7 @@ impl<'id> RoomRow<'id> {
         parts: RoomParts<'id>,
     ) -> Self {
         let RoomParts {
-            history:
-                RoomHistory {
-                    nodes,
-                    index,
-                    ready,
-                },
+            history,
             tables:
                 RoomTables {
                     sources,
@@ -1217,12 +1137,9 @@ impl<'id> RoomRow<'id> {
             last_message: [0; 64],
             sources,
             sessions,
-            nodes,
-            index,
+            history,
             queues,
             epoch_aliases: aliases,
-            epoch_alias_count: 0,
-            ready,
             epochs,
             member_arena,
             #[cfg(feature = "alloc")]
@@ -1236,17 +1153,14 @@ impl<'id> RoomRow<'id> {
             missing,
             sequence: 0,
             lineage: 0,
+            has_detached_facts: false,
             capabilities: RoomCapabilities::decode(&key, profile.endian),
         }
     }
 
     pub fn into_partition(self) -> Result<RoomPartition<'id>, Error> {
         RoomParts {
-            history: RoomHistory {
-                nodes: self.nodes,
-                index: self.index,
-                ready: self.ready,
-            },
+            history: self.history,
             tables: RoomTables {
                 sources: self.sources,
                 sessions: self.sessions,
@@ -1264,7 +1178,7 @@ impl<'id> RoomRow<'id> {
 
     /// Actual metadata bytes observation or bounded operation.
     pub fn metadata_bytes(&self) -> Result<usize, Error> {
-        let fixed = [
+        let tables = [
             self.sources.bytes()?,
             self.sessions.bytes()?,
             self.epochs.bytes()?,
@@ -1272,69 +1186,63 @@ impl<'id> RoomRow<'id> {
             self.operations.bytes()?,
             self.missing.bytes()?,
             self.queues.bytes()?,
-            AliasBuckets::required_bytes(self.epoch_aliases.capacity())?,
+            self.epoch_aliases.bytes()?,
             self.member_arena.bytes()?,
+            self.history.bytes()?,
         ];
-        let mut bytes = fixed
+        let bytes = tables
             .into_iter()
             .try_fold(0usize, |a, b| a.checked_add(b).ok_or(Fault::Overflow))?;
-        for (capacity, width) in [
-            (
-                self.nodes.storage().capacity(),
-                core::mem::size_of::<HistoryNodeCell>(),
-            ),
-            (self.index.capacity(), core::mem::size_of::<Slot>()),
-            (self.ready.capacity(), core::mem::size_of::<Slot>()),
-        ] {
-            bytes = bytes
-                .checked_add(capacity.checked_mul(width).ok_or(Fault::Overflow)?)
-                .ok_or(Fault::Overflow)?;
-        }
         #[cfg(feature = "alloc")]
-        {
+        let bytes = {
             let proposals = self
                 .group_proposals
                 .capacity()
                 .checked_mul(core::mem::size_of::<crate::epoch::GroupProposalBinding>())
                 .ok_or(Fault::Overflow)?;
-            bytes = bytes.checked_add(proposals).ok_or(Fault::Overflow)?;
-        }
-        #[cfg(feature = "alloc")]
-        if let Some(validation) = &self.frontier_validation {
-            bytes = bytes
-                .checked_add(validation.bytes())
-                .ok_or(Fault::Overflow)?;
-        }
+            let proof = self.frontier_validation.as_ref().map_or(0, |v| v.bytes());
+            bytes
+                .checked_add(proposals)
+                .and_then(|bytes| bytes.checked_add(proof))
+                .ok_or(Fault::Overflow)?
+        };
         Ok(bytes)
     }
     /// Actual find node observation or bounded operation.
     pub fn find_node(&self, hash: &Hash) -> Option<Slot> {
-        self.index
-            .find(hash, |slot| self.nodes.get(slot).map(|node| &node.hash))
+        self.history.find(hash)
     }
     /// Actual find epoch observation or bounded operation.
     pub fn find_epoch(&self, hash: &Hash) -> Option<Slot> {
-        self.epochs
-            .iter()
-            .find_map(|(s, e)| (e.hash == *hash).then_some(s))
+        self.epochs.find_hash(hash)
     }
 
     pub fn epoch_members<'a>(
         &'a self,
         epoch: &'a EpochRow,
-    ) -> impl ExactSizeIterator<Item = Slot> + DoubleEndedIterator + Clone + 'a {
-        self.member_arena
-            .cells(&epoch.members)
+    ) -> impl ExactSizeIterator<Item = ContactKey> + DoubleEndedIterator + Clone + 'a {
+        self.epoch_member_cells(epoch)
             .iter()
             .map(|cell| cell.contact())
     }
 
-    #[cfg(feature = "alloc")]
-    pub fn epoch_member_count(&self, epoch: &EpochRow) -> usize {
-        self.member_arena.cells(&epoch.members).len()
+    fn epoch_member_cells<'a>(
+        &'a self,
+        epoch: &'a EpochRow,
+    ) -> &'a [crate::epoch::members::EpochMemberCell] {
+        epoch
+            .members
+            .as_ref()
+            .map_or(&[], |snapshot| self.member_arena.cells(snapshot))
     }
 
-    pub fn epoch_has_member(&self, epoch: &EpochRow, contact: Slot) -> bool {
+    #[cfg(feature = "alloc")]
+    pub fn epoch_member_count(&self, epoch: &EpochRow) -> usize {
+        self.epoch_member_cells(epoch).len()
+    }
+
+    #[cfg(feature = "alloc")]
+    pub fn epoch_has_member(&self, epoch: &EpochRow, contact: ContactKey) -> bool {
         self.epoch_members(epoch).any(|member| member == contact)
     }
     /// Actual local session observation or bounded operation.
@@ -1349,22 +1257,7 @@ impl<'id> RoomRow<'id> {
     }
     #[cfg(all(test, feature = "alloc"))]
     pub fn insert_node(&mut self, node: Node) -> Result<Slot, Error> {
-        let entry = self.index.vacant(&node.hash, |slot| {
-            self.nodes.get(slot).map(|node| &node.hash)
-        })?;
-        let slot = self.nodes.vacant()?.insert(node);
-        entry.insert(slot);
-        Ok(slot)
-    }
-
-    pub fn restore_node(&mut self, slot: Slot, node: Node) -> Result<(), Error> {
-        let entry = self.index.vacant(&node.hash, |slot| {
-            self.nodes.get(slot).map(|node| &node.hash)
-        })?;
-        self.nodes
-            .restore_entry(slot.index, slot.generation, node)?;
-        entry.insert(slot);
-        Ok(())
+        self.history.insert_idle(node)
     }
 }
 impl RoomRow<'_> {
@@ -1378,24 +1271,35 @@ impl RoomRow<'_> {
     }
 
     /// Actual required bytes observation or bounded operation.
-    pub fn required_bytes(
-        limits: Limits,
-        fixed: Option<FixedRoomCapacities>,
-    ) -> Result<usize, Error> {
-        let history = limits
-            .messages_per_room
-            .checked_mul(core::mem::size_of::<HistoryNodeCell>() + core::mem::size_of::<Slot>() * 2)
-            .ok_or(Fault::Overflow)?;
-        let aliases = if fixed.is_some() {
+    pub fn required_bytes(limits: Limits, layout: RoomStorageLayout) -> Result<usize, Error> {
+        let (fixed_history, completion_marks, epoch_members) = match layout {
+            #[cfg(feature = "alloc")]
+            RoomStorageLayout::Owned => (false, None, 0),
+            #[cfg(feature = "alloc")]
+            RoomStorageLayout::FixedHistory => (true, None, 0),
+            RoomStorageLayout::FixedService {
+                completion_marks,
+                epoch_members,
+            } => (true, Some(completion_marks), epoch_members),
+        };
+        let history = if fixed_history {
+            RoomHistory::required_bytes(limits.messages_per_room)?
+        } else {
+            0
+        };
+        let aliases = if completion_marks.is_some() {
             AliasBuckets::required_bytes(AliasBuckets::bucket_count(limits.messages_per_room)?)?
         } else {
             0
         };
-        let queues =
-            RoomQueues::required_bytes(limits, fixed.map(|storage| storage.completion_marks))?;
-        let members =
-            MemberArena::required_bytes(fixed.map_or(0, |storage| storage.epoch_members))?;
-        RoomTables::required_bytes(limits)?
+        let tables = if completion_marks.is_some() {
+            RoomTables::fixed_bytes(limits)?
+        } else {
+            0
+        };
+        let queues = RoomQueues::required_bytes(limits, completion_marks)?;
+        let members = MemberArena::required_bytes(epoch_members)?;
+        tables
             .checked_add(queues)
             .and_then(|n| n.checked_add(history))
             .and_then(|n| n.checked_add(aliases))
@@ -1405,7 +1309,7 @@ impl RoomRow<'_> {
     /// Actual retained bytes observation or bounded operation.
     pub fn retained_bytes(&self) -> Result<usize, Error> {
         let mut n = self.metadata_bytes()?;
-        for (_, node) in self.nodes.iter() {
+        for (_, node) in self.history.iter() {
             n = n.checked_add(node.payload_bytes()).ok_or(Fault::Overflow)?;
         }
         for (_, op) in self.operations.iter() {
@@ -1413,7 +1317,7 @@ impl RoomRow<'_> {
         }
         for (_, e) in self.epochs.iter() {
             n = n
-                .checked_add(e.members.owned_bytes()?)
+                .checked_add(e.members.as_ref().map_or(Ok(0), Snapshot::owned_bytes)?)
                 .ok_or(Fault::Overflow)?;
             #[cfg(feature = "alloc")]
             {

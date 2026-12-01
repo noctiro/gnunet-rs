@@ -1,5 +1,6 @@
 //! Original packet owner. Helper pipe acceptance is not a kernel TUN receipt.
 use super::*;
+use gnunet_wire::official::FrameInput;
 /// Exactly one actual native descriptor or official helper process/pipe source.
 #[cfg_attr(
     unix,
@@ -80,11 +81,22 @@ impl PacketSource {
             Self::Helper(io) => io.poll_native_guard(cx),
         }
     }
-    pub(super) fn queue(&mut self, bytes: &[u8], until: Instant) -> io::Result<tun::WriteId> {
+    pub(super) fn write_headroom(&self) -> usize {
         match self {
-            Self::Native(io) => io.queue(bytes, until),
+            Self::Native(io) => io.write_headroom(),
             #[cfg(unix)]
-            Self::Helper(io) => io.queue(bytes, until),
+            Self::Helper(io) => io.write_headroom(),
+        }
+    }
+    pub(super) fn queue(
+        &mut self,
+        input: FrameInput<'_>,
+        until: Instant,
+    ) -> io::Result<tun::WriteId> {
+        match self {
+            Self::Native(io) => io.queue_input(input, until),
+            #[cfg(unix)]
+            Self::Helper(io) => io.queue_input(input, until),
         }
     }
     pub(super) fn cancel(&mut self, id: &tun::WriteId) -> io::Result<tun::WriteEvent> {

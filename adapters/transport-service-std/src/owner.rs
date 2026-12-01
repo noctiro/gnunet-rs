@@ -17,6 +17,7 @@ use gnunet_crypto::{EddsaPublicKey, Entropy};
 use gnunet_nat_client_host as nat;
 use gnunet_peerstore_client_host as ps;
 use gnunet_pils::client::{self as pc, Identity, OperationId};
+use gnunet_resources::{try_reserve_bounded, validate_array_capacity};
 use gnunet_transport::{
     Engine, PeerId, Signer, Times,
     signing::{ValidationId, ValidationMode, ValidationRequest},
@@ -324,10 +325,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
             settings.peerstore,
             settings.discovery,
         )?;
-        let mut validations = Vec::new();
-        validations
-            .try_reserve_exact(settings.core.control_messages)
-            .map_err(|_| Fault::Capacity)?;
+        validate_array_capacity::<Validation<'id>>(settings.core.control_messages)?;
         Ok(Self {
             pils,
             validated,
@@ -344,7 +342,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
             dv_scope: None,
             sender_horizon: settings.sender_monotime_horizon,
             identity: None,
-            validations,
+            validations: Vec::new(),
             clock,
             entropy,
             core_limits: settings.core,
@@ -739,13 +737,13 @@ impl<'id, E: Entropy> Owner<'id, E> {
                     });
                 }
                 if self.rotation.is_none()
-                    && let (Some(server), Some(publications), Some(bytes)) = (
+                    && let (Some(server), Some(publications), Some(announcement)) = (
                         &self.server,
                         &mut self.publications,
                         self.pils.announcement(),
                     )
                 {
-                    publications.announcement(server, bytes, utc)?;
+                    publications.announcement(server, announcement, utc)?;
                 }
                 if first {
                     observe(Event::Ready(identity));
@@ -878,6 +876,7 @@ impl<'id, E: Entropy> Owner<'id, E> {
                 .iter()
                 .any(|v| v.request.id() == request.id())
         {
+            try_reserve_bounded(&mut self.validations, self.core_limits.control_messages, 1)?;
             self.validations.push(Validation {
                 request: request.clone(),
                 bounds: Bounds::after(utc, self.operation)?,

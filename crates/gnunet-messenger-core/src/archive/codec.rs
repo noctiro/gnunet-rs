@@ -1,11 +1,32 @@
 use super::*;
 use zeroize::Zeroize;
 
+pub(super) struct ResidentOriginal<'a> {
+    pub bytes: &'a [u8],
+    #[cfg(feature = "std")]
+    pub shared: Option<&'a triomphe::Arc<OwnedBytes>>,
+}
+
+impl<'a> ResidentOriginal<'a> {
+    pub fn new(frames: &'a FrameStore<'_>, frame: &'a RetainedFrame) -> Result<Self, Error> {
+        Ok(Self {
+            bytes: frames.expose(frame)?,
+            #[cfg(feature = "std")]
+            shared: frame.shared(),
+        })
+    }
+}
+
 pub(super) trait ArchiveSink {
     fn append(&mut self, value: &[u8]) -> Result<(), Error>;
 
-    fn original(&mut self, _room: &Hash, _hash: &Hash, value: &[u8]) -> Result<(), Error> {
-        self.append(value)
+    fn original(
+        &mut self,
+        _room: &Hash,
+        _hash: &Hash,
+        value: ResidentOriginal<'_>,
+    ) -> Result<(), Error> {
+        self.append(value.bytes)
     }
 
     fn archived_original(
@@ -18,54 +39,115 @@ pub(super) trait ArchiveSink {
     }
 }
 
+pub(super) trait CheckpointSink: ArchiveSink {
+    fn position(&self) -> usize;
+    fn fill_count(&mut self, at: usize, count: u64) -> Result<(), Error>;
+}
+
+fn fill_count(data: &mut [u8], at: usize, count: u64) -> Result<(), Error> {
+    let prefix = data
+        .get_mut(at..)
+        .and_then(|tail| tail.first_chunk_mut())
+        .ok_or(Fault::Conflict)?;
+    *prefix = count.to_be_bytes();
+    Ok(())
+}
+
 #[cfg(feature = "alloc")]
-pub(super) struct OwnedSink {
-    data: Zeroizing<Vec<u8>>,
+pub(super) struct SizingSink {
+    len: usize,
     maximum: usize,
 }
 
 #[cfg(feature = "alloc")]
-impl OwnedSink {
+impl SizingSink {
     pub fn new(maximum: usize) -> Self {
-        Self {
-            data: Zeroizing::new(Vec::new()),
-            maximum,
-        }
+        Self { len: 0, maximum }
     }
 
-    pub fn into_body(self) -> Zeroizing<Vec<u8>> {
-        self.data
+    #[cfg(feature = "std")]
+    pub fn exclude(&mut self, shared_bytes: usize) -> Result<(), Error> {
+        self.len = self.len.checked_sub(shared_bytes).ok_or(Fault::Conflict)?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl ArchiveSink for SizingSink {
+    fn append(&mut self, value: &[u8]) -> Result<(), Error> {
+        let len = self.len.checked_add(value.len()).ok_or(Fault::Overflow)?;
+        if len > self.maximum {
+            return Err(Fault::Capacity.into());
+        }
+        self.len = len;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl CheckpointSink for SizingSink {
+    fn position(&self) -> usize {
+        self.len
+    }
+
+    fn fill_count(&mut self, _at: usize, _count: u64) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "alloc")]
+pub(super) struct OwnedSink {
+    data: Zeroizing<Vec<u8>>,
+    expected: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl OwnedSink {
+    pub fn new(size: SizingSink) -> Result<Self, Error> {
+        let mut data = Zeroizing::new(Vec::new());
+        data.try_reserve_exact(size.len)
+            .map_err(|_| Fault::Capacity)?;
+        if data.capacity() > size.maximum {
+            return Err(Fault::Capacity.into());
+        }
+        Ok(Self {
+            data,
+            expected: size.len,
+        })
+    }
+
+    pub fn into_body(self) -> Result<Zeroizing<Vec<u8>>, Error> {
+        if self.data.len() != self.expected {
+            return Err(Fault::Conflict.into());
+        }
+        Ok(self.data)
+    }
+
+    #[cfg(feature = "std")]
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
     }
 }
 
 #[cfg(feature = "alloc")]
 impl ArchiveSink for OwnedSink {
     fn append(&mut self, value: &[u8]) -> Result<(), Error> {
-        let n = self
-            .data
-            .len()
-            .checked_add(value.len())
-            .ok_or(Fault::Overflow)?;
-        if n > self.maximum {
-            return Err(Fault::Capacity.into());
-        }
-        if n > self.data.capacity() {
-            let target = self
-                .data
-                .capacity()
-                .saturating_mul(2)
-                .max(n)
-                .min(self.maximum);
-            let additional = target - self.data.len();
-            self.data
-                .try_reserve_exact(additional)
-                .map_err(|_| Fault::Capacity)?;
-            if self.data.capacity() > self.maximum {
-                return Err(Fault::Capacity.into());
-            }
+        if value.len() > self.expected - self.data.len() {
+            return Err(Fault::Conflict.into());
         }
         self.data.extend_from_slice(value);
         Ok(())
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl CheckpointSink for OwnedSink {
+    fn position(&self) -> usize {
+        self.data.len()
+    }
+
+    fn fill_count(&mut self, at: usize, count: u64) -> Result<(), Error> {
+        fill_count(&mut self.data, at, count)
     }
 }
 
@@ -117,6 +199,16 @@ impl ArchiveSink for SliceSink<'_> {
     }
 }
 
+impl CheckpointSink for SliceSink<'_> {
+    fn position(&self) -> usize {
+        self.position()
+    }
+
+    fn fill_count(&mut self, at: usize, count: u64) -> Result<(), Error> {
+        fill_count(&mut self.data[..self.written], at, count)
+    }
+}
+
 impl Drop for SliceSink<'_> {
     fn drop(&mut self) {
         self.data[..self.written].zeroize();
@@ -124,6 +216,25 @@ impl Drop for SliceSink<'_> {
 }
 
 pub(super) struct Encoder<S>(S);
+
+impl<S: CheckpointSink> Encoder<S> {
+    /// Fill the fixed-width count after writing the selected rows, so the
+    /// selection and any index lookups run once per output.
+    pub fn counted_rows<T>(
+        &mut self,
+        rows: impl IntoIterator<Item = T>,
+        mut write: impl FnMut(&mut Self, T) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let at = self.0.position();
+        self.u64(0)?;
+        let mut count = 0u64;
+        for row in rows {
+            write(self, row)?;
+            count = count.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        self.0.fill_count(at, count)
+    }
+}
 
 impl<S: ArchiveSink> Encoder<S> {
     pub fn new(output: S) -> Self {
@@ -150,6 +261,7 @@ impl<S: ArchiveSink> Encoder<S> {
     pub fn size(&mut self, v: usize) -> Result<(), Error> {
         self.u64(u64::try_from(v).map_err(|_| Fault::Overflow)?)
     }
+
     pub fn bytes(&mut self, v: &[u8]) -> Result<(), Error> {
         self.size(v.len())?;
         self.raw(v)
@@ -158,12 +270,8 @@ impl<S: ArchiveSink> Encoder<S> {
         self.size(v.index)?;
         self.u64(v.generation)
     }
-    pub fn opt_slot(&mut self, v: Option<Slot>) -> Result<(), Error> {
-        self.bool(v.is_some())?;
-        if let Some(v) = v {
-            self.slot(v)?
-        }
-        Ok(())
+    pub fn contact(&mut self, key: ContactKey) -> Result<(), Error> {
+        self.slot(key.slot())
     }
     pub fn opt_array<const N: usize>(&mut self, v: Option<&[u8; N]>) -> Result<(), Error> {
         self.bool(v.is_some())?;
@@ -186,10 +294,15 @@ impl<S: ArchiveSink> Encoder<S> {
         }
         Ok(())
     }
-    pub fn original(&mut self, room: &Hash, hash: &Hash, v: Option<&[u8]>) -> Result<(), Error> {
+    pub fn original(
+        &mut self,
+        room: &Hash,
+        hash: &Hash,
+        v: Option<ResidentOriginal<'_>>,
+    ) -> Result<(), Error> {
         self.bool(v.is_some())?;
         if let Some(v) = v {
-            self.size(v.len())?;
+            self.size(v.bytes.len())?;
             self.0.original(room, hash, v)?;
         }
         Ok(())
@@ -251,155 +364,6 @@ impl<S: ArchiveSink> Encoder<S> {
         self.role(s.role)
     }
 }
-pub(super) struct Decoder<'a> {
-    input: &'a [u8],
-    at: usize,
-}
-impl<'a> Decoder<'a> {
-    pub fn new(input: &'a [u8]) -> Self {
-        Self { input, at: 0 }
-    }
-    pub(super) fn at(input: &'a [u8], at: usize) -> Self {
-        Self { input, at }
-    }
-    pub(super) const fn position(&self) -> usize {
-        self.at
-    }
-    pub fn raw(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let end = self.at.checked_add(n).ok_or(Fault::Overflow)?;
-        let value = self.input.get(self.at..end).ok_or(Fault::Truncated)?;
-        self.at = end;
-        Ok(value)
-    }
-    pub fn array<const N: usize>(&mut self) -> Result<[u8; N], Error> {
-        self.raw(N)?.try_into().map_err(|_| Fault::Malformed.into())
-    }
-    pub fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.array::<1>()?[0])
-    }
-    pub fn bool(&mut self) -> Result<bool, Error> {
-        match self.u8()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err(Fault::Malformed.into()),
-        }
-    }
-    pub fn u64(&mut self) -> Result<u64, Error> {
-        Ok(u64::from_be_bytes(self.array()?))
-    }
-    pub fn size(&mut self, max: usize) -> Result<usize, Error> {
-        let n = usize::try_from(self.u64()?).map_err(|_| Fault::Overflow)?;
-        if n > max {
-            return Err(Fault::Capacity.into());
-        }
-        Ok(n)
-    }
-    pub fn bytes(&mut self, max: usize) -> Result<&'a [u8], Error> {
-        let n = self.size(max)?;
-        self.raw(n)
-    }
-    pub fn slot(&mut self, max: usize) -> Result<Slot, Error> {
-        let index = self.size(max.checked_sub(1).ok_or(Fault::Capacity)?)?;
-        let generation = self.u64()?;
-        if generation == 0 {
-            return Err(Fault::Malformed.into());
-        }
-        Ok(Slot { index, generation })
-    }
-    pub fn opt_slot(&mut self, max: usize) -> Result<Option<Slot>, Error> {
-        if self.bool()? {
-            Ok(Some(self.slot(max)?))
-        } else {
-            Ok(None)
-        }
-    }
-    pub fn opt_array<const N: usize>(&mut self) -> Result<Option<[u8; N]>, Error> {
-        if self.bool()? {
-            Ok(Some(self.array()?))
-        } else {
-            Ok(None)
-        }
-    }
-    pub fn opt_u64(&mut self) -> Result<Option<u64>, Error> {
-        if self.bool()? {
-            Ok(Some(self.u64()?))
-        } else {
-            Ok(None)
-        }
-    }
-    pub fn opt_bytes(&mut self, max: usize) -> Result<Option<&'a [u8]>, Error> {
-        if self.bool()? {
-            Ok(Some(self.bytes(max)?))
-        } else {
-            Ok(None)
-        }
-    }
-    pub fn opt_range(&mut self, max: usize) -> Result<Option<(usize, &'a [u8])>, Error> {
-        if !self.bool()? {
-            return Ok(None);
-        }
-        let length = self.size(max)?;
-        let offset = self.at;
-        Ok(Some((offset, self.raw(length)?)))
-    }
-    pub fn profile(&mut self) -> Result<wire::profile::Profile, Error> {
-        let endian = match self.u8()? {
-            0 => wire::profile::Endian::Little,
-            1 => wire::profile::Endian::Big,
-            _ => return Err(Fault::Malformed.into()),
-        };
-        let file_name_bytes = self.size(65535 - 64)?;
-        let p = wire::profile::Profile {
-            endian,
-            file_name_bytes,
-        };
-        p.validate()?;
-        Ok(p)
-    }
-    pub fn layout(&mut self) -> Result<OriginalLayout, Error> {
-        let body = match self.u8()? {
-            0 => BodyLayout::Portable,
-            1 => BodyLayout::Explicit(self.profile()?),
-            _ => return Err(Fault::Malformed.into()),
-        };
-        let padding = self.profile()?;
-        let signer = match self.u8()? {
-            0 => None,
-            1 => Some(OriginalSigner::Member(self.array()?)),
-            2 => Some(OriginalSigner::Peer(self.array()?)),
-            _ => return Err(Fault::Malformed.into()),
-        };
-        let p = OriginalLayout {
-            body,
-            padding,
-            signer,
-        };
-        p.validate()?;
-        Ok(p)
-    }
-    pub fn role(&mut self) -> Result<SourceRole, Error> {
-        match self.u8()? {
-            0 => Ok(SourceRole::Client),
-            1 => Ok(SourceRole::Peer(self.array()?)),
-            2 => Ok(SourceRole::ServiceSigner(self.array()?)),
-            _ => Err(Fault::Malformed.into()),
-        }
-    }
-    pub fn source(&mut self) -> Result<SourceObservation, Error> {
-        Ok(SourceObservation {
-            room: self.slot(usize::MAX)?,
-            source: self.slot(usize::MAX)?,
-            role: self.role()?,
-        })
-    }
-    pub fn end(self) -> Result<(), Error> {
-        if self.at == self.input.len() {
-            Ok(())
-        } else {
-            Err(Fault::Malformed.into())
-        }
-    }
-}
 pub(super) fn pad(v: wire::padding::Decode) -> u8 {
     match v {
         wire::padding::Decode::Absent => 0,
@@ -407,7 +371,7 @@ pub(super) fn pad(v: wire::padding::Decode) -> u8 {
         wire::padding::Decode::Detect => 2,
     }
 }
-pub(super) fn read_pad(r: &mut Decoder<'_>) -> Result<wire::padding::Decode, Error> {
+pub(super) fn read_pad(r: &mut InputDecoder<impl Input>) -> Result<wire::padding::Decode, Error> {
     match r.u8()? {
         0 => Ok(wire::padding::Decode::Absent),
         1 => Ok(wire::padding::Decode::Required),
@@ -426,7 +390,7 @@ pub(super) fn phase(v: MessagePhase) -> u8 {
         MessagePhase::Rejected => 6,
     }
 }
-pub(super) fn read_phase(r: &mut Decoder<'_>) -> Result<MessagePhase, Error> {
+pub(super) fn read_phase(r: &mut InputDecoder<impl Input>) -> Result<MessagePhase, Error> {
     match r.u8()? {
         0 => Ok(MessagePhase::AwaitingSender),
         1 => Ok(MessagePhase::AwaitingParents),
@@ -446,7 +410,7 @@ pub(super) fn session_phase(v: SessionPhase) -> u8 {
         SessionPhase::Completed => 3,
     }
 }
-pub(super) fn read_session_phase(r: &mut Decoder<'_>) -> Result<SessionPhase, Error> {
+pub(super) fn read_session_phase(r: &mut InputDecoder<impl Input>) -> Result<SessionPhase, Error> {
     match r.u8()? {
         0 => Ok(SessionPhase::Joining),
         1 => Ok(SessionPhase::Active),

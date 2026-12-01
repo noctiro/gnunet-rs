@@ -13,7 +13,7 @@ gnunet-pils-host = { workspace = true, features = ["client"] }
 gnunet-client-host.workspace = true
 gnunet-resolver-broker.workspace = true
 gnunet-config.workspace = true
-gnunet-tcp-communicator-core.workspace = true
+gnunet-tcp-communicator-core = { workspace = true, features = ["alloc"] }
 gnunet-tcp-communicator-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-crypto.workspace = true
@@ -23,6 +23,6 @@ getrandom.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "io-util", "time"] }
 [dev-dependencies]
 gnunet-pils-host = { workspace = true, features = ["service"] }
-tokio = { workspace = true, features = ["macros", "time"] }
+tokio = { workspace = true, features = ["macros", "test-util", "time"] }
 [lints]
 workspace = true

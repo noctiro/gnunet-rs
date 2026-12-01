@@ -9,12 +9,13 @@ use gnunet_crypto::{EddsaPrivateKey, Entropy};
 use gnunet_session_crypto::exchange::EcdheSecret;
 use gnunet_tcp_communicator_core::{
     session::{
-        self, Buffers, CompletionSlot, Effect, Identity, Phase, Policy, ReplayKind, ResultKind,
-        Scope, Session, Time, WriteResult,
+        self, Buffers, CompletionSlot, Effect, Identity, Phase, Policy, REPLAY_CAPACITY,
+        ReplayKind, ReplaySlot, ResultKind, Scope, Session, Ticket, Time, WriteResult,
     },
     wire,
 };
 use gnunet_types::Error;
+use gnunet_wire::official::FrameParts;
 
 struct Random(u64);
 impl Entropy for Random {
@@ -31,25 +32,25 @@ impl Entropy for Random {
 struct Storage {
     rx: Vec<u8>,
     tx: Vec<u8>,
-    plain: Vec<u8>,
     completions: Vec<CompletionSlot>,
+    replay: [ReplaySlot; REPLAY_CAPACITY],
 }
 impl Storage {
     fn new(n: usize) -> Self {
         Self {
             rx: vec![0; wire::MAX_RECORD],
             tx: vec![0; session::CIPHERTEXT_CAPACITY],
-            plain: vec![0; wire::MAX_RECORD],
             completions: (0..n).map(|_| CompletionSlot::default()).collect(),
+            replay: [const { ReplaySlot::new() }; REPLAY_CAPACITY],
         }
     }
     fn buffers(&mut self) -> Buffers<'_> {
-        Buffers {
-            receive: &mut self.rx,
-            transmit: &mut self.tx,
-            plaintext: &mut self.plain,
-            completions: &mut self.completions,
-        }
+        Buffers::borrowed(
+            &mut self.rx,
+            &mut self.tx,
+            &mut self.completions,
+            &mut self.replay,
+        )
     }
 }
 fn policy(n: usize) -> Result<Policy, Error> {
@@ -147,6 +148,116 @@ fn message() -> [u8; 8] {
     [0, 8, 0, 17, 1, 2, 3, 4]
 }
 
+#[cfg(feature = "alloc")]
+#[test]
+fn owned_storage_grows_under_a_live_write_and_accepts_the_maximum_box() -> Result<(), Error> {
+    let keys_a = session::KeyRing::from_seed([1; 32]);
+    let keys_b = session::KeyRing::from_seed([2; 32]);
+    let identity_a = Identity::from_keys(&keys_a);
+    let identity_b = Identity::from_keys(&keys_b);
+    let (mut scope_a, mut scope_b) = (Scope::new(), Scope::new());
+    let mut random = Random(86);
+    let slots = NonZeroUsize::MIN;
+    let mut a = Session::new(
+        &mut scope_a,
+        identity_a,
+        Some(identity_b.public()),
+        Buffers::allocate(slots)?,
+        policy(1)?,
+        time(0),
+        &mut random,
+    )?;
+    let mut b = Session::new(
+        &mut scope_b,
+        identity_b,
+        None,
+        Buffers::allocate(slots)?,
+        policy(1)?,
+        time(0),
+        &mut random,
+    )?;
+    establish(&mut a, &mut b, &mut random)?;
+    two_maximum_boxes(&mut a, &mut b, &mut random, Ok(()))
+}
+
+#[test]
+fn fixed_transmit_refuses_before_the_ratchet_and_retries_after_short_write() -> Result<(), Error> {
+    let keys_a = session::KeyRing::from_seed([1; 32]);
+    let keys_b = session::KeyRing::from_seed([2; 32]);
+    let (mut scope_a, mut scope_b) = (Scope::new(), Scope::new());
+    let (mut storage_a, mut storage_b) = (Storage::new(1), Storage::new(1));
+    let mut random = Random(86);
+    let mut a = Session::new(
+        &mut scope_a,
+        Identity::from_keys(&keys_a),
+        Some(keys_b.public()),
+        storage_a.buffers(),
+        policy(1)?,
+        time(0),
+        &mut random,
+    )?;
+    let mut b = Session::new(
+        &mut scope_b,
+        Identity::from_keys(&keys_b),
+        None,
+        storage_b.buffers(),
+        policy(1)?,
+        time(0),
+        &mut random,
+    )?;
+    establish(&mut a, &mut b, &mut random)?;
+    two_maximum_boxes(&mut a, &mut b, &mut random, Err(Error::WouldBlock))
+}
+
+fn two_maximum_boxes(
+    a: &mut Session<'_>,
+    b: &mut Session<'_>,
+    random: &mut Random,
+    initial_admission: Result<(), Error>,
+) -> Result<(), Error> {
+    let mut first = vec![0x51; usize::from(u16::MAX)];
+    first[..2].copy_from_slice(&u16::MAX.to_be_bytes());
+    let mut second = first.clone();
+    second[4] = 0x72;
+    let second_parts = FrameParts::new(&second[..7], &second[7..])?;
+    a.send(&first)?;
+    let ticket = a.write_ready(time(10), random)?.ok_or(Error::NotReady)?;
+    let original = a.write_bytes(ticket)?.to_vec();
+    services(a, random, 10)?;
+    assert_eq!(a.send_parts(second_parts), initial_admission);
+    assert_eq!(a.write_bytes(ticket)?, original);
+    a.written(ticket, WriteResult::Retry, time(10), random)?;
+    // No room to encrypt the second BOX yet, even when its admission succeeded.
+    assert!(a.next_effect()?.is_none());
+    let ticket = a.write_ready(time(11), random)?.ok_or(Error::NotReady)?;
+    assert_eq!(a.write_bytes(ticket)?, original);
+
+    let split = 2 * wire::MAX_RECORD - session::CIPHERTEXT_CAPACITY;
+    assert_eq!(b.ingest(&original[..split], time(11), random)?, split);
+    a.written(ticket, WriteResult::Bytes(split), time(11), random)?;
+    if initial_admission.is_err() {
+        a.send_parts(second_parts)?;
+    } else {
+        assert_eq!(a.pending_transmit(), session::CIPHERTEXT_CAPACITY);
+        services(a, random, 11)?;
+    }
+    let ticket = a.write_ready(time(12), random)?.ok_or(Error::NotReady)?;
+    let size = original.len() - split;
+    let tail = &a.write_bytes(ticket)?[..size];
+    assert_eq!(tail, &original[split..]);
+    assert_eq!(b.ingest(tail, time(12), random)?, size);
+    a.written(ticket, WriteResult::Bytes(size), time(12), random)?;
+    let receive = b.next_effect()?.ok_or(Error::NotReady)?;
+    assert!(matches!(b.effect(receive)?, Effect::Receive { message, .. } if message == first));
+    b.acknowledge(receive, ResultKind::Dropped, time(12), random)?;
+
+    transfer(a, b, random, 13, 4096)?;
+    let receive = b.next_effect()?.ok_or(Error::NotReady)?;
+    assert!(matches!(b.effect(receive)?, Effect::Receive { message, .. } if message == second));
+    b.acknowledge(receive, ResultKind::Dropped, time(14), random)?;
+    Ok(())
+}
+
 #[test]
 fn both_roles_fragmented_kx_and_ack_require_actual_declared_effect_results() -> Result<(), Error> {
     let alice = EddsaPrivateKey::from_seed([1; 32]);
@@ -238,6 +349,85 @@ fn box_completion_backpressure_and_original_callback_survive_native_close() -> R
     assert_eq!(b.completed(completion, true, 14), Err(Error::Stale));
     Ok(())
 }
+
+fn receive<'a>(
+    a: &mut Session<'_>,
+    b: &mut Session<'a>,
+    r: &mut Random,
+    turn: u64,
+) -> Result<(Ticket<'a>, Ticket<'a>), Error> {
+    a.send(&message())?;
+    transfer(a, b, r, turn, 64)?;
+    services(a, r, turn)?;
+    let effect = b.next_effect()?.ok_or(Error::NotReady)?;
+    let Effect::Receive { completion, .. } = b.effect(effect)? else {
+        return Err(Error::Conflict);
+    };
+    Ok((effect, completion))
+}
+
+fn exercise_completion_reuse(a: Buffers<'_>, b: Buffers<'_>) -> Result<(), Error> {
+    let (alice, bob) = (
+        session::KeyRing::from_seed([1; 32]),
+        session::KeyRing::from_seed([2; 32]),
+    );
+    let (identity_a, identity_b) = (Identity::from_keys(&alice), Identity::from_keys(&bob));
+    let (mut sa, mut sb) = (Scope::new(), Scope::new());
+    let mut r = Random(91);
+    let mut a = Session::new(
+        &mut sa,
+        identity_a,
+        Some(identity_b.public()),
+        a,
+        policy(1)?,
+        time(0),
+        &mut r,
+    )?;
+    let mut b = Session::new(&mut sb, identity_b, None, b, policy(2)?, time(0), &mut r)?;
+    establish(&mut a, &mut b, &mut r)?;
+
+    let (first, oldest) = receive(&mut a, &mut b, &mut r, 10)?;
+    assert_eq!(b.completed(oldest, true, 10), Err(Error::Stale));
+    b.acknowledge(first, ResultKind::Queued, time(10), &mut r)?;
+    let (second, stale) = receive(&mut a, &mut b, &mut r, 11)?;
+    b.acknowledge(second, ResultKind::Queued, time(11), &mut r)?;
+    assert_eq!(b.backpressure(), 2);
+    assert!(!b.read_interest());
+    b.completed(stale, true, 12)?;
+
+    let (synchronous, consumed) = receive(&mut a, &mut b, &mut r, 13)?;
+    b.acknowledge(synchronous, ResultKind::Consumed, time(13), &mut r)?;
+    assert_eq!(b.backpressure(), 1);
+    assert_eq!(b.completed(consumed, true, 13), Err(Error::Stale));
+
+    let (replacement, current) = receive(&mut a, &mut b, &mut r, 14)?;
+    assert_eq!(b.next_effect()?, Some(replacement));
+    assert_eq!(b.completed(stale, true, 14), Err(Error::Stale));
+    b.acknowledge(replacement, ResultKind::Queued, time(14), &mut r)?;
+    assert_eq!(b.completed(stale, true, 15), Err(Error::Stale));
+
+    b.native_lost();
+    services(&mut b, &mut r, 16)?;
+    assert_eq!(b.phase(), Phase::Detached);
+    b.completed(current, true, 17)?;
+    assert_eq!(b.phase(), Phase::Detached);
+    b.completed(oldest, true, 18)?;
+    assert_eq!(b.phase(), Phase::Closed);
+    Ok(())
+}
+
+#[test]
+fn out_of_order_completions_reuse_credit_without_reviving_old_tickets() -> Result<(), Error> {
+    let (mut a, mut b) = (Storage::new(1), Storage::new(3));
+    exercise_completion_reuse(a.buffers(), b.buffers())?;
+    #[cfg(feature = "alloc")]
+    exercise_completion_reuse(
+        Buffers::allocate(NonZeroUsize::MIN)?,
+        Buffers::allocate(NonZeroUsize::new(3).ok_or(Error::InvalidInput)?)?,
+    )?;
+    Ok(())
+}
+
 #[test]
 fn write_retry_zero_partial_and_immutable_lease_are_not_false_progress() -> Result<(), Error> {
     let alice = EddsaPrivateKey::from_seed([1; 32]);
@@ -350,6 +540,80 @@ fn replay_operation_end_invalidates_and_future_stored_timestamp_requires_finish(
     assert_eq!(b.replay_record(t, None, time(4)), Err(Error::Stale));
     services(&mut b, &mut r, 5)?;
     assert_eq!(b.phase(), Phase::Closed);
+    Ok(())
+}
+
+#[test]
+fn native_loss_preserves_original_replay_lease_and_returns_backing() -> Result<(), Error> {
+    let alice = EddsaPrivateKey::from_seed([1; 32]);
+    let bob = EddsaPrivateKey::from_seed([2; 32]);
+    let ae = EcdheSecret::from_eddsa_seed([1; 32]);
+    let be = EcdheSecret::from_eddsa_seed([2; 32]);
+    let p = policy(1)?;
+    for submit_store in [false, true] {
+        let (mut sa, mut sb, mut successor_scope) = (Scope::new(), Scope::new(), Scope::new());
+        let (mut ba, mut bb) = (Storage::new(1), Storage::new(1));
+        let mut r = Random(81);
+        let mut a = make(
+            &mut sa,
+            &mut ba,
+            &alice,
+            &ae,
+            Some(bob.public_key()),
+            p,
+            &mut r,
+        )?;
+        let mut b = make(&mut sb, &mut bb, &bob, &be, None, p, &mut r)?;
+        transfer(&mut a, &mut b, &mut r, 1, 64)?;
+        let query = b.next_effect()?.ok_or(Error::NotReady)?;
+        let original = if submit_store {
+            b.acknowledge(query, ResultKind::Success, time(2), &mut r)?;
+            b.replay_record(query, None, time(2))?;
+            b.next_effect()?.ok_or(Error::NotReady)?
+        } else {
+            query
+        };
+
+        b.native_lost();
+        assert_eq!(b.next_effect()?, Some(original));
+        assert!(match b.effect(original)? {
+            Effect::ReplayStore { value, .. } => submit_store && value == 1000u64.to_be_bytes(),
+            Effect::ReplayStart { received, .. } => !submit_store && received == 1000,
+            _ => false,
+        });
+        b.acknowledge(original, ResultKind::Success, time(3), &mut r)?;
+        let cancel = b.next_effect()?.ok_or(Error::NotReady)?;
+        assert!(
+            matches!(b.effect(cancel)?, Effect::ReplayCancel(ReplayKind::Handshake, store, ticket)
+            if store == submit_store && ticket == original)
+        );
+        // A real terminal callback can race the cancellation lease.
+        if submit_store {
+            b.replay_stored(original, true)?;
+        } else {
+            b.replay_record(original, None, time(4))?;
+        }
+        assert_eq!(
+            b.acknowledge(cancel, ResultKind::Success, time(4), &mut r),
+            Err(Error::Stale)
+        );
+        services(&mut b, &mut r, 4)?;
+        let recovered = b.into_buffers().map_err(|rejected| rejected.reason)?;
+        let mut successor = Session::new(
+            &mut successor_scope,
+            Identity::new(&bob, &be)?,
+            None,
+            recovered,
+            p,
+            time(5),
+            &mut r,
+        )?;
+        assert_eq!(
+            successor.replay_record(query, None, time(5)),
+            Err(Error::Stale)
+        );
+        assert_eq!(successor.next_effect()?, None);
+    }
     Ok(())
 }
 
@@ -645,9 +909,30 @@ fn overlapping_rekeys_keep_original_queries_latest_stamp_and_capacity_cleanup() 
         b.acknowledge(store, ResultKind::Success, time(2004), &mut random)?;
         b.replay_stored(store, true)?;
         b.replay_record(newer, None, time(2004))?;
-        let store = b.next_effect()?.ok_or(Error::NotReady)?;
-        b.acknowledge(store, ResultKind::Success, time(2004), &mut random)?;
-        b.replay_stored(store, true)?;
+        let newer_store = b.next_effect()?.ok_or(Error::NotReady)?;
+        b.acknowledge(newer_store, ResultKind::Success, time(2004), &mut random)?;
+        b.replay_stored(newer_store, true)?;
+
+        a.send(&message())?;
+        let third = drained(&mut a, &mut random, 3003)?;
+        assert_eq!(b.ingest(&third, time(3003), &mut random)?, 44);
+        let receive = b.next_effect()?.ok_or(Error::NotReady)?;
+        b.acknowledge(receive, ResultKind::Dropped, time(3003), &mut random)?;
+        assert_eq!(
+            b.ingest(&third[44..], time(3003), &mut random)?,
+            wire::REKEY
+        );
+        let recycled = b.next_effect()?.ok_or(Error::NotReady)?;
+        b.acknowledge(recycled, ResultKind::Success, time(3003), &mut random)?;
+        assert_eq!(
+            b.replay_record(original, None, time(3003)),
+            Err(Error::Stale)
+        );
+        b.replay_record(recycled, None, time(3003))?;
+        let recycled_store = b.next_effect()?.ok_or(Error::NotReady)?;
+        b.acknowledge(recycled_store, ResultKind::Success, time(3003), &mut random)?;
+        assert_eq!(b.replay_stored(store, true), Err(Error::Stale));
+        b.replay_stored(recycled_store, true)?;
         assert_eq!(b.phase(), Phase::Established);
     }
     Ok(())

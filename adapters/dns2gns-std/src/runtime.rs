@@ -1,51 +1,37 @@
 //! Bounded fair caller polling. No native request future is detached or spawned.
+mod listener;
+mod task;
+#[cfg(test)]
+mod tests;
+
 use crate::{
     BindOptions, Binding, Event, Failure, Limits, Ports, Progress, Report, RequestError,
     RequestReport, StopReason,
-    budget::{Budget, duration_micros},
-    request::{self, Completion},
+    budget::duration_micros,
+    request::{self, Routes},
 };
+use gnunet_dnsstub_host::DatagramScratch;
+use gnunet_resources::PackedSlots;
 use gnunet_types::Error as Fault;
-mod listener;
-use listener::{Listener, ReplyPath};
+use listener::Listener;
 use std::{
     cell::Cell,
-    future::Future,
     io,
     net::SocketAddr,
-    pin::Pin,
     rc::Rc,
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::time::{Instant, Sleep};
+use task::{Step as TaskStep, Task};
+use tokio::time::Instant;
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Bounded slots transfer the original send budget and native outcomes inline without another allocation"
-)]
-enum State {
-    Running(Pin<Box<dyn Future<Output = Completion>>>),
-    Sending {
-        bytes: Vec<u8>,
-        budget: Budget,
-        report: RequestReport,
-    },
-}
-struct Task {
-    hard: Instant,
-    alarm: Pin<Box<Sleep>>,
-    cancel: Rc<Cell<Option<StopReason>>>,
-    reply_path: ReplyPath,
-    state: State,
-}
 /// One original gateway. Every active slot retains its exact original future
 /// through cancellation; diagnostic serials never reconstruct native authority.
 pub struct Runtime {
     listeners: [Option<Listener>; 2],
-    ports: Arc<Ports>,
+    routes: Arc<Routes>,
     limits: Limits,
-    tasks: Vec<Option<Task>>,
+    tasks: PackedSlots<Task>,
     buffer: Vec<u8>,
     serial: u64,
     task_cursor: usize,
@@ -63,16 +49,15 @@ impl Runtime {
             cause,
             report: None,
         };
-        if limits.requests == 0
-            || limits.requests > 4096
-            || !(12..=65507).contains(&limits.packet.maximum_packet_bytes)
-            || limits.packet.maximum_records > u16::MAX as usize
-            || limits.packet.maximum_arena_bytes == 0
-            || limits.packet.maximum_work == 0
-            || limits.packet.maximum_gns_bytes == 0
-        {
+        if limits.requests == 0 || limits.requests > 4096 || limits.packet.maximum_gns_bytes == 0 {
             return Err(fail(RequestError::Protocol(Fault::InvalidInput)));
         }
+        limits
+            .packet
+            .validate()
+            .map_err(|e| fail(RequestError::Protocol(e)))?;
+        let datagrams = DatagramScratch::new(limits.packet.maximum_packet_bytes)
+            .map_err(|e| fail(RequestError::Protocol(e)))?;
         duration_micros(limits.request_lifetime).map_err(|e| fail(RequestError::Protocol(e)))?;
         duration_micros(limits.vpn_lease).map_err(|e| fail(RequestError::Protocol(e)))?;
         limits
@@ -84,11 +69,8 @@ impl Runtime {
                 return Err(fail(RequestError::Protocol(Fault::Conflict)));
             }
         }
-        let mut tasks = Vec::new();
-        tasks
-            .try_reserve_exact(limits.requests)
-            .map_err(|_| fail(RequestError::Protocol(Fault::Capacity)))?;
-        tasks.resize_with(limits.requests, || None);
+        let tasks = PackedSlots::new(limits.requests)
+            .map_err(|error| fail(RequestError::Protocol(error)))?;
         let mut buffer = Vec::new();
         buffer
             .try_reserve_exact(limits.packet.maximum_packet_bytes + 1)
@@ -121,7 +103,7 @@ impl Runtime {
         }
         Ok(Self {
             listeners: [v4, v6],
-            ports: Arc::new(ports),
+            routes: Arc::new(Routes { ports, datagrams }),
             limits,
             tasks,
             buffer,
@@ -148,10 +130,8 @@ impl Runtime {
         self.closing = true;
         self.listeners = [None, None];
         self.report.listeners_released = true;
-        for task in self.tasks.iter_mut().flatten() {
-            if task.cancel.get().is_none() {
-                task.cancel.set(Some(StopReason::Shutdown));
-            }
+        for task in self.tasks.values() {
+            task.stop(StopReason::Shutdown);
         }
     }
     /// Native first: register original timers and drive only expired/canceled
@@ -164,24 +144,7 @@ impl Runtime {
         if self.closed {
             return None;
         }
-        for offset in 0..self.tasks.len() {
-            let index = (self.task_cursor + offset) % self.tasks.len();
-            let Some(task) = self.tasks[index].as_mut() else {
-                continue;
-            };
-            if task.cancel.get().is_none()
-                && (Instant::now() >= task.hard || task.alarm.as_mut().poll(cx).is_ready())
-            {
-                task.cancel.set(Some(StopReason::NativeDeadline));
-            }
-            if task.cancel.get().is_some()
-                && let Poll::Ready(progress) = self.poll_task(index, cx, observer)
-            {
-                self.task_cursor = (index + 1) % self.tasks.len();
-                return Some(progress);
-            }
-        }
-        None
+        self.poll_tasks(cx, observer, Task::poll_stopping)
     }
     /// Drive one fair native/query/send step. Each observable event returns
     /// immediately, allowing the original caller's permanent Logger gate.
@@ -210,16 +173,8 @@ impl Runtime {
                 if let Poll::Ready(progress) = self.receive(cx, observer) {
                     return Poll::Ready(Ok(progress));
                 }
-            } else {
-                for offset in 0..self.tasks.len() {
-                    let index = (self.task_cursor + offset) % self.tasks.len();
-                    if self.tasks[index].is_some()
-                        && let Poll::Ready(progress) = self.poll_task(index, cx, observer)
-                    {
-                        self.task_cursor = (index + 1) % self.tasks.len();
-                        return Poll::Ready(Ok(progress));
-                    }
-                }
+            } else if let Some(progress) = self.poll_tasks(cx, observer, Task::poll) {
+                return Poll::Ready(Ok(progress));
             }
         }
         Poll::Pending
@@ -238,7 +193,7 @@ impl Runtime {
         if let Some(progress) = self.poll_native_guard(cx, observer) {
             return Poll::Ready(Ok(progress));
         }
-        if self.tasks.iter().any(Option::is_some) {
+        if !self.tasks.is_empty() {
             return Poll::Pending;
         }
         self.closed = true;
@@ -258,7 +213,7 @@ impl Runtime {
     #[must_use]
     pub fn into_report(mut self) -> Report {
         self.begin_close();
-        let unresolved = self.tasks.iter().filter(|task| task.is_some()).count();
+        let unresolved = self.tasks.len();
         self.tasks.clear();
         self.report.unresolved = unresolved;
         self.report.active = 0;
@@ -269,7 +224,7 @@ impl Runtime {
         let report = Arc::new(report);
         {
             let runtime = &mut self.report;
-            runtime.active = runtime.active.saturating_sub(1);
+            runtime.active = self.tasks.len();
             if report.sent_bytes.is_some() {
                 runtime.sent = runtime.sent.saturating_add(1);
             } else {
@@ -281,94 +236,46 @@ impl Runtime {
         }
         observer(Event::Request(report));
     }
-    fn poll_task(
+    fn poll_tasks(
         &mut self,
-        index: usize,
         cx: &mut Context<'_>,
         observer: &mut impl FnMut(Event),
-    ) -> Poll<Progress> {
-        let Some(mut task) = self.tasks[index].take() else {
-            return Poll::Pending;
-        };
-        match task.state {
-            State::Running(mut future) => match future.as_mut().poll(cx) {
-                Poll::Pending => {
-                    task.state = State::Running(future);
-                    self.tasks[index] = Some(task);
-                    Poll::Pending
-                }
-                Poll::Ready(Completion {
-                    mut report,
-                    reply,
-                    budget,
-                }) => {
-                    if let (Some(bytes), Some(budget)) = (reply, budget) {
-                        task.state = State::Sending {
-                            bytes,
-                            budget,
-                            report,
-                        };
-                        self.tasks[index] = Some(task);
-                        cx.waker().wake_by_ref();
-                    } else {
-                        if report.error.is_none() {
-                            report.error = Some(RequestError::Closed);
-                        }
-                        self.finish(report, observer);
-                    }
-                    Poll::Ready(Progress::Activity)
-                }
-            },
-            State::Sending {
-                bytes,
-                mut budget,
-                mut report,
-            } => {
-                let error = budget
-                    .poll_guard(cx)
-                    .and_then(|()| budget.now().map(|_| ()));
-                if let Err(error) = error {
-                    report.error = Some(error);
-                } else if let Some(socket) = self.listeners[report.listener].as_ref() {
-                    // now() rechecks the original native bound after its clock
-                    // sample; no new request/effect follows an elapsed hard.
-                    match socket.poll_send(cx, &task.reply_path, &bytes) {
-                        Poll::Pending => {
-                            task.state = State::Sending {
-                                bytes,
-                                budget,
-                                report,
-                            };
-                            self.tasks[index] = Some(task);
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(Ok(written)) if written == bytes.len() => {
-                            report.sent_bytes = Some(written)
-                        }
-                        Poll::Ready(Ok(_)) => {
-                            report.error = Some(RequestError::Send(io::Error::new(
-                                io::ErrorKind::WriteZero,
-                                "short DNS UDP datagram send",
-                            )))
-                        }
-                        Poll::Ready(Err(error)) => report.error = Some(RequestError::Send(error)),
-                    }
-                } else {
-                    report.error = Some(RequestError::Closed);
-                }
+        poll: impl Fn(&mut Task, &mut Context<'_>, &[Option<Listener>; 2]) -> Poll<TaskStep>,
+    ) -> Option<Progress> {
+        let mut next = self.task_cursor;
+        for _ in 0..self.tasks.len() {
+            // Keep the original slot order when packed rows move on removal.
+            let slot = self
+                .tasks
+                .first_slot_from(next)
+                .or_else(|| self.tasks.first_slot_from(0))?;
+            next = slot.after();
+            let task = self.tasks.get_mut(slot)?;
+            let Poll::Ready(step) = poll(task, cx, &self.listeners) else {
+                continue;
+            };
+            self.task_cursor = next;
+            if matches!(step, TaskStep::Finished)
+                && let Some(report) = self
+                    .tasks
+                    .remove_retaining_initial_capacity(slot)
+                    .and_then(Task::into_report)
+            {
+                self.tasks.reclaim_sparse_capacity();
                 self.finish(report, observer);
-                Poll::Ready(Progress::Activity)
             }
+            return Some(Progress::Activity);
         }
+        None
     }
     fn receive(
         &mut self,
         cx: &mut Context<'_>,
         observer: &mut impl FnMut(Event),
     ) -> Poll<Progress> {
-        let Some(slot) = self.tasks.iter().position(Option::is_none) else {
+        if self.tasks.is_full() {
             return Poll::Pending;
-        };
+        }
         for offset in 0..2 {
             let index = (self.listener_cursor + offset) % 2;
             let Some(socket) = self.listeners[index].as_ref() else {
@@ -444,7 +351,12 @@ impl Runtime {
                         if Instant::now() >= hard {
                             return Err(RequestError::Stopped(StopReason::NativeDeadline));
                         }
-                        let sample = self.ports.clock.sample().map_err(RequestError::Protocol)?;
+                        let sample = self
+                            .routes
+                            .ports
+                            .clock
+                            .sample()
+                            .map_err(RequestError::Protocol)?;
                         let micros = duration_micros(self.limits.request_lifetime)
                             .map_err(RequestError::Protocol)?;
                         let until = sample
@@ -465,32 +377,37 @@ impl Runtime {
                     })();
                     self.listener_cursor = (index + 1) % 2;
                     self.report.received = self.report.received.saturating_add(1);
-                    self.report.active += 1;
-                    match admitted {
+                    let failed = match admitted {
                         Err(error) => {
                             request_report.error = Some(error);
-                            self.finish(request_report, observer);
+                            Some(request_report)
                         }
-                        Ok((bytes, until, hard)) => {
-                            let cancel = Rc::new(Cell::new(None));
-                            let future = request::run(
-                                bytes,
-                                self.ports.clone(),
-                                self.limits,
-                                until,
-                                hard,
-                                cancel.clone(),
-                                request_report,
-                            );
-                            self.tasks[slot] = Some(Task {
-                                hard,
-                                alarm: Box::pin(tokio::time::sleep_until(hard)),
-                                cancel,
-                                reply_path,
-                                state: State::Running(Box::pin(future)),
-                            });
-                            cx.waker().wake_by_ref();
-                        }
+                        Ok((bytes, until, hard)) => match self.tasks.reserve_entry() {
+                            Ok(entry) => {
+                                let cancel = Rc::new(Cell::new(None));
+                                let future = request::run(
+                                    bytes,
+                                    self.routes.clone(),
+                                    self.limits,
+                                    until,
+                                    hard,
+                                    cancel.clone(),
+                                    request_report,
+                                );
+                                entry.insert(Task::new(hard, cancel, reply_path, future));
+                                None
+                            }
+                            Err(error) => {
+                                request_report.error = Some(RequestError::Protocol(error));
+                                Some(request_report)
+                            }
+                        },
+                    };
+                    if let Some(report) = failed {
+                        self.finish(report, observer);
+                    } else {
+                        self.report.active = self.tasks.len();
+                        cx.waker().wake_by_ref();
                     }
                     return Poll::Ready(Progress::Activity);
                 }

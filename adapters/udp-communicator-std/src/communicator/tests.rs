@@ -108,6 +108,14 @@ async fn owner_on<'id>(
     local: &Identity,
     socket: DatagramSocket,
 ) -> Result<(Communicator<'id>, TcpStream), Box<dyn std::error::Error>> {
+    owner_on_with_endpoints(local, socket, 2).await
+}
+
+async fn owner_on_with_endpoints<'id>(
+    local: &Identity,
+    socket: DatagramSocket,
+    endpoints: usize,
+) -> Result<(Communicator<'id>, TcpStream), Box<dyn std::error::Error>> {
     let policy = socket.profile().sender_policy();
     let (service, stream) = crate::test_support::pair().await?;
     let communicator = Communicator::new(
@@ -116,7 +124,7 @@ async fn owner_on<'id>(
         Configuration {
             local: local.peer(),
             peers: 2,
-            endpoints: 2,
+            endpoints,
             capacity: Capacity {
                 frames: 4,
                 bytes: 65535,
@@ -174,6 +182,8 @@ pub(super) async fn drive_observed(
 
 mod classification;
 mod discovery_lifecycle;
+mod endpoint_lifecycle;
+mod receive_scheduling;
 mod send_failure;
 
 #[tokio::test(flavor = "current_thread")]
@@ -320,9 +330,12 @@ async fn retiring_endpoint_input_is_consumed_without_replay_commit_then_can_be_r
         else {
             return Err("expected new endpoint".into());
         };
-        let old = plan.endpoint.kx;
-        let index = plan.index;
         owner.commit_endpoint(plan)?;
+        let (index, endpoint) = owner
+            .endpoints
+            .contact(remote.peer(), target, None)
+            .ok_or(Error::NotFound)?;
+        let old = endpoint.queues().kx;
         drain(&mut owner).await?;
         owner.fail_endpoint_send(
             index,
@@ -343,13 +356,13 @@ async fn retiring_endpoint_input_is_consumed_without_replay_commit_then_can_be_r
         let mut sender = Sender::new(
             remote.peer(),
             local.peer(),
-            owner.sockets[0].profile().sender_policy(),
+            owner.sockets.defaults()[0].profile().sender_policy(),
             100,
         )?;
         let packet = sender.initial(&remote, &[0, 5, 0, 0, 0x44], 10, 100, &mut Random(&reject))?;
-        let address = owner.sockets[0].local_address();
+        let address = owner.sockets.defaults()[0].local_address();
         destination.send_to(packet.bytes(), address).await?;
-        let receipt = owner.sockets[0].receive().await?;
+        let receipt = owner.sockets.defaults_mut()[0].receive().await?;
         check(matches!(
             owner.incoming(0, &local, &mut journal, receipt, 100, &mut |_| Ok(1))?,
             Some(Activity::Discarded(Error::NotReady))
@@ -358,7 +371,7 @@ async fn retiring_endpoint_input_is_consumed_without_replay_commit_then_can_be_r
         check(owner.endpoints() == 1)?;
         owner.restoring = true;
         check(matches!(
-            owner.maintenance(Some(100))?,
+            owner.maintenance()?,
             Some(Activity::Retired)
         ))?;
         check(
@@ -368,7 +381,7 @@ async fn retiring_endpoint_input_is_consumed_without_replay_commit_then_can_be_r
         owner.restoring = false;
         // The discarded packet did not consume its authenticated replay stamp.
         destination.send_to(packet.bytes(), address).await?;
-        let receipt = owner.sockets[0].receive().await?;
+        let receipt = owner.sockets.defaults_mut()[0].receive().await?;
         check(matches!(
             owner.incoming(0, &local, &mut journal, receipt, 100, &mut |_| Ok(1))?,
             Some(Activity::Incoming { boxed: false, .. })
@@ -376,9 +389,10 @@ async fn retiring_endpoint_input_is_consumed_without_replay_commit_then_can_be_r
         check(journal.latest(remote.peer())? == Some(10))?;
         check(
             owner.endpoints() == 1
-                && owner.endpoints[index]
-                    .as_ref()
-                    .is_some_and(|e| e.kx != old && !e.retiring),
+                && owner
+                    .endpoints
+                    .get(index)
+                    .is_some_and(|e| e.queues().kx != old && !e.is_retiring()),
         )?;
         owner.close();
         Ok::<(), Box<dyn std::error::Error>>(())
@@ -398,20 +412,23 @@ async fn identity_cut_cancels_original_packet_and_reuses_socket_backing_with_fre
         let destination = UdpSocket::bind("127.0.0.1:0").await?;
         let target = destination.local_addr()?;
         let (mut owner, mut service) = owner(&a).await?;
-        let address = owner.sockets[0].local_address();
-        let backing = owner.scratch.as_ptr();
+        let address = owner.sockets.defaults()[0].local_address();
+        destination.send_to(b"original", address).await?;
+        let receipt = owner.sockets.defaults_mut()[0].receive().await?;
+        let backing = owner.sockets.defaults()[0].bytes(receipt)?.as_ptr().addr();
+        owner.sockets.defaults_mut()[0].consume(receipt)?;
         let mut journal = namespace.journal(a.peer(), 2)?;
         drain(&mut owner).await?;
         let _register = read_frame(&mut service).await?;
         let EndpointAdmission::New(plan) = owner.prepare_endpoint(remote.peer(), target, 100, &mut |_| Ok(1))? else { return Err("new endpoint required".into()); };
-        let mut old = plan.endpoint.kx;
         owner.commit_endpoint(plan)?;
+        let mut old = owner.endpoints.contact(remote.peer(), target, None).ok_or(Error::NotFound)?.1.queues().kx;
         drain(&mut owner).await?;
         check(setup(&read_frame(&mut service).await?)? == old)?;
         // Retain an actual original immutable packet before its UDP syscall.
         service.write_all(&send(remote.peer(), old, [9; 8], &[0, 5, 0, 0, 9])?).await?;
         let reject = Cell::new(false);
-        while owner.completions.iter().all(Option::is_none) {
+        while owner.completions.is_empty() {
             poll_fn(|cx| owner.poll_step(cx, &a, &mut journal, 100, &mut Random(&reject), &mut |_| Ok(1))).await?;
         }
         let ticket = owner.advertise(7, b"udp-127.0.0.1:19773", 1, 12345)?;
@@ -434,7 +451,11 @@ async fn identity_cut_cancels_original_packet_and_reuses_socket_backing_with_fre
             let mut packet = [0; 2048];
             check(destination.try_recv(&mut packet).is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock))?;
             check(DatagramSocket::bind(address, Default::default()).is_err())?; // original default descriptor still held
-            check(owner.scratch.as_ptr() == backing && owner.sockets[0].local_address() == address)?;
+            destination.send_to(b"retained", address).await?;
+            let receipt = owner.sockets.defaults_mut()[0].receive().await?;
+            check(owner.sockets.defaults()[0].bytes(receipt)?.as_ptr().addr() == backing
+                && owner.sockets.defaults()[0].local_address() == address)?;
+            owner.sockets.defaults_mut()[0].consume(receipt)?;
             check(journal.quiescent()?)?;
             drop(journal);
             journal = namespace.journal(next.peer(), 2)?;
@@ -448,9 +469,9 @@ async fn identity_cut_cancels_original_packet_and_reuses_socket_backing_with_fre
                 poll_fn(|cx| owner.poll_step(cx, next, &mut journal, 100, &mut Random(&reject), &mut |_| Ok(1))).await?;
             }
             let EndpointAdmission::New(plan) = owner.prepare_endpoint(remote.peer(), target, 100, &mut |_| Ok(1))? else { return Err("fresh endpoint required".into()); };
-            let fresh = plan.endpoint.kx;
-            check(fresh > old)?;
             owner.commit_endpoint(plan)?;
+            let fresh = owner.endpoints.contact(remote.peer(), target, None).ok_or(Error::NotFound)?.1.queues().kx;
+            check(fresh > old)?;
             let sent = Cell::new(0);
             let scenario = async {
                 check(setup(&read_frame(&mut service).await?)? == fresh)?;
@@ -470,10 +491,10 @@ async fn identity_cut_cancels_original_packet_and_reuses_socket_backing_with_fre
             tokio::select! { result = drive(&mut owner,next,&mut journal,&reject,&sent) => result?, result = scenario => result? }
             check(sent.get() == 1)?;
             // The retained RX allocation must remain a full receive slot too.
-            let mut reverse = Sender::new(remote.peer(),next.peer(),owner.sockets[0].profile().sender_policy(),100)?;
+            let mut reverse = Sender::new(remote.peer(),next.peer(),owner.sockets.defaults()[0].profile().sender_policy(),100)?;
             let packet = reverse.initial(&remote,&[0,5,0,0,0x61],100 + index as u64,100,&mut Random(&reject))?;
             destination.send_to(packet.bytes(),address).await?;
-            let receipt = owner.sockets[0].receive().await?;
+            let receipt = owner.sockets.defaults_mut()[0].receive().await?;
             check(receipt.len() == 1452)?;
             check(matches!(owner.incoming(0,next,&mut journal,receipt,100,&mut |_| Ok(1))?,Some(Activity::Incoming { boxed:false,.. })))?;
             old = fresh;

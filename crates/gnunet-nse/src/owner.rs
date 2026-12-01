@@ -2,17 +2,24 @@
 //! completion or physical retirement; these tokens never stand for delivery.
 use crate::{
     crypto::{self, ReferenceEndian, WorkBits},
-    history::{self, HISTORY_SIZE, Summary},
+    history::{self, Summary},
 };
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature, pow};
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime,
-    nse::{
-        self,
-        flood::{self, Fields, Message},
-    },
+    nse::flood::{self, Fields, Message},
 };
+
+mod peers;
+mod round_history;
+mod subscribers;
+mod transmission;
+use peers::{Output, Peer, PeerAlarm, Peers, Phase, Slot};
+use round_history::{Entry, RecentRound, RoundHistory};
+use subscribers::Subscribers;
+pub use subscribers::{Notification, NotificationId, SubscriberId};
+pub use transmission::{Transmission, TransmissionId};
 
 /// Exclusively borrowed, non-zero-sized original owner storage.
 #[derive(Debug, Default)]
@@ -44,14 +51,12 @@ macro_rules! id {
         pub struct $name<'i>(Stamp<'i>);
     };
 }
-id!(
-    PeerId,
-    "One original CORE peer connection, never a wire field."
-);
-id!(
-    SubscriberId,
-    "One original NSE subscriber connection, never a wire field."
-);
+/// One original CORE peer connection, never a wire field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PeerId<'i> {
+    stamp: Stamp<'i>,
+    slot: Slot,
+}
 id!(
     EffectId,
     "One original native effect; numeric coincidence grants no authority."
@@ -140,54 +145,6 @@ impl<'i> SignRequest<'i> {
     #[must_use]
     pub const fn signer(&self) -> [u8; 32] {
         self.frame.origin
-    }
-}
-/// Original CORE output snapshot; written completion returns capacity, not delivery credit.
-#[derive(Clone, Copy, Debug)]
-pub struct Transmission<'i> {
-    id: EffectId<'i>,
-    peer: PeerId<'i>,
-    epoch: EffectId<'i>,
-    frame: Fields,
-}
-impl<'i> Transmission<'i> {
-    /// Original destination connection. A reconnect has a different token.
-    #[must_use]
-    pub const fn peer(self) -> PeerId<'i> {
-        self.peer
-    }
-    /// Encode the retained original frame, preserving a forwarded signature.
-    pub fn encode(&self, output: &mut [u8]) -> Result<usize, Error> {
-        self.frame.encode(output)
-    }
-    /// Original public snapshot; this is not an application delivery receipt.
-    #[must_use]
-    pub const fn fields(&self) -> Fields {
-        self.frame
-    }
-}
-/// Immutable original public notification, retained across partial native writes.
-#[derive(Clone, Copy, Debug)]
-pub struct Notification<'i> {
-    id: EffectId<'i>,
-    subscriber: SubscriberId<'i>,
-    revision: u64,
-    estimate: nse::Estimate,
-}
-impl<'i> Notification<'i> {
-    /// Original subscriber connection.
-    #[must_use]
-    pub const fn subscriber(self) -> SubscriberId<'i> {
-        self.subscriber
-    }
-    /// Original encoded estimate; later revisions coalesce behind it.
-    pub fn encode(&self, output: &mut [u8]) -> Result<usize, Error> {
-        self.estimate.encode(output)
-    }
-    /// Public observation with its original logical time sample.
-    #[must_use]
-    pub const fn estimate(self) -> nse::Estimate {
-        self.estimate
     }
 }
 /// Bounded proof-search authority for one identity epoch and original counter.
@@ -295,51 +252,6 @@ pub enum AlarmProgress {
     Peer,
 }
 #[derive(Clone, Copy)]
-struct Entry {
-    frame: Fields,
-    local_unsigned: bool,
-}
-impl Entry {
-    // A local unsigned frame is a scheduling placeholder until this exact
-    // identity actually has its proof. Remote entries reached crypto::admit.
-    // A score of zero remains a real candidate, not an absence sentinel.
-    fn qualified(self, identity: Identity<'_>) -> bool {
-        !self.local_unsigned
-            || (self.frame.origin == identity.key
-                && identity.proof.confirmed() == Some(self.frame.proof))
-    }
-}
-#[derive(Clone, Copy)]
-enum Pending<'i> {
-    Sign {
-        request: SignRequest<'i>,
-        issued: bool,
-        cancelled: bool,
-    },
-    Send {
-        request: Transmission<'i>,
-        issued: bool,
-        admitted: bool,
-    },
-}
-#[derive(Clone, Copy)]
-struct Peer<'i> {
-    id: PeerId<'i>,
-    key: [u8; 32],
-    previous: bool,
-    needs_schedule: bool,
-    alarm: Option<Alarm<'i>>,
-    deferred: bool,
-    pending: Option<Pending<'i>>,
-}
-#[derive(Clone, Copy)]
-struct Subscriber<'i> {
-    id: SubscriberId<'i>,
-    seen: u64,
-    refresh: bool,
-    pending: Option<Notification<'i>>,
-}
-#[derive(Clone, Copy)]
 struct Identity<'i> {
     key: [u8; 32],
     epoch: EffectId<'i>,
@@ -397,21 +309,17 @@ pub struct Service<'i, const P: usize, const S: usize> {
     closed: bool,
     identity: Option<Identity<'i>>,
     retirement: Option<EffectId<'i>>,
-    peers: [Option<Peer<'i>>; P],
-    subscribers: [Option<Subscriber<'i>>; S],
-    history: [Option<Entry>; HISTORY_SIZE],
-    index: usize,
-    count: usize,
+    peers: Peers<'i, P>,
+    subscribers: Subscribers<S>,
+    history: RoundHistory,
     current: u64,
     next: u64,
     carryover: Option<Fields>,
     round_alarm: Option<Alarm<'i>>,
     work_alarm: Option<Alarm<'i>>,
-    revision: u64,
     peer_cursor: usize,
     sign_cursor: usize,
     send_cursor: usize,
-    subscriber_cursor: usize,
     persist_revision: u64,
     persisted_revision: u64,
     persist_pending: Option<Persistence<'i>>,
@@ -432,21 +340,17 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
             closed: false,
             identity: None,
             retirement: None,
-            peers: [None; P],
-            subscribers: [None; S],
-            history: [None; HISTORY_SIZE],
-            index: HISTORY_SIZE - 1,
-            count: 0,
+            peers: Peers::new(),
+            subscribers: Subscribers::new(),
+            history: RoundHistory::new(),
             current: 0,
             next: 0,
             carryover: None,
             round_alarm: None,
             work_alarm: None,
-            revision: 1,
             peer_cursor: 0,
             sign_cursor: 0,
             send_cursor: 0,
-            subscriber_cursor: 0,
             persist_revision: 0,
             persisted_revision: 0,
             persist_pending: None,
@@ -470,36 +374,19 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
             serial,
         }))
     }
-    fn peer_index(&self, id: PeerId<'i>) -> Result<usize, Error> {
+    fn peer_index(&self, id: PeerId<'i>) -> Result<Slot, Error> {
         self.live()?;
-        self.peers
-            .iter()
-            .position(|p| p.is_some_and(|p| p.id == id))
-            .ok_or(Error::Stale)
-    }
-    fn subscriber_index(&self, id: SubscriberId<'i>) -> Result<usize, Error> {
-        self.live()?;
-        self.subscribers
-            .iter()
-            .position(|s| s.is_some_and(|s| s.id == id))
-            .ok_or(Error::Stale)
+        self.peers.locate(id)
     }
     fn changed(&mut self) -> Result<(), Error> {
-        self.revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
+        self.subscribers.changed()?;
         self.refresh_metrics();
         Ok(())
     }
     fn refresh_metrics(&mut self) {
-        let peers = self.peer_count();
-        let diameter = self
-            .history
-            .iter()
-            .flatten()
-            .map(|entry| entry.frame.hops)
-            .max()
-            .unwrap_or(0);
-        let estimate = self.compute_summary().and_then(Summary::linear_count);
-        self.metrics.gauges(estimate, diameter, peers);
+        let estimate = self.history.summary(self.peers.floor()).linear_count();
+        self.metrics
+            .gauges(estimate, self.history.diameter(), self.peers.len());
     }
     /// Actual cumulative observations and current gauges for this Service only.
     /// Reading does not sample a clock, hash a key, allocate or publish anything.
@@ -525,22 +412,14 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
             local_unsigned: true,
         }
     }
-    // Proof completion can make the local candidate eligible after a weaker
-    // remote candidate was accepted. Ranking never rewrites an issued lease.
-    fn prefer_current_local(&mut self, local: Entry, identity: Identity<'_>) {
-        if local.qualified(identity)
-            && self.history[self.index]
-                .filter(|entry| entry.qualified(identity))
-                .is_none_or(|entry| local.frame.matching_bits > entry.frame.matching_bits)
-        {
-            self.history[self.index] = Some(local);
+    fn recent_round(&self, time: u64) -> Option<RecentRound> {
+        if time == self.current {
+            Some(RecentRound::Current)
+        } else if self.current.checked_sub(self.config.interval_micros) == Some(time) {
+            Some(RecentRound::Previous)
+        } else {
+            None
         }
-    }
-    fn previous_index(&self) -> usize {
-        (self.index + HISTORY_SIZE - 1) % HISTORY_SIZE
-    }
-    fn current_or_previous(&self, time: u64) -> bool {
-        time == self.current || self.current.checked_sub(self.config.interval_micros) == Some(time)
     }
     fn publish_proof_update(&mut self, update: ProofUpdate) -> Result<u64, Error> {
         self.persist_revision = self
@@ -565,7 +444,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
     /// Number of currently retained peer connections.
     #[must_use]
     pub fn peer_count(&self) -> usize {
-        self.peers.iter().flatten().count()
+        self.peers.len()
     }
     /// Current logical round and next boundary, if an identity is active.
     #[must_use]
@@ -575,56 +454,38 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
     /// Copy the public best current packet fields; unsigned local snapshots grant no send authority.
     #[must_use]
     pub fn best(&self) -> Option<Fields> {
-        self.history[self.index].map(|e| e.frame)
+        self.history
+            .get(RecentRound::Current)
+            .map(|entry| entry.frame)
     }
-    /// Compute the official weighted summary; a snapshot is not a precise authenticated peer count.
+    /// Read the official weighted summary; a snapshot is not a precise authenticated peer count.
     pub fn summary(&self) -> Result<Summary, Error> {
         self.live()?;
-        self.compute_summary()
-    }
-    fn compute_summary(&self) -> Result<Summary, Error> {
-        let mut values = [0; HISTORY_SIZE];
-        let durable = self
-            .identity
-            .filter(|identity| identity.activation == Activation::Durable);
-        let mut count = 0;
-        for i in 0..self.count {
-            let entry = self.history[(self.index + HISTORY_SIZE - i) % HISTORY_SIZE];
-            if durable.is_some_and(|identity| entry.is_none_or(|entry| !entry.qualified(identity)))
-            {
-                continue;
-            }
-            values[count] = entry.map_or(0, |entry| entry.frame.matching_bits);
-            count += 1;
-        }
-        history::summarize(&values[..count], self.peer_count())
+        Ok(self.history.summary(self.peers.floor()))
     }
     /// Invalidate original effects before native retirement. The host must stop old physical owners
     /// before finish_identity_change; this token is not a proof-file lock or a durability guarantee.
     pub fn begin_identity_change(&mut self) -> Result<Retirement<'i>, Error> {
-        let _next_revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
+        self.subscribers.next_revision()?;
         let id = self.fresh()?;
         self.identity = None;
         self.retirement = Some(id);
         self.round_alarm = None;
         self.work_alarm = None;
         self.carryover = None;
-        self.history = [None; HISTORY_SIZE];
+        self.history = RoundHistory::new();
         self.metrics.reset_diameter();
-        self.count = 0;
         self.persist_pending = None;
         self.persist_latest = None;
         self.persist_revision = 0;
         self.persisted_revision = 0;
-        for peer in self.peers.iter_mut().flatten() {
+        self.peers.edit_each(|_, peer| {
             peer.alarm = None;
-            peer.pending = None;
+            peer.output = None;
             peer.needs_schedule = false;
             peer.deferred = false;
-        }
-        for subscriber in self.subscribers.iter_mut().flatten() {
-            subscriber.pending = None;
-        }
+        })?;
+        self.subscribers.retire_writes();
         self.changed()?;
         Ok(Retirement { id })
     }
@@ -681,7 +542,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         if self.retirement != Some(barrier.id) {
             return Err(Error::Stale);
         }
-        let _next_revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
+        self.subscribers.next_revision()?;
         let current = (now / self.config.interval_micros) * self.config.interval_micros;
         let next = current
             .checked_add(self.config.interval_micros)
@@ -728,181 +589,54 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         };
         self.current = current;
         self.next = next;
-        self.index = HISTORY_SIZE - 1;
-        self.count = usize::from(proof.confirmed().is_some());
         self.identity = Some(identity);
         self.retirement = None;
-        self.history[self.index] = Some(self.local(current, identity));
-        if proof.confirmed().is_some()
-            && let Some(previous) = current.checked_sub(self.config.interval_micros)
-        {
-            self.history[self.previous_index()] = Some(self.local(previous, identity));
-        }
+        let previous = if proof.confirmed().is_some() {
+            current
+                .checked_sub(self.config.interval_micros)
+                .map(|time| self.local(time, identity))
+        } else {
+            None
+        };
+        self.history
+            .start(identity, self.local(current, identity), previous);
         self.round_alarm = Some(Alarm {
             id: round_id,
             kind: AlarmKind::Round,
             at: next,
         });
         self.work_alarm = work_alarm;
-        for peer in self.peers.iter_mut().flatten() {
+        self.peers.edit_each(|_, peer| {
             peer.previous = true;
             peer.needs_schedule = true;
-        }
+        })?;
         self.changed()
     }
     /// Adopt one actual original CORE connection. Duplicate identities are rejected, not merged.
     pub fn connect_peer(&mut self, key: [u8; 32]) -> Result<PeerId<'i>, Error> {
         self.live()?;
-        if self.peers.iter().flatten().any(|p| p.key == key) {
-            return Err(Error::Conflict);
-        }
-        let slot = self
-            .peers
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
-        let id = PeerId(self.fresh()?.0);
-        self.peers[slot] = Some(Peer {
-            id,
-            key,
-            previous: true,
-            needs_schedule: true,
-            alarm: None,
-            deferred: false,
-            pending: None,
-        });
+        let slot = self.peers.vacant(&key)?;
+        let id = PeerId {
+            stamp: self.fresh()?.0,
+            slot,
+        };
+        self.peers.insert(id, key);
         self.refresh_metrics();
         Ok(id)
     }
     /// Retire exactly one original peer's timers/signatures/output before forgetting its token.
     pub fn disconnect_peer(&mut self, peer: PeerId<'i>) -> Result<(), Error> {
         let index = self.peer_index(peer)?;
-        self.peers[index] = None;
+        self.peers.remove(index)?;
         self.refresh_metrics();
         Ok(())
     }
     /// Physical CORE MQ loss retires all original peer authorities; subscribers remain independent.
     pub fn core_lost(&mut self) {
-        self.peers = [None; P];
+        self.peers.clear();
         self.refresh_metrics();
     }
-    /// Apply exact START321 and reserve one bounded native subscriber with immediate snapshot.
-    pub fn subscribe(&mut self, start: &[u8]) -> Result<SubscriberId<'i>, Error> {
-        self.live()?;
-        nse::decode_start(start)?;
-        let index = self
-            .subscribers
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
-        let id = SubscriberId(self.fresh()?.0);
-        self.subscribers[index] = Some(Subscriber {
-            id,
-            seen: 0,
-            refresh: true,
-            pending: None,
-        });
-        Ok(id)
-    }
-
-    /// Apply another exact START321 on the same original subscribed stream.
-    /// An accepted request requires a fresh snapshot even at the same estimate
-    /// revision. The original subscription and any other clients are unchanged.
-    ///
-    /// # Errors
-    /// Refuses invalid framing or a stale subscriber. Returns WouldBlock while
-    /// a previous snapshot is requested or its original writer still owns it.
-    pub fn refresh_subscription(
-        &mut self,
-        id: SubscriberId<'i>,
-        start: &[u8],
-    ) -> Result<(), Error> {
-        let index = self.subscriber_index(id)?;
-        nse::decode_start(start)?;
-        let subscriber = self.subscribers[index].as_mut().ok_or(Error::Stale)?;
-        if subscriber.refresh || subscriber.pending.is_some() {
-            return Err(Error::WouldBlock);
-        }
-        subscriber.refresh = true;
-        Ok(())
-    }
-
-    /// Retire the original subscriber connection, without acknowledging any other stream.
-    pub fn unsubscribe(&mut self, id: SubscriberId<'i>) -> Result<(), Error> {
-        let index = self.subscriber_index(id)?;
-        self.subscribers[index] = None;
-        Ok(())
-    }
-
-    /// Lease the latest unseen or requested estimate for this subscriber only.
-    /// Its writer retains the returned token through any partial writes.
-    /// Later revisions wait until the same lease completes through [Self::notified].
-    ///
-    /// # Errors
-    /// Refuses a retired or foreign subscriber and reports exhausted effect IDs.
-    pub fn notification_for(
-        &mut self,
-        subscriber: SubscriberId<'i>,
-        now: u64,
-    ) -> Result<Option<Notification<'i>>, Error> {
-        let index = self.subscriber_index(subscriber)?;
-        self.lease_notification(index, now)
-    }
-
-    /// Fairly lease one immutable notification; later revisions coalesce behind an in-flight copy.
-    pub fn next_notification(&mut self, now: u64) -> Result<Option<Notification<'i>>, Error> {
-        self.live()?;
-        if S == 0 {
-            return Ok(None);
-        }
-        for offset in 0..S {
-            let i = (self.subscriber_cursor + offset) % S;
-            if let Some(value) = self.lease_notification(i, now)? {
-                self.subscriber_cursor = (i + 1) % S;
-                return Ok(Some(value));
-            }
-        }
-        Ok(None)
-    }
-
-    fn lease_notification(
-        &mut self,
-        index: usize,
-        now: u64,
-    ) -> Result<Option<Notification<'i>>, Error> {
-        let Some(subscriber) = self.subscribers[index] else {
-            return Ok(None);
-        };
-        if subscriber.pending.is_some() || (!subscriber.refresh && subscriber.seen >= self.revision)
-        {
-            return Ok(None);
-        }
-        let estimate = self.summary()?.estimate(now);
-        let value = Notification {
-            id: self.fresh()?,
-            subscriber: subscriber.id,
-            revision: self.revision,
-            estimate,
-        };
-        let slot = self.subscribers[index].as_mut().ok_or(Error::Stale)?;
-        slot.refresh = false;
-        slot.pending = Some(value);
-        Ok(Some(value))
-    }
-
-    /// Actual full native completion returns only the original notification's capacity.
-    pub fn notified(&mut self, value: &Notification<'i>) -> Result<(), Error> {
-        let i = self.subscriber_index(value.subscriber)?;
-        let sub = self.subscribers[i].as_mut().ok_or(Error::Stale)?;
-        let original = sub
-            .pending
-            .filter(|p| p.id == value.id)
-            .ok_or(Error::Stale)?;
-        sub.seen = original.revision;
-        sub.pending = None;
-        Ok(())
-    }
-    fn delay(&self, peer: Peer<'i>, now: u64, random: &mut impl Random) -> Result<u64, Error> {
+    fn delay(&self, peer: &Peer<'i>, now: u64, random: &mut impl Random) -> Result<u64, Error> {
         if peer.previous {
             if !self.config.randomize_delays {
                 return Ok(now);
@@ -913,18 +647,15 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
             }
             return now.checked_add(u64::from(jitter)).ok_or(Error::Overflow);
         }
-        let entry = self.history[self.index].ok_or(Error::NotReady)?;
-        let mean = self.summary()?.mean;
+        let entry = self
+            .history
+            .get(RecentRound::Current)
+            .ok_or(Error::NotReady)?;
+        let mean = self.history.mean();
         let distance =
             history::matching_delay(self.config.interval_micros, entry.frame.matching_bits, mean)?;
         let jitter = if self.config.randomize_delays {
-            let max_hops = self
-                .history
-                .iter()
-                .flatten()
-                .map(|e| e.frame.hops)
-                .max()
-                .unwrap_or(0);
+            let max_hops = self.history.diameter();
             let span = distance / (u64::from(max_hops) + 1) as f64;
             if span >= u32::MAX as f64 {
                 return Err(Error::Overflow);
@@ -957,38 +688,25 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         if self.identity.is_none() {
             return Ok(None);
         }
-        for i in 0..P {
-            if let Some(peer) = self.peers[i]
-                && peer.needs_schedule
-            {
-                let at = self.delay(peer, now, random)?;
-                let id = self.fresh()?;
-                if let Some(p) = &mut self.peers[i] {
-                    p.alarm = Some(Alarm {
-                        id,
-                        kind: AlarmKind::Peer(p.id),
-                        at,
-                    });
-                    p.needs_schedule = false;
-                }
-            }
+        while let Some(slot) = self.peers.unscheduled() {
+            let peer = self.peers.get(slot).ok_or(Error::Stale)?;
+            let at = self.delay(peer, now, random)?;
+            let id = self.fresh()?;
+            self.peers.edit(slot, |peer| {
+                peer.alarm = Some(PeerAlarm { id, at });
+                peer.needs_schedule = false;
+            })?;
         }
-        let mut selected = self
+        let selected = self
             .round_alarm
             .into_iter()
             .chain(self.work_alarm)
             .min_by_key(|a| a.at);
-        if P > 0 {
-            for offset in 0..P {
-                let i = (self.peer_cursor + offset) % P;
-                if let Some(alarm) = self.peers[i].and_then(|p| p.alarm)
-                    && selected.is_none_or(|s| alarm.at < s.at)
-                {
-                    selected = Some(alarm);
-                }
-            }
-        }
-        Ok(selected)
+        Ok(self
+            .peers
+            .earliest(self.peer_cursor)
+            .filter(|alarm| selected.is_none_or(|s| alarm.at < s.at))
+            .or(selected))
     }
     /// Apply exactly one original timer. Early completion keeps it pending, including after rollback.
     pub fn alarm_fired(&mut self, alarm: &Alarm<'i>, now: u64) -> Result<AlarmProgress, Error> {
@@ -1009,8 +727,6 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
                 let id = self.fresh()?;
                 self.current = self.next;
                 self.next = next;
-                self.index = (self.index + 1) % HISTORY_SIZE;
-                self.count = (self.count + 1).min(HISTORY_SIZE);
                 let local = self.local(self.current, identity);
                 let entry = match self.carryover.take() {
                     Some(mut frame)
@@ -1026,19 +742,19 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
                     }
                     _ => local,
                 };
-                self.history[self.index] = Some(entry);
+                self.history.advance(identity, entry);
                 self.round_alarm = Some(Alarm {
                     id,
                     kind: AlarmKind::Round,
                     at: next,
                 });
-                for peer in self.peers.iter_mut().flatten() {
+                self.peers.edit_each(|_, peer| {
                     if peer.alarm.is_some() || peer.needs_schedule {
                         peer.previous = true;
                     }
                     peer.alarm = None;
                     peer.needs_schedule = true;
-                }
+                })?;
                 self.metrics.reset_diameter();
                 self.refresh_metrics();
                 Ok(AlarmProgress::Round)
@@ -1059,25 +775,28 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
                 Ok(AlarmProgress::Work)
             }
             AlarmKind::Peer(peer) => {
-                let i = self.peer_index(peer)?;
-                let p = self.peers[i].ok_or(Error::Stale)?;
-                if p.alarm != Some(*alarm) {
+                let slot = self.peer_index(peer)?;
+                let row = self.peers.get(slot).ok_or(Error::Stale)?;
+                if row.alarm.map(|timer| timer.lease(peer)) != Some(*alarm) {
                     return Err(Error::Stale);
                 }
                 if now < alarm.at {
                     return Ok(AlarmProgress::Early);
                 }
                 let identity = self.identity.ok_or(Error::NotReady)?;
-                let index = if p.previous {
-                    self.previous_index()
+                let previous = row.previous;
+                let has_output = row.output.is_some();
+                let round = if previous {
+                    RecentRound::Previous
                 } else {
-                    self.index
+                    RecentRound::Current
                 };
-                let planned = if p.pending.is_none() {
-                    match self.history[index] {
+                let entry = if has_output {
+                    None
+                } else {
+                    match self.history.get(round) {
                         None => {
-                            // As in the producer, an unfinished local proof
-                            // precedes lack-of-history classification.
+                            // An unfinished proof precedes lack-of-history classification.
                             self.metrics
                                 .increment(if identity.proof.confirmed().is_none() {
                                     1
@@ -1086,69 +805,41 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
                                 });
                             None
                         }
-                        Some(entry)
-                            if entry.local_unsigned
-                                && (identity.proof.confirmed() != Some(entry.frame.proof)
-                                    || entry.frame.origin != identity.key) =>
-                        {
+                        Some(entry) if !entry.qualified(identity) => {
                             self.metrics.increment(1);
                             None
                         }
                         Some(entry) => Some(entry),
                     }
-                } else {
-                    None
                 };
-                let planned = match planned {
-                    Some(entry) => Some((entry, self.fresh()?)),
-                    None => None,
-                };
-                if let Some(p) = &mut self.peers[i] {
-                    p.alarm = None;
-                }
-                if p.pending.is_some() {
-                    if let Some(p) = &mut self.peers[i] {
-                        p.deferred = true;
-                    }
-                    return Ok(AlarmProgress::Peer);
-                }
-                if p.previous
-                    && let Some(p) = &mut self.peers[i]
-                {
-                    p.previous = false;
-                    p.needs_schedule = true;
-                }
-                let Some((entry, id)) = planned else {
-                    return Ok(AlarmProgress::Peer);
-                };
-                let pending = if entry.local_unsigned {
-                    Pending::Sign {
-                        request: SignRequest {
+                let planned = entry
+                    .map(|entry| {
+                        self.fresh().map(|id| Output {
                             id,
-                            peer,
                             epoch: identity.epoch,
                             frame: entry.frame,
-                        },
-                        issued: false,
-                        cancelled: false,
+                            phase: if entry.local_unsigned {
+                                Phase::ToSign
+                            } else {
+                                Phase::ToSend
+                            },
+                        })
+                    })
+                    .transpose()?;
+                self.peers.edit(slot, |row| {
+                    row.alarm = None;
+                    if has_output {
+                        row.deferred = true;
+                    } else {
+                        if previous {
+                            row.previous = false;
+                            row.needs_schedule = true;
+                        }
+                        row.output = planned;
                     }
-                } else {
-                    Pending::Send {
-                        request: Transmission {
-                            id,
-                            peer,
-                            epoch: identity.epoch,
-                            frame: entry.frame,
-                        },
-                        issued: false,
-                        admitted: false,
-                    }
-                };
-                if let Some(p) = &mut self.peers[i] {
-                    p.pending = Some(pending);
-                }
-                if P > 0 {
-                    self.peer_cursor = (i + 1) % P;
+                })?;
+                if planned.is_some() {
+                    self.peer_cursor = slot.after();
                 }
                 Ok(AlarmProgress::Peer)
             }
@@ -1157,30 +848,20 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
     /// Fairly take an original local signing snapshot. No remote signature is replaced.
     pub fn next_sign(&mut self) -> Result<Option<SignRequest<'i>>, Error> {
         self.live()?;
-        if P == 0 {
+        let Some(slot) = self.peers.sign_from(self.sign_cursor) else {
             return Ok(None);
-        }
-        for offset in 0..P {
-            let i = (self.sign_cursor + offset) % P;
-            if let Some(peer) = self.peers[i]
-                && let Some(Pending::Sign {
-                    request,
-                    issued: false,
-                    cancelled: false,
-                }) = peer.pending
-            {
-                if let Some(p) = &mut self.peers[i] {
-                    p.pending = Some(Pending::Sign {
-                        request,
-                        issued: true,
-                        cancelled: false,
-                    });
-                }
-                self.sign_cursor = (i + 1) % P;
-                return Ok(Some(request));
-            }
-        }
-        Ok(None)
+        };
+        let request = self.peers.edit(slot, |peer| {
+            let output = peer
+                .output
+                .as_mut()
+                .filter(|o| o.phase == Phase::ToSign)
+                .ok_or(Error::Stale)?;
+            output.phase = Phase::Signing;
+            Ok(output.sign(peer.id))
+        })??;
+        self.sign_cursor = slot.after();
+        Ok(Some(request))
     }
     /// Validate actual PILS signer, original epoch/payload and signature before making output ready.
     /// Authentication refusal preserves the request. Cancelled is a terminal completion
@@ -1191,31 +872,28 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
         signer: [u8; 32],
         signature: [u8; 64],
     ) -> Result<(), Error> {
-        let i = self.peer_index(request.peer)?;
+        let slot = self.peer_index(request.peer)?;
         let identity = self.identity.ok_or(Error::Stale)?;
         if identity.epoch != request.epoch {
             return Err(Error::Stale);
         }
-        let peer = self.peers[i].ok_or(Error::Stale)?;
-        let cancelled = match peer.pending {
-            Some(Pending::Sign {
-                request: original,
-                issued: true,
-                cancelled,
-            }) if original.id == request.id => cancelled,
-            _ => return Err(Error::Stale),
-        };
-        if cancelled || !self.current_or_previous(request.frame.timestamp.as_micros()) {
-            if let Some(p) = &mut self.peers[i] {
-                p.pending = None;
-                if p.deferred {
-                    p.needs_schedule = true;
-                    p.deferred = false;
-                }
-            }
+        let output = self
+            .peers
+            .get(slot)
+            .and_then(|p| p.output)
+            .filter(|o| {
+                o.id == request.id && matches!(o.phase, Phase::Signing | Phase::CancelledSign)
+            })
+            .ok_or(Error::Stale)?;
+        if output.phase == Phase::CancelledSign
+            || self
+                .recent_round(output.frame.timestamp.as_micros())
+                .is_none()
+        {
+            self.peers.edit(slot, Peer::release_output)?;
             return Err(Error::Cancelled);
         }
-        if signer != identity.key || signer != request.frame.origin {
+        if signer != identity.key || signer != output.frame.origin {
             return Err(Error::Authentication);
         }
         EddsaPublicKey::from_bytes(signer).verify(
@@ -1223,143 +901,30 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
             &request.payload()?,
             &EddsaSignature::from_bytes(signature),
         )?;
-        let mut frame = request.frame;
-        frame.signature = signature;
-        if let Some(p) = &mut self.peers[i] {
-            p.pending = Some(Pending::Send {
-                request: Transmission {
-                    id: request.id,
-                    peer: request.peer,
-                    epoch: request.epoch,
-                    frame,
-                },
-                issued: false,
-                admitted: false,
-            });
-        }
+        self.peers.edit(slot, |peer| {
+            let mut output = output;
+            output.frame.signature = signature;
+            output.phase = Phase::ToSend;
+            peer.output = Some(output);
+        })?;
         Ok(())
     }
     /// Cancel exactly the original uncommitted local signature; late callbacks become stale.
     pub fn cancel_sign(&mut self, request: &SignRequest<'i>) -> Result<(), Error> {
-        let i = self.peer_index(request.peer)?;
-        let p = self.peers[i].as_mut().ok_or(Error::Stale)?;
-        if !matches!(p.pending,Some(Pending::Sign {request:r,..})if r.id==request.id) {
-            return Err(Error::Stale);
-        }
-        p.pending = None;
-        if p.deferred {
-            p.needs_schedule = true;
-            p.deferred = false;
-        }
-        Ok(())
-    }
-    /// Fairly lease one original immutable CORE frame; never lease it to another native stream.
-    pub fn next_transmission(&mut self) -> Result<Option<Transmission<'i>>, Error> {
-        self.live()?;
-        if P == 0 {
-            return Ok(None);
-        }
-        for offset in 0..P {
-            let i = (self.send_cursor + offset) % P;
-            if let Some(peer) = self.peers[i]
-                && let Some(Pending::Send {
-                    request,
-                    issued: false,
-                    admitted,
-                }) = peer.pending
-            {
-                if let Some(p) = &mut self.peers[i] {
-                    p.pending = Some(Pending::Send {
-                        request,
-                        issued: true,
-                        admitted,
-                    });
-                }
-                self.send_cursor = (i + 1) % P;
-                return Ok(Some(request));
+        let slot = self.peer_index(request.peer)?;
+        self.peers.edit(slot, |peer| {
+            if !peer.output.as_ref().is_some_and(|o| {
+                o.id == request.id
+                    && matches!(
+                        o.phase,
+                        Phase::ToSign | Phase::Signing | Phase::CancelledSign
+                    )
+            }) {
+                return Err(Error::Stale);
             }
-        }
-        Ok(None)
-    }
-    /// Record one original flood actually admitted by the native CORE owner.
-    /// The host calls this only after retaining the original CORE SendId/source.
-    /// A duplicate, foreign, stale or unleased request grants no counter change.
-    /// True means first local admission, never whole-write or remote delivery.
-    pub fn transmission_admitted(&mut self, request: &Transmission<'i>) -> bool {
-        let Ok(index) = self.peer_index(request.peer) else {
-            return false;
-        };
-        if self
-            .identity
-            .is_none_or(|identity| identity.epoch != request.epoch)
-        {
-            return false;
-        }
-        let Some(peer) = self.peers[index].as_mut() else {
-            return false;
-        };
-        let Some(Pending::Send {
-            request: original,
-            issued: true,
-            admitted,
-        }) = peer.pending.as_mut()
-        else {
-            return false;
-        };
-        if original.id != request.id || *admitted {
-            return false;
-        }
-        *admitted = true;
-        self.metrics.increment(4);
-        if request.frame.hops == 0 {
-            self.metrics.increment(3);
-        }
-        true
-    }
-    /// Report actual full original CORE submission; this is not remote delivery or processing.
-    pub fn transmitted(&mut self, request: &Transmission<'i>) -> Result<(), Error> {
-        self.finish_transmission(request)
-    }
-    /// Retire an original issued CORE frame once its native owner has refused
-    /// or retired it. This releases the lease without claiming admission or
-    /// a whole write. A later schedule uses the actual current history.
-    pub fn transmission_abandoned(&mut self, request: &Transmission<'i>) -> Result<(), Error> {
-        self.finish_transmission(request)
-    }
-    fn finish_transmission(&mut self, request: &Transmission<'i>) -> Result<(), Error> {
-        let i = self.peer_index(request.peer)?;
-        if self.identity.is_none_or(|id| id.epoch != request.epoch) {
-            return Err(Error::Stale);
-        }
-        let p = self.peers[i].as_mut().ok_or(Error::Stale)?;
-        if !matches!(p.pending,Some(Pending::Send {request:r,issued:true,..})if r.id==request.id) {
-            return Err(Error::Stale);
-        }
-        p.pending = None;
-        if p.deferred {
-            p.deferred = false;
-            p.needs_schedule = true;
-        }
-        Ok(())
-    }
-    fn cancel_unsubmitted(peer: &mut Peer<'i>) {
-        match peer.pending {
-            Some(Pending::Sign {
-                request,
-                issued: true,
-                ..
-            }) => {
-                peer.pending = Some(Pending::Sign {
-                    request,
-                    issued: true,
-                    cancelled: true,
-                });
-            }
-            Some(Pending::Sign { issued: false, .. } | Pending::Send { issued: false, .. }) => {
-                peer.pending = None
-            }
-            _ => {}
-        }
+            peer.release_output();
+            Ok(())
+        })?
     }
     /// Handle one actual CORE message. Equal/lower data affects scheduling but is never accepted
     /// as authenticated history. Better/current/previous/next replacement performs the real gate.
@@ -1387,86 +952,67 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
             self.carryover = Some(crypto::admit(bytes, self.config.work_bits, memory)?.fields());
             return Ok(Received::Carryover);
         }
-        let current = time == self.current;
-        let previous = self.current.checked_sub(self.config.interval_micros) == Some(time);
-        if !current && !previous {
+        let Some(round) = self.recent_round(time) else {
             self.metrics.increment(6);
             return Ok(Received::OutsideRounds);
-        }
-        if self.peers[i].is_some_and(|p| p.key == identity.key) {
+        };
+        if self.peers.get(i).is_some_and(|p| p.key == identity.key) {
             if frame.origin == identity.key {
                 self.changed()?;
                 return Ok(Received::SelfUpdate);
             }
             return Ok(Received::NoImprovement);
         }
-        let slot = if current {
-            self.index
-        } else {
-            self.previous_index()
-        };
-        let best = self.history[slot]
+        let best = self
+            .history
+            .get(round)
             .filter(|entry| entry.qualified(identity))
             .map(|entry| entry.frame.matching_bits);
         if best == Some(frame.matching_bits) {
-            if let Some(p) = &mut self.peers[i] {
+            self.peers.edit(i, |p| {
                 p.previous = false;
-                if current {
+                if round == RecentRound::Current {
                     p.alarm = None;
                     p.needs_schedule = false;
-                    Self::cancel_unsubmitted(p);
+                    p.cancel_unsubmitted();
                 }
-            }
+            })?;
             return Ok(Received::Equal);
         }
         if best.is_some_and(|best| frame.matching_bits < best) {
             self.metrics.increment(7);
             let effect_id = self.fresh()?;
-            if let Some(p) = &mut self.peers[i] {
-                if previous {
+            self.peers.edit(i, |p| {
+                if round == RecentRound::Previous {
                     p.previous = true;
                 }
-                p.alarm = None;
+                p.alarm = Some(PeerAlarm {
+                    id: effect_id,
+                    at: 0,
+                });
                 p.needs_schedule = false;
-            }
-            let alarm = Alarm {
-                id: effect_id,
-                kind: AlarmKind::Peer(peer),
-                at: 0,
-            };
-            if let Some(p) = &mut self.peers[i] {
-                p.alarm = Some(alarm);
-            }
+            })?;
             return Ok(Received::Pushback);
         }
-        let _next_revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
+        self.subscribers.next_revision()?;
         let mut accepted = crypto::admit(bytes, self.config.work_bits, memory)?.fields();
         accepted.hops = accepted.hops.wrapping_add(1);
-        self.history[slot] = Some(Entry {
-            frame: accepted,
-            local_unsigned: false,
-        });
-        if identity.activation == Activation::Durable {
-            self.count = self.count.max(if current { 1 } else { 2 });
-        }
-        if let Some(p) = &mut self.peers[i] {
+        self.history.accept(identity, round, accepted);
+        self.peers.edit(i, |p| {
             p.previous = false;
-            if current {
+            if round == RecentRound::Current {
                 p.alarm = None;
                 p.needs_schedule = false;
-                Self::cancel_unsubmitted(p);
+                p.cancel_unsubmitted();
             }
-        }
+        })?;
         self.changed()?;
-        for (j, p) in self.peers.iter_mut().enumerate() {
-            if j != i
-                && let Some(p) = p
-                && !p.previous
-            {
+        self.peers.edit_each(|slot, p| {
+            if slot != i && !p.previous {
                 p.alarm = None;
                 p.needs_schedule = true;
             }
-        }
+        })?;
         Ok(Received::Better)
     }
     /// Original bounded work request. A durable host controls elapsed cadence;
@@ -1521,7 +1067,7 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
             let proof = search.counter.to_be_bytes();
             if crypto::valid_proof(self.config.work_bits, &identity.key, &proof, memory)? {
                 if identity.activation == Activation::Immediate {
-                    let _revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
+                    self.subscribers.next_revision()?;
                 }
                 let revision = self.publish_proof_update(ProofUpdate::Candidate(proof))?;
                 match identity.activation {
@@ -1585,28 +1131,17 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
     }
 
     fn activate_proof(&mut self, mut identity: Identity<'i>, proof: [u8; 8]) -> Result<(), Error> {
-        let _revision = self.revision.checked_add(1).ok_or(Error::Overflow)?;
+        self.subscribers.next_revision()?;
         identity.proof = LocalProof::Confirmed(proof);
         self.identity = Some(identity);
-        // Rebind only original unsigned local history, keeping genuine remote
-        // records and every already issued transmission intact.
-        for entry in self.history.iter_mut().flatten() {
-            if entry.local_unsigned && entry.frame.origin == identity.key {
-                entry.frame.proof = proof;
-                entry.frame.signature = [0; 64];
-            }
-        }
         let local = self.local(self.current, identity);
-        self.prefer_current_local(local, identity);
-        if self.count == 0 {
-            self.count = 1;
-        }
-        for peer in self.peers.iter_mut().flatten() {
+        self.history.confirm(identity, local);
+        self.peers.edit_each(|_, peer| {
             if peer.alarm.is_none() {
                 peer.previous = false;
                 peer.needs_schedule = true;
             }
-        }
+        })?;
         self.changed()
     }
 
@@ -1753,13 +1288,14 @@ impl<'i, const P: usize, const S: usize> Service<'i, P, S> {
     pub fn close(&mut self) {
         self.identity = None;
         self.retirement = None;
-        self.peers = [None; P];
-        self.subscribers = [None; S];
+        self.peers.clear();
+        self.subscribers = Subscribers::new();
         self.round_alarm = None;
         self.work_alarm = None;
         self.carryover = None;
         self.persist_pending = None;
         self.persist_latest = None;
+        self.history.detach_identity();
         self.refresh_metrics();
         self.closed = true;
     }
@@ -1796,7 +1332,7 @@ mod resource_boundaries {
         );
         service.finish_identity_change_from_saved(&original, [1; 32], None, 1, &mut [])?;
         assert!(service.work_request().is_none());
-        assert_eq!(service.count, 0);
+        assert_eq!(service.summary()?.deviation.to_bits(), 0);
         let alarm = service
             .next_alarm(1, &mut NoRandom)?
             .ok_or(Error::NotReady)?;
@@ -1832,10 +1368,13 @@ mod resource_boundaries {
         assert!(service.work_request().is_none());
         let identity = service.identity.ok_or(Error::NotReady)?;
         assert!(
-            !service.history[service.index]
+            !service
+                .history
+                .get(RecentRound::Current)
                 .ok_or(Error::NotReady)?
                 .qualified(identity)
         );
+        assert_eq!(service.summary()?.deviation.to_bits(), 0);
         assert_eq!(
             service.pending_proof_update(),
             Some(ProofUpdate::Candidate([0; 8]))
@@ -1863,10 +1402,13 @@ mod resource_boundaries {
         service.durable_persisted(&second, Ok(()))?;
         assert_eq!(service.local_proof(), Some([0; 8]));
         assert!(
-            service.history[service.index]
+            service
+                .history
+                .get(RecentRound::Current)
                 .ok_or(Error::NotReady)?
                 .qualified(service.identity.ok_or(Error::NotReady)?)
         );
+        assert!(service.summary()?.deviation.is_nan());
         assert_eq!(service.pending_proof_update(), None);
         assert_eq!(
             service.durable_persisted(&second, Ok(())),
@@ -1883,7 +1425,7 @@ mod resource_boundaries {
         service.sequence = u64::MAX;
         assert_eq!(service.subscribe(&[0, 4, 1, 65]), Err(Error::Overflow));
         assert_eq!(service.sequence, u64::MAX);
-        service.notified(&notification)?;
+        service.notified(notification.id())?;
         service.unsubscribe(id)?;
         assert_eq!(service.subscribe(&[0, 4, 1, 65]), Err(Error::Overflow));
         Ok(())
@@ -1907,12 +1449,11 @@ mod resource_boundaries {
         assert!(service.notification_for(first, 12)?.is_none());
         assert!(service.notification_for(second, 12)?.is_none());
         assert!(service.next_notification(12)?.is_none());
-        service.notified(&targeted)?;
+        service.notified(targeted.id())?;
         let updated = service
             .notification_for(second, 13)?
             .ok_or(Error::NotReady)?;
         assert_eq!(updated.estimate().timestamp.as_micros(), 13);
-        assert!(updated.revision > targeted.revision);
         assert_eq!(global.estimate().timestamp.as_micros(), 11);
 
         service.unsubscribe(first)?;
@@ -1920,16 +1461,16 @@ mod resource_boundaries {
             service.notification_for(first, 14),
             Err(Error::Stale)
         ));
-        assert_eq!(service.notified(&global), Err(Error::Stale));
+        assert_eq!(service.notified(global.id()), Err(Error::Stale));
         let replacement = service.subscribe(&start)?;
         assert_ne!(replacement, first);
         let new = service
             .notification_for(replacement, 15)?
             .ok_or(Error::NotReady)?;
-        service.notified(&updated)?;
+        service.notified(updated.id())?;
         assert!(service.notification_for(second, 16)?.is_none());
         assert!(service.notification_for(replacement, 16)?.is_none());
-        service.notified(&new)?;
+        service.notified(new.id())?;
         Ok(())
     }
 
@@ -1950,7 +1491,7 @@ mod resource_boundaries {
             service.refresh_subscription(subscriber, &start),
             Err(Error::WouldBlock)
         );
-        service.notified(&first)?;
+        service.notified(first.id())?;
         assert!(service.notification_for(subscriber, 21)?.is_none());
 
         assert!(
@@ -1968,13 +1509,66 @@ mod resource_boundaries {
             .notification_for(subscriber, 22)?
             .ok_or(Error::NotReady)?;
         assert_eq!(repeated.subscriber(), subscriber);
-        assert_eq!(repeated.revision, first.revision);
-        assert_ne!(repeated.id, first.id);
+        assert_ne!(repeated.id(), first.id());
         assert_eq!(repeated.estimate().timestamp.as_micros(), 22);
-        assert_eq!(service.notified(&first), Err(Error::Stale));
+        assert_eq!(service.notified(first.id()), Err(Error::Stale));
         assert_eq!(service.subscribe(&start), Err(Error::Capacity));
-        service.notified(&repeated)?;
+        service.notified(repeated.id())?;
         assert!(service.notification_for(subscriber, 23)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn ordered_notifications_retry_refusals_and_keep_reusable_slots_distinct() -> Result<(), Error>
+    {
+        check_notification_order::<64>()?;
+        check_notification_order::<73>()
+    }
+
+    fn check_notification_order<const S: usize>() -> Result<(), Error> {
+        let mut instance = Instance::new();
+        let mut service = Service::<0, S>::new(&mut instance, zero()?)?;
+        let start = [0, 4, 1, 65];
+        let last = service.subscribe_at(S - 1, &start)?;
+        let middle = service.subscribe_at(S / 2, &start)?;
+        let first = service.subscribe(&start)?;
+        let front = service.next_notification(1)?.ok_or(Error::NotReady)?;
+        assert_eq!(front.subscriber(), first);
+
+        let mut refused = None;
+        assert_eq!(
+            service.admit_notification(2, |notification| {
+                assert_eq!(notification.subscriber(), middle);
+                refused = Some(notification.id());
+                Err::<(), _>(Error::Capacity)
+            }),
+            Err(Error::Capacity)
+        );
+        let accepted = service.next_notification(3)?.ok_or(Error::NotReady)?;
+        assert_eq!(accepted.subscriber(), middle);
+        assert_eq!(
+            service.notified(refused.ok_or(Error::NotReady)?),
+            Err(Error::Stale)
+        );
+
+        let old = service.next_notification(4)?.ok_or(Error::NotReady)?;
+        assert_eq!(old.subscriber(), last);
+        service.unsubscribe(last)?;
+        let replacement = service.subscribe_at(last.slot(), &start)?;
+        service.notified(front.id())?;
+        service.refresh_subscription(first, &start)?;
+        let wrapped = service.next_notification(5)?.ok_or(Error::NotReady)?;
+        assert_eq!(wrapped.subscriber(), first);
+        let successor = service.next_notification(6)?.ok_or(Error::NotReady)?;
+        assert_eq!(successor.subscriber(), replacement);
+        assert_eq!(service.notified(old.id()), Err(Error::Stale));
+        assert!(service.next_notification(7)?.is_none());
+        service.notified(successor.id())?;
+        let _retirement = service.begin_identity_change()?;
+        assert_eq!(service.notified(accepted.id()), Err(Error::Stale));
+        assert_eq!(service.notified(wrapped.id()), Err(Error::Stale));
+        let reread = service.next_notification(8)?.ok_or(Error::NotReady)?;
+        assert_eq!(reread.subscriber(), first);
         Ok(())
     }
 

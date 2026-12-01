@@ -78,13 +78,13 @@ and shared-content lookup remain bounded by the caller's entry capacity.
 
 ## Encoding
 
-Construction first materializes a metadata Plan into caller storage, or
-strictly validates supplied bytes with the inflater, producing sealed
-PreparedMetadata. Materialize each entry into a distinct caller arena through
-PreparedEntry; reusing a borrowed metadata plan's mutable scratch for retained
-records is not allowed by these lifetimes. `plan` borrows prepared records and
-caller placement slots, checks u64 arithmetic, output extent, source/selected
-entry caps and layout attempts, then reports selected source indices and omissions.
+Construction materializes a metadata plan into caller storage or strictly
+validates supplied bytes with the inflater to produce `PreparedMetadata`.
+`PreparedEntry` writes the canonical URI, NUL and metadata
+length into caller storage and borrows the original metadata. The prefix and
+metadata must stay available until the build is consumed. `plan` borrows the
+records and caller placement slots, checks output extent, entry caps and layout
+attempts with checked arithmetic, then reports selected source indices and omissions.
 Full directory selection refuses instead of silently dropping records. Known
 local metadata PART selections require `allow_partial_metadata` and are counted.
 Externally supplied metadata has unknown selection origin, rather than a fabricated
@@ -96,10 +96,11 @@ The deterministic builder preserves selected input order. Short records crossing
 a block move to its next boundary; records longer than a block start at a boundary
 and can span many blocks. Root metadata can also cross blocks. Zero-fill gaps are
 canonical. C greedy packing, linked lists, cache choices and compression bitstream
-identity are not copied. Final write preflights all local output capacity before
-changing any output; trailing bytes remain intact. Layout workspace may change
-on plan refusal. Output extent bounds final bytes; max_trials bounds entry layout
-attempts, not the earlier metadata compression work selected by its own planner.
+identity are not copied. `write` preflights output capacity; `read_at` emits
+ranges of the same layout without collecting the full directory. Both leave
+trailing output bytes intact. Layout workspace may change on plan refusal.
+The output extent caps final bytes. `max_trials` caps entry layout attempts;
+the metadata planner sets its own compression work limits.
 
 ## Inline content
 

@@ -77,18 +77,39 @@ fn send(core: &mut Core<'_>, now: u64) -> Result<[u8; 2], Error> {
 fn admission_reserves_reply_capacity_before_exposing_a_query() -> Result<(), Error> {
     let packet = query([0x12, 0x34]);
     let instance = Instance::new();
-    let mut core = Core::new(
-        &instance,
-        limits(PACKET, PACKET + packet.len() - 1),
-        FAMILIES,
-    )?;
+    let mut core = Core::new(&instance, limits(PACKET, PACKET), FAMILIES)?;
     let source = core.attached(Stage::Pre, ReplyLimit::MAXIMUM)?;
+    core.admit(source, [1; 8], &packet, UNTIL, NOW)?;
     assert_eq!(
         core.admit(source, ID, &packet, UNTIL, NOW),
         Err(Error::Capacity)
     );
-    assert_eq!(core.pending(), 0);
+    assert_eq!(core.pending(), 1);
     assert!(core.next_work(NOW)?.is_none());
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Forwarding consumes a callback slot, but no retained DNS payload capacity"
+)]
+fn post_forward_needs_no_payload_budget() -> Result<(), Error> {
+    let instance = Instance::new();
+    let mut core = Core::new(&instance, limits(PACKET, PACKET), FAMILIES)?;
+    let pre = core.attached(Stage::Pre, ReplyLimit::MAXIMUM)?;
+    let post = core.attached(Stage::Post, ReplyLimit::MAXIMUM)?;
+    core.admit(pre, ID, &query([0x12, 0x34]), UNTIL, NOW)?;
+    let request = core.admit(post, ID, &answer([0x56, 0x78])[4..], UNTIL, NOW)?;
+    assert!(matches!(core.next_work(NOW)?, Some(Work::Reply {
+        request: original,
+        source,
+        decision: Decision::Forward,
+        ..
+    }) if original == request && source == post));
+    core.reply_queued(request)?;
+    core.reply_written(post, request)?;
+    assert_eq!(core.pending(), 1);
     Ok(())
 }
 
@@ -118,7 +139,7 @@ fn pre_reply_exceeding_source_capacity_drains_as_a_drop() -> Result<(), Error> {
 fn maximum_replies_fit_concurrently_and_reservations_survive_channel_replacement()
 -> Result<(), Error> {
     let instance = Instance::new();
-    let budget = 2 * (query([0; 2]).len() + PACKET);
+    let budget = 2 * PACKET;
     let mut core = Core::new(&instance, limits(PACKET, budget), FAMILIES)?;
     let source = core.attached(Stage::Pre, ReplyLimit::MAXIMUM)?;
     advertise(&mut core)?;
@@ -129,10 +150,17 @@ fn maximum_replies_fit_concurrently_and_reservations_survive_channel_replacement
     let second = core.admit(source, [2; 8], &query([0x56, 0x78]), UNTIL, NOW)?;
     let b = send(&mut core, NOW)?;
     assert_ne!(a, b, "same-channel DNS IDs cannot alias");
-    assert!(core.response(tunnel, &answer(a), NOW)?);
-    assert!(core.response(tunnel, &answer(b), NOW)?);
+    let mut other_type = answer(b);
+    other_type[4 + 14] = 1; // A instead of the original TXT question.
     assert_eq!(
-        core.bytes, budget,
+        core.response(tunnel, &other_type, NOW),
+        Err(Error::Authentication)
+    );
+    assert!(core.response(tunnel, &answer(b), NOW)?);
+    assert!(core.response(tunnel, &answer(a), NOW)?);
+    assert_eq!(
+        core.requests.reserved_bytes(),
+        budget,
         "valid replies must not grow the admitted byte budget"
     );
     for (request, id) in [(first, [0x12, 0x34]), (second, [0x56, 0x78])] {
@@ -150,7 +178,7 @@ fn maximum_replies_fit_concurrently_and_reservations_survive_channel_replacement
         core.reply_queued(request)?;
         core.reply_written(source, request)?;
     }
-    assert_eq!(core.bytes, 0);
+    assert_eq!(core.requests.reserved_bytes(), 0);
 
     let original = core.admit(source, ID, &query([0xab, 0xcd]), UNTIL, NOW)?;
     core.channel_credit(tunnel, 1, NOW)?;
@@ -162,7 +190,7 @@ fn maximum_replies_fit_concurrently_and_reservations_survive_channel_replacement
         "channel retry needs its own wakeup while every native source is idle"
     );
     assert_eq!(
-        core.bytes,
+        core.requests.reserved_bytes(),
         budget / 2,
         "retry retains the already charged reply storage"
     );
@@ -189,7 +217,7 @@ fn maximum_replies_fit_concurrently_and_reservations_survive_channel_replacement
     assert_eq!(&bytes[..2], &[0xab, 0xcd]);
     core.reply_queued(request)?;
     core.reply_written(source, request)?;
-    assert_eq!(core.bytes, 0);
+    assert_eq!(core.requests.reserved_bytes(), 0);
     Ok(())
 }
 
@@ -205,11 +233,7 @@ fn a_ready_reply_precedes_new_vpn_allocation_work() -> Result<(), Error> {
     post[3] = 0x80;
     post[7] = 1;
     post.extend_from_slice(&[0, 0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 192, 0, 2, 1]);
-    let mut core = Core::new(
-        &instance,
-        limits(PACKET, query([0; 2]).len() + PACKET + 2 * post.len()),
-        FAMILIES,
-    )?;
+    let mut core = Core::new(&instance, limits(PACKET, PACKET + 2 * post.len()), FAMILIES)?;
     let pre_source = core.attached(Stage::Pre, ReplyLimit::MAXIMUM)?;
     let post_source = core.attached(Stage::Post, ReplyLimit::MAXIMUM)?;
     advertise(&mut core)?;
@@ -262,7 +286,6 @@ fn unsent_preparation_keeps_credit_after_cancel_expiry_or_source_replacement() -
             core.reply_queued(request)?;
             core.reply_written(source, request)?;
         }
-        assert_eq!(core.send_queued(attempt), Err(Error::Stale));
         let successor = core.admit(source, ID, &query([0x56, 0x78]), UNTIL, NOW + 1)?;
         assert!(
             matches!(core.next_work(NOW + 1)?, Some(Work::Send {
@@ -272,6 +295,8 @@ fn unsent_preparation_keeps_credit_after_cancel_expiry_or_source_replacement() -
         }) if actual == successor && original == tunnel),
             "retirement case {retirement} lost real unconsumed credit"
         );
+        assert_eq!(core.send_queued(attempt), Err(Error::Stale));
+        assert_eq!(core.cancel(request), Err(Error::Stale));
     }
     Ok(())
 }

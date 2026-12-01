@@ -1,5 +1,5 @@
 use super::super::Format;
-use super::{Container, Input, visit_exif};
+use super::{Container, Input, ProfileKind, Selection, Tiff, visit_exif};
 use std::convert::Infallible;
 
 struct Fixture {
@@ -81,6 +81,32 @@ impl Fixture {
         self.bytes.extend_from_slice(&[0; 4]);
         at
     }
+}
+
+#[test]
+fn unread_directory_tail_does_not_prove_a_tag_is_unique() -> Result<(), &'static str> {
+    let mut fixture = Fixture::new(true);
+    let first = fixture.entry(0x010f, 2, 4, b"Cam\0");
+    let duplicate = fixture.entry(0x010f, 2, 4, b"Two\0");
+    let offset = fixture.directory(&[first, duplicate]);
+    fixture.bytes[4..8].copy_from_slice(&offset.to_le_bytes());
+    let prefix = &fixture.bytes[..offset as usize + 2 + first.len()];
+    let mut tiff = Tiff::open(
+        Input::new(
+            prefix,
+            fixture.bytes.len() as u64,
+            &mut [],
+            |_, _: &mut [u8]| Err("directory reads must stay within the fixture prefix"),
+        ),
+        ProfileKind::Embedded,
+    )?
+    .ok_or("invalid TIFF fixture header")?;
+    let fields = Selection::read(&mut tiff, u64::from(offset), |tag| tag == 0x010f)?
+        .ok_or("missing TIFF fixture directory")?;
+    if fields.find(0x010f).is_none() || fields.unique_complete(0x010f).is_some() {
+        return Err("a visible tag in a partial directory must not be treated as unique");
+    }
+    Ok(())
 }
 
 #[test]
@@ -613,8 +639,9 @@ fn samsung_subifds_identify_sensor_geometry_and_skip_previews() -> Result<(), &'
         (samsung, "NX500", true, true, true),
         (samsung, "NX1100", true, true, true),
         (samsung, "NX300", true, true, true),
+        (samsung, "NX30", true, true, true),
+        (samsung, "EX1", true, true, true),
         (samsung, "EX2F", false, true, true),
-        (samsung, "EX2F", true, true, false),
         (samsung, "NX500", true, false, false),
         (similar_make, "NX500", true, true, false),
     ] {
@@ -630,18 +657,20 @@ fn samsung_subifds_identify_sensor_geometry_and_skip_previews() -> Result<(), &'
             tiff.entry(0x0201, 4, 1, &strip.to_be_bytes()),
         ];
         let preview = tiff.write_directory(&jpeg);
-        let (width, height, dimensions) = if model == "EX2F" {
-            (4176_u32, 3058_u32, b"4176x3058".as_slice())
-        } else {
-            (6496, 4336, b"6496x4336".as_slice())
-        };
-        let compression = if model == "NX500" { 32773_u32 } else { 32769 };
+        let (width, height, dimensions, bits, compression): (u32, u32, &[u8], u16, u32) =
+            match model {
+                "EX1" => (3688, 2780, b"3688x2780", 14, 32769),
+                "EX2F" => (4176, 3058, b"4176x3058", 12, 32769),
+                "NX30" => (5546, 3714, b"5546x3714", 12, 32770),
+                "NX500" => (6496, 4336, b"6496x4336", 12, 32773),
+                _ => (6496, 4336, b"6496x4336", 12, 32769),
+            };
         let strip_length = if valid_strip { 8_u32 } else { u32::MAX };
         let sensor = [
             tiff.entry(0x00fe, 4, 1, &0_u32.to_be_bytes()),
             tiff.entry(0x0100, 4, 1, &width.to_be_bytes()),
             tiff.entry(0x0101, 4, 1, &height.to_be_bytes()),
-            tiff.entry(0x0102, 3, 1, &12_u16.to_be_bytes()),
+            tiff.entry(0x0102, 3, 1, &bits.to_be_bytes()),
             tiff.entry(0x0103, 4, 1, &compression.to_be_bytes()),
             tiff.entry(0x0111, 4, 1, &strip.to_be_bytes()),
             tiff.entry(0x0117, 4, 1, &strip_length.to_be_bytes()),

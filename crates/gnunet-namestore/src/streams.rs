@@ -1,8 +1,9 @@
 //! Caller-driven original snapshot cursors and monitor credit/backpressure.
 //! These pure receipt methods must be called only by the actual native owner;
 //! queue/write completion grants no remote processing or persistence authority.
-use crate::inventory::{Budget, Lease, ReadPolicy, ReadView};
-use crate::{Change, Core, Filter, Query, SecretKeyView, Snapshot, Zone};
+use crate::inventory::{Budget, Lease, Shared, SnapshotCursor, rc_cost, retained_cost};
+use crate::policy::{ReadPolicy, RecordView};
+use crate::{Change, Core, Filter, Query, SecretKey, SecretKeyView, Zone};
 use alloc::{collections::VecDeque, rc::Rc};
 use core::{fmt, mem};
 use gnunet_types::Error;
@@ -119,7 +120,7 @@ enum Payload {
 }
 #[derive(Clone, Copy)]
 enum Advance {
-    Initial(usize),
+    Initial,
     Change { revision: u64, next: usize },
     End,
     Sync,
@@ -134,21 +135,37 @@ struct Batch {
     change: Change,
     index: usize,
 }
+struct Initial {
+    revision: u64,
+    rows: Option<SnapshotCursor>,
+}
+
+impl Initial {
+    fn advance(&mut self) -> Result<(), Error> {
+        if self
+            .rows
+            .as_mut()
+            .ok_or(Error::StaleGeneration)?
+            .advance()?
+        {
+            self.rows = None;
+        }
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Mode {
     Iterator,
     Monitor,
 }
 struct Driver {
-    source: Rc<Budget>,
-    initial: Option<Snapshot>,
-    initial_revision: u64,
+    source: Shared<Budget>,
+    initial: Option<Initial>,
     zone: Option<Zone>,
     filter: Filter,
     request: u32,
     mode: Mode,
     limits: StreamLimits,
-    index: usize,
     synced: bool,
     credit: u64,
     last_offered: u64,
@@ -172,44 +189,54 @@ impl Driver {
         limits: StreamLimits,
     ) -> Result<Self, Error> {
         limits.validate()?;
-        let metadata = mem::size_of::<Self>()
-            .checked_add(2 * mem::size_of::<usize>() + 36)
-            .and_then(|n| {
-                if mode == Mode::Monitor {
-                    limits
-                        .changes
-                        .checked_mul(mem::size_of::<Batch>())
-                        .and_then(|m| n.checked_add(m))
-                } else {
-                    Some(n)
-                }
-            })
-            .ok_or(Error::Overflow)?;
-        let lease = core.stream_lease(metadata)?;
-        let initial = core.snapshot()?;
-        let revision = initial.revision();
-        let index = if iterate_first {
-            0
+        let monitor = mode == Mode::Monitor;
+        let scope = if monitor && key.is_some() {
+            rc_cost::<SecretKey>()?
         } else {
-            initial.rows().len()
+            0
         };
-        let zone = key.map(|k| core.zone(k)).transpose()?;
+        let backlog = if monitor {
+            limits
+                .changes
+                .checked_mul(mem::size_of::<Batch>())
+                .ok_or(Error::Overflow)?
+        } else {
+            0
+        };
+        let metadata =
+            retained_cost([mem::size_of::<Self>(), rc_cost::<Domain>()?, scope, backlog])?;
+        let lease = core.stream_lease(metadata)?;
+        let snapshot = core.snapshot()?;
+        let revision = snapshot.revision();
+        let known = key.and_then(|key| snapshot.resolve_zone(key));
+        let rows = if iterate_first && (key.is_none() || known.is_some()) {
+            snapshot.cursor(known)
+        } else {
+            None
+        };
+        let zone = if monitor {
+            match (known, key) {
+                (Some(zone), _) => Some(zone.clone()),
+                (None, Some(key)) => Some(Zone::from_view(key)?),
+                (None, None) => None,
+            }
+        } else {
+            None
+        };
         let mut changes = VecDeque::new();
-        if mode == Mode::Monitor {
+        if monitor {
             changes
                 .try_reserve_exact(limits.changes)
                 .map_err(|_| Error::Capacity)?;
         }
         Ok(Self {
-            source: initial.domain(),
-            initial: Some(initial),
-            initial_revision: revision,
+            source: snapshot.domain().clone(),
+            initial: Some(Initial { revision, rows }),
             zone,
             filter,
             request,
             mode,
             limits,
-            index,
             synced: false,
             credit: 1,
             last_offered: revision,
@@ -227,7 +254,7 @@ impl Driver {
         self.zone.as_ref().is_none_or(|z| z.same(zone))
     }
     fn grant(&mut self, amount: u64) -> Result<(), Error> {
-        if !self.source.live.get() {
+        if !self.source.is_live() {
             return Err(Error::OutcomeUnknown);
         }
         if self.stopped || self.finished {
@@ -251,7 +278,7 @@ impl Driver {
         Ok(StreamProgress::Prepared)
     }
     fn prepared(&self) -> Option<Prepared<'_>> {
-        if !self.source.live.get() {
+        if !self.source.is_live() {
             return None;
         }
         let p = self
@@ -286,7 +313,7 @@ impl Driver {
         Ok(())
     }
     fn can_queue(&self, w: &Write) -> Result<(), Error> {
-        if !self.source.live.get() {
+        if !self.source.is_live() {
             return Err(Error::OutcomeUnknown);
         }
         if self.stopped {
@@ -313,7 +340,11 @@ impl Driver {
             return Err(Error::NotReady);
         }
         match advance {
-            Advance::Initial(next) => self.index = next,
+            Advance::Initial => self
+                .initial
+                .as_mut()
+                .ok_or(Error::StaleGeneration)?
+                .advance()?,
             Advance::Change { revision, next } => {
                 let batch = self.changes.front_mut().ok_or(Error::StaleGeneration)?;
                 if batch.change.after().revision() != revision {
@@ -327,9 +358,8 @@ impl Driver {
             }
             Advance::End => {}
             Advance::Sync => {
+                self.queued_revision = self.initial.take().ok_or(Error::StaleGeneration)?.revision;
                 self.synced = true;
-                self.queued_revision = self.initial_revision;
-                self.initial = None;
             }
         }
         if debit {
@@ -383,7 +413,7 @@ impl Driver {
         loss
     }
     fn prepare(&mut self, core: &Core, now: u64) -> Result<StreamProgress, Error> {
-        if (!self.stopped || self.pending.is_some()) && !self.source.live.get() {
+        if (!self.stopped || self.pending.is_some()) && !self.source.is_live() {
             return Err(Error::OutcomeUnknown);
         }
         if let Some(p) = &self.pending {
@@ -402,35 +432,31 @@ impl Driver {
         core.source_domain(&self.source)?;
         let mut work = 0;
         if !self.synced {
-            let snapshot = self.initial.as_ref().ok_or(Error::Closed)?;
-            while self.index < snapshot.rows().len() && work < self.limits.scan_rows {
-                let row = &snapshot.rows()[self.index];
-                if !self.matches(row.zone()) {
-                    self.index += 1;
-                    work += 1;
-                    continue;
-                }
+            let initial = self.initial.as_mut().ok_or(Error::Closed)?;
+            while work < self.limits.scan_rows {
+                let Some(cursor) = &initial.rows else { break };
+                let row = cursor.row().ok_or(Error::StaleGeneration)?;
                 if self.credit == 0 {
                     return Ok(StreamProgress::WaitCredit);
                 }
                 let query = core.query(
-                    snapshot,
+                    cursor.snapshot(),
                     row.zone().clone(),
                     row.label(),
                     Some(row),
                     ReadPolicy {
                         now,
-                        view: ReadView::Stream(self.filter),
+                        view: RecordView::Standard(self.filter),
                     },
                 )?;
                 if query.records()?.count() == 0 {
-                    self.index += 1;
+                    initial.advance()?;
                     work += 1;
                     continue;
                 }
-                return self.set(Payload::Record(query), Advance::Initial(self.index + 1));
+                return self.set(Payload::Record(query), Advance::Initial);
             }
-            if self.index < snapshot.rows().len() {
+            if initial.rows.is_some() {
                 return Ok(StreamProgress::Advanced);
             }
             return if self.mode == Mode::Iterator {
@@ -468,7 +494,7 @@ impl Driver {
                 changed.after,
                 ReadPolicy {
                     now,
-                    view: ReadView::Stream(self.filter),
+                    view: RecordView::Standard(self.filter),
                 },
             )?;
             if query.records()?.count() == 0 {
@@ -479,7 +505,7 @@ impl Driver {
                     changed.before,
                     ReadPolicy {
                         now,
-                        view: ReadView::Stream(self.filter),
+                        view: RecordView::Standard(self.filter),
                     },
                 )?;
                 if before.records()?.count() == 0 {
@@ -505,13 +531,13 @@ impl Driver {
         Ok(StreamProgress::Advanced)
     }
     fn offer(&mut self, change: Change) -> Result<(), (Error, Change)> {
-        if !self.source.live.get() {
+        if !self.source.is_live() {
             return Err((Error::OutcomeUnknown, change));
         }
         if self.stopped || self.finished {
             return Err((Error::Closed, change));
         }
-        if !Rc::ptr_eq(&self.source, &change.after().domain())
+        if !Shared::ptr_eq(&self.source, change.after().domain())
             || change.before().revision() != self.last_offered
         {
             return Err((Error::StaleGeneration, change));

@@ -1,5 +1,5 @@
-//! Actual original PEERSTORE server/slabs, immutable output and worker drain.
-use crate::{Failure, aggregate, buffer, control::Control, reporting::Reports, settings::Settings};
+//! PEERSTORE foreground service, client storage and worker shutdown.
+use crate::{Failure, aggregate, control::Control, reporting::Reports, settings::Settings};
 use gnunet_peerstore as core;
 use gnunet_peerstore_host::{
     server::{Progress, Server},
@@ -34,34 +34,11 @@ pub(crate) async fn run(
         reports,
     } = input;
     let mut instance = core::Instance::new();
-    let mut clients = Vec::new();
-    clients.try_reserve_exact(settings.native.clients)?;
-    clients.resize(settings.native.clients, core::ClientSlot::new());
-    let mut opbytes = Vec::new();
-    opbytes.try_reserve_exact(settings.operations)?;
-    for _ in 0..settings.operations {
-        opbytes.push(buffer(settings.filter_bytes)?);
-    }
-    let mut operations = Vec::new();
-    operations.try_reserve_exact(settings.operations)?;
-    for bytes in &mut opbytes {
-        operations.push(core::OperationSlot::new(bytes));
-    }
-    let mut messagebytes = Vec::new();
-    messagebytes.try_reserve_exact(settings.native.clients)?;
-    for _ in 0..settings.native.clients {
-        messagebytes.push(buffer(settings.core.record_bytes)?);
-    }
-    let mut messages = Vec::new();
-    messages.try_reserve_exact(settings.native.clients)?;
-    for bytes in &mut messagebytes {
-        messages.push(core::MessageSlot::new(bytes));
-    }
-    let service = core::Service::new(
+    let service = core::Service::new_growing(
         &mut instance,
-        &mut clients,
-        &mut operations,
-        &mut messages,
+        settings.native.clients,
+        settings.operations,
+        settings.filter_bytes,
         settings.core,
     )?;
     let mut server = Server::new(

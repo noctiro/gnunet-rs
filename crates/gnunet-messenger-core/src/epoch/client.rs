@@ -1,40 +1,41 @@
 //! Client-only epoch key processing. Hosted rooms retain the membership graph.
 use super::*;
 
-impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
-    pub(super) fn prepare_epoch_keys(
-        &self,
-        budget: usize,
-    ) -> Result<(Slots<GroupRow>, Vec<Nonce>, usize), Error> {
-        if !self.mode.is_client() {
-            return Ok((Slots::empty(), Vec::new(), budget));
-        }
-        let group_limit = self.limits.groups_per_epoch;
-        let nonce_limit = self.limits.nonce_per_epoch;
-        let key_bytes = nonce_limit
-            .checked_mul(core::mem::size_of::<Nonce>())
-            .and_then(|n| n.checked_add(Slots::<GroupRow>::required_bytes(group_limit).ok()?))
-            .ok_or(Fault::Overflow)?;
-        if key_bytes > budget {
-            return Err(Fault::Capacity.into());
-        }
-        let mut nonces = Vec::new();
-        nonces
-            .try_reserve_exact(nonce_limit)
-            .map_err(|_| Fault::Capacity)?;
-        let groups = Slots::new(group_limit)?;
-        let used = nonces
-            .capacity()
-            .checked_mul(core::mem::size_of::<Nonce>())
-            .and_then(|n| n.checked_add(groups.bytes().ok()?))
-            .ok_or(Fault::Overflow)?;
-        Ok((
-            groups,
-            nonces,
-            budget.checked_sub(used).ok_or(Fault::Capacity)?,
-        ))
+pub(super) fn prepare_epoch_keys(
+    mode: Mode,
+    limits: Limits,
+    budget: usize,
+) -> Result<(Slots<GroupRow>, Vec<Nonce>, usize), Error> {
+    if !mode.is_client() {
+        return Ok((Slots::empty(), Vec::new(), budget));
     }
+    let group_limit = limits.groups_per_epoch;
+    let nonce_limit = limits.nonce_per_epoch;
+    let key_bytes = nonce_limit
+        .checked_mul(core::mem::size_of::<Nonce>())
+        .and_then(|n| n.checked_add(Slots::<GroupRow>::required_bytes(group_limit).ok()?))
+        .ok_or(Fault::Overflow)?;
+    if key_bytes > budget {
+        return Err(Fault::Capacity.into());
+    }
+    let mut nonces = Vec::new();
+    nonces
+        .try_reserve_exact(nonce_limit)
+        .map_err(|_| Fault::Capacity)?;
+    let groups = Slots::new(group_limit)?;
+    let used = nonces
+        .capacity()
+        .checked_mul(core::mem::size_of::<Nonce>())
+        .and_then(|n| n.checked_add(groups.bytes().ok()?))
+        .ok_or(Fault::Overflow)?;
+    Ok((
+        groups,
+        nonces,
+        budget.checked_sub(used).ok_or(Fault::Capacity)?,
+    ))
+}
 
+impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     /// Retained actual raw identifier creator order, independent from any new
     /// sender's profile. Absence is not a claim of a default host order.
     pub fn group_identifier_order(
@@ -79,10 +80,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     }
     pub(crate) fn available_epoch(&self, r: Slot, node: Slot) -> Result<Slot, Error> {
         let row = self.rooms.get(r)?;
-        let n = row.nodes.get(node)?;
+        let n = row.history.get(node)?;
         let e = row.find_epoch(&n.epoch).ok_or(Fault::NotReady)?;
         let epoch = row.epochs.get(e)?;
-        if !epoch.complete {
+        if !epoch.is_complete() {
             return Err(Fault::NotReady.into());
         }
         let sender = n
@@ -141,14 +142,14 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let (group, level) = identifier_order(origin, &id);
         let room = self.rooms.get(r)?;
         let proposal = match room.group_proposal_position(e, &id) {
-            Ok(index) => Some(room.nodes.get(room.group_proposals[index].node)?.hash),
+            Ok(index) => Some(room.history.get(room.group_proposals[index].node)?.hash),
             Err(_) => None,
         };
         // A reconstructed cohort may authenticate later announcements. Its
         // already retired GROUP exchange remains bound to the original event.
         let historical = revoked || proposal.is_some();
         let epoch = room.epochs.get(e)?;
-        if !epoch.complete {
+        if !epoch.is_complete() {
             return Err(Fault::NotReady.into());
         }
         let target = if group {
@@ -237,7 +238,11 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             self.rooms.get_mut(r)?.epochs.get_mut(e)?.historical_groups += 1;
         }
         if !revoked {
-            self.rooms.get_mut(r)?.derivation.arm();
+            let room = self.rooms.get_mut(r)?;
+            room.derivation.arm();
+            if phase == KeyPhase::Present {
+                room.history.wake_epoch_decryption(&hash);
+            }
             self.event(Event::KeyChanged(self.event_room(r), hash, id, phase))?;
         }
         Ok(slot)
@@ -281,7 +286,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         id: &ShortHash,
     ) -> Result<Endian, Error> {
         self.known_identifier_order(r, id)?
-            .or(self.rooms.get(r)?.nodes.get(node)?.identifier_order)
+            .or(self.rooms.get(r)?.history.get(node)?.identifier_order)
             .ok_or_else(|| Fault::NotReady.into())
     }
     fn incoming_group(
@@ -306,7 +311,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         let e = self.available_epoch(r, node)?;
         let (hash, auth, local, stamp, recent) = {
-            let n = self.rooms.get(r)?.nodes.get(node)?;
+            let n = self.rooms.get(r)?.history.get(node)?;
             (
                 n.hash,
                 n.auth.ok_or(Fault::Authentication)?,
@@ -396,7 +401,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             }
             Body::Appeal { event, timeout, .. } => {
                 let original = self.reference(r, *event, node)?;
-                let original = self.rooms.get(r)?.nodes.get(original)?;
+                let original = self.rooms.get(r)?.history.get(original)?;
                 let Body::Announcement { identifier, .. } = original.body(&self.frames)? else {
                     return Err(Fault::Malformed.into());
                 };
@@ -440,7 +445,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 let advertised = self
                     .rooms
                     .get(r)?
-                    .nodes
+                    .history
                     .get(recipient_event)?
                     .body(&self.frames)?;
                 let expected = match advertised {
@@ -564,7 +569,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     pub(super) fn reference(&mut self, r: Slot, hash: Hash, from: Slot) -> Result<Slot, Error> {
         let row = self.rooms.get(r)?;
         if let Some(s) = row.find_node(&hash) {
-            let node = row.nodes.get(s)?;
+            let node = row.history.get(s)?;
             if node.kind == Kind::GROUP && node.phase == MessagePhase::Deleted {
                 return Err(Error::Permission);
             }
@@ -572,7 +577,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 return Ok(s);
             }
         }
-        let source = row.nodes.get(from)?.origin.require_live(self.instance)?;
+        let source = row.history.get(from)?.origin.require_live(self.instance)?;
         self.note_dependency(r, hash, source)?;
         Err(Fault::NotReady.into())
     }
@@ -586,7 +591,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     ) -> Result<(ShortHash, Slot), Error> {
         let event = self.reference(r, event, node)?;
         let row = self.rooms.get(r)?;
-        let ev = row.nodes.get(event)?;
+        let ev = row.history.get(event)?;
         if ev.epoch != row.epochs.get(e)?.hash {
             return Err(Error::AttributionConflict);
         }
@@ -601,7 +606,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 let announcement = *announcement;
                 let a = self.reference(r, announcement, node)?;
                 let row = self.rooms.get(r)?;
-                let an = row.nodes.get(a)?;
+                let an = row.history.get(a)?;
                 let Body::Announcement { identifier, .. } = an.body(&self.frames)? else {
                     return Err(Fault::Malformed.into());
                 };
@@ -611,7 +616,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 // The reply signer must actually be a known signed announcer;
                 // recovered ACCESS plus announcement MACs prove key possession.
                 let sender = row
-                    .nodes
+                    .history
                     .get(node)?
                     .auth
                     .and_then(|a| a.owner)
@@ -652,9 +657,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 let init = self.reference(r, init, node)?;
                 let part = self.reference(r, part, node)?;
                 let row = self.rooms.get(r)?;
-                let proposal = row.nodes.get(event)?;
-                let partner = row.nodes.get(part)?;
-                let access = row.nodes.get(node)?;
+                let proposal = row.history.get(event)?;
+                let partner = row.history.get(part)?;
+                let access = row.history.get(node)?;
                 let proposer = proposal
                     .auth
                     .and_then(|a| a.owner)
@@ -704,6 +709,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             }
             return self.retain_group_key(r, e, g);
         }
+        // Derivation and recipient admission can install a key outside the
+        // message turn. Refuse event backpressure before changing key state.
+        self.reserve_events(1)?;
         // Verify every tentative real announcement before counting it as a key
         // holder. Bad HMACs cannot consume nonce slots or confer membership.
         let count = group.confirmations.len();
@@ -728,7 +736,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 .confirmations[i]
                 .message;
             let node = self.rooms.get(r)?.find_node(&hash).ok_or(Fault::NotReady)?;
-            let m = self.rooms.get(r)?.nodes.get(node)?.message(&self.frames)?;
+            let m = self
+                .rooms
+                .get(r)?
+                .history
+                .get(node)?
+                .message(&self.frames)?;
             let (nonce, passed) = match m.body() {
                 Body::Announcement { nonce, .. } => {
                     (*nonce, crypto::group::verify_mac(m, &key).is_ok())
@@ -783,7 +796,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         group.phase = KeyPhase::Present;
         group.generation = generation;
         epoch.revision = revision;
-        self.rooms.get_mut(r)?.derivation.arm();
+        let room = self.rooms.get_mut(r)?;
+        room.derivation.arm();
+        room.history.wake_epoch_decryption(&hash);
         self.select_groups(r, e)?;
         self.rooms.get_mut(r)?.queue_dependants(&hash)?;
         self.event(Event::KeyChanged(
@@ -828,7 +843,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         group.key = Some(key);
         group.key_custody = GroupKeyCustody::Retained;
         self.invalidate_group(r, e, g)?;
-        self.rooms.get_mut(r)?.queue_dependants(&hash)?;
+        let room = self.rooms.get_mut(r)?;
+        room.history.wake_epoch_decryption(&hash);
+        room.queue_dependants(&hash)?;
         Ok(())
     }
     fn select_groups(&mut self, r: Slot, e: Slot) -> Result<(), Error> {
@@ -953,22 +970,25 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         Ok(())
     }
-    pub(crate) fn expire_epochs(&mut self, r: Slot, now: u64) -> Result<(), Error> {
+    pub(crate) fn expire_epochs(&mut self, r: Slot, now: u64) -> Result<usize, Error> {
         let client = self.mode.is_client();
         let room = self.rooms.get_mut(r)?;
+        let mut expired = 0;
         if room
             .automatic_proposal
             .is_some_and(|proposal| proposal.epoch != room.current_epoch || proposal.expires <= now)
         {
             room.automatic_proposal = None;
+            expired += 1;
         }
         // Expiry stops proposals/access attempts; it does not erase an already
         // possessed shared key or claim a remote rotation was transmitted.
         let mut released = 0usize;
         let operations = &room.operations;
         for (_, epoch) in room.epochs.iter_mut() {
-            if epoch.ephemeral_at(now).is_none() {
+            if epoch.ephemeral.is_some() && epoch.ephemeral_at(now).is_none() {
                 epoch.ephemeral = None;
+                expired += 1;
             }
             let mut reselection = false;
             for index in 0..epoch.groups.limit() {
@@ -976,14 +996,16 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     continue;
                 };
                 let group = epoch.groups.get_mut(slot)?;
-                if group.appeal_until <= now {
+                if group.appeal.is_some() && group.appeal_until <= now {
                     group.appeal = None;
+                    expired += 1;
                 }
                 if group.expires != u64::MAX && group.expires <= now {
                     if group.proposal.is_some() && !group.historical() {
                         epoch.historical_groups += 1;
                     }
                     group.expires = u64::MAX;
+                    expired += 1;
                 }
                 let disposable = match group.phase {
                     KeyPhase::Missing => group.key.is_none(),
@@ -1020,13 +1042,15 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     reselection |= epoch.best_group == Some(slot);
                     epoch.groups.remove(slot)?;
                     epoch.historical_groups -= 1;
+                    expired += 1;
                 }
             }
             if reselection {
                 Self::select_epoch_groups(epoch);
             }
         }
-        self.release(released)
+        self.release(released)?;
+        Ok(expired)
     }
     /// Group state counts tentative signatures separately from HMAC-checked
     /// holders. The key stays with its owner.

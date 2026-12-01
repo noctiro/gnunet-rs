@@ -35,7 +35,7 @@ impl Line {
             let available = self
                 .limits
                 .retained_bytes
-                .checked_sub(self.retained_bytes()?)
+                .checked_sub(self.storage_commitment_bytes()?)
                 .ok_or(Fault::Capacity)?;
             let n = if proposed
                 .saturating_sub(old)
@@ -57,7 +57,7 @@ impl Line {
             self.seen
                 .try_reserve_exact(n - self.seen.len())
                 .map_err(|_| Fault::Capacity)?;
-            if self.retained_bytes()? > self.limits.retained_bytes {
+            if self.storage_commitment_bytes()? > self.limits.retained_bytes {
                 return Err(Fault::Capacity.into());
             }
         }
@@ -114,7 +114,7 @@ impl Line {
                     return Err(Fault::Malformed.into());
                 }
                 if self
-                    .retained_bytes()?
+                    .storage_commitment_bytes()?
                     .checked_add(frame.len())
                     .ok_or(Fault::Overflow)?
                     > self.limits.retained_bytes
@@ -124,7 +124,7 @@ impl Line {
                 let copied = OwnedFrame::copy_from(frame)?;
                 if copied.retained_bytes() > self.limits.frame_bytes
                     || self
-                        .retained_bytes()?
+                        .storage_commitment_bytes()?
                         .checked_add(copied.retained_bytes())
                         .ok_or(Fault::Overflow)?
                         > self.limits.retained_bytes
@@ -355,7 +355,7 @@ impl Line {
                         self.overall.bounds(),
                     )?);
                 }
-                if self.retained_bytes()? > self.limits.retained_bytes {
+                if self.storage_commitment_bytes()? > self.limits.retained_bytes {
                     return Poll::Ready(Err(Fault::Capacity.into()));
                 }
                 Poll::Ready(Ok(Progress::Activity {

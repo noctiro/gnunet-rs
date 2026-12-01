@@ -59,40 +59,13 @@ impl<'id> Communicator<'id> {
         };
         let peer = active.command.peer;
         let target = chosen.selection.remote;
-        let index = if chosen.selection.id.is_default() {
-            active.command.default
-        } else {
-            self.sockets
-                .iter()
-                .enumerate()
-                .skip(self.defaults)
-                .find_map(|(index, socket)| {
-                    (socket.is_closed()
-                        && self.completions[index].is_none()
-                        && !self
-                            .endpoints
-                            .iter()
-                            .flatten()
-                            .any(|endpoint| endpoint.socket == index))
-                    .then_some(index)
-                })
-                .unwrap_or(self.sockets.len())
-        };
-        if index >= self.defaults + self.configuration.endpoints {
+        let default = matches!(&chosen.selection.socket, SelectedSocket::Default(_))
+            .then_some(active.command.default);
+        let existing = default.and_then(|index| self.endpoints.contact(peer, target, Some(index)));
+        if existing.is_some_and(|(_, endpoint)| endpoint.is_retiring()) {
             return Ok(None);
         }
-        if self.endpoints.iter().flatten().any(|endpoint| {
-            endpoint.peer == peer
-                && endpoint.target == target
-                && endpoint.socket == index
-                && endpoint.retiring
-        }) {
-            return Ok(None);
-        }
-        let existing = self.endpoints.iter().flatten().any(|endpoint| {
-            endpoint.peer == peer && endpoint.target == target && endpoint.socket == index
-        });
-        if !existing && !self.endpoints.iter().any(Option::is_none) {
+        if existing.is_none() && self.endpoints.is_full() {
             return Ok(None);
         }
         let finish = frozen(4, transport::burst_finished)?;
@@ -107,55 +80,80 @@ impl<'id> Communicator<'id> {
             self.burst.as_mut().ok_or(Error::Stale)?.active = Some(Active { command, phase });
             return Err(Error::Stale.into());
         };
+        let default_socket = self
+            .sockets
+            .defaults()
+            .get(command.default)
+            .ok_or(Error::Stale)?;
         // The selected owner stays local until every provider/bound check has
         // passed. A refusal drops it without publishing an endpoint or frame.
         let staged_scan = match selection.socket {
             SelectedSocket::Default(_clone) => None,
-            SelectedSocket::Scan(actual) => match DatagramSocket::adopt(
-                actual,
-                self.sockets[command.default].socket_policy().clone(),
-            ) {
-                Ok(socket) => Some(socket),
-                Err(error) => {
-                    return self.reject_burst_candidate(command, scan, Refusal::Socket(error));
+            SelectedSocket::Scan(actual) => {
+                match DatagramSocket::adopt_scan(actual, default_socket) {
+                    Ok(socket) => Some(socket),
+                    Err(error) => {
+                        return self.reject_burst_candidate(command, scan, Refusal::Socket(error));
+                    }
                 }
-            },
+            }
         };
         let profile = match &staged_scan {
             Some(socket) => socket.profile(),
-            None => self.sockets[index].profile(),
+            None => default_socket.profile(),
         };
-        let plan = match self.prepare_endpoint_profile(peer, target, index, profile, now, classify)
-        {
+        let context = self.endpoint_context(now);
+        let (index, promotion) = if let Some(socket) = staged_scan {
+            let entry = match self.sockets.reserve_scan() {
+                Ok(entry) => entry,
+                Err(error) => {
+                    drop(socket);
+                    return self.reject_burst_candidate(command, scan, Refusal::Protocol(error));
+                }
+            };
+            (entry.index(), Some((entry, socket)))
+        } else {
+            (command.default, None)
+        };
+        let path = Path {
+            peer,
+            target,
+            socket: index,
+        };
+        let plan = match self.endpoints.prepare(path, profile, context, classify) {
             Ok(plan) => plan,
             Err(EndpointPlanError::Protocol(error)) => {
-                drop(staged_scan);
+                drop(promotion);
                 return self.reject_burst_candidate(command, scan, Refusal::Protocol(error));
             }
             Err(EndpointPlanError::Classification(error)) => {
-                drop(staged_scan);
+                drop(promotion);
                 return self.reject_burst_candidate(command, scan, Refusal::Classification(error));
             }
         };
         if Instant::now() >= command.hard {
             drop(plan);
-            drop(staged_scan);
+            drop(promotion);
             return self.reject_burst_candidate(command, scan, Refusal::Protocol(Error::Deadline));
         }
-        match plan {
-            EndpointAdmission::New(plan) => self.commit_endpoint(plan)?,
-            EndpointAdmission::Live => {}
-            EndpointAdmission::Retiring => return Err(Error::Stale.into()),
+        // Install the reserved owner and its initial read interest before
+        // committing the endpoint. Neither is driven until this step returns.
+        let promoted = promotion.is_some();
+        if let Some((entry, socket)) = promotion
+            && let Err(error) = entry.install(socket)
+        {
+            return self.reject_burst_candidate(command, scan, Refusal::Protocol(error));
         }
-        // Reserved sidecar capacity makes the physical promotion infallible;
-        // no external provider or await separates it from queue commitment.
-        if let Some(socket) = staged_scan {
-            if index == self.sockets.len() {
-                self.sockets.push(socket);
-                self.completions.push(None);
-            } else {
-                self.sockets[index] = socket;
+        let committed = match plan {
+            EndpointAdmission::New(plan) => self.commit_endpoint(plan),
+            EndpointAdmission::Live => Ok(()),
+            EndpointAdmission::Retiring => Err(Error::Stale),
+        };
+        if let Err(error) = committed {
+            if promoted {
+                self.sockets.remove_scan(index);
             }
+            return Err(error.into());
         }
         self.push(finish, Origin::Effect)?;
         let completion = Publication {

@@ -1,24 +1,25 @@
 //! Two numeric SOCKS listeners and bounded original session futures, without tasks.
+mod sessions;
+
 use crate::{
     Error, Limits, Options, Ports, SessionReport, Sources,
     budget::{Budget, Stop},
-    types::SessionInput,
+    types::{SessionContext, SessionInput, SessionPorts},
 };
 use gnunet_service_runtime::accepted::{
     AcceptError, AcceptState, SocketEvent, initialize_tcp_stream,
 };
+use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::{Error as Fault, Rejected};
+use sessions::Sessions;
 use std::{
-    future::Future,
     io,
     net::SocketAddr,
-    pin::Pin,
+    rc::Rc,
+    sync::Arc,
     task::{Context, Poll},
 };
-use tokio::{
-    net::TcpListener,
-    time::{Instant, Sleep},
-};
+use tokio::{net::TcpListener, time::Instant};
 /// Diagnostic identity of one actually admitted session. It grants no native
 /// socket, key, TLS authentication or lease-completion authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,45 +86,22 @@ pub struct Report {
     /// Runtime's actual original listener/session-future retirement scope.
     pub closed: bool,
 }
-struct Slot {
-    id: SessionId,
-    budget: Budget,
-    stop: Stop,
-    guarded: bool,
-    future: Pin<Box<dyn Future<Output = SessionReport>>>,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Lifecycle {
+    Running,
+    Closing,
+    Closed,
 }
-struct SharedPorts {
-    configuration: std::sync::Arc<gnunet_config::Configuration>,
-    context: gnunet_resolver_broker::Context<128, 256>,
-    clock: std::sync::Arc<dyn gnunet_service_runtime::clock::RuntimeClock>,
-    authority: std::sync::Arc<crate::tls::Authority>,
-    roots: std::sync::Arc<crate::tls::TrustRoots>,
-    startup_guard: crate::tls::Guard,
-}
-impl From<Ports> for SharedPorts {
-    fn from(p: Ports) -> Self {
-        Self {
-            configuration: std::sync::Arc::new(p.configuration),
-            context: p.context,
-            clock: p.clock,
-            authority: p.authority,
-            roots: p.roots,
-            startup_guard: p.startup_guard,
-        }
-    }
-}
+
 /// Caller-driven ordinary proxy, sharing exactly the supplied Resolver broker.
 pub struct Runtime {
-    ports: SharedPorts,
-    sources: Sources,
-    options: Options,
-    limits: Limits,
+    clock: Arc<dyn RuntimeClock>,
+    session_ports: Rc<SessionPorts>,
     listeners: Vec<TcpListener>,
     bound: Vec<SocketAddr>,
     bind_failures: Vec<io::Error>,
-    slots: Vec<Slot>,
+    sessions: Sessions,
     accept: AcceptState,
-    cursor: usize,
     listener_cursor: usize,
     phase: usize,
     serial: u64,
@@ -131,12 +109,7 @@ pub struct Runtime {
     completed: u64,
     expired: u64,
     refused: u64,
-    closing: bool,
-    closed: bool,
-    closed_announced: bool,
-    cleanup_hard: Option<Instant>,
-    native_alarm: Option<Pin<Box<Sleep>>>,
-    native_at: Option<Instant>,
+    lifecycle: Lifecycle,
 }
 impl Runtime {
     /// Bind actual numeric listeners in the caller's entered runtime. Each
@@ -148,8 +121,15 @@ impl Runtime {
         options: Options,
         limits: Limits,
     ) -> Result<Self, Error> {
-        let ports = SharedPorts::from(ports);
-        (ports.startup_guard)()?;
+        let Ports {
+            configuration,
+            context,
+            clock,
+            authority,
+            roots,
+            startup_guard,
+        } = ports;
+        startup_guard()?;
         if options.bind.is_empty()
             || options.bind.len() > 2
             || limits.sessions == 0
@@ -158,10 +138,10 @@ impl Runtime {
             || limits.cleanup_grace.is_zero()
             || Instant::now().checked_add(limits.session_timeout).is_none()
             || Instant::now().checked_add(limits.cleanup_grace).is_none()
-            || !std::sync::Arc::ptr_eq(&ports.clock, &sources.gns.clock())
-            || !std::sync::Arc::ptr_eq(&ports.clock, &sources.identity.clock())
-            || !std::sync::Arc::ptr_eq(&ports.clock, &sources.vpn.clock())
-            || !std::sync::Arc::ptr_eq(&ports.clock, &ports.context.resolution_context().clock())
+            || !Arc::ptr_eq(&clock, &sources.gns.clock())
+            || !Arc::ptr_eq(&clock, &sources.identity.clock())
+            || !Arc::ptr_eq(&clock, &sources.vpn.clock())
+            || !Arc::ptr_eq(&clock, &context.resolution_context().clock())
         {
             return Err(Fault::InvalidInput.into());
         }
@@ -170,7 +150,7 @@ impl Runtime {
         let mut listeners = Vec::new();
         let mut bound = Vec::new();
         let mut failures = Vec::new();
-        let mut slots = Vec::new();
+        let sessions = Sessions::new(limits.sessions)?;
         listeners
             .try_reserve_exact(options.bind.len())
             .map_err(Error::Allocation)?;
@@ -180,18 +160,15 @@ impl Runtime {
         failures
             .try_reserve_exact(options.bind.len())
             .map_err(Error::Allocation)?;
-        slots
-            .try_reserve_exact(limits.sessions)
-            .map_err(Error::Allocation)?;
         for address in &options.bind {
-            if let Err(error) = (ports.startup_guard)() {
+            if let Err(error) = startup_guard() {
                 return Err(Error::Construction {
                     cause: Box::new(error.into()),
                     bind_failures: failures,
                 });
             }
             let result = (|| -> Result<(TcpListener, SocketAddr), Error> {
-                let guard = &ports.startup_guard;
+                let guard = &startup_guard;
                 guard()?;
                 let socket = socket2::Socket::new(
                     if address.is_ipv4() {
@@ -244,16 +221,21 @@ impl Runtime {
             return Err(Error::Binding(failures));
         }
         Ok(Self {
-            ports,
-            sources,
-            options,
-            limits,
+            clock,
+            session_ports: Rc::new(SessionPorts {
+                sources,
+                configuration,
+                context,
+                authority,
+                roots,
+                disable_ipv6: options.disable_ipv6,
+                limits,
+            }),
             listeners,
             bound,
             bind_failures: failures,
-            slots,
+            sessions,
             accept: AcceptState::default(),
-            cursor: 0,
             listener_cursor: 0,
             phase: 0,
             serial: 0,
@@ -261,12 +243,7 @@ impl Runtime {
             completed: 0,
             expired: 0,
             refused: 0,
-            closing: false,
-            closed: false,
-            closed_announced: false,
-            cleanup_hard: None,
-            native_alarm: None,
-            native_at: None,
+            lifecycle: Lifecycle::Running,
         })
     }
     /// Actual bound addresses, including real ephemeral ports.
@@ -279,49 +256,20 @@ impl Runtime {
     }
     /// No fresh native/clock work; only register/fence original session hards.
     pub fn poll_native_guard(&mut self, cx: &mut Context<'_>) -> Option<Event> {
-        let now = Instant::now();
-        for slot in &mut self.slots {
-            if !slot.guarded && now >= slot.budget.hard() {
-                slot.guarded = true;
-                let cleanup = now.checked_add(self.limits.cleanup_grace).unwrap_or(now);
-                slot.stop.request_at(cleanup);
-                self.expired = self.expired.saturating_add(1);
-                return Some(Event::GuardExpired { session: slot.id });
-            }
-        }
-        let at = self
-            .slots
-            .iter()
-            .filter(|s| !s.guarded)
-            .map(|s| s.budget.hard())
-            .min();
-        if self.native_at != at {
-            self.native_at = at;
-            self.native_alarm = at.map(|at| Box::pin(tokio::time::sleep_until(at)));
-        }
-        if let Some(alarm) = &mut self.native_alarm
-            && alarm.as_mut().poll(cx).is_ready()
-        {
-            cx.waker().wake_by_ref();
-        }
-        None
+        let session = self
+            .sessions
+            .poll_guard(cx, self.session_ports.limits.cleanup_grace)?;
+        self.expired = self.expired.saturating_add(1);
+        Some(Event::GuardExpired { session })
     }
     fn sessions(&mut self, cx: &mut Context<'_>) -> Option<Event> {
-        for _ in 0..self.slots.len() {
-            let i = self.cursor % self.slots.len();
-            self.cursor = (i + 1) % self.slots.len();
-            if let Poll::Ready(report) = self.slots[i].future.as_mut().poll(cx) {
-                let original = self.slots.swap_remove(i);
-                drop(original);
-                self.accept.client_closed();
-                self.completed = self.completed.saturating_add(1);
-                return Some(Event::Session(report));
-            }
-        }
-        None
+        let report = self.sessions.poll_next(cx)?;
+        self.accept.client_closed();
+        self.completed = self.completed.saturating_add(1);
+        Some(Event::Session(report))
     }
     fn accept(&mut self, cx: &mut Context<'_>) -> Result<Option<Event>, Error> {
-        if self.closing || !self.accept.ready() {
+        if self.lifecycle != Lifecycle::Running || !self.accept.ready() {
             return Ok(None);
         }
         for _ in 0..self.listeners.len() {
@@ -336,15 +284,18 @@ impl Runtime {
                     )));
                 }
             };
-            if self.slots.len() == self.limits.sessions {
-                drop(socket);
-                self.refused = self.refused.saturating_add(1);
-                return Ok(Some(Event::Refused {
-                    peer,
-                    reason: Fault::Capacity,
-                    diagnostics: None,
-                }));
-            }
+            let reserved = match self.sessions.reserve() {
+                Ok(reserved) => reserved,
+                Err(reason) => {
+                    drop(socket);
+                    self.refused = self.refused.saturating_add(1);
+                    return Ok(Some(Event::Refused {
+                        peer,
+                        reason,
+                        diagnostics: None,
+                    }));
+                }
+            };
             let (socket, diagnostics) = match initialize_tcp_stream(socket) {
                 Ok(v) => v,
                 Err(e) => {
@@ -354,41 +305,25 @@ impl Runtime {
                 }
             };
             let serial = self.serial.checked_add(1).ok_or(Fault::Overflow)?;
-            let stop = Stop::new();
             let budget = Budget::new(
-                self.ports.clock.clone(),
-                self.limits.session_timeout,
-                stop.clone(),
+                self.clock.clone(),
+                self.session_ports.limits.session_timeout,
+                Stop::new(),
             )?;
-            let sources = Sources {
-                gns: self.sources.gns.duplicate().map_err(Error::Connect)?,
-                identity: self.sources.identity.duplicate().map_err(Error::Connect)?,
-                vpn: self.sources.vpn.duplicate().map_err(Error::Connect)?,
-            };
             let input = SessionInput {
-                socket: Some(socket),
-                sources,
-                configuration: self.ports.configuration.clone(),
-                context: self.ports.context.clone(),
-                authority: self.ports.authority.clone(),
-                roots: self.ports.roots.clone(),
-                budget: budget.clone(),
-                stop: stop.clone(),
-                disable_ipv6: self.options.disable_ipv6,
-                limits: self.limits.clone(),
-                diagnostics: Some(diagnostics),
+                socket,
+                context: SessionContext {
+                    ports: self.session_ports.clone(),
+                    budget,
+                },
+                diagnostics,
             };
-            self.slots.push(Slot {
-                id: SessionId(serial),
-                budget,
-                stop,
-                guarded: false,
-                future: Box::pin(crate::session::run(input)),
-            });
+            let session = SessionId(serial);
+            reserved.start(session, input)?;
             self.serial = serial;
             self.accepted = self.accepted.saturating_add(1);
             return Ok(Some(Event::Accepted {
-                session: SessionId(serial),
+                session,
                 peer,
                 local: self.bound[i],
             }));
@@ -398,7 +333,7 @@ impl Runtime {
     /// Fair bounded live session/accept polling. Caller gates its original Stop
     /// and Reporter before calling; the host starts no detached task or broker.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event, Error>> {
-        if self.closing {
+        if self.lifecycle != Lifecycle::Running {
             return self.poll_close(cx);
         }
         if let Some(event) = self.poll_native_guard(cx) {
@@ -421,17 +356,14 @@ impl Runtime {
     /// One-way stop. Retire original listeners and fence every original session
     /// with one native cleanup target; later calls never renew it.
     pub fn begin_close(&mut self) -> Result<(), Error> {
-        if self.closing {
+        if self.lifecycle != Lifecycle::Running {
             return Ok(());
         }
-        self.closing = true;
+        self.lifecycle = Lifecycle::Closing;
         self.listeners.clear();
         let now = Instant::now();
-        let hard = now.checked_add(self.limits.cleanup_grace);
-        self.cleanup_hard = Some(hard.unwrap_or(now));
-        for slot in &self.slots {
-            slot.stop.request_at(self.cleanup_hard.unwrap_or(now));
-        }
+        let hard = now.checked_add(self.session_ports.limits.cleanup_grace);
+        self.sessions.stop_all(hard.unwrap_or(now));
         if hard.is_none() {
             return Err(Fault::Overflow.into());
         }
@@ -440,26 +372,23 @@ impl Runtime {
     /// Drive only original finally work. Every session receives the original
     /// cleanup hard, even when canonical clocks or Reporter have failed.
     pub fn poll_close(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event, Error>> {
-        if !self.closing {
-            return Poll::Ready(Err(Fault::NotReady.into()));
-        }
-        if self.closed_announced {
-            return Poll::Pending;
+        match self.lifecycle {
+            Lifecycle::Running => return Poll::Ready(Err(Fault::NotReady.into())),
+            Lifecycle::Closed => return Poll::Pending,
+            Lifecycle::Closing => {}
         }
         if let Some(event) = self.sessions(cx) {
             return Poll::Ready(Ok(event));
         }
-        if self.slots.is_empty() {
-            self.closed = true;
-            self.closed_announced = true;
-            self.native_alarm = None;
+        if self.sessions.is_empty() {
+            self.lifecycle = Lifecycle::Closed;
             return Poll::Ready(Ok(Event::Closed));
         }
         Poll::Pending
     }
     /// Actual local future/listener retirement only; shared Driver is separate.
     pub fn is_closed(&self) -> bool {
-        self.closed
+        self.lifecycle == Lifecycle::Closed
     }
     /// Consume real final owner facts. A live runtime is returned unchanged.
     #[expect(
@@ -467,7 +396,7 @@ impl Runtime {
         reason = "Refused consumption returns the exact live runtime and its source authority without allocating a replacement owner"
     )]
     pub fn into_report(self) -> Result<Report, Rejected<Self>> {
-        if !self.closed {
+        if !self.is_closed() {
             return Err(Rejected {
                 reason: Fault::WouldBlock,
                 value: self,

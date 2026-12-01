@@ -86,39 +86,114 @@ struct Session {
     subject: ZoneKey,
     bound: Bound,
 }
-struct Grant {
+enum Grant {
+    Reserved { serial: u64, bound: Bound },
+    Issued(Arc<IssuedGrant>),
+}
+impl Grant {
+    fn bound(&self) -> Bound {
+        match self {
+            Self::Reserved { bound, .. } => *bound,
+            Self::Issued(grant) => grant.bound,
+        }
+    }
+
+    fn reservation(&self, expected: u64) -> Option<Bound> {
+        match self {
+            Self::Reserved { serial, bound } if *serial == expected => Some(*bound),
+            _ => None,
+        }
+    }
+
+    fn issued(&self) -> Option<&Arc<IssuedGrant>> {
+        match self {
+            Self::Issued(grant) => Some(grant),
+            Self::Reserved { .. } => None,
+        }
+    }
+}
+struct IssuedGrant<D = Bound> {
     serial: u64,
-    bound: Bound,
-    state: GrantState,
+    bound: D,
+    code: Zeroizing<Vec<u8>>,
+    client: Zeroizing<Vec<u8>>,
+    redirect: Zeroizing<Vec<u8>>,
+    subject: ZoneKey,
 }
-enum GrantState {
-    Reserved,
-    Issued {
-        code: Zeroizing<Vec<u8>>,
-        client: Zeroizing<Vec<u8>>,
-        redirect: Zeroizing<Vec<u8>>,
-        subject: ZoneKey,
-    },
+impl IssuedGrant {
+    fn payload_bytes(&self) -> usize {
+        self.code
+            .len()
+            .saturating_add(self.client.len())
+            .saturating_add(self.redirect.len())
+    }
 }
-struct Access {
-    bound: Bound,
+struct Access<D = Bound> {
+    bound: D,
     token: Zeroizing<Vec<u8>>,
     subject: ZoneKey,
 }
 struct State {
     sessions: Vec<Option<Session>>,
     grants: Vec<Option<Grant>>,
-    accesses: Vec<Option<Access>>,
+    accesses: Vec<Option<Arc<Access>>>,
     next: u64,
+}
+impl State {
+    fn new(limits: Limits) -> Result<Self, Error> {
+        if limits.sessions == 0
+            || limits.grants == 0
+            || limits.accesses == 0
+            || limits.bytes == 0
+            || limits.ttl.is_zero()
+            || limits.ttl.as_micros() > u128::from(u64::MAX)
+        {
+            return Err(Fault::InvalidInput.into());
+        }
+        Ok(Self {
+            sessions: slots(limits.sessions)?,
+            grants: slots(limits.grants)?,
+            accesses: slots(limits.accesses)?,
+            next: 1,
+        })
+    }
+}
+const ISSUER_FIELD_BYTES: usize = 4096;
+struct Issuer {
+    origin: Zeroizing<Vec<u8>>,
+    login_ui: Zeroizing<Vec<u8>>,
+    client_secret: Option<Zeroizing<Vec<u8>>>,
+}
+impl Issuer {
+    fn new(origin: &[u8], login_ui: &[u8], client_secret: Option<&[u8]>) -> Result<Self, Error> {
+        for uri in [origin, login_ui] {
+            if uri.is_empty()
+                || uri.len() > ISSUER_FIELD_BYTES
+                || !(uri.starts_with(b"http://") || uri.starts_with(b"https://"))
+                || uri.iter().any(|b| matches!(b, 0..=32 | 127 | b'#'))
+            {
+                return Err(Fault::InvalidInput.into());
+            }
+        }
+        if origin.ends_with(b"/") || origin.contains(&b'?') {
+            return Err(Fault::InvalidInput.into());
+        }
+        if client_secret.is_some_and(|s| s.is_empty() || s.len() > ISSUER_FIELD_BYTES) {
+            return Err(Fault::InvalidInput.into());
+        }
+        Ok(Self {
+            origin: copy(origin)?,
+            login_ui: copy(login_ui)?,
+            client_secret: client_secret.map(copy).transpose()?,
+        })
+    }
 }
 /// Actual reusable OIDC provider. Constructor receives explicit owned signing key;
 /// it does not read old C/Rust key files, create a key, spawn or access a network.
 pub struct Provider {
     clock: Arc<dyn RuntimeClock>,
     signer: Signer,
-    origin: Zeroizing<Vec<u8>>,
-    login_ui: Zeroizing<Vec<u8>>,
-    client_secret: Option<Zeroizing<Vec<u8>>>,
+    issuer: Arc<Issuer>,
     limits: Limits,
     state: Rc<RefCell<State>>,
     persistent: Option<persistence::Port>,
@@ -140,46 +215,25 @@ impl Provider {
         client_secret: Option<&[u8]>,
         limits: Limits,
     ) -> Result<Self, Error> {
-        if limits.sessions == 0
-            || limits.grants == 0
-            || limits.accesses == 0
-            || limits.bytes == 0
-            || limits.ttl.is_zero()
-            || limits.ttl.as_micros() > u128::from(u64::MAX)
-        {
-            return Err(Fault::InvalidInput.into());
-        }
-        for uri in [origin, login_ui] {
-            if uri.is_empty()
-                || uri.len() > 4096
-                || !(uri.starts_with(b"http://") || uri.starts_with(b"https://"))
-                || uri.iter().any(|b| matches!(b, 0..=32 | 127 | b'#'))
-            {
-                return Err(Fault::InvalidInput.into());
-            }
-        }
-        if origin.ends_with(b"/") || origin.contains(&b'?') {
-            return Err(Fault::InvalidInput.into());
-        }
-        if client_secret.is_some_and(|s| s.is_empty() || s.len() > 4096) {
-            return Err(Fault::InvalidInput.into());
-        }
-        let state = State {
-            sessions: slots(limits.sessions)?,
-            grants: slots(limits.grants)?,
-            accesses: slots(limits.accesses)?,
-            next: 1,
-        };
-        Ok(Self {
+        let issuer = Issuer::new(origin, login_ui, client_secret)?;
+        let state = State::new(limits)?;
+        Ok(Self::from_state(clock, signer, issuer, limits, state))
+    }
+    fn from_state(
+        clock: Arc<dyn RuntimeClock>,
+        signer: Signer,
+        issuer: Issuer,
+        limits: Limits,
+        state: State,
+    ) -> Self {
+        Self {
             clock,
             signer,
-            origin: copy(origin)?,
-            login_ui: copy(login_ui)?,
-            client_secret: client_secret.map(copy).transpose()?,
+            issuer: Arc::new(issuer),
             limits,
             state: Rc::new(RefCell::new(state)),
             persistent: None,
-        })
+        }
     }
     /// Original shared clock domain; this does not confer service readiness.
     pub fn clock(&self) -> Arc<dyn RuntimeClock> {
@@ -202,7 +256,7 @@ impl Provider {
             }
         }
         for row in &mut state.grants {
-            if row.as_ref().is_some_and(|r| !r.bound.live(now)) {
+            if row.as_ref().is_some_and(|r| !r.bound().live(now)) {
                 *row = None
             }
         }
@@ -238,10 +292,9 @@ impl Provider {
             .ok_or(Fault::Capacity)?;
         let serial = state.next;
         state.next = serial.checked_add(1).ok_or(Fault::Overflow)?;
-        state.grants[row] = Some(Grant {
+        state.grants[row] = Some(Grant::Reserved {
             serial,
             bound: self.bound(now, self.limits.ttl)?,
-            state: GrantState::Reserved,
         });
         Ok(Reservation {
             provider: self,
@@ -255,18 +308,8 @@ impl Provider {
             .grants
             .iter()
             .flatten()
-            .map(|r| match &r.state {
-                GrantState::Reserved => 0,
-                GrantState::Issued {
-                    code,
-                    client,
-                    redirect,
-                    ..
-                } => code
-                    .len()
-                    .saturating_add(client.len())
-                    .saturating_add(redirect.len()),
-            })
+            .filter_map(Grant::issued)
+            .map(|r| r.payload_bytes())
             .fold(0usize, usize::saturating_add);
         let access = state
             .accesses
@@ -279,7 +322,7 @@ impl Provider {
     fn discovery(&self, cap: usize) -> Result<Response, Error> {
         let mut json = Json::new(cap)?;
         json.raw(b"{\"issuer\":")?;
-        json.string(&self.origin)?;
+        json.string(&self.issuer.origin)?;
         for (field, path) in [
             (
                 b"authorization_endpoint".as_slice(),
@@ -292,7 +335,7 @@ impl Provider {
             json.raw(b",")?;
             json.string(field)?;
             json.raw(b":")?;
-            let mut uri = copy(&self.origin)?;
+            let mut uri = copy(&self.issuer.origin)?;
             uri.try_reserve_exact(path.len())
                 .map_err(|_| Fault::Capacity)?;
             uri.extend_from_slice(path);
@@ -301,7 +344,7 @@ impl Provider {
         json.raw(b",\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\"],\"subject_types_supported\":[\"public\"],\"claim_types_supported\":[\"normal\",\"aggregated\"],\"scopes_supported\":[\"openid\",\"profile\",\"email\",\"address\",\"phone\"],\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[")?;
         json.string(self.signer.algorithm())?;
         json.raw(b"],\"token_endpoint_auth_methods_supported\":[\"none\"")?;
-        if self.client_secret.is_some() {
+        if self.issuer.client_secret.is_some() {
             json.raw(b",\"client_secret_basic\",\"client_secret_post\"")?
         }
         json.raw(b"]}")?;
@@ -352,34 +395,24 @@ impl Reservation<'_> {
         {
             return Err(Fault::Capacity.into());
         }
+        let bound = self.provider.state.borrow().grants[self.row]
+            .as_ref()
+            .and_then(|g| g.reservation(self.serial))
+            .filter(|bound| bound.live(now))
+            .ok_or(Fault::Stale)?;
+        let grant = Arc::new(IssuedGrant {
+            serial: self.serial,
+            bound,
+            code,
+            client,
+            redirect,
+            subject,
+        });
         if let Some(port) = &self.provider.persistent {
-            let bound = {
-                let state = self.provider.state.borrow();
-                state.grants[self.row]
-                    .as_ref()
-                    .filter(|g| {
-                        g.serial == self.serial
-                            && g.bound.live(now)
-                            && matches!(g.state, GrantState::Reserved)
-                    })
-                    .ok_or(Fault::Stale)?
-                    .bound
-            };
-            let grant = Grant {
-                serial: self.serial,
-                bound,
-                state: GrantState::Issued {
-                    code,
-                    client,
-                    redirect,
-                    subject,
-                },
-            };
             port.submit(
                 self.provider,
                 persistence::Change::Issue {
                     row: self.row,
-                    serial: self.serial,
                     grant,
                 },
                 until,
@@ -392,31 +425,14 @@ impl Reservation<'_> {
             }
             if !self.provider.state.borrow().grants[self.row]
                 .as_ref()
-                .is_some_and(|g| {
-                    g.serial == self.serial
-                        && g.bound.live(now)
-                        && matches!(g.state, GrantState::Issued { .. })
-                })
+                .and_then(Grant::issued)
+                .is_some_and(|g| g.serial == self.serial && g.bound.live(now))
             {
                 return Err(Error::Deadline);
             }
             return Ok(());
         }
-        let mut state = self.provider.state.borrow_mut();
-        let row = state.grants[self.row]
-            .as_mut()
-            .filter(|r| {
-                r.serial == self.serial
-                    && r.bound.live(now)
-                    && matches!(r.state, GrantState::Reserved)
-            })
-            .ok_or(Fault::Stale)?;
-        row.state = GrantState::Issued {
-            code,
-            client,
-            redirect,
-            subject,
-        };
+        self.provider.state.borrow_mut().grants[self.row] = Some(Grant::Issued(grant));
         Ok(())
     }
 }
@@ -433,7 +449,8 @@ impl Drop for Reservation<'_> {
         }
         if state.grants[self.row]
             .as_ref()
-            .is_some_and(|r| r.serial == self.serial && matches!(r.state, GrantState::Reserved))
+            .and_then(|r| r.reservation(self.serial))
+            .is_some()
         {
             state.grants[self.row] = None
         }
@@ -621,7 +638,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
         cookie.raw(b"Identity=")?;
         cookie.raw(&identity)?;
         cookie.raw(b";Max-Age=3;Path=/openid;HttpOnly;SameSite=Lax")?;
-        if provider.origin.starts_with(b"https://") {
+        if provider.issuer.origin.starts_with(b"https://") {
             cookie.raw(b";Secure")?;
         }
         Response::empty(200)
@@ -761,7 +778,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                 pairs.push((*key, value.as_slice()));
             }
             return redirect(&location(
-                &provider.login_ui,
+                &provider.issuer.login_ui,
                 &pairs,
                 self.limits.output_bytes,
             )?);
@@ -837,6 +854,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
             .and_then(|n| {
                 n.checked_add(
                     provider
+                        .issuer
                         .client_secret
                         .as_ref()
                         .map_or(0, |s| s.len().saturating_mul(3)),
@@ -914,10 +932,10 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
             error => error,
         })?;
         if let Some(secret) = secret {
-            let expected = provider
-                .client_secret
-                .as_ref()
-                .ok_or_else(|| client_authentication("Confidential clients are not configured"))?;
+            let expected =
+                provider.issuer.client_secret.as_ref().ok_or_else(|| {
+                    client_authentication("Confidential clients are not configured")
+                })?;
             if !equal(expected, &secret) {
                 return Err(client_authentication("Client authentication failed"));
             }
@@ -934,23 +952,19 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
             return Err(client_authentication("Public clients require PKCE"));
         }
         let now = provider.now()?;
-        let (row, grant_serial, subject, expected_redirect) = {
+        let (row, grant_serial, subject) = {
             let state = provider.state.borrow();
             let (row, grant) = state
                 .grants
                 .iter()
                 .enumerate()
-                .find_map(|(i, r)| {
-                    r.as_ref()
-                        .filter(|g| g.bound.live(now))
-                        .and_then(|g| match &g.state {
-                            GrantState::Issued {
-                                code: old,
-                                client: old_client,
-                                ..
-                            } if equal(old, &code) && equal(old_client, &client) => Some((i, g)),
-                            _ => None,
+                .find_map(|(i, row)| {
+                    row.as_ref()?
+                        .issued()
+                        .filter(|g| {
+                            g.bound.live(now) && equal(&g.code, &code) && equal(&g.client, &client)
                         })
+                        .map(|g| (i, g))
                 })
                 .ok_or_else(|| {
                     oauth(
@@ -959,23 +973,18 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                         "Authorization code is unknown, expired or already redeemed",
                     )
                 })?;
-            match &grant.state {
-                GrantState::Issued {
-                    subject, redirect, ..
-                } => (row, grant.serial, *subject, copy(redirect)?),
-                _ => return Err(Fault::Stale.into()),
+            let redirect = request
+                .parameter(b"redirect_uri", self.limits.bytes)?
+                .ok_or_else(|| oauth(400, "invalid_grant", "Missing original redirect URI"))?;
+            if !equal(&grant.redirect, &redirect) {
+                return Err(oauth(
+                    400,
+                    "invalid_grant",
+                    "Redirect URI differs from original authorization",
+                ));
             }
+            (row, grant.serial, grant.subject)
         };
-        let redirect = request
-            .parameter(b"redirect_uri", self.limits.bytes)?
-            .ok_or_else(|| oauth(400, "invalid_grant", "Missing original redirect URI"))?;
-        if !equal(&expected_redirect, &redirect) {
-            return Err(oauth(
-                400,
-                "invalid_grant",
-                "Redirect URI differs from original authorization",
-            ));
-        }
         let mut raw = bytes(base64::decoded_len(&code, true)?)?;
         base64::decode(&code, &mut raw, true)?;
         let verified = oidc::Unverified::decode(&raw, provider.limits.code)?
@@ -1006,7 +1015,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
             fields.attributes,
             fields.presentations,
             subject,
-            &provider.origin,
+            &provider.issuer.origin,
             Some(claims::Token {
                 audience: &client,
                 nonce: fields.nonce,
@@ -1037,26 +1046,16 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
         };
         let released = {
             let state = provider.state.borrow();
-            let grant = state.grants[row].as_ref().ok_or(Fault::Stale)?;
-            let GrantState::Issued {
-                code,
-                client,
-                redirect,
-                ..
-            } = &grant.state
-            else {
-                return Err(Fault::Stale.into());
-            };
-            code.len()
-                .checked_add(client.len())
-                .and_then(|n| n.checked_add(redirect.len()))
-                .and_then(|n| {
-                    n.checked_add(
-                        state.accesses[access_slot]
-                            .as_ref()
-                            .map_or(0, |a| a.token.len()),
-                    )
-                })
+            state.grants[row]
+                .as_ref()
+                .and_then(Grant::issued)
+                .ok_or(Fault::Stale)?
+                .payload_bytes()
+                .checked_add(
+                    state.accesses[access_slot]
+                        .as_ref()
+                        .map_or(0, |a| a.token.len()),
+                )
                 .ok_or(Fault::Overflow)?
         };
         if provider
@@ -1075,9 +1074,28 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
         json.raw(b",\"id_token\":")?;
         json.string(&jwt)?;
         json.raw(b"}")?;
-        let response_access = copy(&access)?;
+        let access = Arc::new(Access {
+            bound,
+            token: access,
+            subject,
+        });
         let completed_now = provider.now()?;
-        if !provider.state.borrow().grants[row].as_ref().is_some_and(|g|g.serial==grant_serial&&g.bound.live(completed_now)&&matches!(&g.state,GrantState::Issued{code:old,client:old_client,..} if equal(old,&code)&&equal(old_client,&client))) {return Err(oauth(400,"invalid_grant","Original authorization code expired during processing"));}
+        if !provider.state.borrow().grants[row]
+            .as_ref()
+            .and_then(Grant::issued)
+            .is_some_and(|grant| {
+                grant.serial == grant_serial
+                    && grant.bound.live(completed_now)
+                    && equal(&grant.code, &code)
+                    && equal(&grant.client, &client)
+            })
+        {
+            return Err(oauth(
+                400,
+                "invalid_grant",
+                "Original authorization code expired during processing",
+            ));
+        }
         if let Some(port) = &provider.persistent {
             port.submit(
                 provider,
@@ -1085,11 +1103,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                     row,
                     serial: grant_serial,
                     access_row: access_slot,
-                    access: Access {
-                        bound,
-                        token: access,
-                        subject,
-                    },
+                    access: access.clone(),
                 },
                 until,
                 hard,
@@ -1097,7 +1111,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
             .await?;
             let now = provider.now()?;
             if !provider.state.borrow().accesses.iter().flatten().any(|a| {
-                a.subject == subject && a.bound.live(now) && equal(&a.token, &response_access)
+                a.subject == subject && a.bound.live(now) && equal(&a.token, &access.token)
             }) {
                 return Err(oauth(
                     400,
@@ -1108,11 +1122,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
         } else {
             let mut state = provider.state.borrow_mut();
             state.grants[row] = None;
-            state.accesses[access_slot] = Some(Access {
-                bound,
-                token: access,
-                subject,
-            });
+            state.accesses[access_slot] = Some(access.clone());
         }
         let completed_now = provider.now()?;
         if completed_now >= until || Instant::now() >= hard {
@@ -1123,7 +1133,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
             .is_some_and(|a| {
                 a.subject == subject
                     && a.bound.live(completed_now)
-                    && equal(&a.token, &response_access)
+                    && equal(&a.token, &access.token)
             })
         {
             return Err(oauth(
@@ -1144,7 +1154,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
         json.bytes.as_mut_slice().fill(0);
         json.bytes.clear();
         json.raw(b"{\"access_token\":")?;
-        json.string(&response_access)?;
+        json.string(&access.token)?;
         json.raw(b",\"token_type\":\"Bearer\",\"expires_in\":")?;
         json.number(remaining)?;
         json.raw(b",\"id_token\":")?;
@@ -1244,7 +1254,7 @@ impl<I: gnunet_dns::Idna> Context<'_, I> {
                         attributes,
                         presentations,
                         subject,
-                        &provider.origin,
+                        &provider.issuer.origin,
                         None,
                         self.limits.output_bytes,
                     )?;

@@ -9,6 +9,30 @@ use gnunet_types::Error;
 /// Exact16-byte Argon2 salt; the C initializer fills its array with no NUL.
 pub const SALT: [u8; 16] = *b"GnsRevocationPow";
 const PROOF_BYTES: usize = 372;
+
+/// A caller-owned source for reusable Argon2 work memory.
+pub trait Workspace {
+    /// Supply at least `pow::MEMORY_BLOCKS` blocks, or report a resource error.
+    fn blocks(&mut self) -> Result<&mut [pow::Block], Error>;
+}
+
+/// Select fixed or lazily acquired work memory without requiring an allocator.
+pub enum Scratch<'a> {
+    /// The caller already owns the work blocks.
+    Fixed(&'a mut [pow::Block]),
+    /// The caller supplies work blocks after proof authentication.
+    Provider(&'a mut dyn Workspace),
+}
+
+impl Scratch<'_> {
+    fn blocks(&mut self) -> Result<&mut [pow::Block], Error> {
+        match self {
+            Self::Fixed(blocks) => Ok(blocks),
+            Self::Provider(workspace) => workspace.blocks(),
+        }
+    }
+}
+
 struct Proof<'a> {
     bytes: &'a [u8],
     kind: u32,
@@ -49,24 +73,24 @@ pub fn key(block: &[u8]) -> Result<KeyResult, Error> {
 /// message header type/size is deliberately not an additional block condition.
 /// Short missing signatures are safely rejected; the C helper would read outside
 /// such an untrusted buffer, so that case is not executed in the C oracle.
+/// Scratch is requested once, after authenticating the proof and nonce order.
 pub fn check(
     block: &[u8],
     config: RevocationConfig,
-    memory: &mut [pow::Block],
+    scratch: &mut Scratch<'_>,
     clock: &mut (impl Clock + ?Sized),
 ) -> Result<ReturnValue, Error> {
     let Some(proof) = parse(block)? else {
         return Ok(ReturnValue::No);
     };
-    if proof.bytes.len() < PROOF_BYTES {
+    let Some(mut work) = Verification::new(proof.bytes, config)? else {
         return Ok(ReturnValue::No);
+    };
+    let memory = scratch.blocks()?;
+    while !work.complete() {
+        work.step(memory)?;
     }
-    let result = verify(&proof, config, memory, clock)?;
-    Ok(if result == ReturnValue::Yes {
-        ReturnValue::Yes
-    } else {
-        ReturnValue::No
-    })
+    work.outcome(clock)
 }
 /// Original signature-purpose region for one typed public key and timestamp.
 /// This is public data, not a signature or proof of possession.
@@ -308,20 +332,6 @@ pub fn leading_zeros(bytes: &[u8; 64]) -> u32 {
     }
     score
 }
-fn verify(
-    proof: &Proof<'_>,
-    config: RevocationConfig,
-    memory: &mut [pow::Block],
-    clock: &mut (impl Clock + ?Sized),
-) -> Result<ReturnValue, Error> {
-    let Some(mut work) = Verification::new(proof.bytes, config)? else {
-        return Ok(ReturnValue::No);
-    };
-    while !work.complete() {
-        work.step(memory)?;
-    }
-    work.outcome(clock)
-}
 /// Calculate only the original work-score/time policy at a sampled instant.
 /// This does not authenticate the supplied score, signature, proof or storage.
 /// Actual verified receipts may reuse their fixed score without repeating hashes.
@@ -399,6 +409,90 @@ mod boundaries {
 
     use super::*;
 
+    fn signed_proof() -> Result<[u8; PROOF_BYTES], Error> {
+        let signer = gnunet_crypto::EddsaPrivateKey::from_seed([9; 32]);
+        let mut proof = [0; PROOF_BYTES];
+        proof[..8].copy_from_slice(&10_u64.to_be_bytes());
+        for (index, nonce) in proof[16..272].as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            *nonce = (index as u64).to_be_bytes();
+        }
+        let mut public = [0; 36];
+        public[..4].copy_from_slice(&65556_u32.to_be_bytes());
+        public[4..].copy_from_slice(signer.public_key().as_bytes());
+        proof[272..308].copy_from_slice(&public);
+        proof[308..].copy_from_slice(signer.sign(3, &signing_message(10, &public))?.as_bytes());
+        Ok(proof)
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "check the allocation boundary after nested dispatch and certificate authentication"
+    )]
+    fn only_authenticated_revocation_requests_scratch_through_nested_consensus() -> Result<(), Error>
+    {
+        use crate::{
+            BlockType,
+            bloom::NativeEndian,
+            plugins::{Context, Plugin, Work},
+        };
+
+        #[derive(Default)]
+        struct Refused(usize);
+        impl Workspace for Refused {
+            fn blocks(&mut self) -> Result<&mut [pow::Block], Error> {
+                self.0 += 1;
+                Err(Error::Capacity)
+            }
+        }
+
+        const HEADER: usize = 8;
+        const WRAPPERS: usize = 6;
+        let plugins = [
+            Plugin::Test,
+            Plugin::Consensus,
+            Plugin::Revocation(RevocationConfig::from_native_values(0, 100)),
+        ];
+        let ctx = Context::new(&plugins, NativeEndian::native());
+        let mut provider = Refused::default();
+        let mut work = Work {
+            hello: gnunet_hello::Scratch::Fixed(&mut []),
+            hello_limits: gnunet_hello::Limits {
+                maximum_input_bytes: 0,
+                maximum_address_bytes: 0,
+                maximum_addresses: 0,
+            },
+            hello_profile: gnunet_hello::SignatureProfile::Gnunet029,
+            pow: Scratch::Provider(&mut provider),
+        };
+        let mut clock = || 10;
+        assert_eq!(
+            ctx.check_block(BlockType::TEST, b"ordinary block", &mut work, &mut clock)?,
+            ReturnValue::Yes
+        );
+        assert_eq!(
+            ctx.check_block(BlockType::REVOCATION, &[], &mut work, &mut clock)?,
+            ReturnValue::No
+        );
+
+        let mut frame = [0; WRAPPERS + HEADER + PROOF_BYTES];
+        frame[..WRAPPERS].copy_from_slice(&[0, 25, 0, 0, 12, 0]);
+        frame[WRAPPERS + 4..WRAPPERS + HEADER].copy_from_slice(&(PROOF_BYTES as u32).to_be_bytes());
+        frame[WRAPPERS + HEADER..].copy_from_slice(&signed_proof()?);
+        frame[WRAPPERS + HEADER + 308] ^= 1;
+        assert_eq!(
+            ctx.check_block(BlockType::CONSENSUS_ELEMENT, &frame, &mut work, &mut clock)?,
+            ReturnValue::No
+        );
+        frame[WRAPPERS + HEADER + 308] ^= 1;
+        assert_eq!(
+            ctx.check_block(BlockType::CONSENSUS_ELEMENT, &frame, &mut work, &mut clock),
+            Err(Error::Capacity)
+        );
+        assert_eq!(provider.0, 1);
+        Ok(())
+    }
+
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
@@ -409,22 +503,7 @@ mod boundaries {
             matching_bits: 22,
             epoch_duration: 100,
         };
-        let signer = gnunet_crypto::EddsaPrivateKey::from_seed([9; 32]);
-        let mut original = [0; PROOF_BYTES];
-        original[..8].copy_from_slice(&10_u64.to_be_bytes());
-        for (index, nonce) in original[16..272]
-            .as_chunks_mut::<8>()
-            .0
-            .iter_mut()
-            .enumerate()
-        {
-            *nonce = (index as u64).to_be_bytes();
-        }
-        let mut public = [0; 36];
-        public[..4].copy_from_slice(&65556_u32.to_be_bytes());
-        public[4..].copy_from_slice(signer.public_key().as_bytes());
-        original[272..308].copy_from_slice(&public);
-        original[308..].copy_from_slice(signer.sign(3, &signing_message(10, &public))?.as_bytes());
+        let mut original = signed_proof()?;
         let mut first = OwnedVerification::new(&original, config)?.ok_or(Error::Authentication)?;
         assert_eq!(first.issue_time()?, 10);
         assert_eq!(first.expiration(), Err(Error::NotReady));

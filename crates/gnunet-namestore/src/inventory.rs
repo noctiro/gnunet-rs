@@ -1,22 +1,31 @@
 //! Bounded immutable authority inventory and original provider transactions.
+mod budget;
+mod image;
+mod labels;
+mod read;
+mod store;
+pub(crate) use budget::{Budget, Lease, Shared};
+use image::{ImageRows, RowIndex};
+use labels::LabelScratch;
+pub(crate) use read::SnapshotCursor;
+
 use crate::{
     Code, Filter, MAX_LABEL_BYTES, MAX_RECORDS, RecordData, RecordFlags, RecordType, SecretKey,
-    SecretKeyView, ZoneKey, append_nickname, normalize_label, normalize_records,
-    policy::{RecordView, normalize_records_for_view},
-    prepare_store,
+    SecretKeyView, ZoneKey,
+    policy::{ReadPolicy, RecordView},
 };
-#[cfg(target_has_atomic = "ptr")]
-use alloc::sync::Arc;
-use alloc::{rc::Rc, vec::Vec};
-use core::{alloc::Layout, cell::Cell, fmt, mem};
+use alloc::{boxed::Box, rc::Rc, vec::Vec};
+use core::{alloc::Layout, fmt, mem};
+use gnunet_gnsrecord::{RecordEncoding, RecordSet, validate_authoritative_iter};
 use gnunet_types::Error;
-use gnunet_wire::official::namestore::{RecordSets, Records};
+use gnunet_wire::official::namestore::Records;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 /// Explicit allocated-core resources. Historical snapshots and owned query
 /// payloads share retained_bytes; no key hash or ambient cache is introduced.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Maximum current authority labels, across all zones.
+    /// Maximum current authority labels, across all zones, representable as a u32.
     pub rows: usize,
     /// Maximum distinct zones in a committed inventory.
     pub zones: usize,
@@ -57,6 +66,7 @@ impl Limits {
     /// Validate the inventory's resource bounds before opening a store.
     pub fn validate(self) -> Result<(), Error> {
         if self.rows == 0
+            || u32::try_from(self.rows).is_err()
             || self.zones == 0
             || self.zones > self.rows
             || self.label_bytes > MAX_LABEL_BYTES
@@ -82,12 +92,17 @@ impl Limits {
 /// Shared opaque private authority owner. Clone retains a reference and never
 /// copies secret bytes; matching is fixed-length constant-time comparison.
 #[derive(Clone)]
-pub struct Zone(Rc<SecretKey>);
+pub struct Zone(Shared<SecretKey>);
 impl Zone {
     /// Transfer explicit caller-owned private material into one zeroizing owner.
     #[must_use]
     pub fn new(key: SecretKey) -> Self {
-        Self(Rc::new(key))
+        Self(Shared::new(key))
+    }
+    pub(crate) fn from_view(key: SecretKeyView<'_>) -> Result<Self, Error> {
+        Ok(Self::new(SecretKey::from_serialized(
+            key.expose_serialized(),
+        )?))
     }
     /// Explicit sensitive borrow for actual IPC/persistence; never an identifier.
     #[must_use]
@@ -99,7 +114,15 @@ impl Zone {
         self.0.view()
     }
     pub(crate) fn same(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0) || self.0.constant_time_eq(&other.0)
+        Shared::ptr_eq(&self.0, &other.0) || self.0.constant_time_eq(&other.0)
+    }
+    fn matches(&self, key: SecretKeyView<'_>) -> bool {
+        bool::from(self.0.expose_serialized()[..].ct_eq(key.expose_serialized()))
+    }
+    fn identity(&self) -> usize {
+        // The image owns the key while indexing its allocation. The address
+        // orders internal groups and is never recorded, sent or dereferenced.
+        Shared::as_ptr(&self.0).addr()
     }
 }
 impl fmt::Debug for Zone {
@@ -110,20 +133,26 @@ impl fmt::Debug for Zone {
 // Payload allocations are immutable. Their last internal reference owns erasure;
 // copying an image can therefore share bytes without making secret Clone/Hash
 // APIs public or retaining an uncharged reference outside an image/query lease.
-// Preserve OwnedRecords' host Send/Sync auto traits. On atomics-free targets
-// the already single-threaded alloc core remains usable with non-atomic Rc.
-#[cfg(target_has_atomic = "ptr")]
-type SharedRecords = Arc<Zeroizing<Vec<u8>>>;
-#[cfg(not(target_has_atomic = "ptr"))]
-type SharedRecords = Rc<Zeroizing<Vec<u8>>>;
-type SharedBytes = Rc<Zeroizing<Vec<u8>>>;
-type SharedLabel = Rc<Vec<u8>>;
+type SharedBytes = Shared<Zeroizing<Vec<u8>>>;
+type SharedLabel = Shared<Vec<u8>>;
 
 /// Erased owned record serialization. Debug reports size/count only. Immutable
 /// payload sharing is private; no ordinary Clone/Hash implementation is exposed.
-pub struct OwnedRecords {
-    bytes: SharedRecords,
+pub struct OwnedRecords(Shared<RecordBody>);
+struct RecordBody {
+    bytes: Zeroizing<Box<[u8]>>,
     count: u16,
+}
+impl RecordBody {
+    fn allocate(count: u16, len: usize) -> Result<Self, Error> {
+        let mut bytes = image::slots(len)?;
+        bytes.resize(len, 0);
+        // Choose the final allocation size before writing private records.
+        Ok(Self {
+            bytes: Zeroizing::new(bytes.into_boxed_slice()),
+            count,
+        })
+    }
 }
 impl OwnedRecords {
     /// Copy an explicitly supplied validated record view into erased bounded storage.
@@ -131,58 +160,72 @@ impl OwnedRecords {
         if records.bytes().len() > maximum {
             return Err(Error::Capacity);
         }
-        let mut bytes = Zeroizing::new(Vec::new());
-        bytes
-            .try_reserve_exact(records.bytes().len())
-            .map_err(|_| Error::Capacity)?;
-        bytes.extend_from_slice(records.bytes());
-        Ok(Self {
-            bytes: SharedRecords::new(bytes),
-            count: records.count(),
-        })
+        let mut body = RecordBody::allocate(records.count(), records.bytes().len())?;
+        body.bytes.copy_from_slice(records.bytes());
+        Ok(Self(Shared::new(body)))
+    }
+    /// Fill the final erased storage with original record bytes and validate the
+    /// explicit count and framing. Check any smaller resource limit first.
+    ///
+    /// # Errors
+    /// Propagates allocation, source and record framing errors. Failed loads
+    /// erase any bytes already written.
+    pub fn read_serialized<E: From<Error>>(
+        count: u16,
+        len: u16,
+        read: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let mut body = RecordBody::allocate(count, usize::from(len))?;
+        read(&mut body.bytes)?;
+        Records::new(&body.bytes, count)?;
+        Ok(Self(Shared::new(body)))
     }
     /// Build the canonical shared GNS serialization of borrowed actual records.
     pub fn serialize(records: &[RecordData<'_>], maximum: usize) -> Result<Self, Error> {
-        let count = u16::try_from(records.len()).map_err(|_| Error::Capacity)?;
-        let n = gnunet_gnsrecord::serialized_len(records)?;
+        if records.len() > usize::from(u16::MAX) {
+            return Err(Error::Capacity);
+        }
+        let encoding = RecordEncoding::new(records)?;
+        let n = encoding.encoded_len();
         if n > maximum {
             return Err(Error::Capacity);
         }
-        let mut bytes = Zeroizing::new(Vec::new());
-        bytes.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
-        bytes.resize(n, 0);
-        gnunet_gnsrecord::serialize(records, &mut bytes)?;
-        Ok(Self {
-            bytes: SharedRecords::new(bytes),
-            count,
-        })
+        Self::encode_prepared(encoding)
+    }
+    fn encode_prepared(encoding: RecordEncoding<'_>) -> Result<Self, Error> {
+        let count = u16::try_from(encoding.count()).map_err(|_| Error::Capacity)?;
+        let mut body = RecordBody::allocate(count, encoding.encoded_len())?;
+        encoding.encode(&mut body.bytes)?;
+        Ok(Self(Shared::new(body)))
     }
     /// Checked explicit sensitive borrowed wire view.
     pub fn view(&self) -> Result<Records<'_>, Error> {
-        Records::new(&self.bytes, self.count)
+        Records::new(self.serialized(), self.count())
+    }
+    /// Borrow the exact retained serialization to persist it without reparsing.
+    #[must_use]
+    pub fn serialized(&self) -> &[u8] {
+        &self.0.bytes
     }
     /// Count retained without exposing payloads.
     #[must_use]
-    pub const fn count(&self) -> u16 {
-        self.count
+    pub fn count(&self) -> u16 {
+        self.0.count
     }
     fn shared(&self) -> Self {
-        Self {
-            bytes: self.bytes.clone(),
-            count: self.count,
-        }
+        Self(self.0.clone())
     }
     fn storage_cost(&self) -> Result<usize, Error> {
-        rc_cost::<Zeroizing<Vec<u8>>>()?
-            .checked_add(self.bytes.capacity())
+        rc_cost::<RecordBody>()?
+            .checked_add(self.0.bytes.len())
             .ok_or(Error::Overflow)
     }
 }
 impl fmt::Debug for OwnedRecords {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OwnedRecords")
-            .field("count", &self.count)
-            .field("bytes", &self.bytes.len())
+            .field("count", &self.count())
+            .field("bytes", &self.serialized().len())
             .finish_non_exhaustive()
     }
 }
@@ -209,9 +252,9 @@ impl Row {
         }
         Ok(Self {
             zone,
-            label: Rc::new(label),
+            label: Shared::new(label),
             records,
-            hint: hint.map(Rc::new),
+            hint: hint.map(Shared::new),
             serial,
         })
     }
@@ -249,12 +292,11 @@ impl Row {
             serial: self.serial,
         }
     }
-    fn cost(&self) -> Result<usize, Error> {
+    fn payload_cost(&self) -> Result<usize, Error> {
         // Deliberately charge the full logical image, even when another image
         // shares an allocation. This keeps each independently retained image
         // sufficient after every other reference/lease has been released.
         retained_cost([
-            mem::size_of::<Self>(),
             rc_cost::<SecretKey>()?,
             label_cost(&self.label)?,
             self.records.storage_cost()?,
@@ -272,78 +314,35 @@ impl fmt::Debug for Row {
             .finish_non_exhaustive()
     }
 }
-pub(crate) struct Budget {
-    pub(crate) live: Cell<bool>,
-    used: Cell<usize>,
-    maximum: usize,
-}
-pub(crate) struct Lease {
-    budget: Rc<Budget>,
-    bytes: usize,
-}
-impl Budget {
-    fn reserve(self: &Rc<Self>, bytes: usize) -> Result<Lease, Error> {
-        let n = self.used.get().checked_add(bytes).ok_or(Error::Overflow)?;
-        if n > self.maximum {
-            return Err(Error::Capacity);
-        }
-        self.used.set(n);
-        Ok(Lease {
-            budget: self.clone(),
-            bytes,
-        })
-    }
-}
-impl Lease {
-    fn shrink(&mut self, bytes: usize) -> Result<(), Error> {
-        if bytes > self.bytes {
-            return Err(Error::Capacity);
-        }
-        self.budget.used.set(
-            self.budget
-                .used
-                .get()
-                .checked_sub(self.bytes - bytes)
-                .ok_or(Error::Conflict)?,
-        );
-        self.bytes = bytes;
-        Ok(())
-    }
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        self.budget
-            .used
-            .set(self.budget.used.get().saturating_sub(self.bytes));
-    }
-}
 struct SnapshotData {
-    rows: Vec<Row>,
+    image: ImageRows,
     revision: u64,
     _lease: Lease,
 }
-/// Immutable original authority image; Clone never copies a secret or payload.
+/// Immutable original authority image and its retention credit. Clone never
+/// copies a secret or payload. On atomic targets a disk worker can own a copy
+/// of the reference while transaction and stream authority stay with the core.
 #[derive(Clone)]
-pub struct Snapshot(Rc<SnapshotData>);
+pub struct Snapshot(Shared<SnapshotData>);
 impl Snapshot {
     /// Explicit stored rows, only from this immutable retained image.
     #[must_use]
     pub fn rows(&self) -> &[Row] {
-        &self.0.rows
+        self.0.image.rows()
     }
     /// Process revision, independent of the actual persistence generation.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.0.revision
     }
-    pub(crate) fn domain(&self) -> Rc<Budget> {
-        self.0._lease.budget.clone()
+    pub(crate) fn domain(&self) -> &Shared<Budget> {
+        &self.0._lease.budget
     }
     pub(crate) fn same_source(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0._lease.budget, &other.0._lease.budget)
+        Shared::ptr_eq(self.domain(), other.domain())
     }
-    pub(crate) fn row(&self, serial: u64) -> Option<&Row> {
-        self.rows().iter().find(|r| r.serial == serial)
+    fn row(&self, index: RowIndex) -> Result<&Row, Error> {
+        self.rows().get(index.get()).ok_or(Error::Conflict)
     }
 }
 impl fmt::Debug for Snapshot {
@@ -354,7 +353,7 @@ impl fmt::Debug for Snapshot {
             .finish_non_exhaustive()
     }
 }
-fn retained_cost<const N: usize>(parts: [usize; N]) -> Result<usize, Error> {
+pub(crate) fn retained_cost<const N: usize>(parts: [usize; N]) -> Result<usize, Error> {
     parts.into_iter().try_fold(0usize, |total, bytes| {
         total.checked_add(bytes).ok_or(Error::Overflow)
     })
@@ -362,7 +361,7 @@ fn retained_cost<const N: usize>(parts: [usize; N]) -> Result<usize, Error> {
 // Rc and Arc both have a strong and weak pointer-width counter before their
 // allocation value. Include the value header and alignment/tail padding; each
 // owner below separately adds Vec's actual retained element capacity.
-fn rc_cost<T>() -> Result<usize, Error> {
+pub(crate) fn rc_cost<T>() -> Result<usize, Error> {
     let (layout, _) = Layout::new::<[usize; 2]>()
         .extend(Layout::new::<T>())
         .map_err(|_| Error::Overflow)?;
@@ -380,39 +379,28 @@ fn hint_cost(hint: Option<&SharedBytes>) -> Result<usize, Error> {
             .ok_or(Error::Overflow)
     })
 }
-fn image_cost(rows: &[Row], capacity: usize) -> Result<usize, Error> {
-    let mut cost = mem::size_of::<SnapshotData>()
-        .checked_add(2 * mem::size_of::<usize>())
-        .and_then(|n| {
-            capacity
-                .checked_mul(mem::size_of::<Row>())
-                .and_then(|x| n.checked_add(x))
-        })
-        .ok_or(Error::Overflow)?;
-    for r in rows {
+fn image_cost(image: &ImageRows) -> Result<usize, Error> {
+    let mut cost = retained_cost([rc_cost::<SnapshotData>()?, image.storage_cost()?])?;
+    for row in image.rows() {
         cost = cost
-            .checked_add(
-                r.cost()?
-                    .checked_sub(mem::size_of::<Row>())
-                    .ok_or(Error::Conflict)?,
-            )
+            .checked_add(row.payload_cost()?)
             .ok_or(Error::Overflow)?;
     }
     Ok(cost)
 }
 fn snapshot(
-    rows: Vec<Row>,
+    image: ImageRows,
     revision: u64,
     mut lease: Lease,
     maximum: usize,
 ) -> Result<Snapshot, Error> {
-    let cost = image_cost(&rows, rows.capacity())?;
+    let cost = image_cost(&image)?;
     if cost > maximum {
         return Err(Error::Capacity);
     }
     lease.shrink(cost)?;
-    Ok(Snapshot(Rc::new(SnapshotData {
-        rows,
+    Ok(Snapshot(Shared::new(SnapshotData {
+        image,
         revision,
         _lease: lease,
     })))
@@ -426,9 +414,17 @@ fn copy(bytes: &[u8]) -> Result<Vec<u8>, Error> {
 }
 fn scratch<T: Clone>(n: usize, value: T) -> Result<Vec<T>, Error> {
     let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
-    v.resize(n, value);
+    grow(&mut v, n, value)?;
     Ok(v)
+}
+fn grow<T: Clone>(values: &mut Vec<T>, n: usize, value: T) -> Result<(), Error> {
+    if n > values.len() {
+        values
+            .try_reserve_exact(n - values.len())
+            .map_err(|_| Error::Capacity)?;
+        values.resize(n, value);
+    }
+    Ok(())
 }
 fn blank() -> RecordData<'static> {
     RecordData {
@@ -438,39 +434,22 @@ fn blank() -> RecordData<'static> {
         data: &[],
     }
 }
-fn label(bytes: &[u8], limits: Limits) -> Result<Vec<u8>, Error> {
-    if bytes.len() > limits.label_input_bytes {
-        return Err(Error::TooLarge);
-    }
-    let n = bytes.len().checked_mul(4).ok_or(Error::Overflow)?;
-    let mut input = scratch(bytes.len(), 0u32)?;
-    let mut normalized = scratch(n, 0u32)?;
-    let mut ordering = scratch(n, 0u32)?;
-    let mut output = scratch(limits.label_bytes, 0u8)?;
-    let n = normalize_label(
-        bytes,
-        &mut output,
-        &mut input,
-        &mut normalized,
-        &mut ordering,
-        limits.label_bytes,
-    )?;
-    output.truncate(n);
-    Ok(output)
-}
-fn record_table(records: &OwnedRecords, maximum: usize) -> Result<Vec<RecordData<'_>>, Error> {
-    let view = records.view()?;
-    let set = view.records();
+fn decode_records<'a>(
+    set: RecordSet<'a>,
+    maximum: usize,
+    table: &mut Vec<RecordData<'a>>,
+) -> Result<(), Error> {
     if set.len() > maximum {
         return Err(Error::Capacity);
     }
-    let mut rd = Vec::new();
-    rd.try_reserve_exact(set.len())
+    table.clear();
+    table
+        .try_reserve_exact(set.len())
         .map_err(|_| Error::Capacity)?;
     for r in set.iter() {
-        rd.push(r?);
+        table.push(r?);
     }
-    Ok(rd)
+    Ok(())
 }
 /// Owned actual query data. It has no key/record Clone/Hash/Serialize or secret
 /// Debug. Its lease counts retained bytes until the caller drops the reply.
@@ -581,11 +560,9 @@ pub enum ChangeKind {
     /// Conditional advisory hint replacement.
     EditCancel,
 }
-pub(crate) struct Delta {
-    zone: Zone,
-    label: Vec<u8>,
-    before: Option<u64>,
-    after: Option<u64>,
+struct Delta {
+    before: Option<RowIndex>,
+    after: Option<RowIndex>,
 }
 struct ChangeData {
     before: Snapshot,
@@ -627,11 +604,14 @@ impl Change {
     /// Borrow original before/after rows by changed-label position.
     pub fn changed(&self, index: usize) -> Result<Changed<'_>, Error> {
         let d = self.0.deltas.get(index).ok_or(Error::InvalidInput)?;
+        let before = d.before.map(|row| self.0.before.row(row)).transpose()?;
+        let after = d.after.map(|row| self.0.after.row(row)).transpose()?;
+        let original = after.or(before).ok_or(Error::Conflict)?;
         Ok(Changed {
-            zone: &d.zone,
-            label: &d.label,
-            before: d.before.and_then(|s| self.0.before.row(s)),
-            after: d.after.and_then(|s| self.0.after.row(s)),
+            zone: original.zone(),
+            label: original.label(),
+            before,
+            after,
         })
     }
 }
@@ -661,18 +641,6 @@ struct Staged {
     reply: Reply,
     next_record: u64,
     queued: bool,
-}
-pub(crate) struct ReadPolicy {
-    pub now: u64,
-    pub view: ReadView,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ReadView {
-    Lookup(Filter),
-    Stream(Filter),
-    Edit,
-    PreviousPublic,
 }
 /// Original provider plan. The caller must actually admit the after-image,
 /// then call queued, and supply its real commit/known-abort/unknown outcome.
@@ -711,7 +679,7 @@ pub struct Committed {
 pub struct Core {
     pub(crate) limits: Limits,
     pub(crate) current: Snapshot,
-    budget: Rc<Budget>,
+    budget: Shared<Budget>,
     critical: fn(RecordType) -> bool,
     domain: Rc<Domain>,
     next_tx: u64,
@@ -732,13 +700,14 @@ impl Core {
             return Err(Error::Capacity);
         }
         rows.sort_unstable_by_key(|r| r.serial);
-        let mut zones = 0;
-        for i in 0..rows.len() {
-            let row = &rows[i];
+        let mut authorities: Vec<Zone> = Vec::new();
+        let mut last = None;
+        let mut labels = LabelScratch::new();
+        for row in &mut rows {
             if row.label.len() > limits.label_bytes
-                || label(&row.label, limits)?.as_slice() != row.label.as_slice()
-                || usize::from(row.records.count) > limits.records_per_set
-                || row.records.bytes.len() > limits.record_bytes
+                || labels.normalize(&row.label, limits)? != row.label.as_slice()
+                || usize::from(row.records.count()) > limits.records_per_set
+                || row.records.serialized().len() > limits.record_bytes
                 || row
                     .hint
                     .as_ref()
@@ -749,47 +718,30 @@ impl Core {
             // Store preparation has already removed expired values. Recovery
             // validates the complete retained local set at time zero, without
             // inventing a new recovery clock or discarding data under a rollback.
-            let raw = record_table(&row.records, limits.records_per_set)?;
-            let mut checked = scratch(raw.len(), blank())?;
-            let mut indices = scratch(raw.len(), 0usize)?;
-            normalize_records(
-                &row.label,
-                &raw,
-                0,
-                Filter::INCLUDE_MAINTENANCE,
-                &mut checked,
-                &mut indices,
-                critical,
-            )?;
-            if i > 0 && rows[i - 1].serial == row.serial {
+            validate_authoritative_iter(&row.label, row.records.view()?.records().iter(), |_| {
+                true
+            })?;
+            if last == Some(row.serial) {
                 return Err(Error::Conflict);
             }
-            let same = rows[..i].iter().position(|r| r.zone.same(&row.zone));
-            if let Some(j) = same {
-                if rows[..i]
-                    .iter()
-                    .any(|r| r.zone.same(&row.zone) && r.label == row.label)
-                {
-                    return Err(Error::Conflict);
-                }
-                rows[i].zone = rows[j].zone.clone();
+            last = Some(row.serial);
+            if let Some(shared) = authorities.iter().find(|zone| zone.same(&row.zone)) {
+                row.zone = shared.clone();
             } else {
-                zones += 1;
+                if authorities.len() == limits.zones {
+                    return Err(Error::Capacity);
+                }
+                authorities.try_reserve(1).map_err(|_| Error::Capacity)?;
+                authorities.push(row.zone.clone());
             }
         }
-        if zones > limits.zones {
-            return Err(Error::Capacity);
-        }
-        let next_record = rows
-            .last()
-            .map_or(Ok(1), |r| r.serial.checked_add(1).ok_or(Error::Overflow))?;
-        let budget = Rc::new(Budget {
-            live: Cell::new(true),
-            used: Cell::new(0),
-            maximum: limits.retained_bytes,
-        });
+        let zones = authorities.len();
+        drop(authorities);
+        let next_record = last.unwrap_or(0).checked_add(1).ok_or(Error::Overflow)?;
+        let budget = Shared::new(Budget::new(limits.retained_bytes));
         let lease = budget.reserve(limits.image_bytes)?;
-        let current = snapshot(rows, 0, lease, limits.image_bytes)?;
+        let image = ImageRows::recover(rows, zones)?;
+        let current = snapshot(image, 0, lease, limits.image_bytes)?;
         Ok(Self {
             limits,
             current,
@@ -813,9 +765,9 @@ impl Core {
         }
         Ok(())
     }
-    pub(crate) fn source_domain(&self, domain: &Rc<Budget>) -> Result<(), Error> {
+    pub(crate) fn source_domain(&self, domain: &Shared<Budget>) -> Result<(), Error> {
         self.live()?;
-        if !Rc::ptr_eq(domain, &self.budget) {
+        if !Shared::ptr_eq(domain, &self.budget) {
             return Err(Error::StaleGeneration);
         }
         Ok(())
@@ -843,45 +795,29 @@ impl Core {
             queued: s.queued,
         })
     }
-    pub(crate) fn zone(&self, key: SecretKeyView<'_>) -> Result<Zone, Error> {
-        let key = SecretKey::from_serialized(key.expose_serialized())?;
-        if let Some(row) = self
-            .current
-            .rows()
-            .iter()
-            .find(|r| r.zone.secret().constant_time_eq(&key))
-        {
-            Ok(row.zone.clone())
-        } else {
-            Ok(Zone::new(key))
+    fn zone(&self, key: SecretKeyView<'_>) -> Result<Zone, Error> {
+        match self.current.resolve_zone(key) {
+            Some(zone) => Ok(zone.clone()),
+            None => Zone::from_view(key),
         }
-    }
-    fn shared_rows(&self) -> Result<Vec<Row>, Error> {
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(self.current.rows().len())
-            .map_err(|_| Error::Capacity)?;
-        for r in self.current.rows() {
-            rows.push(r.shared());
-        }
-        Ok(rows)
     }
     fn plan(
         &mut self,
-        rows: Vec<Row>,
+        image: ImageRows,
         deltas: Vec<Delta>,
         kind: ChangeKind,
         reply: Reply,
         next_record: u64,
         leases: (Lease, Lease),
     ) -> Result<Decision, Error> {
-        let (image, meta) = leases;
+        let (lease, meta) = leases;
         let revision = self
             .current
             .revision()
             .checked_add(1)
             .ok_or(Error::Overflow)?;
         let next_tx = self.next_tx.checked_add(1).ok_or(Error::Overflow)?;
-        let after = snapshot(rows, revision, image, self.limits.image_bytes)?;
+        let after = snapshot(image, revision, lease, self.limits.image_bytes)?;
         let change = Change(Rc::new(ChangeData {
             before: self.current.clone(),
             after,
@@ -906,7 +842,7 @@ impl Core {
     fn reservation(&self, changed: usize) -> Result<(Lease, Lease), Error> {
         let image = self.budget.reserve(self.limits.image_bytes)?;
         let metadata = changed
-            .checked_mul(mem::size_of::<Delta>() + self.limits.label_bytes)
+            .checked_mul(mem::size_of::<Delta>())
             .and_then(|n| n.checked_add(mem::size_of::<ChangeData>() + 2 * mem::size_of::<usize>()))
             .ok_or(Error::Overflow)?;
         let meta = self.budget.reserve(metadata)?;
@@ -931,21 +867,24 @@ impl Core {
         now: u64,
     ) -> Result<Query, Error> {
         self.live()?;
-        let name = label(name, self.limits)?;
+        let mut labels = LabelScratch::new();
+        let name = labels.normalize(name, self.limits)?;
         let zone = self.zone(key)?;
         let row = self
             .current
-            .rows()
-            .iter()
-            .find(|r| r.zone.same(&zone) && r.label.as_slice() == name.as_slice());
+            .0
+            .image
+            .label(&zone, name)
+            .map(|index| self.current.row(index))
+            .transpose()?;
         self.query(
             &self.current,
             zone,
-            &name,
+            name,
             row,
             ReadPolicy {
                 now,
-                view: ReadView::Lookup(filter),
+                view: RecordView::Lookup(filter),
             },
         )
     }
@@ -957,11 +896,11 @@ impl Core {
         target: ZoneKey,
     ) -> Result<Option<Query>, Error> {
         self.live()?;
-        let zone = self.zone(key)?;
-        for row in self.current.rows() {
-            if !row.zone.same(&zone) {
-                continue;
-            }
+        let image = &self.current.0.image;
+        let Some(zone) = image.resolve(key) else {
+            return Ok(None);
+        };
+        for row in image.zone_rows(zone) {
             for record in row.records.view()?.records().iter() {
                 if ZoneKey::from_record(&record?).is_ok_and(|p| p == target) {
                     return self.raw_query(row).map(Some);
@@ -1005,56 +944,16 @@ impl Core {
         row: Option<&Row>,
         policy: ReadPolicy,
     ) -> Result<Query, Error> {
-        let ReadPolicy { now, view } = policy;
         self.source(snapshot)?;
         let (found, records, hint, expires) = if let Some(row) = row {
-            let rd = record_table(&row.records, self.limits.records_per_set)?;
-            let mut normalized = scratch(rd.len(), blank())?;
-            let mut indices = scratch(rd.len(), 0usize)?;
-            let record_view = match view {
-                ReadView::Lookup(filter) => RecordView::Lookup(filter),
-                ReadView::Stream(filter) => RecordView::Standard(filter),
-                ReadView::Edit => RecordView::Edit,
-                ReadView::PreviousPublic => RecordView::Standard(Filter::OMIT_PRIVATE),
-            };
-            let selected = normalize_records_for_view(
+            let (records, expires) = row.records.project(
                 name,
-                &rd,
-                now,
-                record_view,
-                &mut normalized,
-                &mut indices,
+                policy,
+                snapshot.nickname(&zone, name)?,
                 self.critical,
+                self.limits.record_bytes,
             )?;
-            let expires = selected.expires();
-            let nick = if !matches!(view, ReadView::PreviousPublic) && name != crate::APEX {
-                snapshot
-                    .rows()
-                    .iter()
-                    .find(|r| r.zone.same(&zone) && r.label.as_slice() == crate::APEX)
-                    .map(|r| r.records.view())
-                    .transpose()?
-                    .map(|v| v.records())
-                    .and_then(|s| {
-                        s.iter().find_map(|r| match r {
-                            Ok(r) if r.record_type == RecordType::NICK => Some(Ok(r)),
-                            Ok(_) => None,
-                            Err(e) => Some(Err(e)),
-                        })
-                    })
-                    .transpose()?
-            } else {
-                None
-            };
-            let serialized = if let Some(nick) = nick {
-                let mut merged = scratch(selected.records().len() + 1, blank())?;
-                let records =
-                    append_nickname(name, selected.records(), Some(nick), now, &mut merged)?;
-                OwnedRecords::serialize(records, self.limits.record_bytes)?
-            } else {
-                OwnedRecords::serialize(selected.records(), self.limits.record_bytes)?
-            };
-            (true, serialized, row.hint.clone(), expires)
+            (true, records, row.hint.clone(), expires)
         } else {
             (
                 false,
@@ -1063,7 +962,10 @@ impl Core {
                 0,
             )
         };
-        let label = Rc::new(copy(name)?);
+        let label = match row {
+            Some(row) => row.label.clone(),
+            None => Shared::new(copy(name)?),
+        };
         let lease = self.query_lease(&label, &records, hint.as_ref())?;
         Ok(Query {
             zone,
@@ -1074,176 +976,6 @@ impl Core {
             expires,
             _lease: lease,
         })
-    }
-    /// Prepare one complete Store frame. single_tx=true is atomic. For false,
-    /// a validation failure can commit the already valid prefix and return its
-    /// actual error code; notifications describe every committed final label.
-    /// Capacity/overflow failures leave business state completely unchanged.
-    pub fn store(
-        &mut self,
-        key: SecretKeyView<'_>,
-        sets: RecordSets<'_>,
-        single_tx: bool,
-        now: u64,
-    ) -> Result<Decision, Error> {
-        self.begin()?;
-        if usize::from(sets.count()) > self.limits.batch {
-            return Err(Error::Capacity);
-        }
-        if sets.count() == 0 {
-            return Ok(Decision::Immediate(Reply::Generic { code: Code::NONE }));
-        }
-        let zone = self.zone(key)?;
-        let (image, meta) = self.reservation(usize::from(sets.count()))?;
-        let mut rows = self.shared_rows()?;
-        let mut deltas: Vec<Delta> = Vec::new();
-        deltas
-            .try_reserve_exact(usize::from(sets.count()))
-            .map_err(|_| Error::Capacity)?;
-        let mut next = self.next_record;
-        let mut code = Code::NONE;
-        for set in sets.iter() {
-            let set = set?;
-            let name = match label(set.label.bytes(), self.limits) {
-                Ok(n) => n,
-                Err(Error::InvalidInput | Error::TooLarge) => {
-                    code = Code::LABEL_INVALID;
-                    break;
-                }
-                Err(e) => return Err(e),
-            };
-            let at = rows
-                .iter()
-                .position(|r| r.zone.same(&zone) && r.label.as_slice() == name.as_slice());
-            if set.records.count() == 0
-                && at.is_none_or(|i| {
-                    rows[i].records.view().is_ok_and(|v| {
-                        v.records()
-                            .iter()
-                            .all(|r| r.is_ok_and(|r| r.record_type == RecordType::TOMBSTONE))
-                    })
-                })
-            {
-                code = Code::RECORD_NOT_FOUND;
-                break;
-            }
-            let previous = if let Some(i) = at {
-                self.query(
-                    &self.current,
-                    zone.clone(),
-                    &name,
-                    Some(&rows[i]),
-                    ReadPolicy {
-                        now,
-                        view: ReadView::PreviousPublic,
-                    },
-                )?
-                .expires()
-            } else {
-                0
-            };
-            let data = set.records.records();
-            if data.len() > self.limits.records_per_set {
-                return Err(Error::Capacity);
-            }
-            let mut input = Vec::new();
-            input
-                .try_reserve_exact(data.len())
-                .map_err(|_| Error::Capacity)?;
-            for r in data.iter() {
-                input.push(r?);
-            }
-            let mut output = scratch(input.len() + 1, blank())?;
-            let mut indices = scratch(input.len(), 0usize)?;
-            let prepared = match prepare_store(
-                &name,
-                &input,
-                previous,
-                now,
-                &mut output,
-                &mut indices,
-                self.critical,
-            ) {
-                Ok(r) => r,
-                Err(Error::InvalidInput) => {
-                    code = Code::RECORD_DATA_INVALID;
-                    break;
-                }
-                Err(e) => return Err(e),
-            };
-            let replacement = if prepared.records().is_empty() {
-                None
-            } else {
-                if prepared.records().len() > self.limits.records_per_set {
-                    return Err(Error::Capacity);
-                }
-                let serial = next;
-                next = next.checked_add(1).ok_or(Error::Overflow)?;
-                Some(Row {
-                    zone: zone.clone(),
-                    label: Rc::new(copy(&name)?),
-                    records: OwnedRecords::serialize(prepared.records(), self.limits.record_bytes)?,
-                    hint: None,
-                    serial,
-                })
-            };
-            let after = replacement.as_ref().map(|r| r.serial);
-            let existing_delta = deltas
-                .iter()
-                .position(|d| d.zone.same(&zone) && d.label == name);
-            if let Some(i) = existing_delta {
-                deltas[i].after = after;
-            } else {
-                let before = self
-                    .current
-                    .rows()
-                    .iter()
-                    .find(|r| r.zone.same(&zone) && r.label.as_slice() == name.as_slice())
-                    .map(|r| r.serial);
-                deltas.push(Delta {
-                    zone: zone.clone(),
-                    label: copy(&name)?,
-                    before,
-                    after,
-                });
-            }
-            match (at, replacement) {
-                (Some(i), Some(row)) => rows[i] = row,
-                (Some(i), None) => {
-                    drop(rows.remove(i));
-                }
-                (None, Some(row)) => {
-                    if rows.len() >= self.limits.rows {
-                        return Err(Error::Capacity);
-                    }
-                    rows.try_reserve(1).map_err(|_| Error::Capacity)?;
-                    rows.push(row);
-                }
-                (None, None) => {}
-            }
-        }
-        if code != Code::NONE && (single_tx || deltas.is_empty()) {
-            return Ok(Decision::Immediate(Reply::Generic { code }));
-        }
-        deltas.retain(|d| d.before.is_some() || d.after.is_some());
-        let mut zones = 0;
-        for (i, row) in rows.iter().enumerate() {
-            if !rows[..i].iter().any(|r| r.zone.same(&row.zone)) {
-                zones += 1;
-            }
-        }
-        if zones > self.limits.zones {
-            return Err(Error::Capacity);
-        }
-        rows.sort_unstable_by_key(|r| r.serial);
-        self.plan(
-            rows,
-            deltas,
-            ChangeKind::Store,
-            Reply::Generic { code },
-            next,
-            (image, meta),
-        )
     }
     /// Prepare actual advisory begin on an existing label. Missing rows return
     /// NO_RESULTS without fabricating a stored lock. The edit response retains
@@ -1258,21 +990,18 @@ impl Core {
     ) -> Result<Decision, Error> {
         self.begin()?;
         self.check_hint(hint)?;
-        let name = label(name, self.limits)?;
+        let mut labels = LabelScratch::new();
+        let name = labels.normalize(name, self.limits)?;
         let zone = self.zone(key)?;
-        let index = self
-            .current
-            .rows()
-            .iter()
-            .position(|r| r.zone.same(&zone) && r.label.as_slice() == name.as_slice());
+        let index = self.current.0.image.label(&zone, name);
         let mut query = self.query(
             &self.current,
             zone,
-            &name,
-            index.map(|i| &self.current.rows()[i]),
+            name,
+            index.map(|row| self.current.row(row)).transpose()?,
             ReadPolicy {
                 now,
-                view: ReadView::Edit,
+                view: RecordView::Edit,
             },
         )?;
         let Some(i) = index else {
@@ -1289,12 +1018,12 @@ impl Core {
             }));
         }
         let (image, meta) = self.reservation(0)?;
-        let mut rows = self.shared_rows()?;
-        rows[i].hint = if hint.is_empty() {
+        let hint = if hint.is_empty() {
             None
         } else {
-            Some(Rc::new(Zeroizing::new(copy(hint)?)))
+            Some(Shared::new(Zeroizing::new(copy(hint)?)))
         };
+        let rows = self.current.0.image.with_hint(i, hint)?;
         self.plan(
             rows,
             Vec::new(),
@@ -1319,26 +1048,22 @@ impl Core {
         self.begin()?;
         self.check_hint(expected)?;
         self.check_hint(replacement)?;
-        let name = label(name, self.limits)?;
+        let mut labels = LabelScratch::new();
+        let name = labels.normalize(name, self.limits)?;
         let zone = self.zone(key)?;
-        let Some(i) = self
-            .current
-            .rows()
-            .iter()
-            .position(|r| r.zone.same(&zone) && r.label.as_slice() == name.as_slice())
-        else {
+        let Some(i) = self.current.0.image.label(&zone, name) else {
             return Ok(Decision::Immediate(Reply::Generic { code: Code::NONE }));
         };
-        if self.current.rows()[i].hint().unwrap_or(&[]) != expected || expected == replacement {
+        if self.current.row(i)?.hint().unwrap_or(&[]) != expected || expected == replacement {
             return Ok(Decision::Immediate(Reply::Generic { code: Code::NONE }));
         }
         let (image, meta) = self.reservation(0)?;
-        let mut rows = self.shared_rows()?;
-        rows[i].hint = if replacement.is_empty() {
+        let hint = if replacement.is_empty() {
             None
         } else {
-            Some(Rc::new(Zeroizing::new(copy(replacement)?)))
+            Some(Shared::new(Zeroizing::new(copy(replacement)?)))
         };
+        let rows = self.current.0.image.with_hint(i, hint)?;
         self.plan(
             rows,
             Vec::new(),
@@ -1405,7 +1130,7 @@ impl Core {
             return Err(Error::NotReady);
         }
         self.unknown = true;
-        self.budget.live.set(false);
+        self.budget.stop();
         drop(self.pending.take());
         Ok(())
     }
@@ -1413,6 +1138,6 @@ impl Core {
 
 impl Drop for Core {
     fn drop(&mut self) {
-        self.budget.live.set(false);
+        self.budget.stop();
     }
 }

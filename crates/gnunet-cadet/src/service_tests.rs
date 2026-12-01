@@ -43,6 +43,158 @@ fn peer_emit<'id>(
 }
 
 #[test]
+fn recycled_rows_keep_peer_dispatch_and_cancel_in_slot_order() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut clients = [ClientSlot::new(); 1];
+    let mut ports = [];
+    let mut channels = [ChannelSlot::new(); 9];
+    let mut buffers = [[0; 16]; 10];
+    let mut messages = buffers.each_mut().map(|bytes| MessageSlot::new(bytes));
+    let mut service = Service::new(
+        &mut instance,
+        [1; 32],
+        &mut clients,
+        &mut ports,
+        &mut channels,
+        &mut messages,
+        Limits {
+            loop_payload_bytes: 16,
+            remote_payload_bytes: 16,
+            ..Limits::default()
+        },
+    )?;
+    let client = service.attach()?;
+    let wire = CLIENT_CHANNEL_BOUNDARY;
+    let create = |channel| Request::ChannelCreate {
+        channel,
+        peer: [2; 32],
+        port: PORT,
+        options: 0,
+    };
+    for offset in 0..7 {
+        service.receive(client, create(wire + offset))?;
+    }
+    assert_eq!(
+        service
+            .next_open()
+            .ok_or(Error::NotReady)?
+            .channel()
+            .wire_id(),
+        wire
+    );
+    let middle = service.next_open().ok_or(Error::NotReady)?;
+    assert_eq!(middle.channel().wire_id(), wire + 1);
+    assert_eq!(
+        service.receive(client, Request::ChannelDestroy { channel: wire + 1 })?,
+        Event::ChannelClosed
+    );
+    assert_eq!(service.canceling_open(), Some(middle));
+    service.open_failed(middle)?;
+    assert!(service.canceling_open().is_none());
+
+    let replacement = wire + 9;
+    service.receive(client, create(replacement))?;
+    for expected in [
+        replacement,
+        wire + 2,
+        wire + 3,
+        wire + 4,
+        wire + 5,
+        wire + 6,
+    ] {
+        assert_eq!(
+            service
+                .next_open()
+                .ok_or(Error::NotReady)?
+                .channel()
+                .wire_id(),
+            expected
+        );
+    }
+    assert!(service.next_open().is_none());
+    assert_eq!(service.open_failed(middle), Err(Error::StaleGeneration));
+
+    service.retire_identity_channels()?;
+    assert!(!service.identity_channels_retired());
+    for expected in [
+        wire,
+        replacement,
+        wire + 2,
+        wire + 3,
+        wire + 4,
+        wire + 5,
+        wire + 6,
+    ] {
+        let canceled = service.canceling_open().ok_or(Error::NotReady)?;
+        assert_eq!(canceled.channel().wire_id(), expected);
+        service.open_failed(canceled)?;
+    }
+    assert!(service.canceling_open().is_none());
+    assert!(service.identity_channels_retired());
+    Ok(())
+}
+
+#[test]
+fn retiring_an_old_open_keeps_the_replacement_mqs_channels() -> Result<(), Error> {
+    let mut instance = Instance::new();
+    let mut clients = [ClientSlot::new(); 1];
+    let mut ports = [];
+    let mut channels = [ChannelSlot::new(); 2];
+    let mut buffers = [[0; 16]; 3];
+    let mut messages = buffers.each_mut().map(|bytes| MessageSlot::new(bytes));
+    let mut service = Service::new(
+        &mut instance,
+        [1; 32],
+        &mut clients,
+        &mut ports,
+        &mut channels,
+        &mut messages,
+        Limits {
+            loop_payload_bytes: 16,
+            remote_payload_bytes: 16,
+            ..Limits::default()
+        },
+    )?;
+    let wire = CLIENT_CHANNEL_BOUNDARY;
+    let open = |channel| Request::ChannelCreate {
+        channel,
+        peer: [2; 32],
+        port: PORT,
+        options: 0,
+    };
+    let original = service.attach()?;
+    service.receive(original, open(wire))?;
+    let pending = service.next_open().ok_or(Error::NotReady)?;
+    service.detach(original)?;
+    let replacement = service.attach()?;
+    service.receive(replacement, open(wire))?;
+
+    service.open_failed(pending)?;
+    assert_eq!(
+        service.receive(replacement, open(wire)),
+        Err(Error::Conflict)
+    );
+    let Event::ChannelCreated(reused) = service.receive(replacement, open(wire + 1))? else {
+        return Err(Error::NotReady);
+    };
+    assert_eq!(
+        service.receive(replacement, Request::ChannelDestroy { channel: wire + 1 })?,
+        Event::ChannelClosed
+    );
+    assert_eq!(service.channel_info(reused), Err(Error::StaleGeneration));
+    assert_eq!(
+        service
+            .next_open()
+            .ok_or(Error::NotReady)?
+            .channel()
+            .client(),
+        replacement
+    );
+    assert_eq!(service.open_failed(pending), Err(Error::StaleGeneration));
+    Ok(())
+}
+
+#[test]
 fn loopback_complete_batches_actual_credit_and_application_receive_done_are_distinct()
 -> Result<(), Error> {
     let mut instance = Instance::new();
@@ -121,17 +273,18 @@ fn loopback_complete_batches_actual_credit_and_application_receive_done_are_dist
     service.receive(listener, Request::PortClose { port: PORT })?;
     assert_eq!(service.port_hash(port), Err(Error::StaleGeneration));
     assert_eq!(service.channel_info(incoming)?.phase, Phase::Ready);
-    assert!(matches!(
-        service.receive(
-            creator,
-            Request::Data {
-                channel: CLIENT_CHANNEL_BOUNDARY,
-                priority: 0xa1b2_c3d4,
-                messages: &BATCH
-            }
-        )?,
-        Event::DataQueued(_)
-    ));
+    let Event::DataQueued(original) = service.receive(
+        creator,
+        Request::Data {
+            channel: CLIENT_CHANNEL_BOUNDARY,
+            priority: 0xa1b2_c3d4,
+            messages: &BATCH,
+        },
+    )?
+    else {
+        return Err(Error::NotReady);
+    };
+    assert_eq!(service.message_bytes(original)?, BATCH);
     assert_eq!(service.channel_info(outgoing)?.allowance, 3);
     assert!(service.next_output_len(creator)?.is_none());
     let prepared = service
@@ -146,6 +299,7 @@ fn loopback_complete_batches_actual_credit_and_application_receive_done_are_dist
         }
     );
     let data = prepared.output();
+    assert_eq!(service.message_bytes(original), Err(Error::StaleGeneration));
     assert_eq!(
         service.receive(listener, Request::Ack { channel: 0 })?,
         Event::Ignored
@@ -178,14 +332,19 @@ fn loopback_complete_batches_actual_credit_and_application_receive_done_are_dist
     );
     // An already frozen old credit must settle before its high-half raw local
     // number can name a new endpoint on this very same still-live MQ.
-    let _again = service.receive(
+    let Event::DataQueued(replacement) = service.receive(
         creator,
         Request::Data {
             channel: CLIENT_CHANNEL_BOUNDARY,
             priority: 0,
             messages: &BATCH,
         },
-    )?;
+    )?
+    else {
+        return Err(Error::NotReady);
+    };
+    assert_eq!(service.message_bytes(replacement)?, BATCH);
+    assert_eq!(service.message_bytes(original), Err(Error::StaleGeneration));
     let _data = emit(&mut service, listener, &mut wire)?;
     let old_credit = service
         .prepare_output(creator, &mut wire)?
@@ -410,8 +569,12 @@ fn remote_effects_require_actual_peer_claim_send_acceptance_and_application_done
     let mut clients = [ClientSlot::new(); 1];
     let mut ports = [PortSlot::new(); 1];
     let mut channels = [ChannelSlot::new(); 2];
+    #[cfg(not(feature = "alloc"))]
     let mut buffers = [[0; 16]; 3];
+    #[cfg(not(feature = "alloc"))]
     let mut messages = buffers.each_mut().map(|bytes| MessageSlot::new(bytes));
+    #[cfg(feature = "alloc")]
+    let mut messages = [const { MessageSlot::lazy(16) }; 3];
     let mut service = Service::new(
         &mut instance,
         [1; 32],
@@ -441,10 +604,18 @@ fn remote_effects_require_actual_peer_claim_send_acceptance_and_application_done
     let open = service.next_open().ok_or(Error::NotReady)?;
     assert!(service.next_output_len(client)?.is_none());
     let peer_instance = peer::Instance::new();
-    let mut tx = [[0; 16]; 1];
-    let mut rx = [[0; 16]; 3];
-    let mut sends = tx.each_mut().map(|bytes| peer::SendSlot::new(bytes));
-    let mut receives = rx.each_mut().map(|bytes| peer::ReceiveSlot::new(bytes));
+    #[cfg(not(feature = "alloc"))]
+    let (mut tx, mut rx) = ([[0; 16]; 1], [[0; 16]; 3]);
+    #[cfg(not(feature = "alloc"))]
+    let (mut sends, mut receives) = (
+        tx.each_mut().map(|bytes| peer::SendSlot::new(bytes)),
+        rx.each_mut().map(|bytes| peer::ReceiveSlot::new(bytes)),
+    );
+    #[cfg(feature = "alloc")]
+    let (mut sends, mut receives) = (
+        [peer::SendSlot::lazy(16)],
+        [const { peer::ReceiveSlot::lazy(16) }; 3],
+    );
     let address = peer::Address {
         channel: 0,
         local_peer: [1; 32],
@@ -488,6 +659,15 @@ fn remote_effects_require_actual_peer_claim_send_acceptance_and_application_done
     assert_eq!(service.local_peer(), [1; 32]);
     assert_eq!(owner.claim_application(), Err(Error::Conflict));
     let _initial_credit = emit(&mut service, client, &mut wire)?;
+    #[cfg(feature = "alloc")]
+    let credit_storage = {
+        let (_, slot) = service
+            .channel_record(channel)?
+            .send
+            .granted()
+            .ok_or(Error::NotReady)?;
+        service.messages.source(slot).as_ptr()
+    };
     let _queued = service.receive(
         client,
         Request::Data {
@@ -499,8 +679,16 @@ fn remote_effects_require_actual_peer_claim_send_acceptance_and_application_done
     let sending = service.next_send().ok_or(Error::NotReady)?;
     assert_eq!(sending.payload, BATCH);
     let effect = sending.effect;
-    let actual_send = owner.queue_send(sending.payload, MonoInstant(0))?;
-    let admitted = service.send_admitted(effect, binding, &owner, actual_send)?;
+    #[cfg(feature = "alloc")]
+    assert_eq!(sending.payload.as_ptr(), credit_storage);
+    let admitted = service.admit_send(effect, binding, &mut owner, MonoInstant(0))?;
+    let actual_send = admitted.send();
+    #[cfg(feature = "alloc")]
+    assert_eq!(owner.send_payload(actual_send)?.as_ptr(), credit_storage);
+    assert_eq!(
+        service.admit_send(effect, binding, &mut owner, MonoInstant(0)),
+        Err(Error::StaleGeneration)
+    );
     assert!(matches!(
         service.send_completed(admitted, &owner),
         Err(Error::WouldBlock)
@@ -541,7 +729,18 @@ fn remote_effects_require_actual_peer_claim_send_acceptance_and_application_done
         [7; 32],
         MonoInstant(0),
     )?;
+    #[cfg(feature = "alloc")]
+    let original_storage = owner
+        .peek_delivery()
+        .ok_or(Error::NotReady)?
+        .payload
+        .as_ptr();
     let received = service.receive_peer(binding, &mut owner)?;
+    #[cfg(feature = "alloc")]
+    assert_eq!(
+        service.messages.ingress(client.reference.slot).as_ptr(),
+        original_storage
+    );
     assert!(service.next_receive_done().is_none());
     let (_, length) = emit(&mut service, client, &mut wire)?;
     assert_eq!(
@@ -589,8 +788,6 @@ fn remote_effects_require_actual_peer_claim_send_acceptance_and_application_done
 
 #[test]
 fn explicit_destroy_retains_original_remote_tx_until_real_ack_or_expiry() -> Result<(), Error> {
-    // Pure transition source only: these cases are not native interoperability
-    // or application-processing evidence, and have not been executed here.
     for disposition in 0..3 {
         let mut instance = Instance::new();
         let mut clients = [ClientSlot::new(); 1];
@@ -677,22 +874,29 @@ fn explicit_destroy_retains_original_remote_tx_until_real_ack_or_expiry() -> Res
                 messages: &BATCH,
             },
         )?;
+        let before = service.channel_info(channel)?;
         assert_eq!(
-            service.receive(
-                client,
-                Request::ChannelDestroy {
-                    channel: CLIENT_CHANNEL_BOUNDARY,
-                }
-            )?,
+            service.receive_destroy(client, CLIENT_CHANNEL_BOUNDARY, |original| {
+                assert_eq!(original, channel);
+                Err(Error::Capacity)
+            }),
+            Err(Error::Capacity)
+        );
+        assert_eq!(service.channel_info(channel)?, before);
+        assert!(
+            service
+                .next_send()
+                .is_some_and(|send| send.payload == BATCH)
+        );
+        assert_eq!(
+            service.receive_destroy(client, CLIENT_CHANNEL_BOUNDARY, |original| {
+                assert_eq!(original, channel);
+                Ok(())
+            })?,
             Event::ChannelDraining(channel)
         );
         assert_eq!(
-            service.receive(
-                client,
-                Request::ChannelDestroy {
-                    channel: CLIENT_CHANNEL_BOUNDARY,
-                }
-            )?,
+            service.receive_destroy(client, CLIENT_CHANNEL_BOUNDARY, |_| Err(Error::Conflict))?,
             Event::Ignored
         );
         assert!(service.channel_info(channel)?.draining);
@@ -725,8 +929,8 @@ fn explicit_destroy_retains_original_remote_tx_until_real_ack_or_expiry() -> Res
         let sending = service.next_send().ok_or(Error::NotReady)?;
         assert_eq!(sending.payload, BATCH);
         let effect = sending.effect;
-        let send = owner.queue_send(sending.payload, MonoInstant(0))?;
-        let admitted = service.send_admitted(effect, binding, &owner, send)?;
+        let admitted = service.admit_send(effect, binding, &mut owner, MonoInstant(0))?;
+        let send = admitted.send();
         assert!(service.next_send().is_none());
         assert!(service.next_close().is_none());
         peer_emit(&mut owner, &mut wire)?;

@@ -64,7 +64,11 @@ fn native_post_uses_the_last_external_post_result_before_response_monitor() -> R
     let id = callback(&mut engine, request, external)?;
     let mut external_answer = answer();
     external_answer[3] = 0x20;
-    engine.reply(external, id, Decision::Answer(&external_answer))?;
+    assert!(
+        engine
+            .reply(external, id, Decision::Answer(&external_answer))?
+            .is_some()
+    );
     let translated = answer();
     assert_eq!(
         engine.next_work_with_post(request, &mut scratch, |payload, scratch| {
@@ -83,7 +87,10 @@ fn native_post_uses_the_last_external_post_result_before_response_monitor() -> R
     assert_eq!(callback.dns, translated);
     engine.queued(effect)?;
     engine.written(effect)?;
-    engine.reply(monitor, callback.id, Decision::Forward)?;
+    assert_eq!(
+        engine.reply(monitor, callback.id, Decision::Forward)?,
+        Some(effect)
+    );
     assert_eq!(
         engine.next_work_with_post(request, &mut scratch, |_, _| Err(Error::Conflict))?,
         Work::Source { request, source }
@@ -112,7 +119,7 @@ fn actual_phase_results_original_sources_and_local_write_boundaries() -> Result<
         }
     );
     let id = callback(&mut engine, request, monitor)?;
-    engine.reply(monitor, id, Decision::Forward)?;
+    assert!(engine.reply(monitor, id, Decision::Forward)?.is_some());
     assert_eq!(
         engine.next_work(request)?,
         Work::Client {
@@ -121,7 +128,11 @@ fn actual_phase_results_original_sources_and_local_write_boundaries() -> Result<
         }
     );
     let id = callback(&mut engine, request, newest)?;
-    engine.reply(newest, id, Decision::Answer(&answer()))?;
+    assert!(
+        engine
+            .reply(newest, id, Decision::Answer(&answer()))?
+            .is_some()
+    );
     // A pre-resolution answer skips older providers and the resolver.
     assert_eq!(
         engine.next_work(request)?,
@@ -130,8 +141,9 @@ fn actual_phase_results_original_sources_and_local_write_boundaries() -> Result<
             client: newest
         }
     );
-    let id = callback(&mut engine, request, newest)?;
-    engine.reply(newest, id, Decision::Forward)?;
+    let post_id = callback(&mut engine, request, newest)?;
+    assert_eq!(post_id, id);
+    assert!(engine.reply(newest, post_id, Decision::Forward)?.is_some());
     assert_eq!(
         engine.next_work(request)?,
         Work::Client {
@@ -140,7 +152,7 @@ fn actual_phase_results_original_sources_and_local_write_boundaries() -> Result<
         }
     );
     let id = callback(&mut engine, request, monitor)?;
-    engine.reply(monitor, id, Decision::Forward)?;
+    assert!(engine.reply(monitor, id, Decision::Forward)?.is_some());
     assert_eq!(engine.next_work(request)?, Work::Source { request, source });
     let original = engine.payload(request)?.as_ptr();
     let prepared = engine.prepare_source(request)?;

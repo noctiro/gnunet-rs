@@ -7,11 +7,8 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         epoch: pc::Epoch<'p>,
     ) -> Result<(), Error> {
         for sign in self.signs.iter_mut().flatten() {
-            let SignState::Crypto(signing) = &sign.state else {
-                continue;
-            };
-            let original = match signing.phase {
-                SignPhase::Pending(original) | SignPhase::Cancelling(original) => original,
+            let original = match sign.state {
+                SignState::Pending { original, .. } | SignState::Cancelling(original) => original,
                 _ => continue,
             };
             if original.identity.epoch() != epoch {

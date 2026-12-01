@@ -11,6 +11,9 @@ pub mod assigned;
 mod boxed;
 /// Fixed allocation-free GNS authentication and dependency ownership.
 pub mod fixed;
+pub use gnunet_gnscrypto::MAX_WIRE_BLOCK_SIZE;
+#[cfg(feature = "alloc")]
+pub use gnunet_gnscrypto::{OwnedSignedFrame, SignedFrame};
 #[cfg(feature = "alloc")]
 extern crate alloc;
 mod names;
@@ -29,6 +32,6 @@ mod resolver;
 pub use records::{Record, address_literal};
 #[cfg(feature = "alloc")]
 pub use resolver::{
-    CACHE_REFRESH_THRESHOLD, CacheRefresh, Effect, EffectId, EffectKind, Instance, Limits, QueryId,
-    Resolver,
+    CACHE_REFRESH_THRESHOLD, CacheRefresh, DnsAttempt, DnsQuestion, Effect, EffectId, EffectKind,
+    Instance, Limits, QueryId, Resolver,
 };

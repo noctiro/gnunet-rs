@@ -1,7 +1,12 @@
 //! Official hello_add composition: exact iteration -> skip-newer or REPLACE store.
 use crate::*;
-const SUBSYSTEM: &[u8] = b"peerstore";
-const KEY: &[u8] = b"peerstore-peer-hello-uri";
+use gnunet_peerstore_client_host::hello::{KEY, SUBSYSTEM};
+use gnunet_topology::VerifiedFrame;
+use std::collections::VecDeque;
+
+mod incoming;
+use incoming::{Incoming, Receipt};
+
 /// Original actual HELLO-add terminal observation, retaining CORE ingress scope.
 #[derive(Debug)]
 pub struct Outcome<'id> {
@@ -30,17 +35,27 @@ pub enum Status {
     /// Original source retired without an available authoritative store outcome.
     Indeterminate(Fault),
 }
-#[derive(Clone, Copy)]
 enum Stage<'id> {
-    Iterating(ps::Operation<'id>),
-    ReadyStore,
+    Iterating {
+        operation: ps::Operation<'id>,
+        message: core::Message,
+    },
+    ReadyStore(core::Message),
     Storing(ps::Operation<'id>),
     Stopping(ps::Operation<'id>),
 }
+impl<'id> Stage<'id> {
+    const fn operation(&self) -> Option<ps::Operation<'id>> {
+        match self {
+            Self::Iterating { operation, .. }
+            | Self::Storing(operation)
+            | Self::Stopping(operation) => Some(*operation),
+            Self::ReadyStore(_) => None,
+        }
+    }
+}
 struct Job<'id> {
-    input: Incoming<'id>,
-    peer: [u8; 32],
-    expiry: u64,
+    input: Receipt<'id>,
     stage: Stage<'id>,
     last: ps::Operation<'id>,
     epoch: Option<ps::Epoch<'id>>,
@@ -48,11 +63,25 @@ struct Job<'id> {
     drain: Option<Instant>,
     retired: bool,
 }
+impl Job<'_> {
+    fn start_drain(&mut self, at: Instant, grace: Duration) -> Result<(), Fault> {
+        self.drain = Some(
+            self.input
+                .bound
+                .hard
+                .min(at)
+                .checked_add(grace)
+                .ok_or(Fault::Overflow)?,
+        );
+        Ok(())
+    }
+}
 pub(crate) struct Port<'id> {
     client: ps::Client<'id>,
     monitor: ps::Client<'id>,
     monitor_op: Option<ps::Operation<'id>>,
     monitor_grant: bool,
+    pending: VecDeque<Incoming<'id>>,
     job: Option<Job<'id>>,
     scratch: Vec<u8>,
     limits: Limits,
@@ -92,6 +121,7 @@ impl<'id> Port<'id> {
             monitor: ps::Client::new_monitor(monitor, source, native)?,
             monitor_op: None,
             monitor_grant: false,
+            pending: VecDeque::new(),
             job: None,
             scratch: alloc(limits.hello.maximum_address_bytes)?,
             limits,
@@ -102,9 +132,6 @@ impl<'id> Port<'id> {
     }
     pub fn synced(&self) -> Option<ps::Epoch<'id>> {
         self.synced
-    }
-    pub fn idle(&self) -> bool {
-        self.job.is_none()
     }
     pub fn begin_monitor(&mut self, until: u64) -> Result<bool, Error> {
         if self.monitor_op.is_some() {
@@ -121,39 +148,6 @@ impl<'id> Port<'id> {
         )?;
         self.monitor_op = Some(op);
         Ok(true)
-    }
-    pub fn start(
-        &mut self,
-        input: Incoming<'id>,
-        peer: [u8; 32],
-        expiry: u64,
-    ) -> Result<(), Box<(Error, Incoming<'id>)>> {
-        if self.job.is_some() {
-            return Err(Box::new((Fault::WouldBlock.into(), input)));
-        }
-        let op = match self.client.iterate(
-            ps::Filter {
-                peer: Some(peer),
-                subsystem: Some(SUBSYSTEM),
-                key: Some(KEY),
-            },
-            input.bound.until,
-        ) {
-            Ok(op) => op,
-            Err(e) => return Err(Box::new((e.into(), input))),
-        };
-        self.job = Some(Job {
-            input,
-            peer,
-            expiry,
-            stage: Stage::Iterating(op),
-            last: op,
-            epoch: None,
-            grant: false,
-            drain: None,
-            retired: false,
-        });
-        Ok(())
     }
     fn output(job: Job<'id>, op: ps::Operation<'id>, status: Status) -> Outcome<'id> {
         Outcome {
@@ -184,19 +178,12 @@ impl<'id> Port<'id> {
         if job.drain.is_none()
             && (at >= job.input.bound.hard || now.is_some_and(|n| n >= job.input.bound.until))
         {
-            match job.stage {
-                Stage::Iterating(op) | Stage::Storing(op) | Stage::Stopping(op) => {
+            match job.stage.operation() {
+                Some(op) => {
                     let _cancel = self.client.cancel(op)?;
-                    job.drain = Some(
-                        job.input
-                            .bound
-                            .hard
-                            .min(at)
-                            .checked_add(self.limits.grace)
-                            .ok_or(Fault::Overflow)?,
-                    );
+                    job.start_drain(at, self.limits.grace)?;
                 }
-                Stage::ReadyStore => {
+                None => {
                     let old = self.job.take().ok_or(Fault::Stale)?; // No STORE admitted; scan op is already terminal.
                     let operation = old.last;
                     observe(Event::HelloAdd(Self::output(
@@ -240,6 +227,7 @@ impl<'id> Port<'id> {
         }
     }
     pub fn close(&mut self) -> Result<(), Error> {
+        self.pending = VecDeque::new();
         let a = self.client.close();
         let b = self.monitor.close();
         a?;
@@ -247,6 +235,7 @@ impl<'id> Port<'id> {
         Ok(())
     }
     pub fn close_observed(&mut self, observe: &mut impl FnMut(Event<'id>)) -> Result<(), Error> {
+        self.pending = VecDeque::new();
         let a = self.client.close();
         let b = self.monitor.close();
         self.synced = None;
@@ -271,7 +260,7 @@ impl<'id> Port<'id> {
         // Preserve the exact original input/RPC even when its callback was unavailable.
         if let Some(job) = self.job.take() {
             let operation = job.last;
-            let status = if matches!(job.stage, Stage::ReadyStore) {
+            let status = if matches!(job.stage, Stage::ReadyStore(_)) {
                 Status::NotSubmitted(Fault::Closed)
             } else {
                 Status::Indeterminate(Fault::OutcomeUnknown)
@@ -290,7 +279,7 @@ impl<'id> Port<'id> {
             _ => Ok(()),
         }
     }
-    fn maintain(&mut self, now: u64) -> Result<bool, Error> {
+    fn maintain(&mut self, now: u64, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Error> {
         if self.monitor_grant
             && let Some(op) = self.monitor_op
         {
@@ -307,15 +296,15 @@ impl<'id> Port<'id> {
             && job.drain.is_none()
             && now < job.input.bound.until
         {
-            match job.stage {
-                Stage::ReadyStore => {
+            match &job.stage {
+                Stage::ReadyStore(message) => {
                     match self.client.store(
                         ps::Record {
-                            peer: job.peer,
-                            expiry: job.expiry,
+                            peer: job.input.peer,
+                            expiry: job.input.expiry,
                             subsystem: Some(SUBSYSTEM),
                             key: Some(KEY),
-                            value: &job.input.bytes,
+                            value: message.as_ref(),
                         },
                         1,
                         job.input.bound.until,
@@ -327,17 +316,35 @@ impl<'id> Port<'id> {
                             return Ok(true);
                         }
                         Err(e) if temporary(&e) => {}
+                        Err(ps::Error::Protocol(Fault::Deadline)) => {
+                            let old = self.job.take().ok_or(Fault::Stale)?;
+                            let operation = old.last;
+                            observe(Event::HelloAdd(Self::output(
+                                old,
+                                operation,
+                                Status::NotSubmitted(Fault::Deadline),
+                            )));
+                            return Ok(true);
+                        }
                         Err(e) => return Err(e.into()),
                     }
                 }
-                Stage::Iterating(op) if job.grant => match self.client.next(op, 1) {
-                    Ok(()) => {
-                        job.grant = false;
-                        return Ok(true);
+                Stage::Iterating { operation, .. } if job.grant => {
+                    match self.client.next(*operation, 1) {
+                        Ok(()) => {
+                            job.grant = false;
+                            return Ok(true);
+                        }
+                        Err(e) if temporary(&e) => {}
+                        Err(ps::Error::Protocol(Fault::Deadline)) => {
+                            // The client already started retiring the scan.
+                            job.grant = false;
+                            job.start_drain(Instant::now(), self.limits.grace)?;
+                            return Ok(true);
+                        }
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) if temporary(&e) => {}
-                    Err(e) => return Err(e.into()),
-                },
+                }
                 _ => {}
             }
         }
@@ -354,12 +361,13 @@ impl<'id> Port<'id> {
                 let Some(job) = &mut self.job else {
                     return Err(Fault::Stale.into());
                 };
-                if !matches!(job.stage,Stage::Iterating(op)if op==record.operation()) {
+                if !matches!(job.stage, Stage::Iterating { operation, .. } if operation == record.operation())
+                {
                     return Err(Fault::Stale.into());
                 }
                 job.epoch = Some(record.epoch());
                 let stored = record.record()?.record;
-                if stored.peer != job.peer {
+                if stored.peer != job.input.peer {
                     return Err(Fault::Malformed.into());
                 }
                 let newer = if stored.value.is_empty() || stored.expiry <= now {
@@ -373,8 +381,9 @@ impl<'id> Port<'id> {
                         now,
                     ) {
                         Ok(frame) => {
-                            *frame.verified().hello().peer().as_bytes() == job.peer
-                                && frame.verified().hello().expiration().as_micros() > job.expiry
+                            *frame.verified().hello().peer().as_bytes() == job.input.peer
+                                && frame.verified().hello().expiration().as_micros()
+                                    > job.input.expiry
                         }
                         Err(_) => false,
                     }
@@ -392,7 +401,7 @@ impl<'id> Port<'id> {
                 epoch, operation, ..
             } => {
                 if let Some(job) = &mut self.job
-                    && matches!(job.stage,Stage::Iterating(op)|Stage::Storing(op)|Stage::Stopping(op)if op==operation)
+                    && job.stage.operation() == Some(operation)
                 {
                     job.epoch = Some(epoch);
                 }
@@ -406,40 +415,27 @@ impl<'id> Port<'id> {
                 let Some(job) = self.job.as_mut() else {
                     return Ok(());
                 };
-                let matches = matches!(job.stage,Stage::Iterating(op)|Stage::Storing(op)|Stage::Stopping(op)if op==operation);
-                if !matches {
+                if job.stage.operation() != Some(operation) {
                     return Err(Fault::Stale.into());
                 }
                 job.epoch = epoch;
-                match (job.stage, outcome) {
-                    (Stage::Iterating(_), ps::Outcome::IterationEnd(1)) if job.drain.is_none() => {
-                        job.stage = Stage::ReadyStore;
-                    }
-                    (Stage::Stopping(_), _) => {
-                        let old = self.job.take().ok_or(Fault::Stale)?;
-                        observe(Event::HelloAdd(Self::output(
-                            old,
-                            operation,
-                            Status::ExistingNewer(outcome),
-                        )));
-                    }
-                    (_, ps::Outcome::StoreResult(raw)) => {
-                        let old = self.job.take().ok_or(Fault::Stale)?;
-                        observe(Event::HelloAdd(Self::output(
-                            old,
-                            operation,
-                            Status::Store(raw),
-                        )));
-                    }
-                    _ => {
-                        let old = self.job.take().ok_or(Fault::Stale)?;
-                        observe(Event::HelloAdd(Self::output(
-                            old,
-                            operation,
-                            Status::Local(outcome),
-                        )));
-                    }
+                let old = self.job.take().ok_or(Fault::Stale)?;
+                if matches!(outcome, ps::Outcome::IterationEnd(1))
+                    && old.drain.is_none()
+                    && let Stage::Iterating { message, .. } = old.stage
+                {
+                    self.job = Some(Job {
+                        stage: Stage::ReadyStore(message),
+                        ..old
+                    });
+                    return Ok(());
                 }
+                let status = match (&old.stage, outcome) {
+                    (Stage::Stopping(_), _) => Status::ExistingNewer(outcome),
+                    (_, ps::Outcome::StoreResult(raw)) => Status::Store(raw),
+                    _ => Status::Local(outcome),
+                };
+                observe(Event::HelloAdd(Self::output(old, operation, status)));
             }
             ps::Progress::Lost { .. } => observe(Event::Lost("peerstore general")),
             ps::Progress::ConnectRetry { error, .. } => {
@@ -539,7 +535,7 @@ impl<'id> Port<'id> {
             return Poll::Pending;
         }
         self.paused = None;
-        if self.maintain(now)? {
+        if self.maintain(now, observe)? {
             return Poll::Ready(Ok(()));
         }
         for off in 0..2 {

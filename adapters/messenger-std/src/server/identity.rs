@@ -235,7 +235,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         }
         if let Some(index) = self.signs.iter().position(|s| {
             s.as_ref()
-                .is_some_and(|s| matches!(&s.state, SignState::Crypto(signing) if matches!(signing.phase, SignPhase::Draft)))
+                .is_some_and(|s| matches!(s.state, SignState::Draft { .. }))
         }) {
             self.signs[index].as_mut().ok_or(Fault::Stale)?.state = SignState::Retiring {
                 original: None,

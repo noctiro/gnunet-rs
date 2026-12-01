@@ -2,9 +2,12 @@
 
 use crate::Application;
 use core::num::NonZeroU64;
-use gnunet_crypto::{Entropy, hash256};
+use gnunet_crypto::{
+    Entropy,
+    fingerprint::{Digest, View},
+};
 use gnunet_tcp_communicator_core::firmware::Outgoing;
-use gnunet_transport::direct::{Link, RoutingFrame, SendProgress, SendSpan};
+use gnunet_transport::direct::{Link, SendProgress, SendSpan};
 use gnunet_types::{Error, MonoInstant};
 
 /// The receipts requested for an original routed frame.
@@ -17,12 +20,12 @@ pub enum RoutingReceipt {
 }
 
 /// One original immutable DV frame offered to this carrier.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub struct RoutingOffer<'a> {
     /// Caller-owned identifier, exclusive until the requested receipts settle.
     pub id: NonZeroU64,
-    /// Structurally checked official DV input retained through admission.
-    pub frame: RoutingFrame<'a>,
+    /// Encoded official DV input lent from the same owner through admission.
+    pub frame: View<'a>,
     /// The receipts needed by the routing owner.
     pub receipt: RoutingReceipt,
 }
@@ -35,7 +38,7 @@ struct Ticket {
 
 #[derive(Clone, Copy)]
 enum Pending {
-    Borrowed { ticket: Ticket, digest: [u8; 32] },
+    Borrowed { ticket: Ticket, digest: Digest },
     Fragmented(Ticket),
 }
 
@@ -70,7 +73,7 @@ impl Routing {
         entropy: &mut impl Entropy,
         admit: &mut Option<impl FnOnce(Outgoing<'_>) -> Result<(), Error>>,
     ) -> Result<bool, Error> {
-        let Some(offer) = application.routing_offer(now)? else {
+        let Some(mut offer) = application.routing_offer(now)? else {
             return if self.pending.is_some() {
                 Err(Error::Conflict)
             } else {
@@ -88,7 +91,7 @@ impl Routing {
             return Err(Error::Conflict);
         }
         if let Some(Pending::Borrowed { digest, .. }) = self.pending
-            && hash256(offer.frame.bytes()) != digest
+            && offer.frame.fingerprint() != digest
         {
             return Err(Error::Conflict);
         }
@@ -100,14 +103,14 @@ impl Routing {
                 if self.pending.is_none() {
                     self.pending = Some(Pending::Borrowed {
                         ticket,
-                        digest: hash256(offer.frame.bytes()),
+                        digest: offer.frame.fingerprint(),
                     });
                 }
                 return Ok(false);
             }
         }
 
-        let result = link.send_routing(now, offer.frame, entropy, |message, span| {
+        let result = link.send_routing(now, &mut offer.frame, entropy, |message, span| {
             let outgoing =
                 if span == SendSpan::Final && ticket.receipt == RoutingReceipt::NativeWrite {
                     Outgoing::ObserveNative {
@@ -136,7 +139,7 @@ impl Routing {
                 } else {
                     Pending::Borrowed {
                         ticket,
-                        digest: hash256(offer.frame.bytes()),
+                        digest: offer.frame.fingerprint(),
                     }
                 });
                 return Err(Error::WouldBlock);

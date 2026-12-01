@@ -236,22 +236,22 @@ impl Driver {
             let step = (|| -> Result<bool, Failure> {
                 match class {
                     0 => {
-                        let before = actor.neighbours().count();
                         let times = owner.dv_times(scope)?;
                         let server = owner.dv_server(scope)?;
-                        match bridge.sync_neighbours(server, actor, times) {
-                            Ok(()) => {}
-                            Err(error) if temporary_bridge(&error) => return Ok(false),
-                            Err(error) => return Err(Box::new(error)),
-                        }
-                        let paths_changed = match bridge.sync_paths(server, actor, times) {
+                        let neighbours_changed = match bridge.sync_neighbours(server, actor, times)
+                        {
                             Ok(changed) => changed,
                             Err(error) if temporary_bridge(&error) => return Ok(false),
                             Err(error) => return Err(Box::new(error)),
                         };
-                        // Actual path publication may queue CORE/control work
-                        // even when the number of direct neighbours is stable.
-                        Ok(paths_changed || before != actor.neighbours().count())
+                        let paths_changed = match bridge.sync_paths(server, actor, times) {
+                            Ok(changed) => changed,
+                            Err(error) if temporary_bridge(&error) => {
+                                return Ok(neighbours_changed);
+                            }
+                            Err(error) => return Err(Box::new(error)),
+                        };
+                        Ok(paths_changed || neighbours_changed)
                     }
                     1 => {
                         let times = owner.dv_times(scope)?;
@@ -431,49 +431,14 @@ impl Driver {
         scope: &DvScope<'owner>,
         closing: bool,
     ) -> Result<bool, Failure> {
-        let count = actor.output_tokens().count();
-        if count == 0 {
+        let mut cursor = self.output;
+        let Some((token, progress)) = actor.next_output(&mut cursor) else {
+            return Ok(false);
+        };
+        if closing && progress == actor::OutputProgress::Ready {
             return Ok(false);
         }
-        // Cleanup remains available even while an ordinary target's head is
-        // awaiting its original native result. Do not park on a blocked later
-        // slot and depend on an unrelated future wakeup to find the ready head.
-        let start = self.output % count;
-        let mut terminal = None;
-        for (token, progress) in actor
-            .output_states()
-            .skip(start)
-            .chain(actor.output_states().take(start))
-        {
-            if matches!(
-                progress,
-                actor::OutputProgress::Finished | actor::OutputProgress::Retiring
-            ) {
-                terminal = Some((token, progress));
-                break;
-            }
-        }
-        let (token, progress) = if let Some(original) = terminal {
-            original
-        } else {
-            if closing {
-                return Ok(false);
-            }
-            let count = actor
-                .admissible_output_tokens()
-                .filter(|token| !bridge.output_staged(*token))
-                .count();
-            if count == 0 {
-                return Ok(false);
-            }
-            let token = actor
-                .admissible_output_tokens()
-                .filter(|token| !bridge.output_staged(*token))
-                .nth(self.output % count)
-                .ok_or(Error::Stale)?;
-            (token, actor::OutputProgress::Ready)
-        };
-        self.output = self.output.wrapping_add(1);
+        self.output = cursor;
         match progress {
             actor::OutputProgress::Finished => {
                 let _actual = bridge.finish_output(owner.dv_server(scope)?, actor, token)?;
@@ -483,7 +448,7 @@ impl Driver {
                 bridge.retire_output(owner.dv_server(scope)?, actor, token)?;
                 Ok(true)
             }
-            actor::OutputProgress::Ready if !closing && !bridge.output_staged(token) => {
+            actor::OutputProgress::Ready => {
                 let times = owner.dv_times(scope)?;
                 match bridge.queue_output(owner.dv_server(scope)?, actor, token, times) {
                     Ok(bridge::Queued::Staged | bridge::Queued::Retired) => Ok(true),

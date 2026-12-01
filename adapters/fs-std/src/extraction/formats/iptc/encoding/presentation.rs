@@ -6,14 +6,18 @@ mod geometry;
 mod page;
 mod tabs;
 
-use super::{C1Form, append_text, repertoire::Glyph, take, trim_leading_space};
+use super::{
+    append_text,
+    control::{Csi, MAX_CSI_BYTES, SequenceFormat},
+    repertoire::Glyph,
+    trim_leading_space,
+};
 use directions::{Cell, Direction as TextDirection, Directions, Kind as DirectionKind, Run};
 use document::Document;
-use geometry::{Layout, Path, Reflow, ScreenMotion};
+use geometry::{Axis, Boundary, Direction, Layout, Path, Reflow, ScreenMotion};
 use page::{Coordinate, Edit, Erasure, LineEdit, Page};
-use tabs::{Alignment, Axis, Direction, TabEdit, TabScope};
+use tabs::{Alignment, TabEdit, TabScope};
 
-const MAX_CSI_BYTES: usize = 32;
 const MAX_TAB_EDITS: usize = MAX_CSI_BYTES.div_ceil(2);
 
 pub(super) enum Effect {
@@ -23,10 +27,10 @@ pub(super) enum Effect {
     EraseWord,
     CancelGraphic,
     Instruction,
-    ControlString(C1Form),
-    ControlSequence,
+    PartialLine(LineOffset),
     Backspace,
     CarriageReturn,
+    NextLine,
     Index,
     ReverseIndex,
     CharacterTab,
@@ -37,20 +41,18 @@ pub(super) enum Effect {
 }
 
 impl Effect {
-    pub(super) fn project(
-        self,
-        input: &mut &[u8],
-        text: &mut Text<'_>,
-        table_character: impl FnOnce(TablePosition) -> Option<Glyph>,
-    ) -> Option<()> {
+    pub(super) fn project(self, input: &mut &[u8], text: &mut Text<'_>) -> Option<()> {
         if matches!(self, Self::CancelGraphic) {
             text.pending_graphic = None;
             return Some(());
         }
-        if matches!(self, Self::ControlSequence) {
-            return ControlSequence::read(input)?.apply(text, table_character);
-        }
         text.commit_graphic()?;
+        if matches!(
+            self,
+            Self::NextLine | Self::Index | Self::ReverseIndex | Self::LineTab | Self::FormFeed
+        ) {
+            text.require_baseline()?;
+        }
         match self {
             Self::Character(character) => return text.push(Glyph::Scalar(character)),
             Self::Discard => {}
@@ -63,13 +65,10 @@ impl Effect {
                 }
                 *input = &input[end + 1..];
             }
-            Self::ControlString(form) => consume_string(input, form)?,
-            Self::Backspace => text
-                .page()?
-                .position(Coordinate::Same, Coordinate::Backward(1))?,
-            Self::CarriageReturn => text
-                .page()?
-                .position(Coordinate::Same, Coordinate::Absolute(0))?,
+            Self::PartialLine(offset) => text.shift_partial_line(offset)?,
+            Self::Backspace => text.page()?.backspace()?,
+            Self::CarriageReturn => text.page()?.carriage_return()?,
+            Self::NextLine => text.page()?.next_line()?,
             Self::Index => text
                 .page()?
                 .position(Coordinate::Forward(1), Coordinate::Same)?,
@@ -84,7 +83,7 @@ impl Effect {
             Self::TabSet(axis) => text.page()?.tab_edit(TabEdit::Set(axis))?,
             Self::TabJustify => text.page()?.justify_to_tab()?,
             Self::FormFeed => text.document()?.form_feed()?,
-            Self::CancelGraphic | Self::ControlSequence => {}
+            Self::CancelGraphic => {}
         }
         Some(())
     }
@@ -113,18 +112,24 @@ impl Effect {
         })
     }
 
-    pub(super) fn iso6429(final_byte: u8, form: C1Form) -> Option<Self> {
+    pub(super) fn iso6429(final_byte: u8) -> Option<Self> {
         Some(match final_byte {
             b'D' => Self::Index,
-            b'E' => Self::Character('\n'), // NEL
+            b'E' => Self::NextLine,
             b'H' => Self::TabSet(Axis::Column),
             b'I' => Self::TabJustify,
             b'J' => Self::TabSet(Axis::Row),
             b'M' => Self::ReverseIndex,
             b'F' | b'G' | b'K' | b'L' | b'V' | b'W' => Self::Discard,
             b'T' => Self::CancelGraphic,
-            b'P' | b']' | b'^' | b'_' => Self::ControlString(form),
-            b'[' => Self::ControlSequence,
+            _ => return None,
+        })
+    }
+
+    pub(super) fn teletex(final_byte: u8) -> Option<Self> {
+        Some(match final_byte {
+            b'K' => Self::PartialLine(LineOffset::Down),
+            b'L' => Self::PartialLine(LineOffset::Up),
             _ => return None,
         })
     }
@@ -158,13 +163,20 @@ enum DirectionControl {
     Close(DirectionKind),
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum LineOffset {
+    Down,
+    Up,
+}
+
 pub(super) struct Text<'a> {
     out: &'a mut String,
     limit: usize,
     input_bytes: usize,
     document: Option<Document>,
     directions: Directions,
-    // ISO-IR 77 can cancel or repeat the preceding graphic before it is written.
+    line_offset: Option<LineOffset>,
+    // ISO 6429 can cancel or repeat the preceding graphic before it is written.
     pending_graphic: Option<Glyph>,
 }
 
@@ -177,6 +189,7 @@ impl<'a> Text<'a> {
             input_bytes,
             document: None,
             directions: Directions::default(),
+            line_offset: None,
             pending_graphic: None,
         }
     }
@@ -216,6 +229,11 @@ impl<'a> Text<'a> {
     }
 
     fn push(&mut self, glyph: Glyph) -> Option<()> {
+        if self.line_offset.is_some()
+            && matches!(glyph, Glyph::Scalar(character) if is_line_break(character))
+        {
+            return None;
+        }
         match glyph {
             Glyph::Scalar(character) if self.document.is_none() => {
                 append_text(self.out, character, self.limit)
@@ -234,6 +252,9 @@ impl<'a> Text<'a> {
 
     pub(super) fn push_utf8(&mut self, text: &str) -> Option<()> {
         self.commit_graphic()?;
+        if self.line_offset.is_some() && text.chars().any(is_line_break) {
+            return None;
+        }
         if let Some(document) = &mut self.document {
             let run = self.directions.active();
             for character in text.chars() {
@@ -260,6 +281,7 @@ impl<'a> Text<'a> {
 
     pub(super) fn finish(mut self) -> Option<&'a [u8]> {
         self.commit_graphic()?;
+        self.require_baseline()?;
         if self.directions.active() != Run::PLAIN {
             return None;
         }
@@ -267,6 +289,38 @@ impl<'a> Text<'a> {
             Some(document) => document.render(self.out, &self.directions),
             None => (!self.out.is_empty()).then_some(self.out.as_bytes()),
         }
+    }
+
+    pub(super) fn require_baseline(&self) -> Option<()> {
+        self.line_offset.is_none().then_some(())
+    }
+
+    pub(super) fn control_sequence(
+        &mut self,
+        sequence: &Csi,
+        table_character: impl FnOnce(TablePosition) -> Option<Glyph>,
+    ) -> Option<()> {
+        let (format, arguments, final_byte) = sequence.parts();
+        match format {
+            SequenceFormat::Iso6429 => {
+                ControlSequence::parse(arguments, final_byte)?.apply(self, table_character)
+            }
+            SequenceFormat::Teletex => {
+                self.commit_graphic()?;
+                validate_teletex(arguments, final_byte)
+            }
+        }
+    }
+
+    fn shift_partial_line(&mut self, offset: LineOffset) -> Option<()> {
+        // T.61 §3.3.2: an opposite shift closes the offset on the same line.
+        // Plain text preserves the graphics without the vertical styling.
+        self.line_offset = match self.line_offset {
+            None => Some(offset),
+            Some(open) if open != offset => None,
+            Some(_) => return None,
+        };
+        Some(())
     }
 
     fn page(&mut self) -> Option<&mut Page> {
@@ -320,24 +374,35 @@ impl<'a> Text<'a> {
     }
 }
 
-fn consume_string(input: &mut &[u8], form: C1Form) -> Option<()> {
-    // ECMA-48 control strings end in ST, represented by the same C1 form as
-    // the start. None of the control-string payload belongs to the text.
-    loop {
-        match take(input)? {
-            0x9c if form == C1Form::Raw => return Some(()),
-            0x1b if form == C1Form::Escaped => return (take(input)? == b'\\').then_some(()),
-            0x20..=0x7e | 0x08..=0x0d | 0xa0..=0xff => {}
-            _ => return None,
-        }
+fn is_line_break(character: char) -> bool {
+    matches!(
+        character,
+        '\x0a'..='\x0d' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+fn validate_teletex(arguments: &[u8], final_byte: u8) -> Option<()> {
+    // Basic T.61 §3.3.3 and Annex D. The page and rendition attributes
+    // are physical presentation settings and do not change the text.
+    if final_byte == b'm' {
+        return arguments
+            .split(|&byte| byte == b';')
+            .all(|parameter| matches!(parameter, b"" | b"0" | b"4"))
+            .then_some(());
     }
+    let parameter = arguments.strip_suffix(b" ")?;
+    matches!(
+        (final_byte, parameter),
+        (b'J', b"" | b"0" | b"1") | (b'K', b"" | b"0") | (b'L', b"" | b"0" | b"1" | b"2" | b"3")
+    )
+    .then_some(())
 }
 
 enum ControlSequence {
     Rendition,
     Viewport,
     Page(Coordinate),
-    PageHome(usize),
+    Boundary(Axis, Boundary, usize),
     Position {
         row: Coordinate,
         column: Coordinate,
@@ -345,6 +410,7 @@ enum ControlSequence {
     ScreenMotion(ScreenMotion, usize),
     Layout(Layout, Reflow),
     Path(Path, Reflow),
+    ImplicitDirection(Direction),
     Cells(Edit),
     Lines(LineEdit),
     EraseLine(Erasure),
@@ -363,20 +429,25 @@ enum ControlSequence {
 }
 
 impl ControlSequence {
-    fn read(input: &mut &[u8]) -> Option<Self> {
-        let end = input
-            .iter()
-            .take(MAX_CSI_BYTES)
-            .position(|byte| (0x40..=0x7e).contains(byte))?;
-        let (arguments, rest) = input.split_at(end);
-        let (&final_byte, rest) = rest.split_first()?;
-        *input = rest;
+    fn parse(arguments: &[u8], final_byte: u8) -> Option<Self> {
         if let Some(argument) = arguments.strip_suffix(b" ") {
             return Some(match final_byte {
                 b'P' => Self::Page(Coordinate::Absolute(number(argument, 1)?.checked_sub(1)?)),
                 b'Q' => Self::Page(Coordinate::Forward(number(argument, 1)?)),
                 b'R' => Self::Page(Coordinate::Backward(number(argument, 1)?)),
-                b'i' => Self::PageHome(number(argument, 0)?.checked_sub(1)?),
+                b'U' | b'V' | b'i' | b'j' => {
+                    let axis = if matches!(final_byte, b'U' | b'V') {
+                        Axis::Column
+                    } else {
+                        Axis::Row
+                    };
+                    let boundary = if matches!(final_byte, b'U' | b'i') {
+                        Boundary::Home
+                    } else {
+                        Boundary::Limit
+                    };
+                    Self::Boundary(axis, boundary, number(argument, 0)?.checked_sub(1)?)
+                }
                 b'S' => {
                     let (layout, reflow) = pair(argument, Some((0, 0)))?;
                     Self::Layout(
@@ -445,6 +516,11 @@ impl ControlSequence {
                 (b']', 2) => DirectionControl::Open(TextDirection::Right),
                 _ => return None,
             }));
+        }
+        if final_byte == b'^' {
+            return Some(Self::ImplicitDirection(Direction::implicit(number(
+                first, 0,
+            )?)?));
         }
         let count = number(first, 1)?;
         let tab = |axis, direction| Self::Tab {
@@ -515,7 +591,6 @@ impl ControlSequence {
             // serializes all pages, so it requires no viewport state.
             Self::Rendition | Self::Viewport => return Some(()),
             Self::Page(coordinate) => return text.document()?.move_to(coordinate),
-            Self::PageHome(row) => return text.document()?.set_home(row),
             Self::Direction(control) => return text.direction_control(control),
             Self::Layout(layout, reflow) => {
                 text.direction_inactive()?;
@@ -540,6 +615,10 @@ impl ControlSequence {
         match self {
             Self::Position { row, column } => page.position(row, column)?,
             Self::ScreenMotion(motion, count) => page.move_on_screen(motion, count)?,
+            Self::Boundary(axis, boundary, position) => {
+                page.set_boundary(axis, boundary, position)?
+            }
+            Self::ImplicitDirection(direction) => page.select_implicit_direction(direction)?,
             Self::Cells(edit) => page.edit_cells(edit)?,
             Self::Lines(edit) => page.edit_lines(edit)?,
             Self::EraseLine(erasure) => page.erase_line(erasure)?,
@@ -569,7 +648,6 @@ impl ControlSequence {
             Self::Rendition
             | Self::Viewport
             | Self::Page(_)
-            | Self::PageHome(_)
             | Self::Repeat(_)
             | Self::Direction(_)
             | Self::Layout(..)
@@ -650,6 +728,61 @@ mod tests {
         );
         let ambiguous = Encoding::declared(b"\x1b!C\x1b)A\x1b*J");
         assert!(ambiguous.decode(b"line\x1c#", &mut text, 32).is_none());
+    }
+
+    #[test]
+    fn encoded_line_boundaries_and_advance_control_the_original_cursor() {
+        let escaped = Encoding::declared(b"\x1b\"C");
+        let mut text = String::new();
+        for (input, expected) in [
+            (b"AB\x1b[2 U\rxy\x1bEZ".as_slice(), "Axy\n Z"),
+            (b"AB\x1b[3 VCD", "ABD"),
+            (b"\x1b[3 V\x1b[1^\rAB\x08C\x1bED", "CA\n  D"),
+            (b"one\x1bEtwo\x1b[1;1H\x1b[2 U\x1b[Lx", "x\none\ntwo"),
+        ] {
+            assert_eq!(
+                escaped.decode(input, &mut text, 64),
+                Some(expected.as_bytes()),
+                "{input:?}"
+            );
+        }
+
+        let raw = Encoding::declared(b"\x1b\"C");
+        assert_eq!(
+            raw.decode(b"A\x9b3 U\rB\x85C", &mut text, 64),
+            Some(b"A B\n  C".as_slice()),
+        );
+        for input in [
+            b"A\x1b[ U".as_slice(),
+            b"A\x1b[0 V",
+            b"A\x1b[2 G",
+            b"A\x1b[3 U\x1b[2 V",
+            b"A\x1b[2 V\x1b[3 U",
+            b"A\x1b[2 V\x1b[3G",
+            b"A\x1b[2 V\tB",
+            b"A\x1b[2^B",
+            b"A\x1b[1^\rB",
+        ] {
+            assert!(escaped.decode(input, &mut text, 64).is_none(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_page_boundaries_apply_to_motion_and_form_feed() {
+        let encoding = Encoding::declared(b"\x1b\"C");
+        let mut text = String::new();
+        assert_eq!(
+            encoding.decode(b"a\x1b[2 i\x1b[2 j\x0cb", &mut text, 64),
+            Some(b"a\x0c\n b".as_slice()),
+        );
+        for input in [
+            b"a\x1b[1 j\x1bEb".as_slice(),
+            b"\x1b[1 j\x1bEb",
+            b"a\x1b[2 j\x1b[3;1Hb",
+            b"a\x1b[2 i\x1b[1 j",
+        ] {
+            assert!(encoding.decode(input, &mut text, 64).is_none(), "{input:?}");
+        }
     }
 
     #[test]

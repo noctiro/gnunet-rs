@@ -9,8 +9,12 @@ mod history;
 mod local_history;
 mod request;
 pub use bootstrap::ServiceBootstrap;
-pub use history::ServiceHistoryItem;
-pub use local_history::ServiceLocalOriginal;
+#[cfg(feature = "alloc")]
+pub use bootstrap::ServiceBootstrapOriginal;
+#[cfg(feature = "alloc")]
+pub use history::ServiceDetachedAnswer;
+pub use history::{ServiceHistoryItem, ServiceRequestAnswer};
+pub use local_history::{ServiceLocalHistory, ServiceLocalHistoryMatch, ServiceLocalOriginal};
 pub use request::{ServiceRequestAuthority, ServiceRequestOriginal};
 
 /// Read-only current graph frontier for actual daemon IPC responses; this is
@@ -90,7 +94,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             };
         }
         if room
-            .nodes
+            .history
             .iter()
             .any(|(_, n)| n.origin.live(self.instance) == Some(source))
         {
@@ -102,7 +106,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             s.id == id
                 && s.public != public
                 && s.phase != SessionPhase::Completed
-                && s.successor.is_none()
+                && s.transition.is_none()
         }) {
             return Err(Fault::Conflict.into());
         }
@@ -152,7 +156,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 s.id == id
                     && s.public != public
                     && s.phase != SessionPhase::Completed
-                    && s.successor.is_none()
+                    && s.transition.is_none()
             })
         {
             return Err(Fault::Conflict.into());
@@ -179,36 +183,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             previous: row.last_message,
             epoch: row.current_epoch,
         })
-    }
-    /// Authorize an actual peer REQUEST's original verified member session
-    /// against the requested retained original node. This is only a history
-    /// read decision, never a source or signature constructor.
-    pub fn service_request_may_read(
-        &self,
-        room: Room<'id>,
-        request: &Hash,
-        target: &Hash,
-    ) -> Result<bool, Error> {
-        if self.mode != Mode::Service {
-            return Err(Error::Permission);
-        }
-        let row = self.rooms.get(self.check_room(room)?)?;
-        let req = row
-            .nodes
-            .get(row.find_node(request).ok_or(Fault::NotFound)?)?;
-        if req.kind != wire::envelope::Kind::REQUEST {
-            return Err(Error::Permission);
-        }
-        if !matches!(req.body(&self.frames)?, wire::body::Body::Request { hash } if hash == target)
-        {
-            return Err(Error::AttributionConflict);
-        }
-        let member = req.auth.and_then(|a| a.session).ok_or(Fault::NotReady)?;
-        let node = row
-            .nodes
-            .get(row.find_node(target).ok_or(Fault::NotFound)?)?;
-        Ok(crate::graph::epoch_kind(node.kind)
-            || crate::graph::known(row.sessions.get(member)?, node))
     }
     /// Release a local room's signer lease after its original PILS jobs actually
     /// quiesced and every corresponding Core operation has been retired. This
@@ -248,7 +222,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             if m.public == public
                 && m.id == id
                 && m.phase == SessionPhase::Active
-                && m.successor.is_none()
+                && m.transition.is_none()
             {
                 if selected.is_some() {
                     return Err(Fault::Conflict.into());

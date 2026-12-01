@@ -1,4 +1,4 @@
-service vendor.gnunet-node /vendor/bin/gnunet-node --state-directory /data/vendor/gnunet/state --ipc-directory /data/vendor/gnunet/ipc --outbound-tcp@NAT_HELPER_ARGUMENTS@
+service vendor.gnunet-node /vendor/bin/gnunet-node --state-directory /data/vendor/gnunet/state --ipc-directory /data/vendor/gnunet/ipc --outbound-tcp --no-dns@NAT_HELPER_ARGUMENTS@
     class late_start
     user vendor_gnunet
     group vendor_gnunet inet

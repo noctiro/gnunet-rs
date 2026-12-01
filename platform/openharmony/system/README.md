@@ -85,9 +85,9 @@ native services start. Init's process-start status is not this readiness
 receipt. The product must arrange stdout/stderr collection and observe the
 actual node result; this recipe does not configure a console or invent a
 system-ability readiness notification. Choose outbound TCP for a listener-free
-peer profile, or the explicit listening endpoints in the image policy. Raw
-resolver endpoints are optional explicit inputs, not automatically derived
-from a tunnel or encrypted DNS setting.
+peer profile, or the explicit listening endpoints in the image policy. Set
+`dns_servers` to provide numeric upstream endpoints. Omitting the list or
+leaving it empty disables upstream DNS.
 
 ## Stop, restart and recovery
 

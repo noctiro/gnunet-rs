@@ -19,7 +19,10 @@ PEERSTORE record expiration remain unsigned metadata; signature verification
 cannot promote them into authenticated claims or prove address reachability.
 
 With `alloc`, each admitted communicator ADD receives a private `AddressLease`,
-including identical ADDs with the same wire address id. `Certificate` retains one
+including identical ADDs with the same wire address id. Duplicate leases count
+toward the original quotas and share address bytes. Local records enumerate in
+admission order; the aggregate stores unique URIs in canonical HELLO order for
+PILS FEED and public HELLO encoding. `Certificate` retains one
 immutable purpose29 offer and its original signature/commit phases. Its host
 supplies a durably reserved generation timestamp and port outcomes. Unknown commit outcomes retain the original candidate and block fresh effects
 until explicit recovery. Cache expiry preserves the original forecast, including
@@ -35,8 +38,9 @@ a new member's projection, and aggregate HELLO renewal without re-signing every
 purpose29 value. The separate `current` view remains history for withdrawal and
 does not grant publication authority on its own.
 
-`own_hello::HelloCandidate` reuses the common binary HELLO encoder and explicit
-normal v0.29.1 signature profile. That profile authenticates metadata only. Preparing or verifying a candidate performs no I/O or storage. A known committed
+`own_hello::HelloCandidate` prepares one binary HELLO frame from the canonical set
+and attaches the verified signature in place. Both operations are pure. The
+normal v0.29.1 signature profile authenticates metadata only. A known committed
 nonempty candidate exposes a finite12-hour renewal deadline anchored to its
 original preparation; Writing/Unknown do not authorize a replacement. This also
 covers FOREVER communicator forecasts. An empty managed
@@ -60,15 +64,31 @@ peer CONNECT. Expiry, last-route loss and physical owner loss retire old state. 
 generated without-FC controls use an actually fitting route and are not privately
 fragmented. An unusable first route cannot starve a later fitting one.
 
-Each outgoing original owns immutable zeroizing payload. Fragmented originals
-keep their8-byte message UUID and offset across MTU changes; each1214 attempt
-gets a fresh16-byte ACK UUID. Cached1216 retries may reuse their ACK UUID. Local
-opaque MIDs identify separate communicator handoffs. Storage/entropy/metadata/counters and the first local
-CORE credit are preflighted before committing a fragment. Exactly one SEND_OK is
-returned per admitted original, never as proof of remote delivery. Closing its
-CORE owner cancels its not-yet-admitted attempts even after credit was returned. Already admitted attempts may still reach the peer. Original communicator,
-peer/qid/route generation/MID remain authoritative for1210; retired/duplicate old
-callbacks cannot give a replacement credit or tear it down.
+Each outgoing original owns immutable zeroizing payload. One reserved SEND
+prefix per queued job lets a whole direct handoff move the original allocation
+into the output frame. Fragmented and acknowledged sends keep their original
+payload until settlement. The same zeroizing frame owner passes from the engine
+to the native write queue.
+
+Fragmented originals keep their 8-byte message UUID and offset across MTU
+changes. Each 1214 attempt gets a fresh 16-byte ACK UUID; a 1216 retry may reuse
+its UUID. Remote ACKs match the original peer and a retained attempt UUID,
+independently of the arrival queue. Each outstanding span retains up to four
+attempt UUIDs with their original byte ranges. Storage, entropy, counters and
+the first local CORE credit are preflighted before a fragment is committed.
+Each admitted CORE send returns one SEND_OK as local credit.
+
+Default-ordered sends wait for the first pass of earlier originals from the
+same CORE submitter to the same peer. Waiting for a remote ACK does not keep
+that gate closed after the first pass. A partially staged fragment train
+without remote ACK coverage holds other unfragmented, flow-controlled jobs
+for that peer until its first pass ends, it retires or it starts tracking
+remote coverage.
+
+Closing a CORE owner cancels its attempts that have not been admitted, even
+after credit was returned. Admitted attempts may still reach the peer.
+The original communicator, peer, queue generation and MID govern each 1210
+callback. Remote ACK settlement does not transfer that callback to another send.
 
 A direct Actor transfer records Job retirement separately from normal
 first-pass completion. If that Job retires after only a prefix was sent, every
@@ -94,6 +114,14 @@ without committing any queue metadata or creating a wire ACK. That original MQ
 can continue, including other peers; a valid update or DOWN/recreation recovers. These overflow/mode boundaries deliberately avoid the reference C implementation's
 native modulo `q_capacity += q_len`; they do not claim stepwise wrap equivalence.
 
+Peer, route, pending job, reassembly and send callback metadata grow on
+admission within their configured limits. Admitting a send reserves enough
+history to retire the callback without allocating. The bounded history evicts
+in completion order, independently of send order. Output slots are reserved at
+startup so control traffic and teardown can queue frames without growing the
+output table. An empty Job queue releases capacity above its small initial
+reservation.
+
 ## Receiving and flow control
 
 Receive reassembly is bounded globally, per peer and by declared body+bitmap
@@ -106,6 +134,11 @@ payload. Complete payloads retained for CORE capacity own only their final
 original communicator FC token. Partial-fragment1203 callbacks and1217 attempt
 ACKs remain distinct and assert neither complete assembly nor delivery. Original, reassembly and Held bodies wipe on release, expiry, link loss or
 owner teardown.
+
+CORE receive fanout prepares one immutable RECV frame before admitting all
+recipients. Each original connection retains its own queue entry and credit
+receipt. With multiple recipients the frame bytes are shared and wiped when the
+last owner releases them.
 
 ACK parsing accepts the entire legal nonempty u16 extent (up to2730 entries of
 24bytes), independent from the engine's bounded64-entry pending/batching policy. Each entry preserves its opaque UUID and BE64 delay; the BE32 prefix is a counter,
@@ -139,6 +172,10 @@ a particular new operation. Communicator acknowledgements preserve their exact
 original owner/token. Snapshots expose bounded resource counts and a last remote
 drop reason without retaining payload or keys.
 
+Receive receipts and pending reliability ACKs allocate as they are admitted.
+The engine prepares all recipient frames before publishing a fanout or charging
+receive credit. A receipt with one CORE recipient keeps that recipient inline.
+
 Official CORE SEND permits65495 inner bytes. The48-byte outgoing communicator
 prefix and88-byte incoming prefix have distinct limits65487/65447. Fragment sizing
 fits both IPC envelopes; complete CORE sends65488..65495 are supported. The normal C public incoming allocator narrows its total size to u16 without an
@@ -147,9 +184,10 @@ boundary is source evidence, not a claimed successful oversized C API operation.
 
 ## Unreliable delivery
 
-Unreliable originals live in the private outbound owner rather than a C fragment
-tree. One immutable zeroizing body plus a bounded settled-byte bitmap supports
-flat retransmission and MTU changes. A retransmitted1214 uses fresh attempt UUID
+The outbound owner retries spans of one immutable zeroizing body. Settlement
+keeps a prefix until a new span starts after it. The send preflight then reserves
+a bounded bitmap, so acknowledgements can settle in any order without allocating.
+A retransmitted1214 uses fresh attempt UUID
 with stable original message UUID. Cached1216 may retain its UUID; a delayed ACK
 for the whole box can still confirm the same original after it changes to
 fragments. Once fragmented, it stays fragmented if MTU grows. ACKs match the
@@ -168,12 +206,14 @@ keeps its existing admission order.
 
 Remote metadata has a global `Limits.messages` bound, at most four delayed UUID
 aliases per span, per-peer quota min(32,ceil(messages/2)) and per-original quota
-min(8,ceil(messages/4)). A full original quota still permits due retries; it must
-not turn a missing ACK into an unrecoverable fresh-fragment stall. Other originals
+min(8,ceil(messages/4)). New records reserve slots during transmit preflight.
+The empty table retains at most one peer's worth of slots for reuse. A full
+original quota still permits due retries, so a missing ACK cannot stall fresh
+fragments indefinitely by filling that quota. Other originals
 and peers retain remote-record space within these quotas. This does not isolate
 shared payload/job budgets: callers may still exhaust those shared bounds. Pending original bodies obey the payload budget. Outgoing
 settled-byte bitmaps are a separate metadata class bounded by messages*8192 bytes;
-`retry_bitmap_bytes` reports current bytes. This avoids a circular wait
+`retry_bitmap_bytes` reports the currently allocated bitmap bytes. This avoids a circular wait
 when payload reservations fill their budget before first admission. Incoming
 assembly bitmaps retain their original shared receive budget. Other metadata is
 reserved separately, and none of these logical budgets is an exact RSS bound.
@@ -222,10 +262,13 @@ unsupported candidates and permanently oversized addresses; temporary output
 pressure retains its original position. Retry delays are local Rust policy, not
 C scheduler compatibility requirements.
 
-The fixed suggestion table has its own bound from `Limits::peers`. Refusing a
-request at this bound retires only the submitting MQ; allocator or storage
-failures keep their distinct supervision causes. Old/foreign discovery callbacks
-are rejected before advancing logical time for another current request.
+The suggestion table grows on demand up to its own `Limits::peers` bound.
+Each poll checks the earliest due request. A connected peer stops receiving new
+leases; loss of the final path starts a fresh search. An in-flight
+lease can settle across these transitions without carrying its old cursor or
+backoff into the fresh search. Refusing a request at the bound retires only the
+submitting MQ; allocator or storage failures have distinct supervision causes.
+Old or foreign discovery callbacks are rejected before advancing logical time.
 
 ## Validation signing
 
@@ -252,10 +295,34 @@ The noalloc `dv` module implements current1218 learn and1219 box framing:
 XChaCha nonce,104-byte plaintext prefix, and exact purposes37/36/30. Structural
 views grant no authenticity. `Learn::verify` verifies the initiator and every
 hop against predecessor/successor/challenge binding; `Plaintext::verify_signature`
-still requires a separate successful AEAD operation before attribution. Forwarding preserves encapsulation/nonce/MAC/ciphertext/orig_size and bounds all
-skipped hops, slicing ciphertext from the received frame length.
+still requires a separate successful AEAD operation before attribution. Forwarding
+preserves encapsulation, nonce, MAC, ciphertext and `orig_size`; it locates the
+ciphertext using the received frame length. With `alloc`, forwarding an owned
+BOX moves only the header over the skipped hops. A direct job can move the same
+allocation into SEND when it has prefix space and fits the byte budget. Jobs
+charge retained capacity beyond one fixed SEND prefix; tighter budgets can
+admit a compact copy if the original allocation does not fit.
 
-`dv::routes` uses caller-owned fixed directories and opaque instance/serial IDs. Signed remote monotime, monotonic local scheduling and UTC are separate concepts. Own returned routes require a matching actually-written live discovery nonce;
+A DV BOX can bypass flow control while keeping ordinary fragmentation and
+resource limits. A direct transfer becomes collectable after its Job ends and
+its last native chunk retires. Write coverage and remote acknowledgement remain
+separate.
+
+`Engine::dv_direct_queue_view` observes eligible queue leases at a validated
+monotonic sample. A completed observation can be reused until a queue changes
+or its first deadline passes. Ingress and send admission still check the full
+original lease.
+
+`dv::routes` uses stable caller-owned slots and opaque instance/serial IDs.
+`Routes::new` uses inline paths and requires no heap. With `alloc`,
+`Routes::new_compact` allocates path capacity by hop count on admission and
+releases it on retirement. Its destination index stores slot numbers and finds
+the peer's alternatives without scanning the route table. An indexed
+observation can also yield one preferred eligible route per peer in order.
+Both backings use the same ranking, generation and expiration rules.
+
+Signed remote monotime, monotonic local scheduling and UTC are separate
+concepts. Own returned routes require a matching actually-written live discovery nonce;
 passive signed paths remain unconfirmed and have no fabricated RTT. Replay-source
 loads and STORE results are explicit matching generation-bound barriers before
 passive path admission. A newer pending or committed source watermark only gates
@@ -315,6 +382,32 @@ priority0 and BOX priority1.
 
 ## Virtual paths
 
+Each known peer can hold one installed virtual path. Its monotonic deadline
+gates reachability and new sends. The original handle can still withdraw an
+expired path; replacement or source retirement makes that handle stale.
+
+The receive, transmit and callback tables grow on admission within the
+configured limits. Retiring the DV source releases empty tables. Direct
+communicator receipts retain their original message and queue identity even
+after the ordinary attempt history expires. Each fragment uses its parent
+transfer's queue identity. A drained receipt table releases excess capacity;
+without a DV source it releases the entire allocation.
+
+Each path supplies its inner MTU and BOX overhead together. The Engine stages
+the inner frame with BOX and communicator prefix space when its byte budget
+allows, charging the full allocation capacity. The Actor can take that
+allocation on admission. A refusal preserves the frame, stream position and
+original deadline. Admission releases only staging; the retryable Job and
+remote acknowledgement record remain separate.
+
+The selector prefers the oldest eligible control frame. For ordinary frames it
+considers the first live frame for each source, submitter and target, and picks
+the oldest eligible head. Refusing a head leaves its stream blocked. Admission,
+cancellation or expiry advances the stream without waiting for Actor receipts.
+Only staged frames participate in selection. An admitted attempt keeps its
+slot until the original callback settles; a handle from an earlier use of
+that slot cannot admit, discard or settle its replacement.
+
 Virtual path reachability follows the same installation lifetime as its
 transmit path. Withdrawing the final path removes only that source/peer's virtual
 visibility and refreshes the original CORE/payload gate immediately. The Engine
@@ -323,9 +416,10 @@ withdrawal; a slot refusal leaves the original path intact. Later allocation
 failure during refresh encoding still returns the original error with
 reachability revoked, for source retirement; this is not an all-allocation
 transaction guarantee. An eligible same-peer replacement installs the new path
-atomically, marks old staged/admitted attempts canceled and preserves the live
-CORE connection, existing Jobs and their original deadlines. Original Actor
-claims and callbacks remain tied to the old path and retire on their own owners. Signed inverse paths remain passive; installation does not invent a local probe.
+atomically, cancels old staged attempts and preserves the live CORE connection,
+existing Jobs and their original deadlines. Admitted attempts keep their
+original path and callback ownership. Signed inverse paths remain passive;
+installation does not invent a local probe.
 
 Standard1217 reliability acknowledgements also use current virtual carriers for
 ultimate peers with no physical communicator queue. Batching considers currently

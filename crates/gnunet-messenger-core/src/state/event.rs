@@ -1,6 +1,6 @@
 use super::{Event, OperationBinding, OperationPhase};
 use crate::{
-    Brand, Contact, Error, Hash, KeyPhase, MessagePhase, Room, RoomPhase, SessionPhase, ShortHash,
+    Brand, ContactId, ContactKey, Error, Hash, KeyPhase, MessagePhase, Room, RoomPhase, SessionPhase, ShortHash,
     Slot,
 };
 use gnunet_types::Error as Fault;
@@ -22,14 +22,14 @@ pub(crate) enum QueuedEvent {
         member: Slot,
         phase: SessionPhase,
     },
-    ContactChanged(Slot),
+    ContactChanged(ContactKey),
     MessageChanged(Slot, Hash, MessagePhase),
     ServicePeerMiss {
         room: Slot,
         members_before: usize,
     },
     Missing(Slot, Hash),
-    SubscriptionChanged(Slot, Slot, ShortHash),
+    SubscriptionChanged(Slot, ContactKey, ShortHash),
     EpochChanged(Slot, Hash),
     KeyChanged(Slot, Hash, ShortHash, KeyPhase),
     OperationChanged {
@@ -59,8 +59,8 @@ impl QueuedEvent {
         };
         let room =
             |handle: Room<'id>| local(handle == brand.room_id(handle.slot)).map(|()| handle.slot);
-        let contact = |handle: Contact<'id>| {
-            local(handle == brand.contact_id(handle.slot)).map(|()| handle.slot)
+        let contact = |handle: ContactId<'id>| {
+            local(handle.core == brand).map(|()| handle.key)
         };
         Ok(match event {
             Event::SourceAttached(s) => {

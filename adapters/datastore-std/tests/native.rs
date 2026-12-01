@@ -90,7 +90,7 @@ fn status(code: i32) -> Result<Vec<u8>, ProtocolError> {
     Ok(bytes)
 }
 async fn progress<'a>(
-    client: &mut Client<'a, '_, '_>,
+    client: &mut Client<'a, '_>,
     until: Instant,
 ) -> Result<Step<'a>, Box<dyn std::error::Error>> {
     match client.drive(Some(until)).await? {
@@ -99,7 +99,7 @@ async fn progress<'a>(
     }
 }
 async fn written<'a>(
-    client: &mut Client<'a, '_, '_>,
+    client: &mut Client<'a, '_>,
     operation: pure::Operation<'a>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let until = Instant::now() + Duration::from_secs(2);
@@ -116,7 +116,7 @@ async fn written<'a>(
     }
 }
 async fn result<'a>(
-    client: &mut Client<'a, '_, '_>,
+    client: &mut Client<'a, '_>,
     operation: pure::Operation<'a>,
 ) -> Result<Taken<'a>, Box<dyn std::error::Error>> {
     let until = Instant::now() + Duration::from_secs(2);
@@ -140,11 +140,9 @@ fn actual_zero_written_cancel_keeps_same_connection_usable() -> TestResult {
         .block_on(async {
             let (socket, listener) = Socket::bind()?;
             let mut instance = pure::Instance::new();
-            let mut a = [0; 512];
-            let mut b = [0; 512];
-            let mut slots = [pure::Slot::new(&mut a), pure::Slot::new(&mut b)];
+            let mut slots = [pure::OwnedSlot::new(), pure::OwnedSlot::new()];
             let mut reservations = [pure::ReservationSlot::default(); 1];
-            let core = pure::Client::new(
+            let core = pure::OwnedClient::new(
                 &mut instance,
                 &mut slots,
                 &mut reservations,
@@ -220,9 +218,8 @@ fn actual_zero_written_cancel_keeps_same_connection_usable() -> TestResult {
 fn partial_io_dropped_wait_and_owned_reply_capacity_preserve_originals() -> TestResult {
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let (socket,listener)=Socket::bind()?;
-        let mut instance=pure::Instance::new(); let mut a=[0;512]; let mut b=[0;512];
-        let mut slots=[pure::Slot::new(&mut a),pure::Slot::new(&mut b)]; let mut reservations=[];
-        let core=pure::Client::new(&mut instance,&mut slots,&mut reservations,pure::Limits { max_pending:2,max_frame_bytes:512,..pure::Limits::default() })?;
+        let mut instance=pure::Instance::new(); let mut slots=[pure::OwnedSlot::new(), pure::OwnedSlot::new()]; let mut reservations=[];
+        let core=pure::OwnedClient::new(&mut instance,&mut slots,&mut reservations,pure::Limits { max_pending:2,max_frame_bytes:512,..pure::Limits::default() })?;
         let mut client=Client::new(core,socket.source(),limits(7,1))?;
         let key=[11;64]; let body=[0xb7;131]; let request=Request::Put(value(&key,&body,0));
         let put=client.submit(request,None,Timeout(5_000_000))?;
@@ -275,11 +272,9 @@ fn lost_mutation_is_not_replayed_reservation_expires_and_drop_has_no_ack() -> Te
         .block_on(async {
             let (socket, listener) = Socket::bind()?;
             let mut instance = pure::Instance::new();
-            let mut a = [0; 512];
-            let mut b = [0; 512];
-            let mut slots = [pure::Slot::new(&mut a), pure::Slot::new(&mut b)];
+            let mut slots = [pure::OwnedSlot::new(), pure::OwnedSlot::new()];
             let mut reservations = [pure::ReservationSlot::default(); 1];
-            let core = pure::Client::new(
+            let core = pure::OwnedClient::new(
                 &mut instance,
                 &mut slots,
                 &mut reservations,

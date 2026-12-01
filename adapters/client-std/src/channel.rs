@@ -7,7 +7,7 @@ use crate::{
 };
 use gnunet_service_runtime::{
     clock::{ClockSubscription, RuntimeClock},
-    framing::{Framed, Limits},
+    framing::{Framed, Limits, ReceiveStorage},
 };
 use gnunet_types::Error as ProtocolError;
 use std::{
@@ -180,6 +180,17 @@ impl<Origin: Copy> Channel<Origin> {
     /// Poll one retained original connection attempt, including its source timer.
     /// Calling while already attached does not replace that physical owner.
     pub fn poll_connect(&mut self, cx: &mut Context<'_>) -> Poll<Result<ConnectionStep, Error>> {
+        self.poll_connect_with_receive_storage(cx, ReceiveStorage::Reuse)
+    }
+    /// Poll the original attempt, selecting its receive storage on attachment.
+    ///
+    /// The storage policy applies to the newly attached physical frame cursor.
+    /// Calling while already attached does not replace that owner.
+    pub fn poll_connect_with_receive_storage(
+        &mut self,
+        cx: &mut Context<'_>,
+        receive: ReceiveStorage,
+    ) -> Poll<Result<ConnectionStep, Error>> {
         if self.closed {
             return Poll::Ready(Err(ProtocolError::Closed.into()));
         }
@@ -237,7 +248,11 @@ impl<Origin: Copy> Channel<Origin> {
             }
             Poll::Ready(Ok(connection)) => {
                 self.attempt = None;
-                self.framed = Some(Framed::new(connection, self.limits)?);
+                self.framed = Some(Framed::with_receive_storage(
+                    connection,
+                    self.limits,
+                    receive,
+                )?);
                 Poll::Ready(Ok(ConnectionStep::Attached))
             }
         }

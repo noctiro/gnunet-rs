@@ -80,24 +80,52 @@ and original stream/FC/output ownership has been retired.
 
 ## Resource and runtime boundaries
 
-The backend pool reserves one endpoint driver plus one slot per retained real
-connection. The pinned Quinn constructors have two synchronous spawn sites. A ticket is reserved before entering either constructor; runtime.spawn has no
-capacity-overflow discard path. Every driver future is polled and dropped
-outside the shared mutex. A Polling slot still occupies its original capacity. Endpoint/Runtime clones never escape this owner. No Quinn spawn is delegated to
-Tokio spawn. Application futures remain caller-driven current-thread state.
+The backend pool admits one endpoint driver and up to the configured number of
+connections. A constructor reserves a slot before Quinn delivers its future
+through the synchronous spawn handoff. The drivers share one readiness latch
+and UDP write registration. A backend wake schedules one pass over the live
+drivers. Closing deadlines can retire an idle driver without waiting for a wake.
+An original slot remains held until its application row retires.
 
-Caller pools cap retained connections and bodies. Raw default receive slabs are
-1232 bytes while the advertised outbound queue MTU remains1000. H3 default body
-slabs are1452 bytes, outbound MTU1080, and each connection requires at least
-polls+2 slots. Backend QUIC windows, pending initial bytes, stream credit, output
-frames/bytes, receive slices and total source lifetime are separately bounded.
-The UDP socket uses Quinn's ancillary-data backend through bounded Tokio
-readiness. Each receive poll attempts one batch of up to eight buffers.
+The driver and scheduling tables grow on admission. A completed handshake
+reserves space in a separate table for the endpoint's selected application
+profile before borrowing its original frame storage. Handshakes carry no
+application link state. The tables release excess capacity after a burst;
+compaction preserves each driver ticket, callback identity and frame-loan slot.
+Each live connection registers its own wake. The runtime coalesces those wakes
+and polls each ready application once per turn. Announcements and frames
+waiting for local IPC space are tracked separately, so draining IPC does not
+require polling idle network connections.
+The runtime tracks slots with unfinished send, credit or retirement work.
+It scans all connection deadlines only when a deadline may have expired.
+If a deadline was extended or removed, the earlier alarm wakes the runtime
+to check current deadlines before retiring any connection.
+
+Caller pools cap retained connections and bodies. Raw receive slabs default to
+1232 bytes with an advertised outbound queue MTU of 1000. HTTP/3 receive bodies
+default to 1452 bytes with an outbound MTU of 1080 and at least `H3_POLLS + 2`
+slots per connection. The configured foreground reserves Raw slots at startup
+and allocates each slab after its first valid frame header. HTTP/3 reserves
+capacity per connection and grows receive rows and request state as streams are
+admitted. Each receive body allocates on its first nonempty DATA. Both profiles
+reuse storage and free deferred allocations when the original connection's
+loan returns.
+Each connection uses one timer for its earliest native deadline. Each request
+keeps its own wait and completion deadlines. The `FRAME_POOL_BYTES` budget
+covers all receive bodies at full capacity and their slot and loan metadata.
+Backend QUIC windows, pending initial bytes, stream credit, output frames and
+bytes, receive slices and source lifetime have separate bounds.
+The UDP socket uses Quinn's ancillary-data backend through Tokio readiness.
+Each writer has its own wait registration; the receiver attempts one batch of
+up to eight buffers per poll.
 An isolated error, including Windows ICMP TTL expiry, schedules another
 poll through the original endpoint owner. Other receive failures retain their
 native cause. Recoverable send failures count as datagram loss and only bytes
 accepted by the UDP socket contribute to the send total.
-Raw incremental reads use 1024 bytes of scratch space per retained connection.
+Raw reads go directly into the identity field or receive storage, at up to
+1024 bytes per poll. A deferred slot stages its first header inline. A read
+can leave bytes for the next frame in the slab; a held frame blocks further
+reads until its consumer releases it.
 A full FIFO or held callback does not renew a deadline, create another
 operation, or count as IO progress.
 
@@ -216,9 +244,8 @@ Retiring and Restoring phases. The process endpoint/socket, TLS configuration,
 NAT observations, external frame pool, original clock and publisher survive. Each connection freezes its local PID before its handshake; it cannot
 adopt a later process PID. Original MQ output/FC/send authority retires without
 replay, and old connections close before their drivers and loans retire. An overdue connection driver is force-canceled explicitly; the endpoint driver
-is a distinct protected ticket and remains alive. Each original retirement target is checked at that exact
-future's poll boundary. One endpoint turn visits every slot once; vacant slots
-cannot repeatedly rescan and poll the same live future. Forced cancellation is
+is a distinct protected ticket and remains alive. Each original retirement target is checked before its driver
+runs, including during quiet periods. Forced cancellation is
 not a successful remote drain. New IPC attachment/admission follows that barrier.
 
 Repeated announcements, including changes during local restoration, share one

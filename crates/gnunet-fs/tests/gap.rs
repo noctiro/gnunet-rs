@@ -62,7 +62,23 @@ fn complete_query_write_retries_on_the_original_neighbor_within_distinct_fanout(
         router.written_for_forwarding(first),
         Err(Error::NotReady)
     ));
+    let write_time = AbsoluteTime::from_micros(17);
+    assert_eq!(
+        router.observe_full_write(first, write_time),
+        Err(Error::NotReady)
+    );
+    assert_eq!(
+        router
+            .query_transmissions(admitted.route)?
+            .num_transmissions,
+        0
+    );
     router.exposed(first)?;
+    router.observe_full_write(first, write_time)?;
+    router.observe_full_write(first, AbsoluteTime::from_micros(18))?;
+    let observed = router.query_transmissions(admitted.route)?;
+    assert_eq!(observed.last_transmission, write_time);
+    assert_eq!(observed.num_transmissions, 1);
     let (fact, seed) = router.written_for_forwarding(first)?;
     assert!(fact.written);
     assert!(!router.requirement_current(fresh));
@@ -397,8 +413,12 @@ fn routed_content_return_path_elapsed_ttl_and_original_loss_are_bounded() -> Res
 fn repeated_content_get_uses_a_fresh_local_owner_before_old_residence_ends() -> Result<(), Error> {
     let mut instance = gap::Instance::new();
     let mut neighbors = [NeighborSlot::default(); 2];
+    #[cfg(not(feature = "alloc"))]
     let mut data = [[0; 512]; 4];
+    #[cfg(not(feature = "alloc"))]
     let mut routes = data.each_mut().map(|bytes| RouteSlot::new(bytes));
+    #[cfg(feature = "alloc")]
+    let mut routes: [RouteSlot<'_>; 4] = std::array::from_fn(|_| RouteSlot::with_result_limit(512));
     let mut paths = [PathSlot::default(); 8];
     let mut output = [0; 512];
     let mut router = Router::new(
@@ -500,12 +520,14 @@ fn repeated_content_get_uses_a_fresh_local_owner_before_old_residence_ends() -> 
     );
     router.commit_local(second.path)?;
     assert!(router.local_result(second.path)?.is_none());
+    assert!(router.positive_pending(second.route)?);
     assert_eq!(
         router.local_result(concurrent.path)?,
         Some((3, &reply[..size]))
     );
     router.commit_local(concurrent.path)?;
     assert!(router.retiring(second.route)?);
+    assert!(!router.positive_pending(second.route)?);
     assert!(router.local_result(concurrent.path)?.is_none());
     assert!(router.retiring(first.route)?);
     Ok(())

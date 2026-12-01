@@ -1,6 +1,6 @@
 //! Client key-provider jobs and checked epoch record access.
 
-use crate::{engine::Core, state::*, *};
+use crate::{engine::Core, operation::OperationDraft, state::*, *};
 use gnunet_types::Error as Fault;
 use wire::body::Body;
 
@@ -31,7 +31,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let e = row.epochs.get(es)?;
         if m.phase != SessionPhase::Active
             || !self.contacts.get(m.contact)?.local
-            || !e.complete
+            || !e.is_complete()
             || !row.epoch_has_member(e, m.contact)
             || row.local_session() != Some(member.slot)
         {
@@ -81,7 +81,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 && crate::epoch::identifier_order(group.identifier_order, &id).1 > 0
             {
                 let p = group.proposal.ok_or(Fault::NotReady)?;
-                let n = row.nodes.get(row.find_node(&p).ok_or(Fault::NotReady)?)?;
+                let n = row.history.get(row.find_node(&p).ok_or(Fault::NotReady)?)?;
                 if !n.local_sent || n.auth.and_then(|a| a.owner).map(|o| o.contact) != Some(contact)
                 {
                     return Err(Error::Permission);
@@ -111,8 +111,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             }
             [0; 64]
         };
-        let slot = self.next_operation_slot(source.room, OperationClass::Ordinary)?;
-        let operation = self.instance.operation_id(source.room, slot);
         let binding = OperationBinding {
             source: source.slot,
             member: Some(member.slot),
@@ -126,23 +124,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         } else {
             Job::SharedKey
         };
-        self.rooms
-            .get_mut(source.room)?
-            .operations
-            .insert(OperationRow {
-                class: OperationClass::Ordinary,
-                join_echo: false,
-                binding,
-                signed_kind: None,
-                group_keys: [None; 2],
-                recipient: None,
-                job,
-                phase: OperationPhase::Prepared,
-                deadline,
-                written: 0,
-                charged_bytes: 0,
-            })
-            .map_err(|(e, _)| e)?;
+        let operation = self
+            .queue_provider_operation(source.room, OperationDraft::new(binding, job, deadline))?;
         if let Some(g) = g {
             self.rooms
                 .get_mut(source.room)?
@@ -152,7 +135,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 .get_mut(g)?
                 .phase = KeyPhase::Generating;
         }
-        self.event(Event::OperationChanged(operation, OperationPhase::Prepared))?;
         Ok(operation)
     }
     /// Prepare one original bounded shared-key-provider job for an authorized epoch.
@@ -201,7 +183,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             .sessions
             .get(binding.member.ok_or(Fault::StaleGeneration)?.slot)?;
         if binding.message != [0; 64] {
-            let node = row.nodes.get(
+            let node = row.history.get(
                 row.find_node(&binding.message)
                     .ok_or(Fault::StaleGeneration)?,
             )?;
@@ -216,9 +198,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 || !node.semantic_applied
                 || !node.local_sent
                 || node.epoch != binding.epoch
-                || !node.auth.and_then(|a| a.owner).is_some_and(|o| {
-                    o.contact == m.contact && o.lineage == m.lineage && o.generation <= m.generation
-                })
+                || !node
+                    .auth
+                    .and_then(|a| a.owner)
+                    .is_some_and(|o| crate::graph::owner(m).covers(o))
                 || !matches!(node.body(&self.frames)?,Body::Group {identifier,..} if *identifier==binding.identifier)
             {
                 return Err(Fault::StaleGeneration.into());
@@ -226,7 +209,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
 
         if epoch.revision != binding.epoch_revision
-            || !epoch.complete
+            || !epoch.is_complete()
             || !row.epoch_has_member(epoch, m.contact)
             || m.phase != SessionPhase::Active
             || row.local_session() != Some(binding.member.ok_or(Fault::StaleGeneration)?.slot)
@@ -330,6 +313,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let row = self.rooms.get_mut(room)?;
         let e = row.find_epoch(epoch).ok_or(Fault::NotFound)?;
         let e = row.epochs.get_mut(e)?;
+        if !e.is_complete() {
+            return Err(Fault::NotReady.into());
+        }
         let (_, g) = e
             .groups
             .iter_mut()
@@ -339,9 +325,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     && matches!(g.phase, KeyPhase::Present | KeyPhase::Revoked)
             })
             .ok_or(Fault::NotReady)?;
-        if !e.complete {
-            return Err(Fault::NotReady.into());
-        }
         let sealed = crypto::records::EpochRecord::seal(
             root,
             &row.key,
@@ -468,7 +451,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         self.reserve_events(2)?;
         let row = self.rooms.get(source.room)?;
         let e = row.find_epoch(&epoch).ok_or(Fault::NotReady)?;
-        if !row.epochs.get(e)?.complete {
+        if !row.epochs.get(e)?.is_complete() {
             return Err(Fault::NotReady.into());
         }
         if row.operations.iter().any(|(_, op)| {
@@ -482,7 +465,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }) {
             return Err(Fault::WouldBlock.into());
         }
-        let slot = self.next_operation_slot(source.room, OperationClass::Ordinary)?;
         let identifier_order = self
             .known_identifier_order(source.room, &id)?
             .or(identifier_order)
@@ -493,7 +475,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             .groups
             .iter()
             .find_map(|(slot, group)| (group.identifier == id).then_some(slot));
-        let operation = self.instance.operation_id(source.room, slot);
         let binding = OperationBinding {
             source: source.slot,
             member: Some(member.slot),
@@ -502,28 +483,16 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             identifier: id,
             epoch_revision: self.rooms.get(source.room)?.epochs.get(e)?.revision,
         };
-        self.rooms
-            .get_mut(source.room)?
-            .operations
-            .insert(OperationRow {
-                class: OperationClass::Ordinary,
-                join_echo: false,
-                binding,
-                signed_kind: None,
-                group_keys: [group, None],
-                recipient: None,
-                job: Job::EpochRecord {
-                    public,
-                    identifier_order,
-                },
-                phase: OperationPhase::Prepared,
-                deadline,
-                written: 0,
-                charged_bytes: 0,
-            })
-            .map_err(|(e, _)| e)?;
-        self.event(Event::OperationChanged(operation, OperationPhase::Prepared))?;
-        Ok(operation)
+        let mut draft = OperationDraft::new(
+            binding,
+            Job::EpochRecord {
+                public,
+                identifier_order,
+            },
+            deadline,
+        );
+        draft.group_keys = [group, None];
+        self.queue_provider_operation(source.room, draft)
     }
     fn checked_record_job(
         &self,
@@ -553,7 +522,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             .find_epoch(&binding.epoch)
             .ok_or(Fault::StaleGeneration)?;
         let epoch = row.epochs.get(e)?;
-        if !epoch.complete || epoch.revision != binding.epoch_revision {
+        if !epoch.is_complete() || epoch.revision != binding.epoch_revision {
             return Err(Fault::StaleGeneration.into());
         }
         if let Some(group) = op.group_keys[0]

@@ -1,7 +1,7 @@
 //! Official listener/ACL keys and explicit finite private Rust resources.
 use crate::Failure;
 use gnunet_config::{Configuration, ProcessEnvironment};
-use gnunet_identity_host::{backend, server};
+use gnunet_identity_host::{backend, database, server};
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
@@ -93,15 +93,7 @@ impl Settings {
             output_lifetime: duration(c, b"OUTPUT_LIFETIME", 30_000_000)?,
             storage_lifetime: duration(c, b"STORAGE_LIFETIME", 30_000_000)?,
         };
-        let largest_body = core
-            .egos
-            .checked_mul(
-                core.name_bytes
-                    .checked_add(38)
-                    .ok_or("snapshot row overflow")?,
-            )
-            .and_then(|n| n.checked_add(12))
-            .ok_or("snapshot body overflow")?;
+        let largest_body = database::maximum_body_bytes(core)?;
         if core.egos == 0
             || core.egos > 4096
             || core.name_bytes > gnunet_identity::MAX_NAME_BYTES

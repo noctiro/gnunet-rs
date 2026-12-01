@@ -7,12 +7,16 @@ extern crate alloc;
 #[cfg(feature = "alloc")]
 mod cache;
 #[cfg(feature = "alloc")]
-pub use cache::{Cache, Limits, Stats};
+pub use cache::{Cache, Change, Limits, OwnedBlock, Stats};
 /// Fixed, caller-owned storage for opaque encrypted GNS blocks.
 pub mod fixed;
 /// Existing official encrypted block view; signature checks use public keys only.
 pub use gnunet_gnscrypto::Block;
+#[cfg(feature = "shared-frame")]
+pub use gnunet_gnscrypto::{OwnedSignedFrame, SignedFrame};
 use gnunet_types::Error;
+#[cfg(feature = "shared-frame")]
+use gnunet_wire::official::FrameInput;
 use gnunet_wire::official::{AbsoluteTime, namecache::Response};
 
 /// Actual memory-cache result, separate from a native publication receipt.
@@ -84,12 +88,39 @@ pub fn verify_lookup<'a>(
         return Ok(None);
     }
     let block = Block::decode(body)?;
+    check_lookup(query, expiration, block)?;
+    block.verify_signature()?;
+    Ok(Some(block))
+}
+
+/// Authenticate a lookup body and retain its original receive storage if possible.
+/// Expiration zero remains a miss. The input must start at the encrypted block,
+/// with the IPC header excluded. The proof does not establish zone/name authority.
+///
+/// # Errors
+/// Returns the same validation errors as [`verify_lookup`], or a capacity refusal.
+#[cfg(feature = "shared-frame")]
+pub fn verify_lookup_input(
+    query: &[u8; 64],
+    expiration: AbsoluteTime,
+    input: &mut FrameInput<'_>,
+    capacity: usize,
+) -> Result<Option<OwnedSignedFrame>, Error> {
+    if expiration == AbsoluteTime::UNIX_EPOCH {
+        return Ok(None);
+    }
+    OwnedSignedFrame::verify_input(input, capacity, |block| {
+        check_lookup(query, expiration, block)
+    })
+    .map(Some)
+}
+
+fn check_lookup(query: &[u8; 64], expiration: AbsoluteTime, block: Block<'_>) -> Result<(), Error> {
     if block.expiration()? != expiration.as_micros() {
         return Err(Error::Malformed);
     }
     if block.query()? != *query {
         return Err(Error::Authentication);
     }
-    block.verify_signature()?;
-    Ok(Some(block))
+    Ok(())
 }

@@ -1,6 +1,6 @@
 //! Actual local NAMESTORE provider. Original native query/epoch/zone and finite
 //! room-source leases remain distinct from real AEAD and in-memory key install.
-use crate::{clock::Span, types::*, *};
+use crate::{clock::Span, providers::Signer, types::*, *};
 use gnunet_gnsrecord::{RecordData, RecordFlags, RecordType};
 use gnunet_namestore_client_host as ns;
 use gnunet_types::Error as Fault;
@@ -155,6 +155,13 @@ struct WatchRoom<'a> {
     source: Source<'a>,
     public: PublicKey,
 }
+pub(crate) struct RecipientRecord<'a> {
+    pub room: Room<'a>,
+    pub source: Source<'a>,
+    pub room_key: Hash,
+    pub profile: wire::profile::Profile,
+    pub span: Span,
+}
 pub(crate) struct Records<'a> {
     instance: &'a ns::Instance,
     baseline: EndpointSource,
@@ -210,6 +217,58 @@ impl<'a> Records<'a> {
             monitor: monitor.map(Box::new),
             pending: core::mem::take(&mut self.pending),
         }
+    }
+
+    pub(crate) fn store_recipient(
+        &mut self,
+        target: RecipientRecord<'a>,
+        signer: &Signer,
+        key: &crypto::EcdheSecret,
+        entropy: &mut impl crypto::Entropy,
+        profiles: &mut Profiles,
+    ) -> Result<(), Error> {
+        if self.stopped {
+            return Err(Fault::NotReady.into());
+        }
+        if self.pending.len() == self.limits.operations {
+            return Err(Fault::WouldBlock.into());
+        }
+        let sealed =
+            crypto::records::EncryptionRecord::seal(&self.root, &target.room_key, key, entropy)?;
+        let short = encryption_label(sealed.record())?;
+        let mut label = [0; 32];
+        label[..31].copy_from_slice(&short);
+        let native = store_one(
+            &mut self.client,
+            StoreZone {
+                secret: &signer.secret,
+                public: signer.public,
+                profiles,
+            },
+            &short,
+            sealed.record(),
+            target.profile,
+            target.span,
+            StoreMetadata {
+                flags: RecordFlags::PRIVATE,
+                expiration: u64::MAX,
+            },
+        )?;
+        self.pending.push(Pending {
+            native: Some(native),
+            native_epoch: None,
+            rid: self.client.request_id(native)?,
+            binding: None,
+            operation: None,
+            room: target.room,
+            source: target.source,
+            public: signer.public,
+            span: target.span,
+            label,
+            inline: None,
+            monitor_origin: None,
+        });
+        Ok(())
     }
 }
 fn prefix_base32(bytes: &[u8], out: &mut [u8]) -> Result<(), Fault> {
@@ -463,7 +522,6 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             )?;
             self.core
                 .complete_epoch_record(binding, &r.root, record, now)?;
-            self.reset_decryption();
             return Ok(());
         }
         if r.pending.len() == r.limits.operations {
@@ -626,63 +684,6 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
         });
         Ok(operation)
     }
-    pub(crate) fn store_recipient(
-        &mut self,
-        room: Room<'a>,
-        source: Source<'a>,
-        identity: Identity,
-        key: &crypto::EcdheSecret,
-        span: Span,
-    ) -> Result<(), Error> {
-        let Some(r) = self.records.as_ref() else {
-            return Ok(());
-        };
-        if r.stopped {
-            return Err(Fault::NotReady.into());
-        }
-        let signer = self.signer(identity)?;
-        let room_key = *self.core.room_key(room)?;
-        let r = self.records.as_mut().ok_or(Fault::NotReady)?;
-        if r.pending.len() == r.limits.operations {
-            return Err(Fault::WouldBlock.into());
-        }
-        let sealed =
-            crypto::records::EncryptionRecord::seal(&r.root, &room_key, key, &mut self.entropy)?;
-        let short = encryption_label(sealed.record())?;
-        let mut label = [0; 32];
-        label[..31].copy_from_slice(&short);
-        let native = store_one(
-            &mut r.client,
-            StoreZone {
-                secret: &self.signers[signer].secret,
-                public: self.signers[signer].public,
-                profiles: &mut self.profiles,
-            },
-            &short,
-            sealed.record(),
-            self.core.local_profile(),
-            span,
-            StoreMetadata {
-                flags: RecordFlags::PRIVATE,
-                expiration: u64::MAX,
-            },
-        )?;
-        r.pending.push(Pending {
-            native: Some(native),
-            native_epoch: None,
-            rid: r.client.request_id(native)?,
-            binding: None,
-            operation: None,
-            room,
-            source,
-            public: self.signers[signer].public,
-            span,
-            label,
-            inline: None,
-            monitor_origin: None,
-        });
-        Ok(())
-    }
     fn apply_record_set(
         &mut self,
         watch: WatchRoom<'a>,
@@ -836,7 +837,6 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
             }
         }
         if installed > 0 {
-            self.reset_decryption();
             self.wake_domain();
         }
         Ok(installed)
@@ -1033,7 +1033,6 @@ impl<'a, E: crypto::Entropy, const N: usize> Api<'a, E, N> {
                                 self.core.provider_failed(b, e)?;
                                 refusal = Some(e);
                             } else {
-                                self.reset_decryption();
                                 self.wake_domain();
                             }
                         }
@@ -1122,27 +1121,19 @@ fn store_one<'a>(
     }
     let mut payload = zeroize::Zeroizing::new([0; wire::records::ENCRYPTION_KEY_LEN]);
     let n = record.encode(profile, payload.as_mut())?;
-    zone.profiles
-        .produced_record(zone.public, record.record_type(), &payload[..n], profile)?;
     let data = RecordData {
         expiration_time: metadata.expiration,
         record_type: record.record_type(),
         flags: metadata.flags,
         data: &payload[..n],
     };
-    let mut encoded = zeroize::Zeroizing::new([0; 1024]);
-    let n = gnunet_gnsrecord::serialize(&[data], encoded.as_mut())?;
-    let records = ns::ipc::Records::new(&encoded[..n], 1)?;
-    let set = ns::ipc::StoreSet {
-        label: ns::ipc::CString::new(label)?,
-        records,
-        reserved: 0,
-    };
-    let stored = client.store_batch(zone.secret, &[set], true, span.logical)?;
-    if stored.sets_sent != 1 {
-        return Err(Fault::Conflict.into());
-    }
-    Ok(stored.operation)
+    zone.profiles.submit_record(
+        zone.public,
+        record.record_type(),
+        &payload[..n],
+        profile,
+        || Ok(client.store_records(zone.secret, label, &[data], true, span.logical)?),
+    )
 }
 
 fn key_matches(

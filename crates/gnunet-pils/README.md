@@ -13,6 +13,12 @@ exporting the master seed. Identity rotation requires dropping old borrowers
 and their service epochs before publishing new keys. Crypto IPC result buffers
 are secret data and must be erased by their transport owner.
 
+`Service` retains the current signed announcement inline. The `alloc` feature
+adds `HeapService` for exact-length heap storage. With `shared-frame`,
+`SharedService` encodes directly into immutable shared storage. Hosts can queue
+the original frame for multiple subscribers, and a retained announcement
+continues to refer to its own bytes after a successful FEED.
+
 Profiles are explicit and never tried as fallbacks. Normal v0.29.1 uses an empty
 address hash and `gnunet-pils-ephemeral-peer-key`. The official conditional build
 hashes canonical address strings. Its signatures cover those addresses; normal
@@ -32,14 +38,21 @@ new owner; no private wire extension or silently dropped operation is used.
 
 Sign/DH/KEM can be admitted while disconnected. MQ loss retains their original
 bytes and IDs for replay on the next MQ. Unknown, canceled or duplicate results
-are dropped; malformed known frames and wrong response families are refused. Well-framed unregistered message types follow the official MQ's ignore rule. Cancellation suppresses only the original completion/replay. It cannot remove an
-already copied/partially written frame: the host must finish that original lease
-or close its MQ. `written` is a local full-write fact, not server processing. FEED has no response ID or acknowledgement: it is admitted only with an active
-MQ, completes local submission on full write, and is not replayed automatically. MQ loss reports whether each pending FEED was uncopied or had unknown submission.
+are dropped; malformed known frames and wrong response families are refused.
+Well-framed unregistered message types follow the official MQ's ignore rule.
+Cancellation suppresses the original completion and replay. For a frame already
+admitted to output, the host must finish the original lease or close its MQ.
+`written` reports a full local write. FEED has no response ID or acknowledgement:
+it requires an active MQ, completes local submission on full write, and never
+replays automatically. On MQ loss, FEED is reported as not submitted if no
+output lease was issued, or as submission unknown if a lease was issued.
 
 Announcements are checked structurally, for the exact selected HELLO signature,
-expiry at caller UTC, and address hash. Current identity/local-key authority is
-invalidated on MQ loss; retained public announcement bytes are only cache data. Optional caller-owned `MasterKey` produces a private key only when its derived
+expiry at caller UTC, and address hash. `Client::announcement` borrows the exact
+wire frame and block with their verified identity and signature profile. The view
+is available only on the original MQ; `last_announcement` retains public cache
+bytes after MQ loss. Consumers still enforce their own limits and expiration at
+use. Optional caller-owned `MasterKey` produces a private key only when its derived
 public identity matches. `LocalKeyStatus::Mismatch` is explicit and service
 requests remain available. Matched local key borrows prevent simultaneous
 rotation; `with_active_seed` constructs another deliberately owned key without
@@ -60,14 +73,16 @@ Every `receive` consumes a mutable complete frame and erases it on **all** retur
 paths, including stale epochs, unknown/canceled secret results and malformed
 frames. Successful secrets transfer into separate `Secret<N>` owners erased on
 drop, with no Clone/Debug/serialization. Host framing must pass only that exact
-frame so coalesced tails remain intact. Outbound copied buffers remain host-owned.
+frame so coalesced tails remain intact.
 
-The default client remains allocation-free. The optional `alloc` feature adds
-sealed `HeapBytes` backing and `HeapClient`: the same state machine and owner
-checks retain actual-length zeroized requests and announcement bytes. The slot
-array bounds metadata rather than embedding maximum-size payloads per slot. Allocation refusal is explicit and precedes admission/publication. Inline
-backing remains the default and keeps the Cortex-M0/M4 no-allocation boundary. `next_request_len` permits a native host to reserve immutable output storage
-before taking the original byte lease; it grants no new completion authority.
+The default `Client` uses fixed storage and needs no allocator. The `alloc`
+feature adds `HeapClient`, which retains exact-length request and announcement
+buffers on the heap. Both support `next_request_len` and `next_request` for copying
+the next frame into caller-owned output. The `shared-frame` feature adds
+`SharedClient`. Its `admit_next_shared` offers the original immutable buffer
+to the host's output queue and issues a transmit lease only if the host accepts.
+Replayed crypto requests reuse that allocation on the new MQ. The buffer is
+erased when its last owner drops it.
 
 Native hosts can separate loss invalidation from retry-clock registration:
 `prepare_connection_lost` revokes old authority and reports original FEEDs,

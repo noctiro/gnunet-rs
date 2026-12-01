@@ -4,8 +4,17 @@
 //! 70,71,74,75,76,78,79. Registry-only 69/1811 have no current CORE layout.
 //! Class values in INIT_REPLY/CONNECT are source-native enum32; all other
 //! multi-byte numeric fields in this module use network byte order.
-use super::{Frame, MessageHeader, MessageType, message_type as mt};
+#[cfg(feature = "alloc")]
+use super::FrameInput;
+use super::{Frame, HEADER_LEN, MAX_MESSAGE_SIZE, MessageHeader, MessageType, message_type as mt};
 use gnunet_types::Error;
+
+mod response;
+mod send;
+pub use response::EncodedResponse;
+pub use send::SendMessages;
+#[cfg(feature = "alloc")]
+pub use send::{OwnedSendMessages, SendInput};
 
 /// CORE_INIT fixed prefix, followed by BE16 message-type subscriptions.
 pub const INIT_PREFIX: usize = 8;
@@ -22,7 +31,7 @@ pub const TRAFFIC_PREFIX: usize = 36;
 /// CORE_MONITOR_NOTIFY total size.
 pub const MONITOR_LEN: usize = 48;
 /// Largest complete inner-message sequence representable in CORE_SEND.
-pub const MAX_SEND_BYTES: usize = 65_487;
+pub const MAX_SEND_BYTES: usize = MAX_MESSAGE_SIZE - SEND_PREFIX;
 /// Current C remote-session aggregate request limit, independent of IPC framing.
 /// Its transmission path also requires each individual inner message to be smaller.
 /// Local self-loopback does not use the remote session queue.
@@ -133,9 +142,9 @@ impl PartialEq for MessageTypes<'_> {
 }
 impl Eq for MessageTypes<'_> {}
 
-/// A current CORE client request. No service-info field exists in current INIT.
+/// A current CORE client request carrying the selected SEND body representation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Request<'a> {
+pub enum RequestMessage<'a, Body> {
     /// Register options and message subscriptions on this physical MQ.
     Init {
         /// Current option bits, independent of C callback organization.
@@ -165,84 +174,41 @@ pub enum Request<'a> {
         /// Intended target.
         peer: PeerId,
         /// Nonempty exact complete sequence of official inner messages.
-        messages: &'a [u8],
+        messages: Body,
     },
     /// Start a continuous peer/KX monitor; INIT is not required first.
     Monitor,
 }
+
+/// A CORE client request represented by borrowed wire bytes.
+pub type Request<'a> = RequestMessage<'a, &'a [u8]>;
+
+/// A CORE request decoded from original, optionally transferable receive storage.
+#[cfg(feature = "alloc")]
+pub type ReceivedRequest<'a> = RequestMessage<'a, SendInput<'a>>;
+
 impl<'a> Request<'a> {
     /// Decode one exact current request, rejecting malformed/unknown layouts.
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
-        let frame = Frame::decode(bytes)?;
-        match frame.header().message_type() {
-            mt::CORE_INIT => {
-                let options = number(bytes, 4)?;
-                options_valid(options)?;
-                let types =
-                    MessageTypes::from_network(bytes.get(INIT_PREFIX..).ok_or(Error::Truncated)?)?;
-                Ok(Self::Init { options, types })
-            }
-            mt::CORE_SEND_REQUEST => {
-                exact(bytes, SEND_REQUEST_LEN)?;
-                if number(bytes, 48)? != 0 {
-                    return Err(Error::Malformed);
-                }
-                let size = short(bytes, 52)?;
-                send_size(usize::from(size))?;
-                Ok(Self::SendRequest {
-                    priority: number(bytes, 4)?,
-                    deadline: long(bytes, 8)?,
-                    peer: peer(bytes, 16)?,
-                    size,
-                    request_id: short(bytes, 54)?,
-                })
-            }
-            mt::CORE_SEND => {
-                let messages = bytes.get(SEND_PREFIX..).ok_or(Error::Truncated)?;
-                message_sequence(messages)?;
-                Ok(Self::Send {
-                    priority: number(bytes, 4)?,
-                    deadline: long(bytes, 8)?,
-                    peer: peer(bytes, 16)?,
-                    messages,
-                })
-            }
-            mt::CORE_MONITOR_PEERS => {
-                exact(bytes, 4)?;
-                Ok(Self::Monitor)
-            }
-            _ => Err(Error::Unsupported),
-        }
+        decode_request(bytes)
     }
+
     /// Encode atomically; preflight failures consume no output bytes.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
-        let (kind, size) = match self {
+        match self {
             Self::Init { options, types } => {
                 options_valid(options)?;
-                let bytes = types
+                let size = types
                     .len()
                     .checked_mul(2)
                     .and_then(|n| n.checked_add(INIT_PREFIX))
                     .ok_or(Error::Overflow)?;
-                (mt::CORE_INIT, bytes)
-            }
-            Self::SendRequest { size, .. } => {
-                send_size(usize::from(size))?;
-                (mt::CORE_SEND_REQUEST, SEND_REQUEST_LEN)
-            }
-            Self::Send { messages, .. } => {
-                message_sequence(messages)?;
-                (mt::CORE_SEND, SEND_PREFIX + messages.len())
-            }
-            Self::Monitor => (mt::CORE_MONITOR_PEERS, 4),
-        };
-        let bytes = prepare(output, kind, size)?;
-        match self {
-            Self::Init { options, types } => {
+                let bytes = prepare(output, mt::CORE_INIT, size)?;
                 bytes[4..8].copy_from_slice(&options.to_be_bytes());
                 for (position, kind) in types.iter().enumerate() {
                     bytes[8 + position * 2..10 + position * 2].copy_from_slice(&kind.to_be_bytes());
                 }
+                Ok(size)
             }
             Self::SendRequest {
                 priority,
@@ -251,21 +217,173 @@ impl<'a> Request<'a> {
                 size,
                 request_id,
             } => {
+                send_size(usize::from(size))?;
+                let bytes = prepare(output, mt::CORE_SEND_REQUEST, SEND_REQUEST_LEN)?;
                 send_prefix(bytes, priority, deadline, peer);
                 bytes[52..54].copy_from_slice(&size.to_be_bytes());
                 bytes[54..56].copy_from_slice(&request_id.to_be_bytes());
+                Ok(SEND_REQUEST_LEN)
             }
             Self::Send {
                 priority,
                 deadline,
                 peer,
                 messages,
-            } => {
-                send_prefix(bytes, priority, deadline, peer);
-                bytes[SEND_PREFIX..].copy_from_slice(messages);
+            } => SendFrame::new(priority, deadline, peer, messages)?.encode(output),
+            Self::Monitor => {
+                prepare(output, mt::CORE_MONITOR_PEERS, HEADER_LEN)?;
+                Ok(HEADER_LEN)
             }
-            Self::Monitor => {}
         }
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> ReceivedRequest<'a> {
+    /// Decode while retaining access to the original SEND storage.
+    /// Validation does not detach the input storage.
+    ///
+    /// # Errors
+    /// Rejects malformed request layouts, message bodies and unhandled types.
+    pub fn decode(input: FrameInput<'a>) -> Result<Self, Error> {
+        decode_request(input)
+    }
+}
+
+trait RequestBytes<'a> {
+    type Send;
+
+    fn bytes(&self) -> &[u8];
+    fn into_bytes(self) -> &'a [u8];
+    fn into_send(self) -> Result<Self::Send, Error>;
+}
+
+impl<'a> RequestBytes<'a> for &'a [u8] {
+    type Send = &'a [u8];
+
+    fn bytes(&self) -> &[u8] {
+        self
+    }
+    fn into_bytes(self) -> &'a [u8] {
+        self
+    }
+    fn into_send(self) -> Result<Self::Send, Error> {
+        SendMessages::decode(self.get(SEND_PREFIX..).ok_or(Error::Truncated)?)
+            .map(SendMessages::bytes)
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl<'a> RequestBytes<'a> for FrameInput<'a> {
+    type Send = SendInput<'a>;
+
+    fn bytes(&self) -> &[u8] {
+        FrameInput::bytes(self)
+    }
+    fn into_bytes(self) -> &'a [u8] {
+        FrameInput::into_bytes(self)
+    }
+    fn into_send(self) -> Result<Self::Send, Error> {
+        SendInput::decode(self)
+    }
+}
+
+fn decode_request<'a, I: RequestBytes<'a>>(input: I) -> Result<RequestMessage<'a, I::Send>, Error> {
+    let bytes = input.bytes();
+    let frame = Frame::decode(bytes)?;
+    match frame.header().message_type() {
+        mt::CORE_INIT => {
+            let options = number(bytes, 4)?;
+            options_valid(options)?;
+            let types = MessageTypes::from_network(
+                input
+                    .into_bytes()
+                    .get(INIT_PREFIX..)
+                    .ok_or(Error::Truncated)?,
+            )?;
+            Ok(RequestMessage::Init { options, types })
+        }
+        mt::CORE_SEND_REQUEST => {
+            exact(bytes, SEND_REQUEST_LEN)?;
+            if number(bytes, 48)? != 0 {
+                return Err(Error::Malformed);
+            }
+            let size = short(bytes, 52)?;
+            send_size(usize::from(size))?;
+            Ok(RequestMessage::SendRequest {
+                priority: number(bytes, 4)?,
+                deadline: long(bytes, 8)?,
+                peer: peer(bytes, 16)?,
+                size,
+                request_id: short(bytes, 54)?,
+            })
+        }
+        mt::CORE_SEND => Ok(RequestMessage::Send {
+            priority: number(bytes, 4)?,
+            deadline: long(bytes, 8)?,
+            peer: peer(bytes, 16)?,
+            messages: input.into_send()?,
+        }),
+        mt::CORE_MONITOR_PEERS => {
+            exact(bytes, 4)?;
+            Ok(RequestMessage::Monitor)
+        }
+        _ => Err(Error::Unsupported),
+    }
+}
+
+/// An official CORE_SEND prefix and its validated original message sequence.
+pub struct SendFrame<'a> {
+    prefix: [u8; SEND_PREFIX],
+    messages: &'a [u8],
+}
+
+impl core::fmt::Debug for SendFrame<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SendFrame")
+            .field("message_bytes", &self.messages.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> SendFrame<'a> {
+    /// Validate the body and encode its matching prefix without copying the body.
+    pub fn new(
+        priority: u32,
+        deadline: u64,
+        peer: PeerId,
+        messages: &'a [u8],
+    ) -> Result<Self, Error> {
+        Self::from_messages(priority, deadline, peer, SendMessages::decode(messages)?)
+    }
+
+    /// Encode the fixed prefix for an already validated body.
+    pub fn from_messages(
+        priority: u32,
+        deadline: u64,
+        peer: PeerId,
+        messages: SendMessages<'a>,
+    ) -> Result<Self, Error> {
+        let messages = messages.bytes();
+        let size = SEND_PREFIX + messages.len();
+        let mut prefix = [0; SEND_PREFIX];
+        MessageHeader::from_total_size(mt::CORE_SEND, size)?.encode(&mut prefix)?;
+        send_prefix(&mut prefix, priority, deadline, peer);
+        Ok(Self { prefix, messages })
+    }
+
+    /// The wire prefix and original body, in write order.
+    #[must_use]
+    pub const fn parts(&self) -> (&[u8; SEND_PREFIX], &'a [u8]) {
+        (&self.prefix, self.messages)
+    }
+
+    /// Write a contiguous frame. Capacity refusal leaves the output unchanged.
+    pub fn encode(&self, output: &mut [u8]) -> Result<usize, Error> {
+        let size = SEND_PREFIX + self.messages.len();
+        let bytes = output.get_mut(..size).ok_or(Error::Capacity)?;
+        bytes[..SEND_PREFIX].copy_from_slice(&self.prefix);
+        bytes[SEND_PREFIX..].copy_from_slice(self.messages);
         Ok(size)
     }
 }
@@ -288,12 +406,13 @@ pub enum Traffic<'a> {
 }
 impl<'a> Traffic<'a> {
     fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
-        let header = MessageHeader::decode(bytes)?;
-        if bytes.len() == 4 && header.size() > 4 {
-            return Ok(Self::Header(header));
+        match Frame::decode(bytes) {
+            Ok(_) => Ok(Self::Full(bytes)),
+            Err(Error::Truncated) if bytes.len() == HEADER_LEN => {
+                MessageHeader::decode(bytes).map(Self::Header)
+            }
+            Err(error) => Err(error),
         }
-        Frame::decode(bytes)?;
-        Ok(Self::Full(bytes))
     }
     /// Header of the original message, including its full advertised size.
     pub fn header(self) -> Result<MessageHeader, Error> {
@@ -421,79 +540,6 @@ impl<'a> Response<'a> {
             _ => Err(Error::Unsupported),
         }
     }
-    /// Encode exact current service bytes, including the explicit class ABI profile.
-    pub fn encode(self, output: &mut [u8], order: ClassOrder) -> Result<usize, Error> {
-        let (kind, size) = match self {
-            Self::InitReply { .. } => (mt::CORE_INIT_REPLY, PEER_CLASS_LEN),
-            Self::Connected { .. } => (mt::CORE_NOTIFY_CONNECT, PEER_CLASS_LEN),
-            Self::Disconnected(_) => (mt::CORE_NOTIFY_DISCONNECT, PEER_LEN),
-            Self::Traffic {
-                direction, traffic, ..
-            } => {
-                let size = match traffic {
-                    Traffic::Full(bytes) => {
-                        Frame::decode(bytes)?;
-                        bytes.len()
-                    }
-                    Traffic::Header(_) => 4,
-                };
-                (
-                    match direction {
-                        Direction::Inbound => mt::CORE_NOTIFY_INBOUND,
-                        Direction::Outbound => mt::CORE_NOTIFY_OUTBOUND,
-                    },
-                    TRAFFIC_PREFIX + size,
-                )
-            }
-            Self::SendReady { size, .. } => {
-                if size != 0 && size < 4 {
-                    return Err(Error::InvalidInput);
-                }
-                (mt::CORE_SEND_READY, PEER_LEN)
-            }
-            Self::Monitor { .. } => (mt::CORE_MONITOR_NOTIFY, MONITOR_LEN),
-        };
-        let bytes = prepare(output, kind, size)?;
-        match self {
-            Self::InitReply {
-                identity: peer,
-                class,
-            }
-            | Self::Connected { peer, class } => {
-                bytes[8..40].copy_from_slice(&peer.0);
-                bytes[40..44].copy_from_slice(&order.encode(class));
-            }
-            Self::Disconnected(peer) => bytes[8..40].copy_from_slice(&peer.0),
-            Self::Traffic { peer, traffic, .. } => {
-                bytes[4..36].copy_from_slice(&peer.0);
-                match traffic {
-                    Traffic::Full(payload) => bytes[36..].copy_from_slice(payload),
-                    Traffic::Header(header) => {
-                        header.encode(&mut bytes[36..])?;
-                    }
-                }
-            }
-            Self::SendReady {
-                peer,
-                request_id,
-                size,
-            } => {
-                bytes[4..6].copy_from_slice(&size.to_be_bytes());
-                bytes[6..8].copy_from_slice(&request_id.to_be_bytes());
-                bytes[8..40].copy_from_slice(&peer.0);
-            }
-            Self::Monitor {
-                state,
-                peer,
-                timeout,
-            } => {
-                bytes[4..8].copy_from_slice(&state.0.to_be_bytes());
-                bytes[8..40].copy_from_slice(&peer.0);
-                bytes[40..48].copy_from_slice(&timeout.to_be_bytes());
-            }
-        }
-        Ok(size)
-    }
 }
 
 fn options_valid(options: u32) -> Result<(), Error> {
@@ -504,7 +550,7 @@ fn options_valid(options: u32) -> Result<(), Error> {
     }
 }
 fn send_size(size: usize) -> Result<(), Error> {
-    if size < 4 {
+    if size < HEADER_LEN {
         Err(Error::InvalidInput)
     } else if size > MAX_SEND_BYTES {
         Err(Error::TooLarge)
@@ -513,13 +559,8 @@ fn send_size(size: usize) -> Result<(), Error> {
     }
 }
 /// Validate a complete nonempty CORE_SEND inner-message sequence without allocation.
-pub fn message_sequence(mut bytes: &[u8]) -> Result<(), Error> {
-    send_size(bytes.len())?;
-    while !bytes.is_empty() {
-        let (_, rest) = Frame::decode_prefix(bytes)?;
-        bytes = rest;
-    }
-    Ok(())
+pub fn message_sequence(bytes: &[u8]) -> Result<(), Error> {
+    SendMessages::decode(bytes).map(|_| ())
 }
 fn send_prefix(bytes: &mut [u8], priority: u32, deadline: u64, peer: PeerId) {
     bytes[4..8].copy_from_slice(&priority.to_be_bytes());

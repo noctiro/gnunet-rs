@@ -119,4 +119,17 @@ def validate_inventory(value, registry, source_index, revision, directions, refe
         need(unique_strings(row["operations"], "registry operations") <= set(operations), "registry mapped to foreign semantic operation")
     conditional = [name for name, row in operations.items() if row["necessity"] == "selected-external-boundary"]
     conditional_cases = [name for name, row in cases.items() if row["operation"] in conditional]
-    return {"owner": value["owner"], "draft_operations": list(operations), "draft_cases": list(cases), "draft_profiles": list(profiles), "draft_registry_classifications": list(classifications), "pending_inventory_review": ["owner:" + value["owner"]], "conditional_draft_operations": conditional, "conditional_draft_cases": conditional_cases}
+    return {
+        "owner": value["owner"],
+        "operations": operations,
+        "cases": cases,
+        "profiles": profiles,
+        "registry_classifications": classifications,
+        "draft_operations": list(operations),
+        "draft_cases": list(cases),
+        "draft_profiles": list(profiles),
+        "draft_registry_classifications": list(classifications),
+        "pending_inventory_review": ["owner:" + value["owner"]],
+        "conditional_draft_operations": conditional,
+        "conditional_draft_cases": conditional_cases,
+    }

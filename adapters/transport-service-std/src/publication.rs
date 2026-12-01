@@ -10,9 +10,10 @@ use crate::{
     writer::{self, Writer},
 };
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
-use gnunet_hello::{AbsoluteTime, Hello, HelloBuilder, Limits as HelloLimits, SignatureProfile};
+use gnunet_hello::{AbsoluteTime, Limits as HelloLimits, SignatureProfile, Workspace};
 use gnunet_peerstore_client_host as ps;
-use gnunet_pils::client::{Identity, OperationId};
+use gnunet_pils::client::{Announcement, Identity, OperationId};
+use gnunet_resources::{try_reserve_bounded, validate_array_capacity};
 use gnunet_transport::{
     addresses::{AddressLease, PublicationId},
     own::{Authority, Certificate, OfferId, PublicationBounds},
@@ -98,7 +99,6 @@ pub struct Limits {
 /// Actual independent projection of local live resources and native receipts.
 pub struct Publications<'id> {
     rows: Vec<Row<'id>>,
-    maximum: usize,
     authority: Authority,
     identity: Identity<'id>,
     lifecycle: Lifecycle,
@@ -110,7 +110,7 @@ pub struct Publications<'id> {
     hello_until: Option<u64>,
     hello_publication: Option<PublicationId>,
     refresh_feed: Option<u64>,
-    scratch: Vec<u8>,
+    announcement: Workspace,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Lifecycle {
@@ -134,12 +134,9 @@ impl<'id> Publications<'id> {
         if limits.addresses == 0 || limits.operation.is_zero() || limits.retirement.is_zero() {
             return Err(Fault::InvalidInput.into());
         }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(limits.addresses)
-            .map_err(|_| Fault::Capacity)?;
+        validate_array_capacity::<Row<'id>>(limits.addresses)?;
         Ok(Self {
-            rows,
-            maximum: limits.addresses,
+            rows: Vec::new(),
             authority: Authority::from_verified_peer(identity.peer()),
             identity,
             lifecycle: Lifecycle::Active,
@@ -151,7 +148,7 @@ impl<'id> Publications<'id> {
             hello_until: None,
             hello_publication: None,
             refresh_feed: None,
-            scratch: allocate(limits.hello.maximum_address_bytes)?,
+            announcement: Workspace::default(),
         })
     }
     /// An announcement on the same physical key authority can renew metadata.
@@ -194,11 +191,12 @@ impl<'id> Publications<'id> {
             {
                 continue;
             }
-            if self.rows.len() >= self.maximum {
+            if self.rows.len() == self.limits.addresses {
                 // Actual old native debt retains its slot. The current ADD
                 // stays in Server; prepare it after an original slot retires.
                 break;
             }
+            try_reserve_bounded(&mut self.rows, self.limits.addresses, 1)?;
             let prefix = 60usize
                 + gnunet_transport::own_wire::SUBSYSTEM.len()
                 + 1
@@ -399,26 +397,35 @@ impl<'id> Publications<'id> {
         }
         Ok(())
     }
-    /// Capture a real verified PILS announcement only when its exact identity,
-    /// original resource revision and current address list still match. Forward
-    /// its unchanged purpose7 signature as an ordinary HELLO frame, not envelope.
+    /// Capture a verified PILS announcement for the current identity and address set.
+    /// Forward its unchanged purpose7 signature as an ordinary HELLO frame.
     /// Announcements can lag behind local FEED writes. Only a local resource
     /// change or the refresh timer schedules a new address publication.
-    pub fn announcement(&mut self, server: &Server, bytes: &[u8], now: u64) -> Result<(), Failure> {
+    ///
+    /// # Errors
+    /// Refuses a mismatched profile, expired HELLO or publication outside local limits.
+    pub fn announcement(
+        &mut self,
+        server: &Server,
+        announcement: Announcement<'_, 'id>,
+        now: u64,
+    ) -> Result<(), Failure> {
         if self.lifecycle != Lifecycle::Active || self.hello_running || self.hello.is_some() {
             return Ok(());
         }
-        let update = gnunet_wire::official::pils::PeerUpdate::decode(bytes)?;
-        let hello = Hello::parse_block(update.block, &mut self.scratch, self.limits.hello)?;
-        if hello.peer() != self.identity.peer() || update.hash != self.identity.address_hash() {
+        if *announcement.identity() != self.identity {
             return Ok(());
         }
-        let _actual = hello.verify_at(
-            self.limits.signature_profile,
-            AbsoluteTime::from_micros(now),
-        )?;
-        if hello.address_hash(self.limits.signature_profile) != update.hash {
+        if announcement.signature_profile() != self.limits.signature_profile {
             return Err(Fault::Authentication.into());
+        }
+        let hello = self
+            .announcement
+            .parse_block(announcement.block(), self.limits.hello)
+            .map_err(Fault::from)?;
+        let expires = self.identity.expiration().as_micros();
+        if expires < now {
+            return Err(Fault::Timeout.into());
         }
         if hello.address_count() == 0 || !server.addresses_match(hello) {
             return Ok(());
@@ -435,7 +442,6 @@ impl<'id> Publications<'id> {
         }
         let mut frame = allocate(length)?;
         hello.encode_message(&mut frame)?;
-        let expires = hello.expiration().as_micros();
         let bounds = Bounds::after(now, self.limits.operation)?;
         let refresh_at = expires
             .saturating_sub(gnunet_transport::own::HELLO_TTL)
@@ -680,11 +686,8 @@ impl<'id> Publications<'id> {
         if !bounds.live(now) {
             return Err(Fault::Deadline.into());
         }
-        let mut builder = HelloBuilder::new(&mut self.scratch, self.limits.hello);
-        for uri in publication.uris() {
-            builder.add_address(uri)?;
-        }
-        match pils.feed(SignTask::Feed(id.clone()), &builder, bounds) {
+        let addresses = publication.addresses(self.limits.hello)?;
+        match pils.feed(SignTask::Feed(id.clone()), addresses, bounds) {
             Ok(operation) => {
                 self.feed = Some(Feed::Submitted {
                     publication: id.clone(),

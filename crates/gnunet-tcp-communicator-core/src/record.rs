@@ -1,13 +1,18 @@
 //! Persistent ordered AES-CTR and source32-byte truncated ratcheting HMAC.
 //! This component does not grant a key/record any session or peerstore authority.
-use crate::wire::{self, Shape};
+use crate::{
+    storage::RecordStorage,
+    wire::{self, Shape},
+};
 use gnunet_session_crypto::{
     Prk,
     session::{TcpStream, tcp_material},
 };
 use gnunet_types::{Error, Rejected};
+use gnunet_wire::official::FrameParts;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroize;
+
 /// Exclusively owned one-direction stream with source-independent MAC ratchet.
 /// No clone, debug dump, rewind, automatic entropy or hidden message sequence.
 pub struct Direction {
@@ -47,44 +52,36 @@ impl Direction {
     /// Encode and encrypt one complete official transport message inside a BOX.
     /// Capacity/framing refusal precedes any ratchet/cipher/output mutation.
     pub fn seal_box(&mut self, payload: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        let n = self.stage_box(payload, out)?;
-        self.crypt(&mut out[..n])?;
+        if self.failed {
+            return Err(Error::Closed);
+        }
+        let parts = FrameParts::new(payload, &[]).map_err(|_| Error::Malformed)?;
+        let n = self.stage_box(parts, out)?;
+        self.encrypt_prepared(&mut out[..n])?;
         Ok(n)
     }
     /// Source mq_send preparation: ratchet the MAC without encrypting yet.
     /// This commits the ordered BOX; the caller must drain or retire its stream.
-    pub(crate) fn stage_box(&mut self, payload: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    pub(crate) fn stage_box(
+        &mut self,
+        payload: FrameParts<'_>,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
         if self.failed {
             return Err(Error::Closed);
         }
-        if payload.len() < 4 || payload.len() > u16::MAX as usize {
-            return Err(Error::Malformed);
-        }
-        let declared = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-        if declared != payload.len() {
-            return Err(Error::Malformed);
-        }
-        let n = wire::BOX_PREFIX + payload.len();
-        if out.len() < n {
-            return Err(Error::Capacity);
-        }
-        out[..2].copy_from_slice(&(payload.len() as u16).to_be_bytes());
-        out[2..4].copy_from_slice(&wire::BOX_TYPE.to_be_bytes());
-        out[4..36].copy_from_slice(&self.authenticate(&[payload]));
-        out[36..n].copy_from_slice(payload);
-        Ok(n)
+        let size = wire::BOX_PREFIX + payload.encoded_len();
+        let record = out.get_mut(..size).ok_or(Error::Capacity)?;
+        let (header, body) = record.split_at_mut(wire::BOX_PREFIX);
+        payload.encode(body)?;
+        header[..2].copy_from_slice(&(body.len() as u16).to_be_bytes());
+        header[2..4].copy_from_slice(&wire::BOX_TYPE.to_be_bytes());
+        header[4..].copy_from_slice(&self.authenticate(&[body]));
+        Ok(size)
     }
-    /// Encrypt the next complete source-prepared plaintext without a second MAC.
-    pub(crate) fn encrypt_prepared(
-        &mut self,
-        plain: &[u8],
-        cipher: &mut [u8],
-    ) -> Result<(), Error> {
-        if cipher.len() < plain.len() {
-            return Err(Error::Capacity);
-        }
-        cipher[..plain.len()].copy_from_slice(plain);
-        self.crypt(&mut cipher[..plain.len()])
+    /// Encrypt the next MAC-prepared BOX in its existing storage.
+    pub(crate) fn encrypt_prepared(&mut self, prepared: &mut [u8]) -> Result<(), Error> {
+        self.crypt(prepared)
     }
     /// Encode the source FINISH, authenticating all36bytes with its MAC zeroed.
     /// Capacity failure leaves the stream, ratchet and caller output untouched.
@@ -151,10 +148,10 @@ pub enum Record<'a> {
 }
 /// Caller-buffered record decoder that never decrypts past a record boundary.
 /// This avoids advancing the old CTR context over ciphertext after a rekey.
-/// Its buffer is exclusively borrowed and plaintext is erased on failure/drop.
+/// It holds exclusive backing and erases plaintext on failure or drop.
 pub struct Receiver<'a> {
     direction: Direction,
-    buffer: &'a mut [u8],
+    buffer: RecordStorage<'a>,
     filled: usize,
     shape: Option<Shape>,
     verified: bool,
@@ -179,7 +176,17 @@ impl<'a> Receiver<'a> {
         direction: Direction,
         buffer: &'a mut [u8],
     ) -> Result<Self, Rejected<Direction>> {
-        if buffer.len() < wire::MAX_RECORD {
+        Self::with_storage(direction, RecordStorage::Borrowed(buffer))
+    }
+    #[expect(
+        clippy::result_large_err,
+        reason = "The original cipher must survive a backing capacity refusal"
+    )]
+    pub(crate) fn with_storage(
+        direction: Direction,
+        buffer: RecordStorage<'a>,
+    ) -> Result<Self, Rejected<Direction>> {
+        if buffer.limit() < wire::MAX_RECORD {
             return Err(Rejected {
                 value: direction,
                 reason: Error::Capacity,
@@ -194,10 +201,15 @@ impl<'a> Receiver<'a> {
             terminal: false,
         })
     }
-    pub(crate) fn into_storage(mut self) -> &'a mut [u8] {
+    pub(crate) fn into_storage(mut self) -> RecordStorage<'a> {
         self.buffer[..self.filled].zeroize();
         self.filled = 0;
         core::mem::take(&mut self.buffer)
+    }
+    pub(crate) fn trim_idle_storage(&mut self) {
+        if self.filled == 0 {
+            self.buffer.trim_erased();
+        }
     }
     fn fail<T>(&mut self, error: Error) -> Result<T, Error> {
         self.buffer[..self.filled].zeroize();
@@ -220,6 +232,9 @@ impl<'a> Receiver<'a> {
         while taken < input.len() {
             let end = self.shape.map_or(4, Shape::length);
             let n = core::cmp::min(end - self.filled, input.len() - taken);
+            if let Err(error) = self.buffer.ensure_len(self.filled + n) {
+                return self.fail(error);
+            }
             self.buffer[self.filled..self.filled + n].copy_from_slice(&input[taken..taken + n]);
             if let Err(e) = self
                 .direction
@@ -302,6 +317,26 @@ impl<'a> Receiver<'a> {
             Shape::Finish => Record::Finish,
         })
     }
+    /// Length from the authenticated BOX cursor, even after consuming its bytes.
+    pub(crate) fn verified_box_len(&self) -> Result<usize, Error> {
+        if self.terminal {
+            return Err(Error::Closed);
+        }
+        if !self.verified {
+            return Err(Error::NotReady);
+        }
+        match self.shape {
+            Some(Shape::Box(_)) => Ok(self.filled - wire::BOX_PREFIX),
+            _ => Err(Error::Conflict),
+        }
+    }
+
+    /// Lend authenticated BOX storage only to its consuming session lease.
+    pub(crate) fn verified_box_mut(&mut self) -> Result<&mut [u8], Error> {
+        let size = self.verified_box_len()?;
+        Ok(&mut self.buffer[wire::BOX_PREFIX..wire::BOX_PREFIX + size])
+    }
+
     /// Release one already verified BOX/ACK record. A rekey requires the actual
     /// checked new PRK; FINISH makes further stream operations permanently closed.
     pub fn release(&mut self) -> Result<(), Error> {
@@ -343,5 +378,54 @@ impl<'a> Receiver<'a> {
 impl Drop for Receiver<'_> {
     fn drop(&mut self) {
         self.buffer[..self.filled].zeroize();
+    }
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Check owned receive capacity, retained bytes and the same cipher across idle"
+    )]
+    fn idle_receive_releases_large_storage_only_after_original_box_settles() -> Result<(), Error> {
+        let prk = Prk::from_bytes([42; 32]);
+        let mut sender = Direction::new(&prk)?;
+        let mut receiver = Receiver::with_storage(Direction::new(&prk)?, RecordStorage::growable())
+            .map_err(|rejection| rejection.reason)?;
+        let mut payload = alloc::vec![0xa5; wire::MAX_RECORD - wire::BOX_PREFIX];
+        payload[..2].copy_from_slice(&u16::MAX.to_be_bytes());
+        let mut ciphertext = alloc::vec![0; wire::MAX_RECORD];
+        let size = sender.seal_box(&payload, &mut ciphertext)?;
+        assert_eq!(receiver.push(&ciphertext[..size - 1])?, size - 1);
+        let original = receiver.buffer.as_ptr();
+        receiver.trim_idle_storage();
+        assert_eq!(receiver.buffer.as_ptr(), original);
+        assert_eq!(receiver.push(&ciphertext[size - 1..size])?, 1);
+        assert_eq!(receiver.record()?, Record::Box(&payload));
+        let original = receiver.buffer.as_ptr();
+        receiver.trim_idle_storage();
+        assert_eq!(receiver.buffer.as_ptr(), original);
+        assert_eq!(receiver.verified_record()?, Record::Box(&payload));
+
+        receiver.release()?;
+        assert!(
+            matches!(&receiver.buffer, RecordStorage::Owned(bytes) if bytes.capacity() == wire::MAX_RECORD)
+        );
+        receiver.trim_idle_storage();
+        assert!(matches!(&receiver.buffer, RecordStorage::Owned(bytes) if bytes.capacity() == 0));
+
+        let payload = [0, 4, 0x12, 0x34];
+        let size = sender.seal_box(&payload, &mut ciphertext)?;
+        assert_eq!(receiver.push(&ciphertext[..size])?, size);
+        assert_eq!(receiver.record()?, Record::Box(&payload));
+        receiver.release()?;
+        let original = receiver.buffer.as_ptr();
+        receiver.trim_idle_storage();
+        assert!(!receiver.buffer.is_empty());
+        assert_eq!(receiver.buffer.as_ptr(), original);
+        Ok(())
     }
 }

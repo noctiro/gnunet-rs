@@ -21,10 +21,10 @@ startup owner reports failure.
 
 The bridge retains each incoming UDP or TCP flow before returning YES. Its
 noncloneable loan has one `adopt` operation; dropping an unadopted loan closes its
-directions. `Session::lease` bounds native resource groups before construction.
-Callbacks retain that same lease, so dropping a host owner cannot acknowledge
-provider stop while its SDK loans remain live. `StopRequest::poll_complete`
-requires closed admission and all original leases released. Dropping a stop
+directions. The bridge and native connection constructors reserve each group
+against the original session's resource limit. Callbacks keep their group's
+reservation alive through native disposal. `StopRequest::poll_complete` requires
+closed admission and all original reservations released. Dropping a stop
 obligation requests cancellation without invoking its void success completion.
 
 ## Containing-application management
@@ -68,19 +68,25 @@ before use. `UdpFlow` and `TcpFlow` remain on their adopting thread; neither is
 The unsafe raw-object adoption methods remain available for custom integration;
 the provider's safe accepted-flow loans establish their exclusive ownership.
 
-Opening supplies the original `localFlowEndpoint` when present. UDP observes
-the same flow again after successful opening and retains any local endpoint
-the SDK supplies then. Valid native endpoints retain their original
-`nw_endpoint_t`, including hostname, Bonjour and URL values.
-Numeric link-local and legacy site-local IPv6 retain their explicit native zone
-and require the original local endpoint. Numeric endpoints with the same scoped
-address class must agree on that zone. A site zone is never converted to an
-interface index. Multicast cannot select a local endpoint or TCP peer. UDP
-reply sources and fixed resolver peers cannot be multicast, unspecified or
-limited broadcast. IPv4-mapped
-IPv6 receives the same IPv4 eligibility checks without replacing its original
-SDK representation. Local wildcards remain permitted. These checks retain SDK
-ownership without establishing runtime route qualification or a multicast relay.
+Native endpoints retain their original `nw_endpoint_t`, including hostname,
+Bonjour and URL values. UDP supplies the original `localFlowEndpoint` when
+available and observes the same flow again after opening to retain any local
+endpoint the SDK supplies then. A scoped UDP peer needs an explicit IPv6 zone
+and the original local endpoint. Numeric endpoints of the same scoped address
+class must agree on the zone.
+
+TCP opens without supplying a local endpoint; the SDK preserves any endpoint
+bound by the application. For link-local IPv6, the remote endpoint's explicit
+zone must match the index of the original `nw_interface_t` retained for the
+upstream. The SDK exposes no original TCP local endpoint to qualify a legacy
+site-local zone, so those flows are refused at adoption.
+[Apple flow opening](https://developer.apple.com/documentation/networkextension/neappproxyflow/open%28withlocalflowendpoint%3Acompletionhandler%3A%29)
+
+A site zone is never converted to an interface index. Multicast cannot select
+a local endpoint or TCP peer. UDP reply sources and fixed resolver peers
+cannot be multicast, unspecified or limited broadcast. IPv4-mapped IPv6 uses
+the IPv4 eligibility checks and retains its original SDK representation. Local
+wildcards remain permitted.
 
 ## UDP operations
 
@@ -143,20 +149,21 @@ successful stream read. The maximum configurable Rust chunk is 1 MiB. The
 host's bounded TCP relay preserves byte order, EOF and errors without entering
 the GNUnet UDP interception phases.
 
-`Connection::tcp_in_provider` retains the flow's original remote endpoint and
-binds to that exact `FlowId`. It copies the flow metadata to the native
-parameters and preserves an application interface binding with the original
-`nw_interface_t`. Missing required interface ownership is a refusal. An unbound
-flow does not acquire a new interface binding.
+`Connection::tcp` retains the flow's original remote endpoint and binds to that
+exact `FlowId`. For a managed flow, it reserves a separate connection in the
+flow's original provider session before native startup. On macOS it copies flow
+metadata to the native parameters. Application-bound and link-local flows
+require the original `nw_interface_t`. Other admitted flows use normal route
+selection.
 
 `Connection::peer_addr` is a fallible numeric observation; an opaque endpoint
 does not become invalid because that observation is unavailable.
 `matches_tcp_flow` checks original construction provenance independently from
-numeric address equality. `udp_in_provider` uses an explicit numeric unicast
-resolver endpoint with a nonzero port and the original IPv6 zone where
-required. Both constructors require a lease reserved
-before native startup and use Network.framework. Each connection has one bounded
-send and receive in flight.
+numeric address equality. `Connection::udp_in_provider` reserves a connection in
+the supplied session for a numeric unicast resolver endpoint with a nonzero port
+and the original IPv6 zone where required. `Connection::udp` is available for
+standalone use. These constructors use Network.framework. Each connection has
+one bounded send and receive in flight.
 TCP FIN shares the send slot; received bytes precede any accompanying error.
 Cancellation retains these operations until the final cancelled state and
 callback disposal. The provider route uses these connections, rather than

@@ -1,0 +1,386 @@
+{
+  "schema": 2,
+  "kind": "external-release-review-catalog",
+  "stage2_lock_sha256": "be2eabe84b39f547647a90eabcc395fab3a25b49185426b06cc3c641bb09e4f6",
+  "reference_revision": "346358e26d4dcc2dc4f51bef5d52dca29c7d8165",
+  "published_reference": {
+    "kind": "signed-gnu-release",
+    "version": "0.29.0",
+    "archive_sha256": "c27055165d347388dd487a07d7d131506cae2eeca5ee2d49cfcccada1ac29acc",
+    "signature_sha256": "ba28379e00d4369c4a5c76d2d3da00eb3388e288721416d987adb90abde64321",
+    "signer_fingerprint": "3D11063C10F98D14BD24D1470B0998EF86F59B6A"
+  },
+  "operations": [
+    {
+      "id": "statistics.watch-initial",
+      "owner": "statistics",
+      "contract": "An exact STATISTICS WATCH selector for an existing nonzero statistic receives the current numeric value when registered.",
+      "source_refs": [
+        {
+          "path": "src/service/statistics/gnunet-service-statistics.c",
+          "sha256": "e3f4d0e0445a892dc715d903018f2a5b62596e4d4431c1c519cc6cb0dcc7767f",
+          "start_line": 705,
+          "end_line": 722,
+          "anchor": "check_watch ("
+        },
+        {
+          "path": "src/service/statistics/gnunet-service-statistics.c",
+          "sha256": "e3f4d0e0445a892dc715d903018f2a5b62596e4d4431c1c519cc6cb0dcc7767f",
+          "start_line": 732,
+          "end_line": 788,
+          "anchor": "handle_watch ("
+        },
+        {
+          "path": "src/service/statistics/gnunet-service-statistics.c",
+          "sha256": "e3f4d0e0445a892dc715d903018f2a5b62596e4d4431c1c519cc6cb0dcc7767f",
+          "start_line": 464,
+          "end_line": 490,
+          "anchor": "notify_change ("
+        },
+        {
+          "path": "src/service/statistics/statistics_api.c",
+          "sha256": "c9aebde968e58fdebf3f2f708b251f1a0e338601c3b999a127ac1203318d8445",
+          "start_line": 820,
+          "end_line": 829,
+          "anchor": "GNUNET_MESSAGE_TYPE_STATISTICS_WATCH"
+        },
+        {
+          "path": "src/cli/statistics/gnunet-statistics.c",
+          "sha256": "fa9e185a751e39c4c9e59c17dea163cb97b5ec8c62efd674e27b7d78e8e2943b",
+          "start_line": 588,
+          "end_line": 594,
+          "anchor": "if (GNUNET_OK != GNUNET_STATISTICS_watch"
+        }
+      ]
+    },
+    {
+      "id": "statistics.graceful-persistence-exchange",
+      "owner": "statistics",
+      "contract": "The STATISTICS service saves persistent values as absolute SET records on normal shutdown, then loads them on startup without restoring transient values.",
+      "source_refs": [
+        {
+          "path": "src/service/statistics/gnunet-service-statistics.c",
+          "sha256": "e3f4d0e0445a892dc715d903018f2a5b62596e4d4431c1c519cc6cb0dcc7767f",
+          "start_line": 237,
+          "end_line": 318,
+          "anchor": "save ()"
+        },
+        {
+          "path": "src/service/statistics/gnunet-service-statistics.c",
+          "sha256": "e3f4d0e0445a892dc715d903018f2a5b62596e4d4431c1c519cc6cb0dcc7767f",
+          "start_line": 816,
+          "end_line": 859,
+          "anchor": "do_shutdown ()"
+        },
+        {
+          "path": "src/service/statistics/gnunet-service-statistics.c",
+          "sha256": "e3f4d0e0445a892dc715d903018f2a5b62596e4d4431c1c519cc6cb0dcc7767f",
+          "start_line": 936,
+          "end_line": 1008,
+          "anchor": "load ()"
+        },
+        {
+          "path": "src/service/statistics/gnunet-service-statistics.c",
+          "sha256": "e3f4d0e0445a892dc715d903018f2a5b62596e4d4431c1c519cc6cb0dcc7767f",
+          "start_line": 415,
+          "end_line": 454,
+          "anchor": "handle_get ("
+        },
+        {
+          "path": "src/service/statistics/gnunet-service-statistics.c",
+          "sha256": "e3f4d0e0445a892dc715d903018f2a5b62596e4d4431c1c519cc6cb0dcc7767f",
+          "start_line": 328,
+          "end_line": 353,
+          "anchor": "transmit ("
+        },
+        {
+          "path": "src/service/statistics/gnunet-service-statistics.c",
+          "sha256": "e3f4d0e0445a892dc715d903018f2a5b62596e4d4431c1c519cc6cb0dcc7767f",
+          "start_line": 800,
+          "end_line": 809,
+          "anchor": "handle_disconnect ("
+        }
+      ]
+    }
+  ],
+  "profiles": [
+    {
+      "id": "statistics-private-unix-watch-initial",
+      "required_components": [
+        "rust-service-watch-initial",
+        "c-watch-initial"
+      ],
+      "forbidden_data_plane_substitutions": [],
+      "required_operations": [
+        "statistics.watch-initial"
+      ],
+      "implementation_inputs": {
+        "files": [
+          ".cargo/config.toml",
+          "Cargo.lock",
+          "Cargo.toml",
+          "rust-toolchain.toml",
+          "adapters/client-std/Cargo.toml",
+          "adapters/config-std/Cargo.toml",
+          "adapters/ipc-unix/Cargo.toml",
+          "adapters/native-std/Cargo.toml",
+          "adapters/program-std/Cargo.toml",
+          "adapters/service-runtime/Cargo.toml",
+          "adapters/service-startup/Cargo.toml",
+          "adapters/statistics-store/Cargo.toml",
+          "apps/gnunet-service-statistics/Cargo.toml",
+          "crates/gnunet-client/Cargo.toml",
+          "crates/gnunet-crypto/Cargo.toml",
+          "crates/gnunet-gnsrecord/Cargo.toml",
+          "crates/gnunet-resources/Cargo.toml",
+          "crates/gnunet-statistics/Cargo.toml",
+          "crates/gnunet-types/Cargo.toml",
+          "crates/gnunet-wire/Cargo.toml",
+          "spec/gnunet/compatibility-policy.json",
+          "tools/cargo_artifacts.py",
+          "tools/external-contracts/statistics_watch_receipt.py",
+          "tools/reference/build_reference.py",
+          "tools/reference/linux_images.py",
+          "tools/reference/published_source.py",
+          "tools/reference/source_fingerprint.py",
+          "tools/reference/statistics_daemons.py",
+          "tools/reference_policy.py"
+        ],
+        "directories": [
+          "adapters/client-std/src",
+          "adapters/config-std/src",
+          "adapters/ipc-unix/src",
+          "adapters/native-std/src",
+          "adapters/program-std/src",
+          "adapters/service-runtime/src",
+          "adapters/service-startup/src",
+          "adapters/statistics-store/src",
+          "apps/gnunet-service-statistics/src",
+          "crates/gnunet-client/src",
+          "crates/gnunet-crypto/src",
+          "crates/gnunet-gnsrecord/src",
+          "crates/gnunet-resources/src",
+          "crates/gnunet-statistics/src",
+          "crates/gnunet-types/src",
+          "crates/gnunet-wire/src"
+        ]
+      }
+    },
+    {
+      "id": "statistics-private-unix-watch-initial-from-c",
+      "required_components": ["c-service-watch-initial", "rust-watch-initial"],
+      "forbidden_data_plane_substitutions": [],
+      "required_operations": ["statistics.watch-initial"],
+      "implementation_inputs": {
+        "files": [
+          ".cargo/config.toml",
+          "Cargo.lock",
+          "Cargo.toml",
+          "rust-toolchain.toml",
+          "adapters/client-std/Cargo.toml",
+          "adapters/config-std/Cargo.toml",
+          "adapters/ipc-unix/Cargo.toml",
+          "adapters/native-std/Cargo.toml",
+          "adapters/program-std/Cargo.toml",
+          "adapters/resolver-broker-std/Cargo.toml",
+          "adapters/service-runtime/Cargo.toml",
+          "adapters/service-startup/Cargo.toml",
+          "apps/gnunet-cli/Cargo.toml",
+          "apps/gnunet-cli/src/argument.rs",
+          "apps/gnunet-cli/src/bin/gnunet-statistics.rs",
+          "apps/gnunet-cli/src/foreground.rs",
+          "apps/gnunet-cli/src/help.rs",
+          "apps/gnunet-cli/src/lib.rs",
+          "crates/gnunet-client/Cargo.toml",
+          "crates/gnunet-crypto/Cargo.toml",
+          "crates/gnunet-gnsrecord/Cargo.toml",
+          "crates/gnunet-resources/Cargo.toml",
+          "crates/gnunet-statistics/Cargo.toml",
+          "crates/gnunet-types/Cargo.toml",
+          "crates/gnunet-wire/Cargo.toml",
+          "spec/gnunet/compatibility-policy.json",
+          "tools/cargo_artifacts.py",
+          "tools/external-contracts/statistics_watch_receipt.py",
+          "tools/reference/build_reference.py",
+          "tools/reference/linux_images.py",
+          "tools/reference/published_source.py",
+          "tools/reference/source_fingerprint.py",
+          "tools/reference/statistics_daemons.py",
+          "tools/reference_policy.py"
+        ],
+        "directories": [
+          "adapters/client-std/src",
+          "adapters/config-std/src",
+          "adapters/ipc-unix/src",
+          "adapters/native-std/src",
+          "adapters/program-std/src",
+          "adapters/resolver-broker-std/src",
+          "adapters/service-runtime/src",
+          "adapters/service-startup/src",
+          "apps/gnunet-cli/src/foreground",
+          "apps/gnunet-cli/src/statistics_watch",
+          "crates/gnunet-client/src",
+          "crates/gnunet-crypto/src",
+          "crates/gnunet-gnsrecord/src",
+          "crates/gnunet-resources/src",
+          "crates/gnunet-statistics/src",
+          "crates/gnunet-types/src",
+          "crates/gnunet-wire/src"
+        ]
+      }
+    },
+    {
+      "id": "statistics-private-unix-persistence",
+      "required_components": ["c-service-statistics", "rust-service-statistics"],
+      "forbidden_data_plane_substitutions": [],
+      "required_operations": ["statistics.graceful-persistence-exchange"],
+      "implementation_inputs": {
+        "files": [
+          ".cargo/config.toml",
+          "Cargo.lock",
+          "Cargo.toml",
+          "rust-toolchain.toml",
+          "adapters/client-std/Cargo.toml",
+          "adapters/config-std/Cargo.toml",
+          "adapters/ipc-unix/Cargo.toml",
+          "adapters/native-std/Cargo.toml",
+          "adapters/program-std/Cargo.toml",
+          "adapters/service-runtime/Cargo.toml",
+          "adapters/service-startup/Cargo.toml",
+          "adapters/statistics-store/Cargo.toml",
+          "apps/gnunet-service-statistics/Cargo.toml",
+          "crates/gnunet-client/Cargo.toml",
+          "crates/gnunet-crypto/Cargo.toml",
+          "crates/gnunet-gnsrecord/Cargo.toml",
+          "crates/gnunet-resources/Cargo.toml",
+          "crates/gnunet-statistics/Cargo.toml",
+          "crates/gnunet-types/Cargo.toml",
+          "crates/gnunet-wire/Cargo.toml",
+          "spec/gnunet/compatibility-policy.json",
+          "tools/cargo_artifacts.py",
+          "tools/external-contracts/statistics_persistence.py",
+          "tools/external-contracts/statistics_persistence_receipt.py",
+          "tools/external-contracts/statistics_watch_receipt.py",
+          "tools/reference/build_reference.py",
+          "tools/reference/linux_images.py",
+          "tools/reference/published_source.py",
+          "tools/reference/source_fingerprint.py",
+          "tools/reference/statistics_daemons.py",
+          "tools/reference/statistics_storage_probe.py",
+          "tools/reference_policy.py"
+        ],
+        "directories": [
+          "adapters/client-std/src",
+          "adapters/config-std/src",
+          "adapters/ipc-unix/src",
+          "adapters/native-std/src",
+          "adapters/program-std/src",
+          "adapters/service-runtime/src",
+          "adapters/service-startup/src",
+          "adapters/statistics-store/src",
+          "apps/gnunet-service-statistics/src",
+          "crates/gnunet-client/src",
+          "crates/gnunet-crypto/src",
+          "crates/gnunet-gnsrecord/src",
+          "crates/gnunet-resources/src",
+          "crates/gnunet-statistics/src",
+          "crates/gnunet-types/src",
+          "crates/gnunet-wire/src"
+        ]
+      }
+    }
+  ],
+  "cases": [
+    {
+      "id": "statistics.watch-initial:case:1",
+      "operation": "statistics.watch-initial",
+      "contract": "An unchanged official C WATCH client observes the numeric value 55 once from production Rust STATISTICS over private Linux Unix IPC. The service loads the nonzero value from an independently encoded persistent SET fixture.",
+      "evidence_slots": [
+        {
+          "profile": "statistics-private-unix-watch-initial",
+          "direction": "C-to-Rust",
+          "adapter": "statistics-watch-initial-linux"
+        },
+        {
+          "profile": "statistics-private-unix-watch-initial",
+          "direction": "C-to-Rust",
+          "adapter": "statistics-watch-initial-linux",
+          "published_release": "0.29.0"
+        }
+      ]
+    },
+    {
+      "id": "statistics.watch-initial:case:2",
+      "operation": "statistics.watch-initial",
+      "contract": "The standalone Rust STATISTICS WATCH client observes the numeric value 55 once from the unchanged official C service over private Linux Unix IPC. The service loads the nonzero value from an independently encoded persistent SET fixture.",
+      "evidence_slots": [
+        {
+          "profile": "statistics-private-unix-watch-initial-from-c",
+          "direction": "Rust-to-C",
+          "adapter": "statistics-watch-initial-linux"
+        },
+        {
+          "profile": "statistics-private-unix-watch-initial-from-c",
+          "direction": "Rust-to-C",
+          "adapter": "statistics-watch-initial-linux",
+          "published_release": "0.29.0"
+        }
+      ]
+    },
+    {
+      "id": "statistics.graceful-persistence-exchange:case:1",
+      "operation": "statistics.graceful-persistence-exchange",
+      "contract": "The normal Rust STATISTICS daemon starts with the unchanged official C daemon's graceful-shutdown SET file. Private Linux Unix IPC returns the persisted value and no transient value without intervening SETs.",
+      "evidence_slots": [
+        {
+          "profile": "statistics-private-unix-persistence",
+          "direction": "C-to-Rust",
+          "adapter": "statistics-persistence-linux"
+        },
+        {
+          "profile": "statistics-private-unix-persistence",
+          "direction": "C-to-Rust",
+          "adapter": "statistics-persistence-linux",
+          "published_release": "0.29.0"
+        }
+      ]
+    },
+    {
+      "id": "statistics.graceful-persistence-exchange:case:2",
+      "operation": "statistics.graceful-persistence-exchange",
+      "contract": "The unchanged official C daemon starts with the normal Rust STATISTICS daemon's graceful-shutdown SET file. Private Linux Unix IPC returns the persisted value and no transient value without intervening SETs.",
+      "evidence_slots": [
+        {
+          "profile": "statistics-private-unix-persistence",
+          "direction": "Rust-to-C",
+          "adapter": "statistics-persistence-linux"
+        },
+        {
+          "profile": "statistics-private-unix-persistence",
+          "direction": "Rust-to-C",
+          "adapter": "statistics-persistence-linux",
+          "published_release": "0.29.0"
+        }
+      ]
+    }
+  ],
+  "adapters": [
+    {
+      "id": "statistics-watch-initial-linux",
+      "script": "tools/external-contracts/statistics_watch_initial.py",
+      "sha256": "e9f22e76e5dc2279347fc2cbfa1eb9f15031de8db110be1ca91c1136a06a3e10",
+      "review": "Check the private Linux configuration, independent persistent SET fixture, version-bound C build and Rust actor, process images, initial numeric output and normal retirement. The signed archive contains the reviewed STATISTICS source bytes."
+    },
+    {
+      "id": "statistics-persistence-linux",
+      "script": "tools/external-contracts/statistics_persistence.py",
+      "sha256": "d231c0cb4d37e92f88b403a4f89737dcf1eee3895fb88459021f96cb6bc3324e",
+      "support": {
+        "path": "tools/external-contracts/statistics_watch_initial.py",
+        "sha256": "e9f22e76e5dc2279347fc2cbfa1eb9f15031de8db110be1ca91c1136a06a3e10"
+      },
+      "review": "Check production daemon images, normal exits, private configurations, socket peer credentials, SET and GET exchanges and exact equality of the shutdown dump and the separately retained reader input. The signed archive contains the reviewed STATISTICS source bytes."
+    }
+  ],
+  "dispositions": []
+}

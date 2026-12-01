@@ -3,6 +3,7 @@ use gnunet_native::dns_proxy::{FlowId, MAX_TCP_CHUNK_BYTES, TcpFlow, TcpRetireme
 use std::{
     future::{Future, poll_fn},
     io,
+    num::NonZeroUsize,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -18,7 +19,7 @@ pub use upstream::TcpUpstream;
 /// Per-flow memory and absolute operation bounds; reads share the idle bound.
 #[derive(Clone, Copy, Debug)]
 pub struct RelayLimits {
-    /// Maximum copied bytes in either direction's one retained chunk.
+    /// Maximum bytes per chunk in either direction.
     pub buffer_bytes: usize,
     /// Fixed original flow-open and upstream-readiness deadline.
     pub open_timeout: Duration,
@@ -102,6 +103,12 @@ struct Chunk {
     written: usize,
     until: Instant,
 }
+
+#[derive(Clone, Copy)]
+struct ApplicationWrite {
+    bytes: NonZeroUsize,
+    until: Instant,
+}
 /// One native application TCP flow bridged without parsing or rewriting bytes.
 /// The supplied upstream must target the original remote endpoint and be
 /// independently qualified for provider recursion exclusion. A socket is
@@ -117,10 +124,7 @@ pub struct TcpRelay {
     idle_until: Instant,
     from_flow: Option<Chunk>,
     reading_flow: bool,
-    to_flow: Zeroizing<Vec<u8>>,
-    to_flow_len: usize,
-    writing_flow: bool,
-    write_until: Option<Instant>,
+    application_write: Option<ApplicationWrite>,
     upstream_half_closed: bool,
     shutdown_until: Option<Instant>,
     closing: bool,
@@ -145,7 +149,7 @@ impl TcpRelay {
     /// Adopt an explicitly supplied upstream matching the original remote peer.
     ///
     /// # Errors
-    /// Returns both owners on wrong peer/zone, invalid bounds or allocation/open refusal.
+    /// Returns both owners on wrong peer/zone, invalid bounds or open refusal.
     ///
     /// # Panics
     /// Requires an entered Tokio runtime with time enabled.
@@ -167,20 +171,10 @@ impl TcpRelay {
                     "TCP upstream does not belong to the original flow or endpoint",
                 ));
             }
-            let mut to_flow = Zeroizing::new(Vec::new());
-            to_flow
-                .try_reserve_exact(limits.buffer_bytes)
-                .map_err(|_| io::Error::other("TCP relay buffer allocation refused"))?;
-            if to_flow.capacity() > limits.buffer_bytes {
-                return Err(io::Error::other(
-                    "TCP relay buffer exceeds configured bound",
-                ));
-            }
-            to_flow.resize(limits.buffer_bytes, 0);
             flow.begin_open()?;
-            Ok((limits, to_flow))
+            Ok(limits)
         })();
-        let (limits, to_flow) = match prepared {
+        let limits = match prepared {
             Ok(parts) => parts,
             Err(error) => {
                 return Err(RejectedRelay {
@@ -200,10 +194,7 @@ impl TcpRelay {
             idle_until: now + limits.idle_timeout,
             from_flow: None,
             reading_flow: false,
-            to_flow,
-            to_flow_len: 0,
-            writing_flow: false,
-            write_until: None,
+            application_write: None,
             upstream_half_closed: false,
             shutdown_until: None,
             closing: false,
@@ -230,13 +221,11 @@ impl TcpRelay {
         }
         self.closing = true;
         self.report.abandoned_upstream_send = self.upstream.pending_send();
-        if self.writing_flow {
-            self.report.abandoned_application_write = Some(self.to_flow_len);
-        }
+        self.report.abandoned_application_write =
+            self.application_write.map(|write| write.bytes.get());
         self.flow.request_close();
         self.upstream.close();
         self.from_flow = None;
-        self.to_flow.fill(0);
     }
     /// Retain current observations without waiting or certifying native close.
     pub fn into_report(mut self) -> RelayReport {
@@ -282,7 +271,7 @@ impl TcpRelay {
             [
                 Some(self.idle_until),
                 self.opening.then_some(self.open_until),
-                self.write_until,
+                self.application_write.map(|write| write.until),
                 self.shutdown_until,
                 self.from_flow.as_ref().map(|chunk| chunk.until),
                 until,

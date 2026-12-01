@@ -7,8 +7,8 @@ use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime, Frame, MessageHeader, MessageType,
     fs::{
-        BlockType, ClientPut, MAX_SEEN_PER_FRAME, Request, Response, SEARCH_CONTINUED,
-        SEARCH_LOOPBACK_ONLY, Search,
+        BlockType, CLIENT_PUT_PREFIX, ClientPut, MAX_SEEN_PER_FRAME, Request, Response,
+        SEARCH_CONTINUED, SEARCH_LOOPBACK_ONLY, Search,
     },
     message_type as mt,
 };
@@ -73,14 +73,15 @@ fn search_source_offsets_seen_hashes_and_preflight() -> Result<(), Error> {
 
 #[test]
 fn local_put_is_32_bytes_and_never_a_local_request() -> Result<(), Error> {
-    let response = Response::Put(ClientPut {
+    let put = ClientPut {
         block_type: BlockType::IBLOCK,
         expiration: AbsoluteTime::from_micros(0x0102_0304_0506_0708),
         last_transmission: AbsoluteTime::NEVER,
         num_transmissions: 0x1122_3344,
         respect_offered: 0x5566_7788,
         block: b"ciphertext",
-    });
+    };
+    let response = Response::Put(put);
     let mut out = [0xa5; 64];
     let n = response.encode(&mut out)?;
     assert_eq!(n, 42);
@@ -90,6 +91,12 @@ fn local_put_is_32_bytes_and_never_a_local_request() -> Result<(), Error> {
     assert_eq!(&out[24..28], &[0x11, 0x22, 0x33, 0x44]);
     assert_eq!(&out[28..32], &[0x55, 0x66, 0x77, 0x88]);
     assert_eq!(&out[32..n], b"ciphertext");
+    let mut prefix = [0xa5; CLIENT_PUT_PREFIX + 1];
+    assert_eq!(put.encode_prefix(&mut prefix[..31]), Err(Error::Capacity));
+    assert_eq!(prefix, [0xa5; CLIENT_PUT_PREFIX + 1]);
+    assert_eq!(put.encode_prefix(&mut prefix)?, CLIENT_PUT_PREFIX);
+    assert_eq!(&prefix[..CLIENT_PUT_PREFIX], &out[..CLIENT_PUT_PREFIX]);
+    assert_eq!(prefix[CLIENT_PUT_PREFIX], 0xa5);
     assert_eq!(Response::decode(&out[..n])?, response);
     assert_eq!(Request::decode(&out[..n]), Err(Error::Unsupported));
     // A minimum P2P PUT is 16 bytes, unlike the 32-byte local prefix. Longer
@@ -106,6 +113,44 @@ fn local_put_is_32_bytes_and_never_a_local_request() -> Result<(), Error> {
     let future = Response::Unknown(Frame::new(MessageType::new(65000), b"future")?);
     let n = future.encode(&mut out)?;
     assert_eq!(Response::decode(&out[..n])?, future);
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn replace_reply_prefix_moves_only_the_header_or_compacts_excess_storage() -> Result<(), Error> {
+    use gnunet_wire::official::FrameBuffer;
+
+    let block = [0x57; 8192];
+    let put = ClientPut {
+        block_type: BlockType::DBLOCK,
+        expiration: AbsoluteTime::NEVER,
+        last_transmission: AbsoluteTime::UNIX_EPOCH,
+        num_transmissions: 1,
+        respect_offered: 0,
+        block: &block,
+    };
+    let mut prefix = [0; CLIENT_PUT_PREFIX];
+    put.encode_prefix(&mut prefix)?;
+    let maximum = CLIENT_PUT_PREFIX + block.len();
+    let old_prefix = CLIENT_PUT_PREFIX / 2;
+    let mut frame = FrameBuffer::copy_with_prefix(&block, old_prefix, old_prefix)?.freeze();
+    let payload = frame[old_prefix..].as_ptr();
+    frame.replace_prefix(old_prefix, &prefix, maximum)?;
+    assert_eq!(frame[CLIENT_PUT_PREFIX..].as_ptr(), payload);
+    assert_eq!(Response::decode(frame.bytes())?, Response::Put(put));
+
+    let mut frame = FrameBuffer::copy_from(&block, CLIENT_PUT_PREFIX * 2)?.freeze();
+    let payload = frame.as_ptr();
+    assert_eq!(
+        frame.replace_prefix(0, &prefix, maximum - 1),
+        Err(Error::Capacity)
+    );
+    assert_eq!(frame.as_ptr(), payload);
+    assert_eq!(frame.bytes(), block);
+    frame.replace_prefix(0, &prefix, maximum)?;
+    assert_eq!(frame.retained_bytes(), maximum);
+    assert_eq!(Response::decode(frame.bytes())?, Response::Put(put));
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 //! Explicit source, bounded resource and actual local observation types.
 use gnunet_client_host::EndpointSource;
+use gnunet_transport_quic::frame;
 use gnunet_types::Error as Protocol;
 use gnunet_wire::official::communicator::DEFAULT_PEER_IDLE_TIMEOUT;
 use std::{cell::Cell, fmt, net::SocketAddr, time::Duration};
@@ -532,19 +533,14 @@ pub struct Closed {
 /// Caller-owned profile loan pools. Each variant is fixed for the original
 /// source; it cannot be changed to rebind old callbacks or TLS sessions.
 pub enum Buffers<'pool, 'id, 'slots, 'buf> {
-    /// One raw whole-frame slab per connection; each at least Limits.raw_body.
-    Raw(&'pool mut [Option<&'buf mut [u8]>]),
-    /// One original H3 slot-array loan per connection. Each array has at least
-    /// h3_polls+2 fresh Slots with body slabs at least Limits.h3_body.
-    Http3(&'pool mut [Option<&'slots mut [gnunet_transport_quic::h3::Slot<'id, 'buf>]>]),
+    /// One raw receive slot per connection, backed by a slab or reserved for
+    /// allocation on demand. Borrowed slabs must cover `Limits.raw_body`.
+    Raw(&'pool mut [Option<frame::Slot<'buf>>]),
+    /// One HTTP/3 receive loan per connection, with room for at least
+    /// `h3_polls + 2` streams and `Limits.h3_body` bytes per body.
+    Http3(&'pool mut [Option<gnunet_transport_quic::h3::SlotLoan<'id, 'slots, 'buf>>]),
 }
 impl Buffers<'_, '_, '_, '_> {
-    pub(crate) fn available(&self) -> bool {
-        match self {
-            Self::Raw(l) => l.iter().all(Option::is_some),
-            Self::Http3(l) => l.iter().all(Option::is_some),
-        }
-    }
     pub(crate) fn len(&self) -> usize {
         match self {
             Self::Raw(l) => l.len(),

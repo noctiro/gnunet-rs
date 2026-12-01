@@ -1,20 +1,32 @@
 //! Actual external PEERSTORE discovery. This is a cache of dial candidates, never
 //! communicator authentication or an authenticated remote endpoint. One general
-//! iterator MQ and an explicit fixed pool of per-peer monitor MQs are driven by
-//! the caller. No socket, task, Resolver or thread is hidden in `visit`.
+//! iterator MQ and bounded per-peer monitor MQs are driven by the caller. A
+//! visit adopts a monitor scope but never creates a socket, task or thread.
+mod cache;
+mod monitors;
+mod observations;
+mod peers;
+mod record;
+mod rounds;
+mod scheduler;
+
 use crate::time::{Bounds, Clock};
-use gnunet_crypto::EddsaPublicKey;
-use gnunet_hello::{AbsoluteTime, Hello, SignatureCoverage, SignatureProfile};
+use cache::Candidates;
+use gnunet_hello::{SignatureCoverage, SignatureProfile};
 /// Original endpoint/native failure. No cache result fabricates service success.
 pub use gnunet_peerstore_client_host::Error;
 use gnunet_peerstore_client_host::{
-    Client, Command, EndpointSource, Epoch, Filter, Instance, Kind, Limits as NativeLimits,
-    Observation, Operation, Outcome, Progress, RecordPhase,
+    Client, EndpointSource, Epoch, Instance, Kind, Limits as NativeLimits, Operation, Outcome,
+    Progress, RecordPhase,
 };
+use gnunet_resources::PackedSlot;
+use gnunet_service_runtime::readiness::ReadySlots;
 use gnunet_transport::PeerId;
 use gnunet_transport_host::discovery::{AddressSource, Visit, VisitControl};
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::MessageHeader;
+use monitors::Monitors;
+use peers::Peers;
+use record::Held;
 use std::{
     future::Future,
     num::NonZeroUsize,
@@ -37,13 +49,13 @@ pub const URL_KEY: &[u8] = b"transport-communicator-url";
 pub struct Limits {
     /// Maximum simultaneously desired peers, exactly the monitor Instance count.
     pub peers: usize,
-    /// Fixed shared candidate metadata slots.
+    /// Maximum retained candidate metadata rows across all peers.
     pub cache_records: usize,
-    /// Sum of actual allocated candidate byte capacities, excluding fixed metadata.
+    /// Sum of actual allocated address byte capacities, excluding candidate metadata.
     pub cache_bytes: usize,
     /// Maximum native communicator address bytes, excluding final NUL.
     pub address_bytes: usize,
-    /// Complete binary HELLO and canonical parser scratch byte cap.
+    /// Complete HELLO value and per-monitor normalization byte cap.
     pub hello_bytes: usize,
     /// Canonical address count cap for the existing bounded HELLO parser.
     pub hello_addresses: usize,
@@ -116,14 +128,11 @@ impl Limits {
         {
             return Err(ProtocolError::InvalidInput);
         }
-        // Fixed metadata and worst-case retained original record bounds must be
-        // representable, as well as the caller-supplied native per-MQ budgets.
+        // Retain at most one frame per source and one normalized set per monitor.
         self.peers
             .checked_add(1)
             .and_then(|n| n.checked_mul(native.frame_bytes))
-            .ok_or(ProtocolError::Overflow)?;
-        self.cache_records
-            .checked_mul(core::mem::size_of::<Option<Candidate<'_>>>())
+            .and_then(|n| n.checked_add(self.peers.checked_mul(self.hello_bytes)?))
             .ok_or(ProtocolError::Overflow)?;
         for d in [
             self.query_lifetime,
@@ -154,8 +163,6 @@ pub enum Source {
     Queries,
     /// Dedicated HELLO monitor MQ for this desired peer.
     Monitor(PeerId),
-    /// Never-admitted fixed monitor owner, relevant only to independent cleanup.
-    VacantMonitor(usize),
 }
 /// Provenance of a retained public candidate; never a dial authorization.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -215,7 +222,7 @@ pub enum Event<'id> {
         /// Complete original retained wire bytes.
         bytes: usize,
     },
-    /// Cache capacity retains the exact record and withholds real NEXT credit.
+    /// A cache limit or failed allocation retains the record without granting NEXT.
     Blocked {
         /// Original source.
         source: Source,
@@ -263,19 +270,6 @@ pub enum Step {
     Closed,
 }
 #[derive(Clone, Copy)]
-struct HelloHint<'id> {
-    expires: u64,
-    provenance: Provenance<'id>,
-}
-struct Candidate<'id> {
-    hello: Option<HelloHint<'id>>,
-    peer: PeerId,
-    address: Vec<u8>,
-    expires: u64,
-    provenance: Provenance<'id>,
-    serial: usize,
-}
-#[derive(Clone, Copy)]
 struct Round<'id> {
     operation: Operation<'id>,
     bounds: Bounds,
@@ -285,26 +279,30 @@ struct Round<'id> {
     cancel_sent: bool,
     retire_hard: Option<Instant>,
 }
+
+impl Round<'_> {
+    fn hard(self) -> Option<Instant> {
+        if self.retiring {
+            self.retire_hard
+        } else {
+            minimum(Some(self.bounds.hard), self.initial)
+        }
+    }
+}
+
 #[derive(Default)]
 struct Guard {
-    init: Option<Instant>,
     read_partial: Option<Instant>,
     write_partial: Option<Instant>,
     allocation_retry: Option<Instant>,
 }
 impl Guard {
-    fn next(&self) -> Option<Instant> {
-        minimum(
-            minimum(minimum(self.init, self.read_partial), self.write_partial),
-            self.allocation_retry.filter(|at| *at > Instant::now()),
-        )
-    }
-    fn expired(&self, now: Instant) -> bool {
-        minimum(minimum(self.init, self.read_partial), self.write_partial).is_some_and(|n| n <= now)
+    fn hard(&self) -> Option<Instant> {
+        minimum(self.read_partial, self.write_partial)
     }
     fn complete(&mut self) {
-        self.init = None;
         self.read_partial = None;
+        self.allocation_retry = None;
     }
     fn progress(
         &mut self,
@@ -312,7 +310,6 @@ impl Guard {
         partial: Duration,
         retry: Duration,
     ) -> Result<(), ProtocolError> {
-        self.allocation_retry = None;
         match p {
             Progress::Activity {
                 read_bytes,
@@ -342,7 +339,10 @@ impl Guard {
             Progress::Record(_) | Progress::Sync { .. } | Progress::Completed { .. } => {
                 self.complete()
             }
-            Progress::Ignored(_) => self.read_partial = None,
+            Progress::Ignored(_) => {
+                self.read_partial = None;
+                self.allocation_retry = None;
+            }
             Progress::Capacity(_) => {
                 self.read_partial = None;
                 self.allocation_retry = Some(
@@ -357,17 +357,11 @@ impl Guard {
         Ok(())
     }
 }
-struct Held<'id> {
-    observation: Observation<'id>,
-    cursor: usize,
-    verified: Option<(u64, SignatureCoverage)>,
-    blocked_reported: bool,
-}
 struct Peer<'id> {
-    client: Client<'id>,
-    peer: Option<PeerId>,
-    desired: bool,
-    last_visit: Option<Instant>,
+    client: Option<Client<'id>>,
+    peer: PeerId,
+    wake: Waker,
+    idle_at: Option<Instant>,
     monitor: Option<Round<'id>>,
     query: Option<Round<'id>>,
     synced: Option<Epoch<'id>>,
@@ -380,40 +374,67 @@ struct Peer<'id> {
     guard: Guard,
     retry_query: Option<Instant>,
     retry_monitor: Option<Instant>,
+    retry_work: Option<Instant>,
+    hard_at: Option<Instant>,
+    wake_at: Option<Instant>,
 }
-impl Peer<'_> {
+impl<'id> Peer<'id> {
+    fn is_desired(&self) -> bool {
+        self.idle_at.is_some()
+    }
+
+    fn monitor_hard(&self) -> Option<Instant> {
+        minimum(self.guard.hard(), self.monitor.and_then(Round::hard))
+    }
+
+    fn retire(&mut self) {
+        self.idle_at = None;
+        self.synced = None;
+        self.query_complete = false;
+        for round in [&mut self.monitor, &mut self.query].into_iter().flatten() {
+            round.retiring = true;
+        }
+    }
+
+    fn client(&self) -> Result<&Client<'id>, ProtocolError> {
+        self.client.as_ref().ok_or(ProtocolError::Stale)
+    }
+
+    fn client_mut(&mut self) -> Result<&mut Client<'id>, ProtocolError> {
+        self.client.as_mut().ok_or(ProtocolError::Stale)
+    }
+
     fn synced_now(&self) -> bool {
-        self.synced.is_some()
-            && self.synced == self.client.epoch()
-            && self
-                .monitor
-                .is_some_and(|r| !r.retiring && self.client.live(r.operation))
+        self.client.as_ref().is_some_and(|client| {
+            self.synced.is_some()
+                && self.synced == client.epoch()
+                && self
+                    .monitor
+                    .is_some_and(|r| !r.retiring && client.live(r.operation))
+        })
     }
 }
-/// Actual fixed source/cache owner. All Instances outlive this owner; a slot can
+/// Original sources and bounded address cache. All Instances outlive this owner; a slot can
 /// change desired peer only after its old operations/observations retire. No
 /// self-reference, leaked allocation, global ID or per-peer task is required.
 pub struct Provider<'id> {
     query: Client<'id>,
-    peers: Vec<Peer<'id>>,
+    monitors: Monitors<'id>,
+    peers: Peers<'id>,
+    ready: ReadySlots,
+    query_wake: Waker,
     clock: Clock,
     limits: Limits,
-    cache: Vec<Option<Candidate<'id>>>,
-    cache_bytes: usize,
-    last_candidate: usize,
-    scratch: Vec<u8>,
-    native_scratch: Vec<u8>,
-    query_held: Option<(usize, Held<'id>)>,
+    cache: Candidates<'id>,
+    query_held: Option<(PackedSlot, Held<'id>)>,
     query_guard: Guard,
-    cursor: usize,
-    scan_remaining: usize,
+    cache_wake: Option<Instant>,
     alarm: Option<Pin<Box<Sleep>>>,
-    alarm_at: Option<Instant>,
     closed: bool,
     waker: Option<Waker>,
 }
 impl<'id> Provider<'id> {
-    /// Reserve metadata and native CLIENT pools only; no IO occurs. `source`
+    /// Prepare the general CLIENT and bounded monitor scopes without performing IO. `source`
     /// must use the exact same RuntimeClock Arc as the supplied stable Clock.
     /// Dedicated monitors each use one native operation slot. The general MQ
     /// uses caller native limits, with at least `limits.peers` operation slots.
@@ -432,20 +453,65 @@ impl<'id> Provider<'id> {
         if !Arc::ptr_eq(&source.clock(), &clock.source()) {
             return Err(ProtocolError::InvalidInput.into());
         }
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.peers)
-            .map_err(|_| ProtocolError::Capacity)?;
-        for instance in monitor_instances {
-            let monitor = NativeLimits {
-                operations: 1,
-                ..native
-            };
-            peers.push(Peer {
-                client: Client::new_monitor(instance, source.duplicate()?, monitor)?,
-                peer: None,
-                desired: false,
-                last_visit: None,
+        let cache = Candidates::new(limits.cache_records, limits.cache_bytes)?;
+        let peers = Peers::new(limits.peers)?;
+        let ready = ReadySlots::new(limits.peers.checked_add(1).ok_or(ProtocolError::Capacity)?)?;
+        ready.reserve(0)?;
+        let query_wake = ready.install_parked(0)?;
+        let monitors = Monitors::new(monitor_instances, source.duplicate()?, native);
+        let query = Client::new(query_instance, source, native)?;
+        Ok(Self {
+            query,
+            monitors,
+            peers,
+            ready,
+            query_wake,
+            clock,
+            limits,
+            cache,
+            query_held: None,
+            query_guard: Guard::default(),
+            cache_wake: None,
+            alarm: None,
+            closed: false,
+            waker: None,
+        })
+    }
+    fn desire(&mut self, peer: PeerId) -> Result<PackedSlot, ProtocolError> {
+        if self.closed {
+            return Err(ProtocolError::Closed);
+        }
+        let now = Instant::now();
+        let idle_at = Some(
+            now.checked_add(self.limits.idle)
+                .ok_or(ProtocolError::Overflow)?,
+        );
+        let row = match self.peers.find(peer) {
+            Ok(row) if self.peers[row].is_desired() => {
+                self.peers[row].idle_at = idle_at;
+                row
+            }
+            Ok(_) => return Err(ProtocolError::WouldBlock),
+            Err(rank) => self.adopt_peer(peer, rank, idle_at)?,
+        };
+        self.peers.refresh(row, &self.query);
+        Ok(row)
+    }
+
+    fn adopt_peer(
+        &mut self,
+        peer: PeerId,
+        rank: usize,
+        idle_at: Option<Instant>,
+    ) -> Result<PackedSlot, ProtocolError> {
+        self.peers.reserve(&self.ready)?;
+        let row = self.peers.insert_reserved(rank, |slot| {
+            let wake = self.ready.install_parked(slot.after())?;
+            Ok::<_, ProtocolError>(Peer {
+                client: None,
+                peer,
+                wake,
+                idle_at,
                 monitor: None,
                 query: None,
                 synced: None,
@@ -458,70 +524,15 @@ impl<'id> Provider<'id> {
                 guard: Guard::default(),
                 retry_query: None,
                 retry_monitor: None,
-            });
+                retry_work: None,
+                hard_at: None,
+                wake_at: None,
+            })
+        })?;
+        self.ready.schedule(row.after());
+        if let Some(waker) = &self.waker {
+            waker.wake_by_ref();
         }
-        let query = Client::new(query_instance, source, native)?;
-        let mut cache = Vec::new();
-        cache
-            .try_reserve_exact(limits.cache_records)
-            .map_err(|_| ProtocolError::Capacity)?;
-        cache.resize_with(limits.cache_records, || None);
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(limits.hello_bytes)
-            .map_err(|_| ProtocolError::Capacity)?;
-        scratch.resize(limits.hello_bytes, 0);
-        let mut native_scratch = Vec::new();
-        native_scratch
-            .try_reserve_exact(limits.address_bytes)
-            .map_err(|_| ProtocolError::Capacity)?;
-        Ok(Self {
-            query,
-            peers,
-            clock,
-            limits,
-            cache,
-            cache_bytes: 0,
-            last_candidate: 0,
-            scratch,
-            native_scratch,
-            query_held: None,
-            query_guard: Guard::default(),
-            cursor: 0,
-            scan_remaining: 0,
-            alarm: None,
-            alarm_at: None,
-            closed: false,
-            waker: None,
-        })
-    }
-    fn desire(&mut self, peer: PeerId) -> Result<usize, ProtocolError> {
-        if self.closed {
-            return Err(ProtocolError::Closed);
-        }
-        let row = if let Some(i) = self.peers.iter().position(|p| p.peer == Some(peer)) {
-            if !self.peers[i].desired {
-                return Err(ProtocolError::WouldBlock);
-            }
-            i
-        } else {
-            let i = self
-                .peers
-                .iter()
-                .position(|p| p.peer.is_none())
-                .ok_or(ProtocolError::Capacity)?;
-            self.peers[i].peer = Some(peer);
-            self.peers[i].desired = true;
-            self.peers[i].query_complete = false;
-            self.peers[i].query_incomplete = false;
-            self.peers[i].monitor_incomplete = false;
-            self.peers[i].synced = None;
-            if let Some(waker) = &self.waker {
-                waker.wake_by_ref();
-            }
-            i
-        };
-        self.peers[row].last_visit = Some(Instant::now());
         Ok(row)
     }
     /// Enumerate only original real HELLO hints, never URL-only cache entries.
@@ -536,110 +547,50 @@ impl<'id> Provider<'id> {
         visitor: &mut dyn FnMut(CandidateView<'_, 'id>) -> Result<VisitControl, ProtocolError>,
     ) -> Result<Visit, ProtocolError> {
         let row = self.desire(peer)?;
-        let mut cursor = start;
-        for _ in 0..quantum.get() {
-            let next = self
-                .cache
-                .iter()
-                .flatten()
-                .filter(|e| {
-                    e.peer == peer
-                        && e.serial > cursor
-                        && e.hello.is_some_and(|hint| hint.expires > utc)
-                })
-                .min_by_key(|e| e.serial);
-            let Some(entry) = next else { break };
-            let hint = entry.hello.ok_or(ProtocolError::Stale)?;
-            if visitor(CandidateView {
-                peer,
-                address: &entry.address,
-                expires: hint.expires,
-                provenance: hint.provenance,
-            })? == VisitControl::Pause
-            {
-                return Ok(Visit {
-                    cursor,
-                    finished: false,
-                });
-            }
-            cursor = entry.serial;
-        }
-        let remaining = self.cache.iter().flatten().any(|e| {
-            e.peer == peer && e.serial > cursor && e.hello.is_some_and(|hint| hint.expires > utc)
-        });
+        let mut visit = self.cache.visit_hello(peer, utc, start, quantum, visitor)?;
         let p = &self.peers[row];
-        Ok(Visit {
-            cursor,
-            finished: !remaining && p.synced_now() && !p.monitor_incomplete && p.held.is_none(),
-        })
+        visit.finished =
+            visit.finished && p.synced_now() && !p.monitor_incomplete && p.held.is_none();
+        Ok(visit)
     }
     /// Fixed number of explicit monitor source owners.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.peers.len()
+        self.peers.limit()
     }
     /// Peers with original currently desired read-only intents. Callers may
     /// explicitly `retire` these as soon as their last transport demand ends.
     pub fn desired_peers(&self) -> impl Iterator<Item = PeerId> + '_ {
         self.peers
             .iter()
-            .filter(|p| p.desired)
-            .filter_map(|p| p.peer)
+            .filter_map(|(_, p)| p.is_desired().then_some(p.peer))
     }
     /// Whether the actual current monitor SYNC and successful URL END have both
     /// been observed. False also covers retained capacity/policy gaps.
     #[must_use]
     pub fn complete(&self, peer: PeerId) -> bool {
-        self.peers
-            .iter()
-            .find(|p| p.peer == Some(peer))
-            .is_some_and(|p| {
-                p.desired
-                    && p.query_complete
-                    && p.synced_now()
-                    && !p.query_incomplete
-                    && !p.monitor_incomplete
-                    && p.held.is_none()
-                    && self
-                        .query_held
-                        .as_ref()
-                        .is_none_or(|(i, _)| self.peers[*i].peer != Some(peer))
-            })
+        self.peers.find(peer).is_ok_and(|row| {
+            let p = &self.peers[row];
+            p.is_desired()
+                && p.query_complete
+                && p.synced_now()
+                && !p.query_incomplete
+                && !p.monitor_incomplete
+                && p.held.is_none()
+                && self.query_held.as_ref().is_none_or(|(i, _)| *i != row)
+        })
     }
     /// Read already retained provenance without granting source or dial authority.
     #[must_use]
     pub fn candidate(&self, peer: PeerId, address: &[u8]) -> Option<CandidateView<'_, 'id>> {
-        self.cache
-            .iter()
-            .flatten()
-            .find(|e| e.peer == peer && e.address == address)
-            .map(|e| CandidateView {
-                peer: e.peer,
-                address: &e.address,
-                expires: e.expires,
-                provenance: e.provenance,
-            })
+        self.cache.find(peer, address)
     }
     /// Request actual cancellation of this peer's original operations on the next
     /// poll. The slot stays occupied until their real terminal events are drained.
     /// This method does no IO and does not claim cancellation/physical retirement.
     pub fn retire(&mut self, peer: PeerId) -> Result<(), ProtocolError> {
-        let p = self
-            .peers
-            .iter_mut()
-            .find(|p| p.peer == Some(peer))
-            .ok_or(ProtocolError::NotFound)?;
-        p.desired = false;
-        p.synced = None;
-        p.query_complete = false;
-        if let Some(r) = &mut p.monitor {
-            r.retiring = true;
-        }
-        if let Some(r) = &mut p.query {
-            r.retiring = true;
-        }
-        self.alarm = None;
-        self.alarm_at = None;
+        let slot = self.peers.find(peer).map_err(|_| ProtocolError::NotFound)?;
+        self.request_retire(slot);
         if let Some(waker) = &self.waker {
             waker.wake_by_ref();
         }
@@ -648,22 +599,20 @@ impl<'id> Provider<'id> {
     /// Retire discovery demands from the previous local identity. Subsequent
     /// polls drain cancellations under each original source and deadline.
     pub fn retire_all(&mut self) {
-        for p in &mut self.peers {
-            p.desired = false;
-            p.synced = None;
-            p.query_complete = false;
-            if let Some(r) = &mut p.monitor {
-                r.retiring = true;
-            }
-            if let Some(r) = &mut p.query {
-                r.retiring = true;
-            }
+        let mut i = 0;
+        while let Some(slot) = self.peers.at(i) {
+            self.request_retire(slot);
+            i += 1;
         }
-        self.alarm = None;
-        self.alarm_at = None;
         if let Some(waker) = &self.waker {
             waker.wake_by_ref();
         }
+    }
+
+    fn request_retire(&mut self, slot: PackedSlot) {
+        self.peers[slot].retire();
+        self.peers.refresh(slot, &self.query);
+        self.ready.schedule(slot.after());
     }
     /// Permanently stop all actual MQ owners first, without consulting a logical
     /// clock. Each cleanup result and retained original completion is reported;
@@ -677,19 +626,20 @@ impl<'id> Provider<'id> {
             waker.wake();
         }
         close_client(&mut self.query, Source::Queries, observe);
-        for (slot, p) in self.peers.iter_mut().enumerate() {
-            let source = p.peer.map_or(Source::VacantMonitor(slot), Source::Monitor);
-            close_client(&mut p.client, source, observe);
-            p.held = None;
-            p.monitor = None;
-            p.query = None;
-            p.next_monitor = None;
-            p.next_query = None;
-            p.synced = None;
+        self.ready.clear();
+        while let Some(slot) = self.peers.last() {
+            let p = &mut self.peers[slot];
+            let source = Source::Monitor(p.peer);
+            if let Some(client) = &mut p.client {
+                close_client(client, source, observe);
+            }
+            self.peers.set_query(slot, None);
+            self.peers.remove(slot);
         }
+        self.monitors.close();
         self.query_held = None;
+        self.cache_wake = None;
         self.alarm = None;
-        self.alarm_at = None;
         observe(Event::Closed);
     }
     /// Poll actual sources fairly, bounded by `io_quantum`, preserving native
@@ -704,7 +654,9 @@ impl<'id> Provider<'id> {
         if self.closed {
             return Poll::Ready(Ok(Step::Closed));
         }
-        self.waker = Some(cx.waker().clone());
+        if self.waker.as_ref().is_none_or(|w| !w.will_wake(cx.waker())) {
+            self.waker = Some(cx.waker().clone());
+        }
         let result = self.poll_inner(cx, wait, observe);
         if matches!(&result, Poll::Ready(Err(_))) {
             self.close_all(observe);
@@ -719,809 +671,6 @@ impl<'id> Provider<'id> {
     ) -> Result<Step, Error> {
         std::future::poll_fn(|cx| self.poll(cx, wait, observe)).await
     }
-    fn poll_inner(
-        &mut self,
-        cx: &mut Context<'_>,
-        wait: Option<Instant>,
-        observe: &mut impl FnMut(Event<'id>),
-    ) -> Poll<Result<Step, Error>> {
-        let native_now = Instant::now();
-        let mut progressed = self.native_guards(native_now, observe)?;
-        // Arm native timers BEFORE any source clock/CLIENT future can wait.
-        self.arm(cx, minimum(self.next_deadline(), wait));
-        let utc = self.clock.sample()?.absolute().as_micros();
-        progressed |= self.expire_cache(utc);
-        for i in 0..self.peers.len() {
-            progressed |= self.lifecycle(i, utc, observe)?;
-        }
-        if let Some((i, held)) = self.query_held.take() {
-            progressed |= self.consume(i, false, held, utc, observe)?;
-        }
-        // At most one HELLO ingestion quantum per source, no extra frame copies.
-        for i in 0..self.peers.len() {
-            if let Some(held) = self.peers[i].held.take() {
-                progressed |= self.consume(i, true, held, utc, observe)?;
-            }
-        }
-        let count = self.peers.len() + 1;
-        if self.scan_remaining == 0 {
-            self.scan_remaining = count;
-        }
-        let scans = self.limits.io_quantum.get().min(self.scan_remaining);
-        self.scan_remaining -= scans;
-        for _ in 0..scans {
-            let index = self.cursor % count;
-            self.cursor = (self.cursor + 1) % count;
-            let source = if index == 0 {
-                Source::Queries
-            } else {
-                let Some(peer) = self.peers[index - 1].peer else {
-                    continue;
-                };
-                Source::Monitor(peer)
-            };
-            let result = if index == 0 {
-                if let Some(progress) = self.query.next_event() {
-                    Poll::Ready(Ok(progress))
-                } else {
-                    if self.query_held.is_some()
-                        || self.query.pending() == 0
-                        || self
-                            .query_guard
-                            .allocation_retry
-                            .is_some_and(|at| at > Instant::now())
-                    {
-                        continue;
-                    }
-                    poll_client(&mut self.query, cx)
-                }
-            } else {
-                if let Some(progress) = self.peers[index - 1].client.next_event() {
-                    Poll::Ready(Ok(progress))
-                } else {
-                    if self.peers[index - 1].held.is_some()
-                        || self.peers[index - 1].client.pending() == 0
-                        || self.peers[index - 1]
-                            .guard
-                            .allocation_retry
-                            .is_some_and(|at| at > Instant::now())
-                    {
-                        continue;
-                    }
-                    poll_client(&mut self.peers[index - 1].client, cx)
-                }
-            };
-            match result {
-                Poll::Pending => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(progress)) => {
-                    self.process(source, progress, observe)?;
-                    progressed = true;
-                }
-            }
-        }
-        // New result/whole NEXT may have changed guards or made cache work due.
-        self.arm(cx, minimum(self.next_deadline(), wait));
-        if progressed {
-            cx.waker().wake_by_ref();
-            return Poll::Ready(Ok(Step::Progress));
-        }
-        if wait.is_some_and(|at| at <= Instant::now()) {
-            return Poll::Ready(Ok(Step::WaitDeadline));
-        }
-        // Finish registering every source over bounded polls. Otherwise a wake
-        // from a source outside this quantum could be lost behind an idle slice.
-        if self.scan_remaining != 0 {
-            cx.waker().wake_by_ref();
-        }
-        Poll::Pending
-    }
-    fn native_guards(
-        &mut self,
-        now: Instant,
-        observe: &mut impl FnMut(Event<'id>),
-    ) -> Result<bool, Error> {
-        let mut changed = false;
-        let query_expired = self.query_guard.expired(now)
-            || self.peers.iter().any(|p| {
-                p.query.is_some_and(|r| {
-                    (!r.retiring && (r.bounds.hard <= now || r.initial.is_some_and(|at| at <= now)))
-                        || r.retire_hard.is_some_and(|at| at <= now)
-                })
-            });
-        if query_expired && self.query.pending() != 0 {
-            // reconnect detaches its physical owner before sampling retry clock;
-            // all old iterators are terminal, never replayed under a fresh RID.
-            let progress = self.query.reconnect()?;
-            self.query_guard = Guard::default();
-            observe(Event::NativeDeadline {
-                source: Source::Queries,
-            });
-            self.process(Source::Queries, progress, observe)?;
-            changed = true;
-            for p in &mut self.peers {
-                if let Some(r) = &mut p.query {
-                    r.retiring = true;
-                    r.retire_hard = None;
-                }
-            }
-        }
-        for i in 0..self.peers.len() {
-            let expired = self.peers[i].guard.expired(now)
-                || self.peers[i].monitor.is_some_and(|r| {
-                    (!r.retiring && (r.bounds.hard <= now || r.initial.is_some_and(|at| at <= now)))
-                        || r.retire_hard.is_some_and(|h| h <= now)
-                });
-            if expired && self.peers[i].client.pending() != 0 {
-                let peer = self.peers[i].peer.ok_or(ProtocolError::Stale)?;
-                let progress = self.peers[i].client.reconnect()?;
-                self.peers[i].guard = Guard::default();
-                if let Some(r) = &mut self.peers[i].monitor {
-                    r.retiring = true;
-                    r.retire_hard = None;
-                }
-                observe(Event::NativeDeadline {
-                    source: Source::Monitor(peer),
-                });
-                self.process(Source::Monitor(peer), progress, observe)?;
-                changed = true;
-            }
-        }
-        Ok(changed)
-    }
-    fn next_deadline(&self) -> Option<Instant> {
-        let mut result = self.query_guard.next();
-        for p in &self.peers {
-            result = minimum(result, p.guard.next());
-            if p.desired {
-                result = minimum(
-                    result,
-                    p.last_visit.and_then(|at| at.checked_add(self.limits.idle)),
-                );
-            }
-            for r in [p.query, p.monitor].into_iter().flatten() {
-                if !r.retiring {
-                    result = minimum(result, Some(r.bounds.hard));
-                    result = minimum(result, r.initial);
-                }
-                result = minimum(result, r.retire_hard);
-            }
-            result = minimum(result, p.retry_query.filter(|at| *at > Instant::now()));
-            result = minimum(result, p.retry_monitor.filter(|at| *at > Instant::now()));
-        }
-        result
-    }
-    fn arm(&mut self, cx: &mut Context<'_>, target: Option<Instant>) {
-        if self.alarm_at != target {
-            self.alarm_at = target;
-            self.alarm = target.map(|at| Box::pin(tokio::time::sleep_until(at)));
-        }
-        if let Some(alarm) = &mut self.alarm {
-            let _readiness = alarm.as_mut().poll(cx);
-        }
-    }
-    fn lifecycle(
-        &mut self,
-        i: usize,
-        utc: u64,
-        observe: &mut impl FnMut(Event<'id>),
-    ) -> Result<bool, Error> {
-        let mut changed = false;
-        let Some(peer) = self.peers[i].peer else {
-            return Ok(false);
-        };
-        if self.peers[i].desired
-            && self.peers[i].last_visit.is_some_and(|at| {
-                at.checked_add(self.limits.idle)
-                    .is_none_or(|until| until <= Instant::now())
-            })
-        {
-            self.peers[i].desired = false;
-            self.peers[i].synced = None;
-            self.peers[i].query_complete = false;
-            changed = true;
-        }
-        // Original terminal observations are drained by the same bounded
-        // round-robin source poll as native IO, before any slot can be reused.
-        for monitor in [false, true] {
-            let round = if monitor {
-                self.peers[i].monitor
-            } else {
-                self.peers[i].query
-            };
-            if let Some(mut r) = round {
-                let client = if monitor {
-                    &self.peers[i].client
-                } else {
-                    &self.query
-                };
-                if r.terminal && !present(client, r.operation) {
-                    if monitor {
-                        self.peers[i].monitor = None;
-                    } else {
-                        self.peers[i].query = None;
-                    }
-                    changed = true;
-                    continue;
-                }
-                if !self.peers[i].desired {
-                    r.retiring = true;
-                }
-                if r.retiring && !r.cancel_sent {
-                    let client = if monitor {
-                        &mut self.peers[i].client
-                    } else {
-                        &mut self.query
-                    };
-                    if client.live(r.operation) {
-                        match client.cancel(r.operation) {
-                            Ok(_) => {
-                                r.cancel_sent = true;
-                                r.retire_hard = Some(
-                                    Instant::now()
-                                        .checked_add(self.limits.retirement)
-                                        .ok_or(ProtocolError::Overflow)?
-                                        .min(
-                                            r.bounds
-                                                .hard
-                                                .checked_add(self.limits.retirement)
-                                                .ok_or(ProtocolError::Overflow)?,
-                                        ),
-                                );
-                                changed = true;
-                            }
-                            Err(Error::Protocol(
-                                ProtocolError::NotReady
-                                | ProtocolError::WouldBlock
-                                | ProtocolError::Capacity,
-                            )) => {}
-                            Err(error) => return Err(error),
-                        }
-                    }
-                }
-                if monitor {
-                    self.peers[i].monitor = Some(r);
-                } else {
-                    self.peers[i].query = Some(r);
-                }
-            }
-        }
-        if !self.peers[i].desired {
-            self.peers[i].held = None;
-            self.peers[i].next_monitor = None;
-            self.peers[i].next_query = None;
-            if self.query_held.as_ref().is_some_and(|(row, _)| *row == i) {
-                self.query_held = None;
-            }
-            if self.peers[i].monitor.is_none()
-                && self.peers[i].query.is_none()
-                && self.peers[i].client.is_idle()
-            {
-                self.remove_peer_cache(peer);
-                self.peers[i].peer = None;
-                self.peers[i].last_visit = None;
-                self.peers[i].guard = Guard::default();
-                self.peers[i].retry_query = None;
-                self.peers[i].retry_monitor = None;
-                observe(Event::Retired { peer });
-                return Ok(true);
-            }
-            return Ok(changed);
-        }
-        let now = Instant::now();
-        if self.peers[i].monitor.is_none()
-            && self.peers[i].client.is_idle()
-            && self.peers[i].retry_monitor.is_none_or(|at| at <= now)
-        {
-            let bounds = Bounds::after(utc, self.limits.monitor_lifetime)?;
-            let filter = Filter {
-                peer: Some(peer.0),
-                subsystem: Some(HELLO_SUBSYSTEM),
-                key: Some(HELLO_KEY),
-            };
-            match self.peers[i].client.monitor(filter, true, bounds.expires) {
-                Ok(operation) => {
-                    self.peers[i].monitor = Some(Round {
-                        operation,
-                        bounds,
-                        initial: Some(
-                            now.checked_add(self.limits.initialization)
-                                .ok_or(ProtocolError::Overflow)?
-                                .min(bounds.hard),
-                        ),
-                        terminal: false,
-                        retiring: false,
-                        cancel_sent: false,
-                        retire_hard: None,
-                    });
-                    self.peers[i].synced = None;
-                    self.peers[i].monitor_incomplete = false;
-                    self.peers[i].retry_monitor = None;
-                    self.peers[i].guard.init = Some(
-                        now.checked_add(self.limits.initialization)
-                            .ok_or(ProtocolError::Overflow)?
-                            .min(bounds.hard),
-                    );
-                    changed = true;
-                }
-                Err(Error::Protocol(ProtocolError::WouldBlock | ProtocolError::Capacity)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if self.peers[i].query.is_none()
-            && (!self.peers[i].query_complete
-                || self.peers[i].retry_query.is_some_and(|at| at <= now))
-            && self.peers[i].retry_query.is_none_or(|at| at <= now)
-        {
-            let bounds = Bounds::after(utc, self.limits.query_lifetime)?;
-            let filter = Filter {
-                peer: Some(peer.0),
-                subsystem: Some(URL_SUBSYSTEM),
-                key: Some(URL_KEY),
-            };
-            match self.query.iterate(filter, bounds.expires) {
-                Ok(operation) => {
-                    self.peers[i].query = Some(Round {
-                        operation,
-                        bounds,
-                        initial: Some(
-                            now.checked_add(self.limits.initialization)
-                                .ok_or(ProtocolError::Overflow)?
-                                .min(bounds.hard),
-                        ),
-                        terminal: false,
-                        retiring: false,
-                        cancel_sent: false,
-                        retire_hard: None,
-                    });
-                    self.peers[i].retry_query = None;
-                    self.peers[i].query_complete = false;
-                    self.peers[i].query_incomplete = false;
-                    let init = now
-                        .checked_add(self.limits.initialization)
-                        .ok_or(ProtocolError::Overflow)?
-                        .min(bounds.hard);
-                    self.query_guard.init = minimum(self.query_guard.init, Some(init));
-                    changed = true;
-                }
-                Err(Error::Protocol(ProtocolError::WouldBlock | ProtocolError::Capacity)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        for monitor in [false, true] {
-            let pending = if monitor {
-                self.peers[i].next_monitor
-            } else {
-                self.peers[i].next_query
-            };
-            if let Some((operation, epoch)) = pending {
-                let client = if monitor {
-                    &mut self.peers[i].client
-                } else {
-                    &mut self.query
-                };
-                if client.epoch() != Some(epoch) || !client.live(operation) {
-                    if monitor {
-                        self.peers[i].next_monitor = None;
-                    } else {
-                        self.peers[i].next_query = None;
-                    }
-                } else {
-                    match client.next(operation, 1) {
-                        Ok(()) => {
-                            if monitor {
-                                self.peers[i].next_monitor = None;
-                            } else {
-                                self.peers[i].next_query = None;
-                            }
-                            changed = true;
-                        }
-                        Err(Error::Protocol(
-                            ProtocolError::NotReady
-                            | ProtocolError::WouldBlock
-                            | ProtocolError::Capacity,
-                        )) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-            }
-        }
-        Ok(changed)
-    }
-    fn process(
-        &mut self,
-        source: Source,
-        progress: Progress<'id>,
-        observe: &mut impl FnMut(Event<'id>),
-    ) -> Result<(), Error> {
-        let index = match source {
-            Source::Queries => None,
-            Source::VacantMonitor(_) => return Err(ProtocolError::Stale.into()),
-            Source::Monitor(peer) => Some(
-                self.peers
-                    .iter()
-                    .position(|p| p.peer == Some(peer))
-                    .ok_or(ProtocolError::Stale)?,
-            ),
-        };
-        let guard = if let Some(i) = index {
-            &mut self.peers[i].guard
-        } else {
-            &mut self.query_guard
-        };
-        guard.progress(&progress, self.limits.partial_frame, self.limits.retry)?;
-        if let Progress::Record(observation) = progress {
-            let operation = observation.operation();
-            let epoch = observation.epoch();
-            let bytes = observation.bytes().len();
-            let phase = observation.phase();
-            let row = if let Some(i) = index {
-                self.peers[i]
-                    .monitor
-                    .filter(|r| r.operation == operation)
-                    .map(|_| i)
-            } else {
-                self.peers
-                    .iter()
-                    .position(|p| p.query.is_some_and(|r| r.operation == operation))
-            };
-            if let Some(i) = row {
-                if let Some(round) = if index.is_some() {
-                    &mut self.peers[i].monitor
-                } else {
-                    &mut self.peers[i].query
-                } {
-                    round.initial = None;
-                }
-                if self.peers[i].desired {
-                    observe(Event::Record {
-                        source,
-                        operation,
-                        epoch,
-                        phase,
-                        bytes,
-                    });
-                    let held = Held {
-                        observation,
-                        cursor: 0,
-                        verified: None,
-                        blocked_reported: false,
-                    };
-                    if index.is_some() {
-                        if self.peers[i].held.is_some() {
-                            return Err(ProtocolError::Capacity.into());
-                        }
-                        self.peers[i].held = Some(held);
-                    } else {
-                        if self.query_held.is_some() {
-                            return Err(ProtocolError::Capacity.into());
-                        }
-                        self.query_held = Some((i, held));
-                    }
-                }
-            }
-            return Ok(());
-        }
-        match &progress {
-            Progress::Sync { epoch, operation } => {
-                let i = index.ok_or(ProtocolError::Malformed)?;
-                if self.peers[i].desired
-                    && self.peers[i]
-                        .monitor
-                        .is_some_and(|r| r.operation == *operation && !r.retiring)
-                    && self.peers[i].client.epoch() == Some(*epoch)
-                {
-                    self.peers[i].synced = Some(*epoch);
-                    if let Some(round) = &mut self.peers[i].monitor {
-                        round.initial = None;
-                    }
-                }
-            }
-            Progress::Completed {
-                operation,
-                kind,
-                outcome,
-                ..
-            } => {
-                if *kind == Kind::Iteration {
-                    if let Some(i) = self
-                        .peers
-                        .iter()
-                        .position(|p| p.query.is_some_and(|r| r.operation == *operation))
-                    {
-                        if let Some(r) = &mut self.peers[i].query {
-                            terminal(r, self.limits.retirement)?;
-                        }
-                        self.peers[i].next_query = None;
-                        self.peers[i].query_complete = matches!(outcome, Outcome::IterationEnd(1));
-                        self.peers[i].retry_query = Some(
-                            Instant::now()
-                                .checked_add(if self.peers[i].query_complete {
-                                    self.limits.query_refresh
-                                } else {
-                                    self.limits.retry
-                                })
-                                .ok_or(ProtocolError::Overflow)?,
-                        );
-                    }
-                } else if *kind == Kind::Monitor
-                    && let Some(i) = index.filter(|i| {
-                        self.peers[*i]
-                            .monitor
-                            .is_some_and(|r| r.operation == *operation)
-                    })
-                {
-                    if let Some(r) = &mut self.peers[i].monitor {
-                        terminal(r, self.limits.retirement)?;
-                    }
-                    self.peers[i].synced = None;
-                    self.peers[i].next_monitor = None;
-                    self.peers[i].retry_monitor = Some(
-                        Instant::now()
-                            .checked_add(self.limits.retry)
-                            .ok_or(ProtocolError::Overflow)?,
-                    );
-                }
-            }
-            Progress::Lost { .. } => {
-                if let Some(i) = index {
-                    self.peers[i].synced = None;
-                    self.peers[i].next_monitor = None;
-                    if self.peers[i].monitor.is_some_and(|r| !r.retiring) {
-                        self.peers[i].guard.init = Some(
-                            Instant::now()
-                                .checked_add(self.limits.initialization)
-                                .ok_or(ProtocolError::Overflow)?,
-                        );
-                    }
-                } else {
-                    for p in &mut self.peers {
-                        if p.query.is_some() {
-                            p.query_complete = false;
-                            p.next_query = None;
-                        }
-                    }
-                }
-            }
-            // Actual NEXT credit remains inside the SDK until this exact whole
-            // Written observation. No local guessed credit is maintained here.
-            Progress::Written {
-                command: Command::Next { .. },
-                ..
-            } => {}
-            _ => {}
-        }
-        observe(Event::Native { source, progress });
-        Ok(())
-    }
-    fn consume(
-        &mut self,
-        i: usize,
-        monitor: bool,
-        mut held: Held<'id>,
-        utc: u64,
-        observe: &mut impl FnMut(Event<'id>),
-    ) -> Result<bool, Error> {
-        let peer = self.peers[i].peer.ok_or(ProtocolError::Stale)?;
-        let source = if monitor {
-            Source::Monitor(peer)
-        } else {
-            Source::Queries
-        };
-        let operation = held.observation.operation();
-        let epoch = held.observation.epoch();
-        let prior_cursor = held.cursor;
-        if !self.peers[i].desired {
-            return Ok(true);
-        }
-        let record = held.observation.record()?.record;
-        let result: Result<bool, ProtocolError> = (|| {
-            if record.peer != peer.0 {
-                return Err(ProtocolError::Authentication);
-            }
-            if record.expiry <= utc {
-                return Err(ProtocolError::Timeout);
-            }
-            if !monitor {
-                if record.subsystem != Some(URL_SUBSYSTEM) || record.key != Some(URL_KEY) {
-                    return Err(ProtocolError::Malformed);
-                }
-                let bytes = record
-                    .value
-                    .strip_suffix(&[0])
-                    .ok_or(ProtocolError::Malformed)?;
-                validate_native(bytes, self.limits.address_bytes)?;
-                insert(
-                    &mut self.cache,
-                    &mut self.cache_bytes,
-                    &mut self.last_candidate,
-                    self.limits.cache_bytes,
-                    Admission {
-                        peer,
-                        address: bytes,
-                        expires: record.expiry,
-                        provenance: Provenance::Url { operation, epoch },
-                    },
-                )?;
-                return Ok(true);
-            }
-            if record.subsystem != Some(HELLO_SUBSYSTEM) || record.key != Some(HELLO_KEY) {
-                return Err(ProtocolError::Malformed);
-            }
-            if record.value.len() > self.limits.hello_bytes {
-                return Err(ProtocolError::TooLarge);
-            }
-            let hello_limits = gnunet_hello::Limits {
-                maximum_input_bytes: self.limits.hello_bytes,
-                maximum_address_bytes: self.limits.hello_bytes,
-                maximum_addresses: self.limits.hello_addresses,
-            };
-            // The official record helper accepts an opaque record containing a
-            // complete HELLO prefix and extra tail. Only the header-sized
-            // original message participates in its parser/signature contract.
-            let header = MessageHeader::decode(record.value)?;
-            let message = record
-                .value
-                .get(..header.size())
-                .ok_or(ProtocolError::Truncated)?;
-            let hello = Hello::parse_message(
-                message,
-                Some(EddsaPublicKey::from_bytes(peer.0)),
-                &mut self.scratch,
-                hello_limits,
-            )
-            .map_err(|e| {
-                if e == ProtocolError::Capacity {
-                    ProtocolError::TooLarge
-                } else {
-                    e
-                }
-            })?;
-            if hello.peer().as_bytes() != &peer.0 {
-                return Err(ProtocolError::Authentication);
-            }
-            let (expiry, coverage) = match held.verified {
-                Some(v) => v,
-                None => {
-                    let verified = hello.verify_at(
-                        self.limits.signature_profile,
-                        AbsoluteTime::from_micros(utc),
-                    )?;
-                    let v = (
-                        record.expiry.min(hello.expiration().as_micros()),
-                        verified.coverage(),
-                    );
-                    held.verified = Some(v);
-                    v
-                }
-            };
-            if expiry <= utc {
-                return Err(ProtocolError::Timeout);
-            }
-            let total = hello.address_count();
-            for address in hello
-                .addresses()
-                .skip(held.cursor)
-                .take(self.limits.record_quantum.get())
-            {
-                let native_len = address
-                    .scheme()
-                    .len()
-                    .checked_add(1)
-                    .and_then(|n| n.checked_add(address.body().len()))
-                    .ok_or(ProtocolError::TooLarge)?;
-                if native_len > self.limits.address_bytes {
-                    self.peers[i].monitor_incomplete = true;
-                    held.cursor += 1;
-                    continue;
-                }
-                self.native_scratch.clear();
-                self.native_scratch.extend_from_slice(address.scheme());
-                self.native_scratch.push(b'-');
-                self.native_scratch.extend_from_slice(address.body());
-                match validate_native(&self.native_scratch, self.limits.address_bytes) {
-                    Ok(()) => {}
-                    Err(_) => {
-                        held.cursor += 1;
-                        continue;
-                    }
-                }
-                insert(
-                    &mut self.cache,
-                    &mut self.cache_bytes,
-                    &mut self.last_candidate,
-                    self.limits.cache_bytes,
-                    Admission {
-                        peer,
-                        address: &self.native_scratch,
-                        expires: expiry,
-                        provenance: Provenance::Hello {
-                            operation,
-                            epoch,
-                            coverage,
-                            phase: held.observation.phase(),
-                        },
-                    },
-                )?;
-                held.cursor += 1;
-            }
-            Ok(held.cursor == total)
-        })();
-        match result {
-            Ok(true) => {
-                if monitor {
-                    self.peers[i].next_monitor = Some((operation, epoch));
-                } else {
-                    self.peers[i].next_query = Some((operation, epoch));
-                }
-                Ok(true)
-            }
-            Ok(false) => {
-                held.blocked_reported = false;
-                if monitor {
-                    self.peers[i].held = Some(held);
-                } else {
-                    self.query_held = Some((i, held));
-                }
-                Ok(true)
-            }
-            Err(ProtocolError::Capacity) => {
-                // No false credit and no false END: preserve the exact input.
-                let changed = held.cursor != prior_cursor;
-                if !held.blocked_reported {
-                    observe(Event::Blocked { source, operation });
-                    held.blocked_reported = true;
-                }
-                if monitor {
-                    self.peers[i].held = Some(held);
-                } else {
-                    self.query_held = Some((i, held));
-                }
-                Ok(changed)
-            }
-            Err(reason) => {
-                if matches!(reason, ProtocolError::TooLarge | ProtocolError::Overflow) {
-                    if monitor {
-                        self.peers[i].monitor_incomplete = true;
-                    } else {
-                        self.peers[i].query_incomplete = true;
-                    }
-                }
-                observe(Event::Rejected {
-                    source,
-                    operation,
-                    reason,
-                });
-                if monitor {
-                    self.peers[i].next_monitor = Some((operation, epoch));
-                } else {
-                    self.peers[i].next_query = Some((operation, epoch));
-                }
-                Ok(true)
-            }
-        }
-    }
-    fn expire_cache(&mut self, utc: u64) -> bool {
-        let mut changed = false;
-        for row in &mut self.cache {
-            if row.as_ref().is_some_and(|entry| entry.expires <= utc)
-                && let Some(entry) = row.take()
-            {
-                self.cache_bytes -= entry.address.capacity();
-                changed = true;
-            }
-        }
-        changed
-    }
-    fn remove_peer_cache(&mut self, peer: PeerId) {
-        for row in &mut self.cache {
-            if row.as_ref().is_some_and(|e| e.peer == peer)
-                && let Some(entry) = row.take()
-            {
-                self.cache_bytes -= entry.address.capacity();
-            }
-        }
-    }
 }
 impl AddressSource for Provider<'_> {
     fn visit(
@@ -1532,43 +681,17 @@ impl AddressSource for Provider<'_> {
         quantum: NonZeroUsize,
         visitor: &mut dyn FnMut(&[u8]) -> Result<VisitControl, ProtocolError>,
     ) -> Result<Visit, ProtocolError> {
-        if self.closed {
-            return Err(ProtocolError::Closed);
-        }
         let row = self.desire(peer)?;
-        let mut cursor = start;
-        for _ in 0..quantum.get() {
-            let next = self
-                .cache
-                .iter()
-                .flatten()
-                .filter(|e| e.peer == peer && e.expires > utc && e.serial > cursor)
-                .min_by_key(|e| e.serial);
-            let Some(entry) = next else {
-                break;
-            };
-            if visitor(&entry.address)? == VisitControl::Pause {
-                return Ok(Visit {
-                    cursor,
-                    finished: false,
-                });
-            }
-            cursor = entry.serial;
-        }
-        let remaining = self
-            .cache
-            .iter()
-            .flatten()
-            .any(|e| e.peer == peer && e.expires > utc && e.serial > cursor);
+        let mut visit = self.cache.visit(peer, utc, start, quantum, visitor)?;
         let p = &self.peers[row];
-        let finished = !remaining
+        visit.finished = visit.finished
             && p.query_complete
             && p.synced_now()
             && !p.query_incomplete
             && !p.monitor_incomplete
             && p.held.is_none()
             && self.query_held.as_ref().is_none_or(|(i, _)| *i != row);
-        Ok(Visit { cursor, finished })
+        Ok(visit)
     }
 }
 impl Drop for Provider<'_> {
@@ -1579,123 +702,22 @@ impl Drop for Provider<'_> {
 fn present(client: &Client<'_>, operation: Operation<'_>) -> bool {
     client.credit(operation).is_ok()
 }
-fn terminal(round: &mut Round<'_>, grace: Duration) -> Result<(), ProtocolError> {
-    round.terminal = true;
-    round.retiring = true;
-    round.cancel_sent = true;
-    round.initial = None;
-    round.retire_hard = Some(
-        Instant::now()
-            .checked_add(grace)
-            .ok_or(ProtocolError::Overflow)?
-            .min(
-                round
-                    .bounds
-                    .hard
-                    .checked_add(grace)
-                    .ok_or(ProtocolError::Overflow)?,
-            ),
-    );
-    Ok(())
-}
 fn poll_client<'id>(
     client: &mut Client<'id>,
     cx: &mut Context<'_>,
+    receive: bool,
 ) -> Poll<Result<Progress<'id>, Error>> {
-    // Dropping a pending drive retains its native read/write cursor in Client.
-    let future = client.drive(None);
-    let mut future = std::pin::pin!(future);
-    future.as_mut().poll(cx)
+    if receive {
+        std::pin::pin!(client.drive(None)).as_mut().poll(cx)
+    } else {
+        std::pin::pin!(client.drive_writes(None)).as_mut().poll(cx)
+    }
 }
 fn minimum(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
-}
-fn validate_native(bytes: &[u8], max: usize) -> Result<(), ProtocolError> {
-    if bytes.len() > max {
-        return Err(ProtocolError::TooLarge);
-    }
-    if bytes.is_empty()
-        || bytes.contains(&0)
-        || gnunet_hello::address_to_prefix(bytes).is_none_or(|p| p.is_empty())
-    {
-        return Err(ProtocolError::Malformed);
-    }
-    Ok(())
-}
-struct Admission<'a, 'id> {
-    peer: PeerId,
-    address: &'a [u8],
-    expires: u64,
-    provenance: Provenance<'id>,
-}
-fn insert<'id>(
-    cache: &mut [Option<Candidate<'id>>],
-    charged: &mut usize,
-    last: &mut usize,
-    max: usize,
-    admission: Admission<'_, 'id>,
-) -> Result<(), ProtocolError> {
-    let Admission {
-        peer,
-        address,
-        expires,
-        provenance,
-    } = admission;
-    if let Some(entry) = cache
-        .iter_mut()
-        .flatten()
-        .find(|e| e.peer == peer && e.address == address)
-    {
-        if matches!(provenance, Provenance::Hello { .. })
-            && entry.hello.is_none_or(|hello| expires > hello.expires)
-        {
-            entry.hello = Some(HelloHint {
-                expires,
-                provenance,
-            });
-        }
-        if expires > entry.expires {
-            entry.expires = expires;
-            entry.provenance = provenance;
-        }
-        return Ok(());
-    }
-    let slot = cache
-        .iter()
-        .position(Option::is_none)
-        .ok_or(ProtocolError::Capacity)?;
-    if address.len() > max.saturating_sub(*charged) {
-        return Err(ProtocolError::Capacity);
-    }
-    let serial = last.checked_add(1).ok_or(ProtocolError::Overflow)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(address.len())
-        .map_err(|_| ProtocolError::Capacity)?;
-    let sum = charged
-        .checked_add(bytes.capacity())
-        .ok_or(ProtocolError::Capacity)?;
-    if sum > max {
-        return Err(ProtocolError::Capacity);
-    }
-    bytes.extend_from_slice(address);
-    cache[slot] = Some(Candidate {
-        hello: matches!(provenance, Provenance::Hello { .. }).then_some(HelloHint {
-            expires,
-            provenance,
-        }),
-        peer,
-        address: bytes,
-        expires,
-        provenance,
-        serial,
-    });
-    *last = serial;
-    *charged = sum;
-    Ok(())
 }
 fn close_client<'id>(
     client: &mut Client<'id>,

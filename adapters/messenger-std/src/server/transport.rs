@@ -114,7 +114,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             self.cadet_pending = None;
         }
         if let Some(task) = out.task {
-            self.finish_task(task);
+            self.tasks.discard(task);
         }
         observe(Event::OutputLost {
             sequence: out.sequence,
@@ -272,14 +272,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 self.misses[slot] = Some(MissingPeer { room, peer });
             }
 
-            for task in &mut self.tasks {
-                if task
-                    .as_ref()
-                    .is_some_and(|t| t.destination == Destination::Peer(channel))
-                {
-                    *task = None
-                }
-            }
+            self.tasks.discard_lane(Lane::Peer(i));
         }
         for r in &mut self.received {
             if r.as_ref().is_some_and(|r| r.input.channel() == channel) {
@@ -324,7 +317,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 exposed,
             });
             if let Some(task) = out.task {
-                self.finish_task(task)
+                self.tasks.discard(task)
             }
         }
         // No temporary channel vector is allocated after native loss.

@@ -1,6 +1,9 @@
 //! Bounded Windows child records over original process handles and kernel waits.
 #![forbid(unsafe_code)]
-use super::identity::{OriginalChild, RegistryIdentity};
+use super::{
+    identity::{OriginalChild, RegistryIdentity},
+    registry::ChildRows,
+};
 use gnunet_native::{
     process::{
         AccountProfile, ActivationTarget, LaunchLimits, Process, ProcessIdentity, ProcessWait,
@@ -9,7 +12,6 @@ use gnunet_native::{
     socket_activation::{AccountExportSection, ExportSection},
 };
 use std::{
-    collections::VecDeque,
     ffi::OsStr,
     fmt,
     future::Future,
@@ -134,14 +136,10 @@ impl ProfileWait {
         None
     }
 }
-struct Completion {
-    event: Reaped,
-    usage: Option<Box<ResourceUsage>>,
-}
-impl Completion {
-    fn into_parts(self) -> (Reaped, Option<ResourceUsage>) {
-        (self.event, self.usage.map(|usage| *usage))
-    }
+fn unpack_usage(
+    (event, usage): (Reaped, Option<Box<ResourceUsage>>),
+) -> (Reaped, Option<ResourceUsage>) {
+    (event, usage.map(|usage| *usage))
 }
 impl Entry {
     fn completed(&mut self) -> io::Result<Option<(u32, Option<ProfileRetirement>)>> {
@@ -162,7 +160,11 @@ impl Entry {
             .is_none_or(|profile| profile.after_exit(Some(cx)).is_some())
     }
 
-    fn complete(self, exit_code: u32, profile: Option<ProfileRetirement>) -> Completion {
+    fn complete(
+        self,
+        exit_code: u32,
+        profile: Option<ProfileRetirement>,
+    ) -> (Reaped, Option<Box<ResourceUsage>>) {
         let Self {
             wait,
             process,
@@ -173,14 +175,14 @@ impl Entry {
         let usage = usage.map(|backing| Box::write(backing, process.original().resource_usage()));
         drop(wait);
         drop(process);
-        Completion {
-            event: Reaped {
+        (
+            Reaped {
                 child,
                 exit_code,
                 profile,
             },
             usage,
-        }
+        )
     }
 }
 /// Original child/wait ownership independent of a launcher or canceled drive
@@ -189,57 +191,41 @@ impl Entry {
 /// cancels local wait registrations and closes handles; it never kills a child,
 /// waits for child exit or manufactures completion. Callers explicitly drain.
 pub struct ChildRegistry {
-    entries: Vec<Entry>,
-    completed: VecDeque<Completion>,
-    usage_enabled: bool,
+    rows: ChildRows<Entry, Reaped, Box<ResourceUsage>>,
     identity: Arc<RegistryIdentity>,
     next_generation: Option<NonZeroU64>,
-    maximum: usize,
 }
 impl fmt::Debug for ChildRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ChildRegistry")
-            .field("active", &self.entries.len())
-            .field("completed", &self.completed.len())
-            .field("maximum", &self.maximum)
+            .field("active", &self.rows.active().len())
+            .field("completed", &self.rows.completed_len())
+            .field("maximum", &self.rows.limit())
             .finish_non_exhaustive()
     }
 }
 impl ChildRegistry {
-    /// Allocate bounded active/completed backing before any child can be created.
+    /// Set the metadata limit. Live and exit rows grow before native admission.
     pub fn new(maximum: usize) -> Result<Self, RegistryError> {
-        if maximum == 0 {
-            return Err(RegistryError::Capacity);
-        }
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(maximum)
-            .map_err(|_| RegistryError::Capacity)?;
-        let mut completed = VecDeque::new();
-        completed
-            .try_reserve_exact(maximum)
-            .map_err(|_| RegistryError::Capacity)?;
         Ok(Self {
-            entries,
-            completed,
-            usage_enabled: false,
+            rows: ChildRows::new(maximum).map_err(|_| RegistryError::Capacity)?,
             identity: Arc::new(RegistryIdentity { _nonzero: 1 }),
             next_generation: Some(NonZeroU64::MIN),
-            maximum,
         })
     }
     /// Enable actual native resource queries before any child admission. Query
     /// failures are retained per field with consuming exits, never zero-filled.
     pub fn enable_resource_usage(&mut self) -> Result<(), RegistryError> {
-        if !self.entries.is_empty() || !self.completed.is_empty() {
+        if self.rows.in_use() != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "resource collection must precede native child admission",
             )
             .into());
         }
-        self.usage_enabled = true;
-        Ok(())
+        self.rows
+            .enable_usage()
+            .map_err(|_| RegistryError::Capacity)
     }
     /// Create a real native child and publish its original handle record before
     /// returning the lookup token. Native refusal installs no child record. This
@@ -316,11 +302,10 @@ impl ChildRegistry {
         limits: LaunchLimits,
         start: Start<'_, '_>,
     ) -> Result<OriginalChild, RegistryError> {
-        if !self.credit_available(self.maximum) {
-            return Err(RegistryError::Capacity);
-        }
         let generation = self.next_generation.ok_or(RegistryError::Capacity)?;
-        let usage = self.usage_enabled.then(Box::<ResourceUsage>::new_uninit);
+        let collect_usage = self.rows.collects_usage();
+        let admission = self.rows.reserve().map_err(|_| RegistryError::Capacity)?;
+        let usage = collect_usage.then(Box::<ResourceUsage>::new_uninit);
         let (process, cleanup) = match start {
             Start::Running => (Execution::Running(command.launch(limits)?), None),
             Start::Account(profile) => {
@@ -355,7 +340,7 @@ impl ChildRegistry {
             pid: process.original().id(),
         };
         self.next_generation = generation.checked_add(1);
-        self.entries.push(Entry {
+        admission.insert(Entry {
             wait: None,
             usage,
             process,
@@ -372,7 +357,8 @@ impl ChildRegistry {
     /// No numeric PID is opened or reconstructed; the borrow excludes record
     /// retirement during native setup using that authority.
     pub fn original(&self, child: &OriginalChild) -> Result<&Process, RegistryError> {
-        self.entries
+        self.rows
+            .active()
             .iter()
             .find(|entry| entry.child == *child)
             .map(|entry| entry.process.original())
@@ -385,7 +371,8 @@ impl ChildRegistry {
         child: &OriginalChild,
     ) -> Result<ActivationTarget<'_>, RegistryError> {
         let entry = self
-            .entries
+            .rows
+            .active_mut()
             .iter_mut()
             .find(|entry| entry.child == *child)
             .ok_or(RegistryError::Stale)?;
@@ -404,33 +391,23 @@ impl ChildRegistry {
     /// and physical exit observation. Running children cannot be revoked.
     pub fn cancel_preparation(&mut self, child: &OriginalChild) -> Result<(), RegistryError> {
         let index = self
-            .entries
+            .rows
+            .active()
             .iter()
             .position(|entry| entry.child == *child)
             .ok_or(RegistryError::Stale)?;
-        if !matches!(self.entries[index].process, Execution::Preparing(_)) {
+        if !matches!(self.rows.active()[index].process, Execution::Preparing(_)) {
             return Err(RegistryError::Native(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "child has no unconsumed start permission",
             )));
         }
-        let Entry {
-            wait,
-            process,
-            child,
-            usage,
-            profile,
-        } = self.entries.swap_remove(index);
-        let process = match process {
-            Execution::Preparing(process) => Execution::StartFailed(process),
-            other => other,
-        };
-        self.entries.push(Entry {
-            wait,
-            process,
-            child,
-            usage,
-            profile,
+        self.rows.update_active(index, |mut entry| {
+            entry.process = match entry.process {
+                Execution::Preparing(process) => Execution::StartFailed(process),
+                other => other,
+            };
+            (entry, ())
         });
         Ok(())
     }
@@ -439,59 +416,46 @@ impl ChildRegistry {
     /// explicit termination/reaping remains available. No readiness is inferred.
     pub fn resume(&mut self, child: &OriginalChild) -> Result<(), RegistryError> {
         let index = self
-            .entries
+            .rows
+            .active()
             .iter()
             .position(|entry| entry.child == *child)
             .ok_or(RegistryError::Stale)?;
-        if !matches!(self.entries[index].process, Execution::Preparing(_)) {
+        if !matches!(self.rows.active()[index].process, Execution::Preparing(_)) {
             return Err(RegistryError::Native(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "child has no unconsumed start permission",
             )));
         }
-        let Entry {
-            wait,
-            process,
-            child,
-            usage,
-            profile,
-        } = self.entries.swap_remove(index);
-        let (process, result) = match process {
-            Execution::Preparing(process) => match process.resume() {
-                Ok(process) => (Execution::Running(process), Ok(())),
-                Err(ResumeFailure { error, original }) => (
-                    Execution::StartFailed(original),
-                    Err(RegistryError::Native(error)),
-                ),
-            },
-            other => (other, Err(RegistryError::Stale)),
-        };
-        // Backing was allocated before admission; removal leaves room for this
-        // same original record without allocating or lending it to a replacement.
-        self.entries.push(Entry {
-            wait,
-            process,
-            child,
-            usage,
-            profile,
-        });
-        result
+        self.rows.update_active(index, |mut entry| {
+            let (process, result) = match entry.process {
+                Execution::Preparing(process) => match process.resume() {
+                    Ok(process) => (Execution::Running(process), Ok(())),
+                    Err(ResumeFailure { error, original }) => (
+                        Execution::StartFailed(original),
+                        Err(RegistryError::Native(error)),
+                    ),
+                },
+                other => (other, Err(RegistryError::Stale)),
+            };
+            entry.process = process;
+            (entry, result)
+        })
     }
     /// Available admission credit includes untaken completions and the caller's
     /// possibly narrower bound; it cannot raise this registry's allocated bound.
     #[must_use]
     pub fn credit_available(&self, maximum: usize) -> bool {
-        self.next_generation.is_some()
-            && self.entries.len() + self.completed.len() < self.maximum.min(maximum)
+        self.next_generation.is_some() && self.rows.has_credit() && self.rows.in_use() < maximum
     }
     /// Actual process records whose exit has not yet been consumed by this owner.
     #[must_use]
     pub fn pending_children(&self) -> usize {
-        self.entries.len()
+        self.rows.active().len()
     }
     /// Borrow live original child identities. Numeric PIDs alone grant no action.
     pub fn children(&self) -> impl Iterator<Item = &OriginalChild> {
-        self.entries.iter().map(|entry| &entry.child)
+        self.rows.active().iter().map(|entry| &entry.child)
     }
     /// Diagnostic PIDs for this registry's original live records.
     pub fn child_pids(&self) -> impl Iterator<Item = u32> + '_ {
@@ -500,14 +464,15 @@ impl ChildRegistry {
     /// Check a live original registry/generation token without any OS lookup.
     #[must_use]
     pub fn owns(&self, child: &OriginalChild) -> bool {
-        self.entries.iter().any(|entry| entry.child == *child)
+        self.children().any(|original| original == child)
     }
     /// Pin immutable original-object identity while a separate startup operation
     /// qualifies its actual pipe peer. This lease does not authorize signaling,
     /// waiting or a replacement generation and may outlive an exit receipt.
     pub fn identity(&self, child: &OriginalChild) -> Result<ProcessIdentity, RegistryError> {
         let entry = self
-            .entries
+            .rows
+            .active()
             .iter()
             .find(|entry| entry.child == *child)
             .ok_or(RegistryError::Stale)?;
@@ -518,7 +483,8 @@ impl ChildRegistry {
     /// handle lease and grants no termination or replacement-PID authority.
     pub fn exit_observer(&self, child: &OriginalChild) -> Result<ProcessWait, RegistryError> {
         let entry = self
-            .entries
+            .rows
+            .active()
             .iter()
             .find(|entry| entry.child == *child)
             .ok_or(RegistryError::Stale)?;
@@ -528,7 +494,8 @@ impl ChildRegistry {
     /// The exit code is not a POSIX signal, and success is not an exit receipt.
     pub fn terminate(&self, child: &OriginalChild, exit_code: u32) -> Result<(), RegistryError> {
         let entry = self
-            .entries
+            .rows
+            .active()
             .iter()
             .find(|entry| entry.child == *child)
             .ok_or(RegistryError::Stale)?;
@@ -542,13 +509,13 @@ impl ChildRegistry {
     pub fn reap_completed(&mut self) -> Result<usize, RegistryError> {
         let mut count = 0;
         let mut index = 0;
-        while index < self.entries.len() {
-            let Some((exit_code, profile)) = self.entries[index].completed()? else {
+        while index < self.rows.active().len() {
+            let Some((exit_code, profile)) = self.rows.active_mut()[index].completed()? else {
                 index += 1;
                 continue;
             };
-            let completed = self.entries.swap_remove(index).complete(exit_code, profile);
-            self.completed.push_back(completed);
+            self.rows
+                .complete(index, |entry| entry.complete(exit_code, profile));
             count += 1;
         }
         Ok(count)
@@ -557,14 +524,12 @@ impl ChildRegistry {
     /// Discards any recorded optional resource observation; use
     /// take_completed_with_usage when those counters/query errors are required.
     pub fn take_reaped(&mut self) -> Option<Reaped> {
-        self.completed
-            .pop_front()
-            .map(|completion| completion.event)
+        self.rows.take_front().map(|(event, _)| event)
     }
     /// Take one complete exit/resource observation and release its shared credit.
     /// Native query errors remain attached to their original fields.
     pub fn take_completed_with_usage(&mut self) -> Option<(Reaped, Option<ResourceUsage>)> {
-        self.completed.pop_front().map(Completion::into_parts)
+        self.rows.take_front().map(unpack_usage)
     }
     /// Consume only this original child's actual exit, preserving other receipts.
     /// A live original returns None; an unknown/consumed token is stale. Native
@@ -580,34 +545,27 @@ impl ChildRegistry {
         &mut self,
         child: &OriginalChild,
     ) -> Result<Option<(Reaped, Option<ResourceUsage>)>, RegistryError> {
-        if let Some(index) = self
-            .completed
-            .iter()
-            .position(|receipt| receipt.event.child == *child)
-        {
-            return Ok(self.completed.remove(index).map(Completion::into_parts));
+        if let Some(receipt) = self.rows.take_matching(|event| event.child == *child) {
+            return Ok(Some(unpack_usage(receipt)));
         }
         let index = self
-            .entries
+            .rows
+            .active()
             .iter()
             .position(|entry| entry.child == *child)
             .ok_or(RegistryError::Stale)?;
-        let Some((exit_code, profile)) = self.entries[index].completed()? else {
+        let Some((exit_code, profile)) = self.rows.active_mut()[index].completed()? else {
             return Ok(None);
         };
-        Ok(Some(
-            self.entries
-                .swap_remove(index)
-                .complete(exit_code, profile)
-                .into_parts(),
-        ))
+        let entry = self.rows.remove_active(index);
+        Ok(Some(unpack_usage(entry.complete(exit_code, profile))))
     }
     /// Wait for native exit evidence without consuming a receipt. Registrations
     /// stay in this owner across canceled poll_fn futures. A failed registration
     /// leaves the original process record intact for retry or explicit handling.
     pub fn poll_child_signal(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), RegistryError>> {
         let mut ready = false;
-        for entry in &mut self.entries {
+        for entry in self.rows.active_mut() {
             if entry.wait.is_none() {
                 if entry.process.original().try_wait()?.is_some() {
                     ready |= entry.profile_ready(cx);

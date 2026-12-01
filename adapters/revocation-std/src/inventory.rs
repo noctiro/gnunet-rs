@@ -1,343 +1,336 @@
-//! Durable knowledge restored from the actual marked snapshot is not fresh PoW
-//! validation. Accepted facts remain revoked even after original admission expiry.
+//! Append-only durable revocations with a separate public-key index.
+
 use gnunet_gnsrecord::ZoneKey;
-use gnunet_revocation::{Certificate, CheckedCertificate, PROOF_BYTES, RevocationConfig};
-use gnunet_snapshot_host::{Namespace, backend::Loaded};
+use gnunet_revocation::{
+    CheckedCertificate, KEY_BYTES, PROOF_BYTES, PUBLIC_KEY_OFFSET, Proof, RevocationConfig,
+};
+use gnunet_snapshot_host::{
+    Namespace,
+    backend::{Body, Committed, Loaded},
+    fixed_rows::{self, RowEdit},
+};
 use gnunet_types::Error;
-use zeroize::Zeroizing;
+use std::{fmt, ops::Range};
+
+#[cfg(test)]
+mod tests;
+
 const MAGIC: &[u8; 8] = b"GNRVDB01";
-const PREFIX: usize = 16;
-const FACT: usize = 24 + PROOF_BYTES;
-/// Original durably accepted public knowledge. This type never mints a fresh
-/// CheckedCertificate; getters expose only persisted public fields/provenance.
-#[derive(Clone)]
-pub struct StoredFact {
-    certificate: Certificate,
-    score: u32,
-    policy: RevocationConfig,
-    accepted_at: u64,
+const HEADER: usize = 16;
+const COUNT: Range<usize> = 8..12;
+const SCORE: usize = 8;
+const WORK_BITS: usize = 12;
+const EPOCH: usize = 16;
+const PROOF: usize = 24;
+const FACT: usize = PROOF + PROOF_BYTES;
+const KEY: Range<usize> = PROOF + PUBLIC_KEY_OFFSET..PROOF + PUBLIC_KEY_OFFSET + KEY_BYTES;
+type Rows = fixed_rows::Image<HEADER, FACT>;
+
+pub(super) fn size_for(maximum: usize) -> Result<usize, Error> {
+    u32::try_from(maximum).map_err(|_| Error::Capacity)?;
+    Rows::encoded_len(maximum).ok_or(Error::Overflow)
 }
 
-impl StoredFact {
-    /// Exact original public certificate retained in full, never an8-byte header.
-    pub fn certificate(&self) -> &Certificate {
-        &self.certificate
+fn field<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
+    std::array::from_fn(|index| bytes[offset + index])
+}
+
+/// A borrowed durable row. It exposes the original public certificate and
+/// admission metadata without creating a fresh verification receipt.
+#[derive(Clone, Copy)]
+pub struct StoredFact<'a>(&'a [u8; FACT]);
+
+impl fmt::Debug for StoredFact<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredFact")
+            .field("accepted_at", &self.accepted_at())
+            .field("score", &self.score())
+            .finish_non_exhaustive()
     }
-    /// Original accepted score metadata; not a claim it was recomputed on recovery.
-    pub const fn score(&self) -> u32 {
-        self.score
+}
+
+impl<'a> StoredFact<'a> {
+    /// Borrow the exact certificate for an outgoing message or inspection.
+    /// Decoding does not repeat signature or work verification.
+    pub fn proof(self) -> Result<Proof<'a>, Error> {
+        Proof::parse(&self.0[PROOF..])
     }
-    /// Original policy used by that durable acceptance.
-    pub const fn policy(&self) -> RevocationConfig {
-        self.policy
+
+    /// Work score recorded at the original acceptance.
+    #[must_use]
+    pub fn score(self) -> u32 {
+        u32::from_be_bytes(field(self.0, SCORE))
     }
-    /// Original acceptance time, not this startup's clock sample.
-    pub const fn accepted_at(&self) -> u64 {
-        self.accepted_at
-    }
-    fn checked(checked: CheckedCertificate) -> Self {
-        Self {
-            certificate: checked.certificate().clone(),
-            score: checked.score(),
-            policy: checked.policy(),
-            accepted_at: checked.checked_at(),
+
+    /// Policy used by that acceptance.
+    #[must_use]
+    pub fn policy(self) -> RevocationConfig {
+        RevocationConfig {
+            matching_bits: u32::from_be_bytes(field(self.0, WORK_BITS)),
+            epoch_duration: u64::from_be_bytes(field(self.0, EPOCH)),
         }
     }
+
+    /// UTC time of the original acceptance.
+    #[must_use]
+    pub fn accepted_at(self) -> u64 {
+        u64::from_be_bytes(field(self.0, 0))
+    }
+
+    fn validate(self) -> Result<(), Error> {
+        let proof = self.proof()?;
+        let score = self.score();
+        let policy = self.policy();
+        if score > 512
+            || policy.matching_bits >= 512
+            || policy.epoch_duration == 0
+            || !proof.ordered()
+            || gnunet_block::revocation::valid_at(
+                score,
+                policy,
+                proof.timestamp(),
+                self.accepted_at(),
+            ) != gnunet_block::ReturnValue::Yes
+        {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
 }
-/// Finite permanent revocation inventory. Only actual marked Loaded recovers it;
-/// host-only staged state stays separate until an exact durable commit receipt.
+
+/// Permanent accepted facts in publication order, backed by their canonical
+/// snapshot bytes. A prepared append never changes the current inventory.
 pub struct Inventory {
-    pub(super) records: Vec<StoredFact>,
-    index: Vec<usize>,
-    pub(super) generation: u64,
-    pub(super) maximum: usize,
-    pub(super) body_bytes: usize,
-    pub(super) blocked: bool,
+    image: Rows,
+    index: Vec<u32>,
+    generation: u64,
+    maximum: usize,
+    blocked: bool,
 }
+
+impl fmt::Debug for Inventory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Inventory")
+            .field("facts", &self.len())
+            .field("generation", &self.generation)
+            .field("blocked", &self.blocked)
+            .finish_non_exhaustive()
+    }
+}
+
+#[must_use]
 pub(super) struct Planned {
-    pub records: Vec<StoredFact>,
+    update: fixed_rows::Update<HEADER, FACT>,
+    ordinal: u32,
     position: usize,
 }
-fn index(records: &[StoredFact], maximum: usize) -> Result<Vec<usize>, Error> {
+
+fn index(image: &Rows) -> Result<Vec<u32>, Error> {
+    let rows = image.rows();
+    let count = u32::try_from(rows.len()).map_err(|_| Error::Capacity)?;
     let mut index = Vec::new();
     index
-        .try_reserve_exact(maximum)
+        .try_reserve_exact(rows.len())
         .map_err(|_| Error::Capacity)?;
-    index.extend(0..records.len());
-    index.sort_unstable_by(|&a, &b| {
-        records[a]
-            .certificate
-            .public_encoding()
-            .cmp(records[b].certificate.public_encoding())
-    });
-    if index.windows(2).any(|pair| {
-        records[pair[0]].certificate.public_encoding()
-            == records[pair[1]].certificate.public_encoding()
-    }) {
+    index.extend(0..count);
+    let key = |ordinal: u32| &rows[ordinal as usize][KEY];
+    index.sort_unstable_by(|&left, &right| key(left).cmp(key(right)));
+    if index.windows(2).any(|pair| key(pair[0]) == key(pair[1])) {
         return Err(Error::Conflict);
     }
     Ok(index)
 }
-fn read32(bytes: &[u8], at: usize) -> Result<u32, Error> {
-    Ok(u32::from_be_bytes(
-        bytes
-            .get(at..at + 4)
-            .ok_or(Error::Truncated)?
-            .try_into()
-            .map_err(|_| Error::Truncated)?,
-    ))
-}
-fn read64(bytes: &[u8], at: usize) -> Result<u64, Error> {
-    Ok(u64::from_be_bytes(
-        bytes
-            .get(at..at + 8)
-            .ok_or(Error::Truncated)?
-            .try_into()
-            .map_err(|_| Error::Truncated)?,
-    ))
-}
+
 impl Inventory {
-    /// Consume actual shared-store recovery, checking the exact namespace before
-    /// interpreting any opaque body. No C/foreign/unmarked DB is adopted.
+    /// Recover actual marked storage, preserving the original append order.
+    ///
+    /// # Errors
+    /// Refuses a foreign or missing image, corrupt rows, duplicate keys or an
+    /// inventory that exceeds the declared bounds.
     pub fn recover(loaded: Loaded, maximum: usize, body_bytes: usize) -> Result<Self, Error> {
-        if loaded.namespace() != Namespace::Revocation || maximum == 0 || body_bytes < PREFIX {
+        if loaded.namespace() != Namespace::Revocation || maximum == 0 || body_bytes < HEADER {
             return Err(Error::Authentication);
+        }
+        let limit = size_for(maximum)?;
+        if limit > body_bytes {
+            return Err(Error::Capacity);
         }
         let generation = loaded.generation();
         if generation == 0 && !loaded.created_directory() {
             return Err(Error::OutcomeUnknown);
         }
         let bytes = loaded.into_body();
-        let mut records = Vec::new();
-        records
-            .try_reserve_exact(maximum)
-            .map_err(|_| Error::Capacity)?;
-        if bytes.is_empty() && generation != 0 {
-            return Err(Error::Malformed);
-        }
-        if !bytes.is_empty() {
-            if bytes.len() > body_bytes
-                || bytes.len() < PREFIX
-                || &bytes[..8] != MAGIC
-                || read32(&bytes, 12)? != 0
+        let image = if generation == 0 {
+            if !bytes.is_empty() {
+                return Err(Error::Malformed);
+            }
+            let mut header = [0; HEADER];
+            header[..MAGIC.len()].copy_from_slice(MAGIC);
+            Rows::empty(header, limit)?
+        } else {
+            let header = bytes.first_chunk::<HEADER>().ok_or(Error::Malformed)?;
+            let count = u32::from_be_bytes(field(header, COUNT.start)) as usize;
+            if &header[..MAGIC.len()] != MAGIC
+                || header[COUNT.end..] != [0; 4]
+                || bytes.len() > limit
+                || Rows::encoded_len(count) != Some(bytes.len())
             {
                 return Err(Error::Malformed);
             }
-            let count = usize::try_from(read32(&bytes, 8)?).map_err(|_| Error::Overflow)?;
-            if count > maximum
-                || count.checked_mul(FACT).and_then(|n| n.checked_add(PREFIX)) != Some(bytes.len())
-            {
-                return Err(Error::Malformed);
+            let image = Rows::from_bytes(bytes, limit)?;
+            for row in image.rows() {
+                StoredFact(row).validate()?;
             }
-            for row in bytes[PREFIX..].as_chunks::<FACT>().0 {
-                let accepted_at = read64(row, 0)?;
-                let score = read32(row, 8)?;
-                let policy = RevocationConfig {
-                    matching_bits: read32(row, 12)?,
-                    epoch_duration: read64(row, 16)?,
-                };
-                let certificate = Certificate::copy(gnunet_revocation::Proof::parse(&row[24..])?);
-                let proof = certificate.proof()?;
-                if score > 512
-                    || policy.matching_bits >= 512
-                    || policy.epoch_duration == 0
-                    || !proof.ordered()
-                    || gnunet_block::revocation::valid_at(
-                        score,
-                        policy,
-                        proof.timestamp(),
-                        accepted_at,
-                    ) != gnunet_block::ReturnValue::Yes
-                {
-                    return Err(Error::Malformed);
-                }
-                records.push(StoredFact {
-                    certificate,
-                    score,
-                    policy,
-                    accepted_at,
-                });
-            }
-        }
-        let index = index(&records, maximum)?;
+            image
+        };
         Ok(Self {
-            records,
-            index,
+            index: index(&image)?,
+            image,
             generation,
             maximum,
-            body_bytes,
             blocked: false,
         })
     }
+
+    pub(super) fn genesis_body(&mut self) -> Result<Body, Error> {
+        let (body, _unchanged) = self.image.prepare(*self.image.header(), None)?;
+        Ok(body)
+    }
+
+    pub(super) fn finish_genesis(&mut self, committed: Committed) -> Result<(), Error> {
+        if self.generation != 0
+            || committed.namespace() != Namespace::Revocation
+            || committed.generation() != 1
+        {
+            self.fence();
+            return Err(Error::OutcomeUnknown);
+        }
+        self.generation = committed.generation();
+        Ok(())
+    }
+
     /// Number of actual durable accepted facts.
+    #[must_use]
     pub fn len(&self) -> usize {
-        self.records.len()
+        self.image.rows().len()
     }
+
     /// Whether no durable accepted fact exists.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
+        self.image.rows().is_empty()
     }
-    /// Actual original committed storage generation, independent of network writes.
+
+    /// Actual committed storage generation, independent of network writes.
+    #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
-    /// Permanent known-revoked result; expiry cannot revive accepted keys.
-    pub fn revoked(&self, key: ZoneKey) -> bool {
-        let key = key.to_wire();
+
+    pub(super) const fn is_blocked(&self) -> bool {
+        self.blocked
+    }
+
+    pub(super) fn fence(&mut self) {
+        self.blocked = true;
+    }
+
+    fn locate(&self, key: &[u8]) -> Result<usize, usize> {
+        let rows = self.image.rows();
         self.index
-            .binary_search_by(|&i| self.records[i].certificate.public_encoding().cmp(&key))
-            .is_ok()
+            .binary_search_by(|&ordinal| rows[ordinal as usize][KEY].cmp(key))
     }
-    /// Immutable public inventory for new flooding/anti-entropy intents.
-    pub fn facts(&self) -> impl ExactSizeIterator<Item = &StoredFact> {
-        self.records.iter()
+
+    /// Permanent known-revoked result. Expiry cannot revive accepted keys.
+    #[must_use]
+    pub fn revoked(&self, key: ZoneKey) -> bool {
+        self.locate(&key.to_wire()).is_ok()
     }
+
+    /// Borrow one fact by its stable append ordinal for a replication cursor.
+    #[must_use]
+    pub fn fact(&self, ordinal: usize) -> Option<StoredFact<'_>> {
+        self.image.rows().get(ordinal).map(StoredFact)
+    }
+
+    /// Iterate durable facts in their original append order.
+    pub fn facts(&self) -> impl ExactSizeIterator<Item = StoredFact<'_>> {
+        self.image.rows().iter().map(StoredFact)
+    }
+
     pub(super) fn plan(
-        &self,
+        &mut self,
         checked: CheckedCertificate,
         policy: RevocationConfig,
         now: u64,
-    ) -> Result<Planned, Error> {
+    ) -> Result<(Body, Planned), Error> {
         if self.blocked {
             return Err(Error::OutcomeUnknown);
+        }
+        if self.generation == 0 {
+            return Err(Error::NotReady);
         }
         if !checked.current_at(policy, now)? {
             return Err(Error::Authentication);
         }
-        if self.records.len() == self.maximum {
+        self.generation.checked_add(1).ok_or(Error::Overflow)?;
+        let policy = checked.policy();
+        let mut row = [0; FACT];
+        row[..SCORE].copy_from_slice(&checked.checked_at().to_be_bytes());
+        row[SCORE..WORK_BITS].copy_from_slice(&checked.score().to_be_bytes());
+        row[WORK_BITS..EPOCH].copy_from_slice(&policy.matching_bits.to_be_bytes());
+        row[EPOCH..PROOF].copy_from_slice(&policy.epoch_duration.to_be_bytes());
+        row[PROOF..].copy_from_slice(checked.certificate().bytes());
+        self.prepare(row)
+    }
+
+    fn prepare(&mut self, row: [u8; FACT]) -> Result<(Body, Planned), Error> {
+        if !self.image.can_insert() {
             return Err(Error::Capacity);
         }
-        let position = self
-            .index
-            .binary_search_by(|&i| {
-                self.records[i]
-                    .certificate
-                    .public_encoding()
-                    .cmp(checked.certificate().public_encoding())
-            })
-            .err()
-            .ok_or(Error::Conflict)?;
-        let mut after = Vec::new();
-        after
-            .try_reserve_exact(self.maximum)
-            .map_err(|_| Error::Capacity)?;
-        after.extend(self.records.iter().cloned());
-        after.push(StoredFact::checked(checked));
-        Ok(Planned {
-            records: after,
-            position,
-        })
+        let position = self.locate(&row[KEY]).err().ok_or(Error::Conflict)?;
+        let index = self.len();
+        let ordinal = u32::try_from(index).map_err(|_| Error::Capacity)?;
+        let count = ordinal.checked_add(1).ok_or(Error::Overflow)?;
+        if index + 1 > self.index.capacity() {
+            let target = self
+                .index
+                .capacity()
+                .saturating_mul(2)
+                .max(index + 1)
+                .min(self.maximum);
+            self.index
+                .try_reserve_exact(target - self.index.len())
+                .map_err(|_| Error::Capacity)?;
+        }
+        let mut header = *self.image.header();
+        header[COUNT].copy_from_slice(&count.to_be_bytes());
+        let (body, update) = self
+            .image
+            .prepare(header, Some(RowEdit::Insert { index, row }))?;
+        Ok((
+            body,
+            Planned {
+                update,
+                ordinal,
+                position,
+            },
+        ))
     }
-    pub(super) fn publish(&mut self, planned: Planned) -> Result<(), Error> {
-        // All capacity was reserved before admission. Record order stays append
-        // only, so existing peer cursors retain their original meaning.
-        if planned.records.len() != self.records.len().checked_add(1).ok_or(Error::Overflow)?
-            || planned.records.len() > self.maximum
-            || self.index.capacity() < planned.records.len()
+
+    pub(super) fn publish(&mut self, planned: Planned, committed: Committed) -> Result<(), Error> {
+        if committed.namespace() != Namespace::Revocation
+            || self.generation.checked_add(1) != Some(committed.generation())
+            || planned.ordinal as usize != self.len()
+            || self.index.capacity() == self.index.len()
             || planned.position > self.index.len()
+            || self.image.install(planned.update).is_err()
         {
-            self.blocked = true;
+            self.fence();
             return Err(Error::OutcomeUnknown);
         }
-        let added = self.records.len();
-        self.records = planned.records;
-        self.index.insert(planned.position, added);
-        Ok(())
-    }
-    pub(super) fn image(&self, records: &[StoredFact]) -> Result<Zeroizing<Vec<u8>>, Error> {
-        let n = records
-            .len()
-            .checked_mul(FACT)
-            .and_then(|n| n.checked_add(PREFIX))
-            .ok_or(Error::Overflow)?;
-        if n > self.body_bytes {
-            return Err(Error::Capacity);
-        }
-        let mut out = Vec::new();
-        out.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
-        out.resize(n, 0);
-        out[..8].copy_from_slice(MAGIC);
-        out[8..12].copy_from_slice(
-            &u32::try_from(records.len())
-                .map_err(|_| Error::Capacity)?
-                .to_be_bytes(),
-        );
-        for (row, record) in out[PREFIX..]
-            .as_chunks_mut::<FACT>()
-            .0
-            .iter_mut()
-            .zip(records)
-        {
-            row[..8].copy_from_slice(&record.accepted_at.to_be_bytes());
-            row[8..12].copy_from_slice(&record.score.to_be_bytes());
-            row[12..16].copy_from_slice(&record.policy.matching_bits.to_be_bytes());
-            row[16..24].copy_from_slice(&record.policy.epoch_duration.to_be_bytes());
-            row[24..].copy_from_slice(record.certificate.bytes());
-        }
-        Ok(Zeroizing::new(out))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use gnunet_gnsrecord::ZoneKeyType;
-
-    // Public structural rows only: no checked proof, Loaded/storage, hashing,
-    // worker, key constructor, signature or native provider is created.
-    fn row(value: u8) -> StoredFact {
-        StoredFact {
-            certificate: Certificate::from_parts(
-                ZoneKey::new(ZoneKeyType::Edkey, [value; 32]),
-                1,
-                0,
-                &[0; 32],
-                &[0; 64],
-            ),
-            score: 0,
-            policy: gnunet_revocation::DEFAULT_POLICY,
-            accepted_at: 1,
-        }
-    }
-
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Public index assertions with fallible bounded allocation"
-    )]
-    fn public_index_preserves_append_order_and_rejects_duplicates() -> Result<(), Error> {
-        let records = vec![row(3), row(1)];
-        let mut inventory = Inventory {
-            index: index(&records, 3)?,
-            records,
-            generation: 1,
-            maximum: 3,
-            body_bytes: 4096,
-            blocked: false,
-        };
-        assert!(inventory.revoked(ZoneKey::new(ZoneKeyType::Edkey, [1; 32])));
-        assert!(!inventory.revoked(ZoneKey::new(ZoneKeyType::Edkey, [2; 32])));
-        let mut records = inventory.records.clone();
-        records.push(row(0));
-        inventory.publish(Planned {
-            records,
-            position: 0,
-        })?;
-        assert_eq!(
-            inventory.records[0].certificate.bytes(),
-            row(3).certificate.bytes()
-        );
-        assert_eq!(
-            inventory.records[1].certificate.bytes(),
-            row(1).certificate.bytes()
-        );
-        assert_eq!(
-            inventory.records[2].certificate.bytes(),
-            row(0).certificate.bytes()
-        );
-        assert_eq!(inventory.index, [2, 1, 0]);
-        assert!(inventory.revoked(ZoneKey::new(ZoneKeyType::Edkey, [0; 32])));
-        assert!(matches!(index(&[row(1), row(1)], 2), Err(Error::Conflict)));
+        self.index.insert(planned.position, planned.ordinal);
+        self.generation = committed.generation();
         Ok(())
     }
 }

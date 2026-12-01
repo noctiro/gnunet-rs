@@ -48,23 +48,12 @@ impl Communicator<'_> {
             }
         }
         self.cancel_burst();
-        for peer in self.peers.iter_mut().flatten() {
-            peer.receiver.close();
-        }
-        for endpoint in self.endpoints.iter_mut().flatten() {
-            endpoint.sender.close();
-        }
-        self.peers.iter_mut().for_each(|v| *v = None);
-        self.endpoints.iter_mut().for_each(|v| *v = None);
-        self.index.clear();
+        self.clear_routes();
         self.ack = None;
-        for (index, socket) in self.sockets.iter_mut().enumerate() {
-            if index < self.defaults {
-                socket.retire_packets();
-            } else {
-                socket.close();
-            }
+        for socket in self.sockets.defaults_mut() {
+            socket.retire_packets();
         }
+        self.sockets.clear_scans();
         if let Some(state) = &mut self.discovery {
             state.pending = [None, None];
             state.hint = None;
@@ -85,11 +74,11 @@ impl Communicator<'_> {
             && self.effects.is_empty()
             && self.pending_mq.is_none()
             && self.io.queued_frames() == 0
-            && self.peers.iter().all(Option::is_none)
-            && self.endpoints.iter().all(Option::is_none)
-            && self.completions.iter().all(Option::is_none)
+            && self.peers.is_empty()
+            && self.endpoints.is_empty()
+            && self.completions.is_empty()
             && self.ack.is_none()
-            && self.sockets.iter().all(DatagramSocket::is_quiescent)
+            && self.sockets.is_quiescent()
     }
     /// Select a fresh matched key/journal only after actual retirement. All
     /// queue/token serials, socket receipts and native time remain monotonic.

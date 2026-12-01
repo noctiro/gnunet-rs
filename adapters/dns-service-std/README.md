@@ -11,16 +11,24 @@ deployment requirements.
 ## Interfaces and framing
 
 `Server` owns accepted client connections, ACL checks, credentials and partial
-frame cursors. Each client has at most one outstanding callback and decision.
-`Gateway` owns the server, `PacketSource` and one `Upstream` with at most 16
-DNSSTUB slots, the core DNS byte bound and four numeric exit entries.
+frame cursors. Each client can receive callbacks for multiple live requests and
+return decisions in any order. The server selects callbacks from the core's
+per-client queues and encodes one frame at a time into its final send buffer.
+The gateway considers resolver and source work only when the corresponding port
+can accept a new operation. `Gateway` owns the server, `PacketSource` and one
+`Upstream` with the configured `DNSSTUB_SOCKETS` count (1–16), the core DNS byte
+bound and four numeric exit entries. If all reusable DNSSTUB slots are busy,
+pending queries keep their original deadlines until a slot opens.
 `PacketSource::helper` adopts an original process/pipe owner;
 `PacketSource::device` adopts an already configured `AsyncTun`. Windows
 `PacketSource::capture` adopts the original upstream-port lease and opens its
 WinDivert filter. On macOS and iOS, `PacketSource::application_flows` accepts original
-SDK UDP flows through `admit_flow`. `Gateway::with_upstream` retains the configured
-stub; `Gateway::admit_flow` delivers later flows to that same gateway. Resolver
-admission failure drops its query without fabricating a DNS answer.
+SDK UDP flows through `admit_flow`. `Gateway::with_upstream` adopts a configured
+stub with no live requests; `Gateway::admit_flow` delivers later flows to that
+same gateway. A resolver admission refusal drops its query without fabricating
+a DNS answer. The gateway correlates replies while borrowing the upstream
+receive buffer and releases the original slot after the DNS engine accepts the
+answer or cancellation retires the request.
 
 `Helper::spawn` launches the configured absolute executable with six official
 arguments: interface, IPv6 address, IPv6 prefix, IPv4 address, IPv4 mask and the
@@ -95,13 +103,15 @@ The native guard runs before canonical-time checks: it polls these bounds and
 retirement, leaving active receive results in their reserved slots until normal
 DNS processing can resume.
 
-TCP flows use `flow_relay::RelayPool`. Each relay retains one chunk and one
-operation per direction, forwards bytes unchanged, propagates half-closes and
-holds original cursors through canceled waits. The provider supplies an original
-Network.framework connection bound to that exact native flow and its original
-remote endpoint. Explicit interface bindings stay with the connection, and
-macOS also carries application metadata. `TcpUpstream::socket` requires matching numeric endpoints
-and IPv6 zones; constructing it establishes no provider recursion exemption.
+TCP flows use `flow_relay::RelayPool`. The pool allocates rows on admission
+and polls flows with ready I/O or elapsed deadlines. Each relay retains one
+chunk and one operation per direction, forwards bytes unchanged, propagates
+half-closes and holds original cursors through canceled waits. The provider
+supplies an original Network.framework connection bound to that exact flow
+and remote endpoint. Explicit interface bindings stay with the connection,
+and macOS also carries application metadata. `TcpUpstream::socket` requires
+matching numeric endpoints and IPv6 zones; constructing it establishes no
+provider recursion exemption.
 Native TCP read callbacks larger than their reserved chunk fail without
 returning a truncated stream.
 
@@ -237,15 +247,25 @@ Each source allocates one concrete backend owner at construction. Packet,
 flow, upstream and operation buffers retain separate bounds.
 
 Defaults allow 16 clients, 128 live requests and 4 MiB of shared payload storage.
-Each connection has bounded RX/TX state. Gateway retains one source input and
-at most 16 resolver mappings. The helper pump reuses one 65535-byte input slab
+Native connection storage follows live admissions. The service polls ready
+sockets and selects new callbacks separately; each client retains at most one
+callback frame. Gateway retains one source input and
+at most 16 resolver mappings. Native request records grow with admissions, and
+their deadline index stops tracking expired requests while their original I/O
+settles. The helper pump reuses one 65535-byte input slab
 and one 65535-byte output slab, with one pending TUN write. Application-flow
 sources use their separate `FlowLimits`. Gateway-owned DNS frames zeroize.
 
-Partial input, callback and request deadlines remain tied to their original
-operation. Canceling a waiter preserves its cursor. Source loss never substitutes
-a connection or replays exposed payload. The service publishes the six official
-DNS counters through STATISTICS; queue/write counters do not acknowledge delivery.
+The gateway's hard request deadline starts with the first complete host receive
+observation. It includes time waiting in a native callback batch or for ingress
+qualification. A kernel capture can impose an earlier deadline. Partial IPC
+frames retain their input deadline. A callback deadline starts at queue
+admission, and subsequent decisions leave earlier deadlines unchanged. If one
+callback expires, the server closes its original connection before settling all
+of that connection's callback effects.
+Canceling a waiter preserves its cursor. Source loss never substitutes a
+connection or replays exposed payload. The service publishes the six official DNS
+counters through STATISTICS; queue/write counters do not acknowledge delivery.
 
 See [service configuration](../../apps/gnunet-service-dns/README.md) for Windows
 provider selection, creation/borrow policy and administrator routing, and

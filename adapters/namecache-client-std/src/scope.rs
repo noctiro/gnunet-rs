@@ -1,5 +1,9 @@
+use gnunet_resources::PackedSlot;
 use gnunet_types::Error;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+};
 /// Stable caller-owned allocation domain, reusable by bounded dynamic clients.
 /// Checked unique IDs are private Rust metadata and never enter official wire.
 #[derive(Debug, Default)]
@@ -39,45 +43,76 @@ impl<'id> Scope<'id> {
             serial: self.domain.allocate()?,
         })
     }
-    pub fn operation(self) -> Result<Operation<'id>, Error> {
+    pub fn operation(self, slot: PackedSlot) -> Result<Operation<'id>, Error> {
         Ok(Operation {
             scope: self,
             serial: self.domain.allocate()?,
+            slot,
         })
     }
     pub fn same(self, other: Self) -> bool {
         core::ptr::eq(self.domain, other.domain) && self.owner == other.owner
     }
 }
-macro_rules! token {
-    ($name:ident,$doc:literal) => {
-        #[doc=$doc]
-        #[derive(Clone, Copy)]
-        pub struct $name<'id> {
-            pub(crate) scope: Scope<'id>,
-            pub(crate) serial: u64,
-        }
-        impl PartialEq for $name<'_> {
-            fn eq(&self, other: &Self) -> bool {
-                self.scope.same(other.scope) && self.serial == other.serial
-            }
-        }
-        impl Eq for $name<'_> {}
-        impl std::fmt::Debug for $name<'_> {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.debug_struct(stringify!($name))
-                    .field("allocation", &self.serial)
-                    .finish_non_exhaustive()
-            }
-        }
-        impl $name<'_> {
-            /// Original diagnostic allocation, not a wire RID or authority constructor.
-            #[must_use]
-            pub const fn diagnostic(self) -> u64 {
-                self.serial
-            }
-        }
-    };
+/// Original actually attached physical NAMECACHE MQ.
+#[derive(Clone, Copy)]
+pub struct Epoch<'id> {
+    scope: Scope<'id>,
+    serial: u64,
 }
-token!(Epoch, "Original actually attached physical NAMECACHE MQ.");
-token!(Operation, "Original bounded NAMECACHE operation.");
+
+impl Epoch<'_> {
+    /// Original diagnostic allocation, not a wire RID or authority constructor.
+    #[must_use]
+    pub const fn diagnostic(self) -> u64 {
+        self.serial
+    }
+}
+
+impl PartialEq for Epoch<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.scope.same(other.scope) && self.serial == other.serial
+    }
+}
+
+impl Eq for Epoch<'_> {}
+
+impl fmt::Debug for Epoch<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Epoch")
+            .field("allocation", &self.serial)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Original bounded NAMECACHE operation.
+#[derive(Clone, Copy)]
+pub struct Operation<'id> {
+    scope: Scope<'id>,
+    pub(crate) serial: u64,
+    pub(crate) slot: PackedSlot,
+}
+
+impl Operation<'_> {
+    /// Original diagnostic allocation, not a wire RID or authority constructor.
+    #[must_use]
+    pub const fn diagnostic(self) -> u64 {
+        self.serial
+    }
+}
+
+impl PartialEq for Operation<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.scope.same(other.scope) && self.serial == other.serial && self.slot == other.slot
+    }
+}
+
+impl Eq for Operation<'_> {}
+
+impl fmt::Debug for Operation<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Operation")
+            .field("allocation", &self.serial)
+            .finish_non_exhaustive()
+    }
+}

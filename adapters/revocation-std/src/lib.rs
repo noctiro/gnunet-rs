@@ -3,5 +3,7 @@
 #![forbid(unsafe_code)]
 mod inventory;
 pub mod server;
+#[cfg(test)]
+mod test_support;
 pub mod verification;
 pub use inventory::{Inventory, StoredFact};

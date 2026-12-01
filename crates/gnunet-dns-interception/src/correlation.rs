@@ -1,7 +1,60 @@
 //! Bounded ordinary DNS question correlation, independent of native authority.
-use crate::{MAX_DNS_BYTES, Query};
-use gnunet_dns::{Arena, Header, Limits, Reader};
+use crate::{bounded_header, query_header};
+use gnunet_dns::{Arena, HEADER_LEN, Header, Limits, MAX_WIRE_NAME_LENGTH, Reader};
 use gnunet_types::Error;
+
+#[derive(Clone, Copy)]
+struct Message<'i> {
+    wire: &'i [u8],
+    header: Header,
+}
+
+impl<'i> Message<'i> {
+    fn query(wire: &'i [u8]) -> Result<Self, Error> {
+        Ok(Self {
+            wire,
+            header: query_header(wire)?,
+        })
+    }
+
+    fn bounded(wire: &'i [u8]) -> Result<Self, Error> {
+        Ok(Self {
+            wire,
+            header: bounded_header(wire)?,
+        })
+    }
+
+    fn reader(self) -> Result<Reader<'i>, Error> {
+        Reader::at(self.wire, HEADER_LEN, self.wire.len(), Limits::DNS)
+    }
+
+    fn record_count(self) -> Result<usize, Error> {
+        let counts = self.header.counts;
+        let records = [counts.answers, counts.authority, counts.additional]
+            .into_iter()
+            .try_fold(0usize, |sum, n| sum.checked_add(usize::from(n)))
+            .ok_or(Error::Overflow)?;
+        let minimum = usize::from(counts.queries)
+            .checked_mul(5)
+            .and_then(|n| records.checked_mul(11).and_then(|r| n.checked_add(r)))
+            .and_then(|n| n.checked_add(HEADER_LEN))
+            .ok_or(Error::Overflow)?;
+        if minimum > self.wire.len() {
+            return Err(Error::Truncated);
+        }
+        Ok(records)
+    }
+
+    fn finish(self, mut reader: Reader<'i>, records: usize) -> Result<(), Error> {
+        for _ in 0..records {
+            reader.skip_opaque_record()?;
+        }
+        if reader.position() != self.wire.len() {
+            return Err(Error::Malformed);
+        }
+        Ok(())
+    }
+}
 
 /// Validate a question-bearing DNS query before an explicit native exchange.
 /// Parses every question and record-owner name, checks section/RDLEN framing
@@ -12,102 +65,34 @@ use gnunet_types::Error;
 /// Refuses responses, empty question sections, oversized or malformed messages,
 /// truncated sections, trailing bytes and exhausted bounded parser work.
 pub fn validate_questioned_query(bytes: &[u8]) -> Result<(), Error> {
-    Query::decode(bytes)?;
-    let header = Header::decode(bytes)?;
-    if header.counts.queries == 0 {
+    let message = Message::query(bytes)?;
+    if message.header.counts.queries == 0 {
         return Err(Error::Unsupported);
     }
-    validate_framing(bytes, header)
-}
-
-fn validate_framing(bytes: &[u8], header: Header) -> Result<(), Error> {
-    let queries = usize::from(header.counts.queries);
-    let records = [
-        header.counts.answers,
-        header.counts.authority,
-        header.counts.additional,
-    ]
-    .into_iter()
-    .try_fold(0usize, |total, count| total.checked_add(usize::from(count)))
-    .ok_or(Error::Overflow)?;
-    let minimum = queries
-        .checked_mul(5)
-        .and_then(|length| {
-            records
-                .checked_mul(11)
-                .and_then(|rr| length.checked_add(rr))
-        })
-        .and_then(|length| length.checked_add(12))
-        .ok_or(Error::Overflow)?;
-    if minimum > bytes.len() {
-        return Err(Error::Truncated);
+    let records = message.record_count()?;
+    let mut reader = message.reader()?;
+    for _ in 0..message.header.counts.queries {
+        reader.skip_query()?;
     }
-    let limits = Limits {
-        maximum_packet_bytes: MAX_DNS_BYTES,
-        maximum_queries: queries,
-        maximum_records: records,
-        ..Limits::DNS
-    };
-    let mut reader = Reader::at(bytes, 12, bytes.len(), limits)?;
-    for _ in 0..queries {
-        let mut name = [0; gnunet_dns::MAX_WIRE_NAME_LENGTH];
-        let _query = reader.query(&mut Arena::new(&mut name))?;
-    }
-    for _ in 0..records {
-        let mut name = [0; gnunet_dns::MAX_WIRE_NAME_LENGTH];
-        let _owner = reader.name(&mut Arena::new(&mut name))?;
-        let at = reader.position();
-        let header_end = at.checked_add(10).ok_or(Error::Overflow)?;
-        let record = bytes.get(at..header_end).ok_or(Error::Truncated)?;
-        let length = usize::from(u16::from_be_bytes([record[8], record[9]]));
-        let end = header_end.checked_add(length).ok_or(Error::Overflow)?;
-        if end > bytes.len() {
-            return Err(Error::Truncated);
-        }
-        // Reader owns compression and name parsing. Preserve its original work
-        // budget while skipping the opaque record's fixed header and RDATA.
-        let work = reader
-            .remaining_work()
-            .checked_sub(end - at)
-            .ok_or(Error::Capacity)?;
-        reader = Reader::at(
-            bytes,
-            end,
-            bytes.len(),
-            Limits {
-                maximum_work: work,
-                ..limits
-            },
-        )?;
-    }
-    if reader.position() != bytes.len() {
-        return Err(Error::Malformed);
-    }
-    Ok(())
+    message.finish(reader, records)
 }
 
 /// Match a reply to an original question-bearing ordinary DNS query.
 /// Requires the original ID, opcode and every name/type/class, comparing DNS
 /// names without ASCII case sensitivity. A zero-question reply is refused even
 /// for protocol errors; no native sender, request or output authority is granted.
-/// Checks section framing for a matching reply. Record data and DNSSEC remain
+/// Checks section framing for each matching message. Record data and DNSSEC remain
 /// outside this correlation check.
 ///
 /// # Errors
 /// Returns malformed question and matching message framing errors. Unrelated
 /// or zero-question replies return `Ok(false)`.
 pub fn questioned_reply_matches(query: &[u8], reply: &[u8]) -> Result<bool, Error> {
-    Query::decode(query)?;
-    if reply.len() > MAX_DNS_BYTES {
-        return Err(Error::TooLarge);
-    }
-    let header = Header::decode(reply)?;
-    if header.counts.queries == 0 || !questions_match(query, reply)? {
-        return Ok(false);
-    }
-    validate_questioned_query(query)?;
-    validate_framing(reply, header)?;
-    Ok(true)
+    correlate(
+        Message::query(query)?,
+        Message::bounded(reply)?,
+        Check::Pair,
+    )
 }
 
 /// Correlate a complete DNS gateway reply, allowing a zero-question error.
@@ -119,11 +104,11 @@ pub fn questioned_reply_matches(query: &[u8], reply: &[u8]) -> Result<bool, Erro
 /// # Errors
 /// Refuses oversized bodies and malformed framing of an otherwise matching reply.
 pub fn gateway_reply_matches(query: &[u8], reply: &[u8]) -> Result<bool, Error> {
-    if !response_matches_questions(query, reply)? {
-        return Ok(false);
-    }
-    validate_framing(reply, Header::decode(reply)?)?;
-    Ok(true)
+    correlate(
+        Message::query(query)?,
+        Message::bounded(reply)?,
+        Check::Reply,
+    )
 }
 
 /// Correlate a DNS response header and questions without reading its records.
@@ -136,47 +121,78 @@ pub fn gateway_reply_matches(query: &[u8], reply: &[u8]) -> Result<bool, Error> 
 /// # Errors
 /// Refuses oversized bodies, malformed DNS headers and invalid question framing.
 pub fn response_matches_questions(query: &[u8], reply: &[u8]) -> Result<bool, Error> {
-    Query::decode(query)?;
-    if reply.len() > MAX_DNS_BYTES {
-        return Err(Error::TooLarge);
-    }
-    questions_match(query, reply)
+    correlate(
+        Message::query(query)?,
+        Message::bounded(reply)?,
+        Check::Questions,
+    )
 }
 
-/// The ordinary gateway preserves its existing zero-question error shortcut.
+/// The internal owner applies its own payload limit after correlating the reply.
 pub(crate) fn questions_match(query: &[u8], answer: &[u8]) -> Result<bool, Error> {
-    let a = Header::decode(query)?;
-    let b = Header::decode(answer)?;
-    if a.id != b.id
-        || b.flags.bits() & 0x8000 == 0
-        || (a.flags.bits() & 0x7800) != (b.flags.bits() & 0x7800)
-    {
-        return Ok(false);
-    }
-    if b.counts.queries == 0 && b.flags.bits() & 15 != 0 {
-        return Ok(true);
-    }
-    let maximum_queries = query.len().saturating_sub(12) / 5;
-    if a.counts.queries != b.counts.queries || usize::from(a.counts.queries) > maximum_queries {
-        return Ok(false);
-    }
-    let limits = Limits {
-        maximum_queries,
-        ..Limits::DNS
+    let query = Message {
+        wire: query,
+        header: Header::decode(query)?,
     };
-    let mut qa = Reader::at(query, 12, query.len(), limits)?;
-    let mut qb = Reader::at(answer, 12, answer.len(), limits)?;
-    for _ in 0..a.counts.queries {
-        let mut left = [0; 255];
-        let mut right = [0; 255];
-        let a = qa.query(&mut Arena::new(&mut left))?;
-        let b = qb.query(&mut Arena::new(&mut right))?;
+    let reply = Message {
+        wire: answer,
+        header: Header::decode(answer)?,
+    };
+    correlate(query, reply, Check::Questions)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Questions,
+    Reply,
+    Pair,
+}
+
+fn correlate(query: Message<'_>, reply: Message<'_>, check: Check) -> Result<bool, Error> {
+    let a = query.header;
+    let b = reply.header;
+    if a.id != b.id || !b.flags.query_or_response() || a.flags.opcode() != b.flags.opcode() {
+        return Ok(false);
+    }
+    if b.counts.queries == 0 {
+        if check == Check::Pair {
+            return Ok(false);
+        }
+        if b.flags.return_code() != 0 {
+            if check == Check::Reply {
+                reply.finish(reply.reader()?, reply.record_count()?)?;
+            }
+            return Ok(true);
+        }
+    }
+
+    let questions = usize::from(a.counts.queries);
+    let maximum_queries = query.wire.len().saturating_sub(HEADER_LEN) / 5;
+    if a.counts.queries != b.counts.queries || questions > maximum_queries {
+        return Ok(false);
+    }
+
+    let mut qa = query.reader()?;
+    let mut qb = reply.reader()?;
+    let mut left = [0; MAX_WIRE_NAME_LENGTH];
+    let mut right = [0; MAX_WIRE_NAME_LENGTH];
+    for _ in 0..questions {
+        let a = qa.query_borrowed(&mut Arena::new(&mut left))?;
+        let b = qb.query_borrowed(&mut Arena::new(&mut right))?;
         if a.kind != b.kind
             || a.class != b.class
             || !a.name.wire().eq_ignore_ascii_case(b.name.wire())
         {
             return Ok(false);
         }
+    }
+    // The readers already charged and validated the question section. Continue
+    // with the same work counters instead of parsing the questions again.
+    if check == Check::Pair {
+        query.finish(qa, query.record_count()?)?;
+    }
+    if check != Check::Questions {
+        reply.finish(qb, reply.record_count()?)?;
     }
     Ok(true)
 }
@@ -230,6 +246,32 @@ mod tests {
         assert_eq!(questioned_reply_matches(&query, &reply), Ok(true));
         reply[30] = 29;
         assert!(questioned_reply_matches(&query, &reply).is_err());
+    }
+
+    #[test]
+    fn question_only_matching_leaves_wire_extent_checks_to_the_caller() {
+        let mut truncated = answer();
+        truncated[2] |= 2;
+        truncated[7] = 1;
+        assert_eq!(response_matches_questions(&QUERY, &truncated), Ok(true));
+        assert_eq!(
+            gateway_reply_matches(&QUERY, &truncated),
+            Err(Error::Truncated)
+        );
+        assert_eq!(
+            questioned_reply_matches(&QUERY, &truncated),
+            Err(Error::Truncated)
+        );
+
+        let error_reply = b"\x12\x34\x81\x03\0\0\0\0\0\0\0\0";
+        assert_eq!(gateway_reply_matches(&QUERY, error_reply), Ok(true));
+        assert_eq!(questioned_reply_matches(&QUERY, error_reply), Ok(false));
+        let mut with_tail = [0; 30];
+        with_tail[..QUERY.len()].copy_from_slice(&QUERY);
+        assert_eq!(
+            questioned_reply_matches(&with_tail, &answer()),
+            Err(Error::Malformed)
+        );
     }
 
     #[test]

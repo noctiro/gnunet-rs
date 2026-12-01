@@ -1,9 +1,11 @@
-//! Caller-owned fenced raw snapshot stores with explicit isolated namespaces.
+//! Caller-owned fenced snapshots and rooted object selections.
 //! Business state, secret interpretation, IPC and service runtimes stay outside.
 #![cfg(any(unix, windows))]
 #![forbid(unsafe_code)]
-/// Actual marker-qualified raw-body store and original durable receipts.
+/// Marker-qualified storage and durable receipts.
 pub mod backend;
+/// Shared in-memory storage and streamed edits for fixed-width public catalogs.
+pub mod fixed_rows;
 /// Explicit bounded single-worker admission, drain and actual thread join.
 pub mod worker;
 pub use backend::Namespace;

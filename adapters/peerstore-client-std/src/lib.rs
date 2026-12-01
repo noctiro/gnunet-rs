@@ -10,7 +10,7 @@ pub use types::{
     Submission,
 };
 mod client;
-pub use client::Client;
+pub use client::{Client, MonitorSlot};
 /// Original native/configuration error, without a synthetic service result.
 pub use gnunet_client_host::ConnectError as Error;
 /// Caller-selected CLIENT endpoint and explicit live configuration/Resolver ports.

@@ -63,7 +63,7 @@ pub struct Resolution {
 impl IndexResolver {
     /// Admit a type6 descriptor to the one original index worker without waiting
     /// for queue capacity. Full is an explicit no-effect Capacity refusal.
-    /// The original queued job checks its ciphertext key with Index::resolve.
+    /// The original queued job verifies the ciphertext query before returning bytes.
     pub fn resolve(&self, query: [u8; 64], record: [u8; 72]) -> Result<Resolution, Arc<Error>> {
         let shared = self
             .shared
@@ -180,27 +180,10 @@ impl Worker {
                                 Ok(None) => encode(Response::IndexEnd).map(Output::End),
                                 Err(e) => Err(Arc::new(Error::Index(Box::new(e)))),
                             },
-                            Task::Resolve { query, record } => {
-                                let mut bytes = Vec::new();
-                                let length =
-                                    gnunet_fs::content::BLOCK_BYTES + gnunet_fs::content::TAG_BYTES;
-                                match bytes.try_reserve_exact(length) {
-                                    Err(_) => {
-                                        Err(Arc::new(Error::Protocol(ProtocolError::Capacity)))
-                                    }
-                                    Ok(()) => {
-                                        bytes.resize(length, 0);
-                                        match index.resolve(&query, &record, &mut bytes) {
-                                            Ok(resolved) => {
-                                                let length = resolved.bytes().len();
-                                                bytes.truncate(length);
-                                                Ok(Output::Resolved(bytes))
-                                            }
-                                            Err(e) => Err(Arc::new(Error::Index(Box::new(e)))),
-                                        }
-                                    }
-                                }
-                            }
+                            Task::Resolve { query, record } => index
+                                .resolve_owned(&query, &record)
+                                .map(Output::Resolved)
+                                .map_err(|e| Arc::new(Error::Index(Box::new(e)))),
                         }
                     };
                     match job.result.send(result) {

@@ -53,12 +53,12 @@ impl Drop for Socket {
         let _cleanup = std::fs::remove_file(&self.0);
     }
 }
-fn client<'id, 's, 'b>(
+fn client<'id, 's>(
     instance: &'id mut Instance,
-    slots: &'s mut [Slot<'b>],
+    slots: &'s mut [Slot],
     reservations: &'s mut [gnunet_datastore_host::ReservationSlot],
     socket: &Socket,
-) -> Result<Client<'id, 's, 'b>, gnunet_datastore_host::Error> {
+) -> Result<Client<'id, 's>, gnunet_datastore_host::Error> {
     let core = ProtocolClient::new(
         instance,
         slots,
@@ -79,7 +79,7 @@ fn client<'id, 's, 'b>(
         },
     )
 }
-fn policy(client: &Client<'_, '_, '_>) -> Result<UblockOptions, gnunet_types::Error> {
+fn policy(client: &Client<'_, '_>) -> Result<UblockOptions, gnunet_types::Error> {
     Ok(UblockOptions::new(
         AbsoluteTime::from_micros(client.clock().sample()?.now.as_micros() + 5_000_000),
         BlockOptions {
@@ -172,11 +172,11 @@ fn ksk_multiplicity_and_namespace_updates_publish_real_blocks_and_statuses() -> 
   });
   let items=[md::Item{kind:42,format:md::Format::Binary,data:&PAYLOAD,plugin:None,mime:None}];let mut order=[0];let mut plain=[0;2048];let mut coded=[0;2048];let plan=md::plan(&items,&mut order,&mut plain,&mut coded,&mut gnunet_fs_codec::Compressor::new(),md::Limits::default(),md::Options{compression:md::Compression::Always,..md::Options::default()})?;assert!(plan.report().compressed);
   let Uri::Keywords(keywords)=Uri::parse(b"gnunet://fs/ksk/%2Balpha+alpha+beta",gnunet_fs::Limits::default())? else{return Err("expected KSK".into());};
-  let mut buffers=Buffers::new();let mut instance=Instance::new();let mut wire=vec![0;65535];let mut slots=[Slot::new(&mut wire)];let mut reservations=[];
+  let mut buffers=Buffers::new();let mut instance=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];
   let native=client(&mut instance,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;
   let result=timeout(Duration::from_secs(3),buffers.store_keywords(native,keywords,content().uri(),Some(&plan),options,|_|Control::Continue)).await??;
   assert_eq!(result.progress.accepted,3);assert_eq!(result.progress.last_query,Some(*Context::keyword(b"beta",ArtifactLimits::default())?.query()));assert_eq!(result.metadata_selection,Some(plan.report()));assert!(result.cleanup.is_none());assert!(matches!(result.last_response()?,Some(Response::Status(value)) if value.code==1 && value.min_expiration==AbsoluteTime::from_micros(17)));
-  let mut instance=Instance::new();let mut wire=vec![0;65535];let mut slots=[Slot::new(&mut wire)];let mut reservations=[];let native=client(&mut instance,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;let secret=EdkeySecret::from_seed([17;32]);
+  let mut instance=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];let native=client(&mut instance,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;let secret=EdkeySecret::from_seed([17;32]);
   let ns=timeout(Duration::from_secs(3),buffers.store_namespace(native,&secret,b"\xffid",b"\xfenext",content().uri(),Some(&plan),options,|_|Control::Continue)).await??;
   assert_eq!(ns.progress.accepted,1);assert!(ns.cleanup.is_none());
   let(bytes,nsbytes)=timeout(Duration::from_secs(3),peer).await??.map_err(|e|io::Error::other(e.to_string()))?;
@@ -197,7 +197,7 @@ fn a_lost_second_weighted_put_preserves_accepted_prefix_and_is_not_replayed() ->
    Ok::<_,Box<dyn std::error::Error+Send+Sync>>(())
   });
   let Uri::Keywords(keywords)=Uri::parse(b"gnunet://fs/ksk/first+second",gnunet_fs::Limits::default())? else{return Err("expected KSK".into());};
-  let mut instance=Instance::new();let mut wire=vec![0;65535];let mut slots=[Slot::new(&mut wire)];let mut reservations=[];let native=client(&mut instance,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;
+  let mut instance=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];let native=client(&mut instance,&mut slots,&mut reservations,&socket)?;let options=policy(&native)?;
   let failure=timeout(Duration::from_secs(3),Buffers::new().store_keywords(native,keywords,content().uri(),None,options,|_|Control::Continue)).await?.err().ok_or("lost PUT became success")?;
   assert_eq!(failure.progress.accepted,1);assert_eq!(failure.failed_index,1);assert_eq!(failure.progress.last_query,Some(*Context::keyword(b"first",ArtifactLimits::default())?.query()));assert_eq!(failure.query,Some(*Context::keyword(b"second",ArtifactLimits::default())?.query()));assert!(matches!(failure.last_response()?,Some(Response::Status(value)) if value.code==1));
   assert!(matches!(failure.cause,FailureCause::Transfer(TransferError::Store(error)) if error.outcome==gnunet_datastore_host::Outcome::Unknown && error.query==failure.query));
@@ -219,8 +219,7 @@ fn a_later_invalid_term_retains_its_index_without_submitting_any_put() -> TestRe
                 return Err("expected KSK".into());
             };
             let mut instance = Instance::new();
-            let mut wire = vec![0; 65535];
-            let mut slots = [Slot::new(&mut wire)];
+            let mut slots = [Slot::new()];
             let mut reservations = [];
             let native = client(&mut instance, &mut slots, &mut reservations, &socket)?;
             let mut options = policy(&native)?;

@@ -89,7 +89,8 @@ than an endlessly pending native credit or invented fragmentation.
 6. A scan feeds checked original rows through `row`, including the exact
    matching original key, and calls `complete(ScanEnd)` only on END.
    Capacity leaves that borrowed input untouched: retain its original frame
-   for retry or explicitly stop/retire the source. A valid final `complete`
+   for retry or explicitly stop/retire the source. `Completion::Records`
+   borrows the validated GNS record set from the original reply. A valid final `complete`
    consumes the original provider receipt once, even if later business memory
    allocation fails; do not replay it.
 7. `response()` borrows one immutable, already encoded official result. Keep its

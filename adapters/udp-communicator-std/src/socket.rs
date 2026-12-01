@@ -1,6 +1,9 @@
 //! One owned native UDP socket with retained atomic TX and explicit RX consumption.
 //! Waiting futures borrow this owner; cancellation cannot recreate or drop its packet.
-use gnunet_service_runtime::network::{SocketOpenError, SocketPolicy};
+use gnunet_service_runtime::network::{
+    DatagramRead, DatagramReceiveError, DatagramScratch, ReceivedDatagram, SocketOpenError,
+    SocketPolicy,
+};
 use gnunet_types::{Error, Rejected};
 use gnunet_udp_communicator_core::send::{Datagram, Policy};
 use socket2::SockRef;
@@ -13,11 +16,12 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::{io::ReadBuf, net::UdpSocket};
-use zeroize::{Zeroize, Zeroizing};
+use tokio::net::UdpSocket;
 #[cfg(feature = "transport")]
 mod discovery;
-const RECEIVE_BYTES: usize = 65536;
+#[cfg(all(test, feature = "transport"))]
+mod tests;
+const MAX_DATAGRAM: usize = u16::MAX as usize;
 // A receipt outlives a mutable borrow and can survive an owner's Drop. A checked,
 // never-reused process identity prevents collision after a socket move or rebind.
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(1);
@@ -71,7 +75,7 @@ impl Profile {
             ..Policy::default()
         }
     }
-    fn accepts(self, address: SocketAddr) -> bool {
+    pub(crate) fn accepts(self, address: SocketAddr) -> bool {
         match (self, address) {
             (Self::Ipv4, SocketAddr::V4(_)) => true,
             (Self::Ipv6, SocketAddr::V6(v)) => v.ip().to_ipv4_mapped().is_none(),
@@ -119,6 +123,8 @@ impl From<io::Error> for SocketError {
 struct Pending {
     target: SocketAddr,
     packet: Datagram,
+    #[cfg(feature = "transport")]
+    completion: Option<gnunet_resources::PackedSlot>,
 }
 /// Local completion of one complete atomic UDP syscall. It is not delivery or
 /// incoming flow-control authority and never replenishes cryptographic ACK credit.
@@ -157,6 +163,11 @@ impl Receipt {
         self.bytes == 0
     }
 }
+struct BoundSocket {
+    io: Arc<UdpSocket>,
+    receive: DatagramScratch,
+}
+
 /// Sole socket/TX/RX reader. Bound default IPv6 sockets set IPV6_V6ONLY;
 /// adopted utility scan descriptors retain their bound endpoint and IPv6 mode.
 /// RX buffer requests cover a maximum datagram and kernel accounting. All IPv6
@@ -164,19 +175,18 @@ impl Receipt {
 pub struct DatagramSocket {
     socket_policy: SocketPolicy,
     owner: SocketId,
-    socket: Option<Arc<UdpSocket>>,
+    socket: Option<BoundSocket>,
     local: SocketAddr,
     profile: Profile,
     pending: Option<Pending>,
     #[cfg(feature = "transport")]
     discovery: Option<discovery::Pending>,
-    receive: Zeroizing<Vec<u8>>,
-    receipt: Option<Receipt>,
+    received: Option<ReceivedDatagram<'static>>,
     generation: u64,
 }
 impl DatagramSocket {
     /// Bind a real nonblocking native socket inside an active Tokio IO runtime.
-    /// Construction reserves one full65536-byte RX buffer before publication.
+    /// Receive storage is allocated only when the socket becomes readable.
     /// Windows reserves this default socket's address exclusively before bind;
     /// adopting an already-bound scan socket does not change its bind policy.
     /// The original socket policy also governs later native burst sockets.
@@ -206,13 +216,30 @@ impl DatagramSocket {
         socket.set_nonblocking(true)?;
         socket.bind(&address.into())?;
         let standard: std::net::UdpSocket = socket.into();
-        Self::adopt(UdpSocket::from_std(standard)?, socket_policy)
+        Self::adopt(
+            UdpSocket::from_std(standard)?,
+            socket_policy,
+            DatagramScratch::zeroizing(MAX_DATAGRAM)?,
+        )
     }
-    /// Adopt the exact actual scan descriptor; it is never rebound or cloned as
-    /// another receive owner. Allocation precedes any publication of this owner.
-    pub(crate) fn adopt(
+
+    /// Keep the selected scan socket and use the communicator's original
+    /// receive workspace and socket policy.
+    #[cfg(feature = "transport")]
+    pub(crate) fn adopt_scan(socket: UdpSocket, default: &Self) -> Result<Self, SocketError> {
+        let receive = default
+            .socket
+            .as_ref()
+            .ok_or(Error::Closed)?
+            .receive
+            .clone();
+        Self::adopt(socket, default.socket_policy.clone(), receive)
+    }
+
+    fn adopt(
         socket: UdpSocket,
         socket_policy: SocketPolicy,
+        receive: DatagramScratch,
     ) -> Result<Self, SocketError> {
         #[cfg(windows)]
         {
@@ -232,34 +259,41 @@ impl DatagramSocket {
         // BSD defaults can be smaller than one maximum UDP datagram. Reserve
         // room for its payload and kernel accounting before publishing RX.
         let native = SockRef::from(&socket);
-        let minimum = RECEIVE_BYTES * 2;
+        let minimum = (MAX_DATAGRAM + 1) * 2;
         if native.recv_buffer_size()? < minimum {
             native.set_recv_buffer_size(minimum)?;
         }
-        let mut receive = Vec::new();
-        receive
-            .try_reserve_exact(RECEIVE_BYTES)
-            .map_err(|_| Error::Capacity)?;
-        receive.resize(RECEIVE_BYTES, 0);
         Ok(Self {
             socket_policy,
             owner: SocketId::next()?,
-            socket: Some(Arc::new(socket)),
+            socket: Some(BoundSocket {
+                io: Arc::new(socket),
+                receive,
+            }),
             local,
             profile,
             pending: None,
             #[cfg(feature = "transport")]
             discovery: None,
-            receive: Zeroizing::new(receive),
-            receipt: None,
+            received: None,
             generation: 0,
         })
     }
+
+    /// Reuse idle storage for later reads. An already received datagram still
+    /// owns its original lease until its exact receipt is retired.
+    #[cfg(feature = "transport")]
+    pub(crate) fn share_receive_with(&mut self, other: &Self) -> Result<(), Error> {
+        let receive = &other.socket.as_ref().ok_or(Error::Closed)?.receive;
+        self.socket.as_mut().ok_or(Error::Closed)?.receive = receive.clone();
+        Ok(())
+    }
+
     /// Sharing is only for the public burst sender. Its API never reads this
     /// default socket: this DatagramSocket remains its sole reader/dispatcher.
     #[cfg(feature = "transport")]
     pub(crate) fn shared(&self) -> Result<Arc<UdpSocket>, Error> {
-        self.socket.as_ref().cloned().ok_or(Error::Closed)
+        Ok(self.socket.as_ref().ok_or(Error::Closed)?.io.clone())
     }
     /// Original policy for sockets derived from this owner.
     #[must_use]
@@ -291,13 +325,36 @@ impl DatagramSocket {
         target: SocketAddr,
         packet: Datagram,
     ) -> Result<(), Rejected<Datagram>> {
+        self.enqueue(Pending {
+            target,
+            packet,
+            #[cfg(feature = "transport")]
+            completion: None,
+        })
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn queue_with_completion(
+        &mut self,
+        target: SocketAddr,
+        packet: Datagram,
+        completion: gnunet_resources::PackedSlot,
+    ) -> Result<(), Rejected<Datagram>> {
+        self.enqueue(Pending {
+            target,
+            packet,
+            completion: Some(completion),
+        })
+    }
+
+    fn enqueue(&mut self, pending: Pending) -> Result<(), Rejected<Datagram>> {
         let reason = if self.socket.is_none() {
             Some(Error::Stale)
         } else if self.has_pending_send() {
             Some(Error::Capacity)
-        } else if !self.profile.accepts(target) {
+        } else if !self.profile.accepts(pending.target) {
             Some(Error::InvalidInput)
-        } else if packet.bytes().len() > self.profile.maximum_transmitted() {
+        } else if pending.packet.bytes().len() > self.profile.maximum_transmitted() {
             Some(Error::TooLarge)
         } else {
             None
@@ -305,11 +362,16 @@ impl DatagramSocket {
         if let Some(reason) = reason {
             return Err(Rejected {
                 reason,
-                value: packet,
+                value: pending.packet,
             });
         }
-        self.pending = Some(Pending { target, packet });
+        self.pending = Some(pending);
         Ok(())
+    }
+
+    #[cfg(feature = "transport")]
+    pub(crate) fn pending_completion(&self) -> Option<gnunet_resources::PackedSlot> {
+        self.pending.as_ref().and_then(|pending| pending.completion)
     }
     /// Inspect retained original TX bytes, including while its wait was cancelled.
     #[must_use]
@@ -326,7 +388,10 @@ impl DatagramSocket {
     pub fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<Result<Sent, SocketError>> {
         let socket = self.socket.as_ref().ok_or(Error::Stale)?;
         let pending = self.pending.as_ref().ok_or(Error::NotReady)?;
-        match socket.poll_send_to(cx, pending.packet.bytes(), pending.target) {
+        match socket
+            .io
+            .poll_send_to(cx, pending.packet.bytes(), pending.target)
+        {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(SocketError::Io(error))),
             Poll::Ready(Ok(n)) => {
@@ -350,61 +415,64 @@ impl DatagramSocket {
     pub async fn send(&mut self) -> Result<Sent, SocketError> {
         std::future::poll_fn(|cx| self.poll_send(cx)).await
     }
-    /// Read one actual datagram into this owner's preallocated full-size buffer.
+    /// Read one actual datagram, reserving receive storage only on readiness.
     /// Repeated polls return the same receipt until explicit consumption; waiting
     /// cancellation cannot consume a second packet or lose the original payload.
+    ///
+    /// # Errors
+    /// Storage exhaustion returns [`Error::Capacity`] before receiving a packet.
+    /// Native readiness and receive errors retain their original cause.
     pub fn poll_receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Receipt, SocketError>> {
-        if let Some(receipt) = self.receipt {
-            return Poll::Ready(Ok(receipt));
+        if let Some(packet) = &self.received {
+            return Poll::Ready(Ok(self.receipt(packet)));
         }
         let socket = self.socket.as_ref().ok_or(Error::Stale)?;
         let generation = self.generation.checked_add(1).ok_or(Error::Overflow)?;
-        let mut buffer = ReadBuf::new(&mut self.receive);
-        match socket.poll_recv_from(cx, &mut buffer) {
+        match socket.receive.poll_recv_from(&socket.io, cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => {
-                // Some native failures may have touched receive scratch; no
-                // datagram receipt or source attribution exists for that data.
-                self.receive.as_mut_slice().zeroize();
-                Poll::Ready(Err(SocketError::Io(error)))
+            Poll::Ready(Err(DatagramReceiveError::Socket(error))) => Poll::Ready(Err(error.into())),
+            Poll::Ready(Err(DatagramReceiveError::Allocation(_))) => {
+                Poll::Ready(Err(Error::Capacity.into()))
             }
-            Poll::Ready(Ok(address)) => {
-                let bytes = buffer.filled().len();
-                if bytes == RECEIVE_BYTES {
-                    self.receive.as_mut_slice().zeroize();
-                    return Poll::Ready(Err(Error::TooLarge.into()));
-                }
-                let receipt = Receipt {
-                    owner: self.owner,
-                    generation,
-                    address,
-                    bytes,
-                };
+            Poll::Ready(Ok(DatagramRead::Oversized { .. })) => {
+                Poll::Ready(Err(Error::TooLarge.into()))
+            }
+            Poll::Ready(Ok(DatagramRead::Complete(packet))) => {
+                let packet = packet.into_retained();
                 self.generation = generation;
-                self.receipt = Some(receipt);
+                let receipt = self.receipt(&packet);
+                self.received = Some(packet);
                 Poll::Ready(Ok(receipt))
             }
         }
     }
+
+    fn receipt(&self, packet: &ReceivedDatagram<'_>) -> Receipt {
+        Receipt {
+            owner: self.owner,
+            generation: self.generation,
+            address: packet.source(),
+            bytes: packet.bytes().len(),
+        }
+    }
+
     /// Await the same original RX slot. Dropping this future keeps ownership.
     pub async fn receive(&mut self) -> Result<Receipt, SocketError> {
         std::future::poll_fn(|cx| self.poll_receive(cx)).await
     }
     /// Borrow only this original socket/generation's actual payload extent.
     pub fn bytes(&self, receipt: Receipt) -> Result<&[u8], Error> {
-        if self.receipt != Some(receipt) {
+        if receipt.owner != self.owner || receipt.generation != self.generation {
             return Err(Error::Stale);
         }
-        Ok(&self.receive[..receipt.bytes])
+        let packet = self.received.as_ref().ok_or(Error::Stale)?;
+        Ok(packet.bytes())
     }
     /// Retire exactly the original datagram after authentication or explicit
     /// rejection. Plaintext/ciphertext scratch is erased before the next receive.
     pub fn consume(&mut self, receipt: Receipt) -> Result<(), Error> {
-        if self.receipt != Some(receipt) {
-            return Err(Error::Stale);
-        }
-        self.receive[..receipt.bytes].zeroize();
-        self.receipt = None;
+        self.bytes(receipt)?;
+        self.received = None;
         Ok(())
     }
     /// This owner has released its socket handle. Other explicit Arc owners may
@@ -417,7 +485,7 @@ impl DatagramSocket {
     /// itself is not a callback, delivery receipt or hidden background operation.
     #[must_use]
     pub const fn is_quiescent(&self) -> bool {
-        !self.has_pending_send() && self.receipt.is_none()
+        !self.has_pending_send() && self.received.is_none()
     }
     /// Retire the real socket and erase buffered original data. Prepared unsent
     /// packet owners drop here; their cryptographic sequences remain burned.
@@ -433,7 +501,6 @@ impl DatagramSocket {
             self.discovery = None;
         }
         drop(self.pending.take());
-        self.receive.as_mut_slice().zeroize();
-        self.receipt = None;
+        self.received = None;
     }
 }

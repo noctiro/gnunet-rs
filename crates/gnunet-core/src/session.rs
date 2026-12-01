@@ -1,27 +1,42 @@
 //! CAKE peer handshake, retransmission, record and liveness state. The transport
 //! host retains every returned frame and owns its actual send/receive credit.
+mod flight;
+#[cfg(all(test, feature = "alloc"))]
+mod tests;
+
+#[doc(hidden)]
+pub use flight::FixedFlight;
+#[cfg(feature = "alloc")]
+#[doc(hidden)]
+pub use flight::HeapFlight;
+
 use crate::{
+    receive_buffer::ReceiveBuffer,
     record::{ReceiveError, Receiver, Sender},
     wire::{
         self, ACK, DONE_PREFIX, INITIATOR_PAYLOAD, INITIATOR_PREFIX, RESPONDER_PAYLOAD,
         RESPONDER_PREFIX, WordOrder,
     },
 };
+use core::{convert::Infallible, ops::Range};
 use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy, hash512};
 use gnunet_session_crypto::{
     Prk,
+    aead::Payload,
     exchange::{self, EcdhePublic, EcdheSecret},
     session::{self as crypto, Role},
     transcript::Hash512State,
 };
 use gnunet_types::{AbsoluteTime, Error};
-use gnunet_wire::official::core::KxState;
+use gnunet_wire::official::{MAX_MESSAGE_SIZE, MessageSequence, core::KxState};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 const SECOND: u64 = 1_000_000;
 const PROBE: u64 = 30 * SECOND;
 const IDLE: u64 = 5 * 60 * SECOND;
+const TAG_LEN: usize = 16;
+const MIN_INITIATOR_HELLO: usize = INITIATOR_PREFIX + INITIATOR_PAYLOAD + TAG_LEN;
 
 /// A peer's public identity and private KEM conversion, erased at owner drop.
 /// Multiple sessions may borrow it without exporting or cloning secret keys.
@@ -102,17 +117,31 @@ pub struct Monitor {
 
 /// An actual core transition. Encoded bytes are not a transport acknowledgement.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Event {
+pub enum Event<P = usize> {
     /// No application delivery or outgoing frame was produced.
     None,
     /// Send exactly this many newly encoded or original retransmitted bytes.
     Send(usize),
     /// Confirmation completed; also send the indicated reply bytes when nonzero.
     Established(usize),
-    /// Deliver this many authenticated application bytes from caller scratch.
-    Payload(usize),
+    /// Authenticated application delivery. The representation depends on the entry point.
+    Payload(P),
     /// The old confirmed association expired; no success is implied for its work.
     Lost,
+}
+
+impl<P> Event<P> {
+    /// Change the payload representation without changing any control event.
+    #[must_use]
+    pub fn map_payload<Q>(self, map: impl FnOnce(P) -> Q) -> Event<Q> {
+        match self {
+            Self::None => Event::None,
+            Self::Send(size) => Event::Send(size),
+            Self::Established(size) => Event::Established(size),
+            Self::Payload(payload) => Event::Payload(map(payload)),
+            Self::Lost => Event::Lost,
+        }
+    }
 }
 
 enum Handshake {
@@ -138,10 +167,10 @@ struct Association {
     peer_class: u16,
 }
 
-/// Allocation-free CORE peer owner. `F` bounds retained handshake bytes, not the
-/// official protocol's frame limit. A host can choose up to the full u16 profile.
-/// No native runtime, socket, hidden RNG, self-reference or C backend is used.
-pub struct Session<'a, const F: usize = 1024> {
+/// CORE peer owner with fixed storage by default. `F` bounds the handshake
+/// bytes retained for retransmission. Time, entropy, and output are supplied
+/// by the caller.
+pub struct Session<'a, const F: usize = 1024, Flight: flight::Storage<F> = FixedFlight<F>> {
     identity: &'a Identity,
     peer: EddsaPublicKey,
     order: WordOrder,
@@ -151,8 +180,7 @@ pub struct Session<'a, const F: usize = 1024> {
     phase: Phase,
     handshake: Handshake,
     association: Option<Association>,
-    flight: [u8; F],
-    flight_len: usize,
+    flight: Flight,
     peer_flight: Option<[u8; 64]>,
     retransmit_at: u64,
     retransmit_delay: u64,
@@ -161,7 +189,23 @@ pub struct Session<'a, const F: usize = 1024> {
     probe_at: u64,
     unanswered: u8,
 }
-impl<'a, const F: usize> Session<'a, F> {
+
+/// CORE peer owner that allocates only its active retransmission flight and
+/// releases that storage when the flight is retired. `F` is the same maximum
+/// handshake size as for [`Session`].
+#[cfg(feature = "alloc")]
+pub type HeapSession<'a, const F: usize = 1024> = Session<'a, F, HeapFlight<F>>;
+
+impl<'a, const F: usize, Flight: flight::Storage<F>> Session<'a, F, Flight> {
+    const FLIGHT_LIMIT: usize = if F < MAX_MESSAGE_SIZE {
+        F
+    } else {
+        MAX_MESSAGE_SIZE
+    };
+
+    /// Maximum services-info length allowed by this session's flight capacity.
+    pub const MAX_LOCAL_INFO_BYTES: usize = Self::FLIGHT_LIMIT.saturating_sub(MIN_INITIATOR_HELLO);
+
     /// Select the official hash-order role for one transport-bound peer identity.
     /// `local_info` is the exact optional services-info byte string, without a NUL.
     pub fn new(
@@ -184,8 +228,7 @@ impl<'a, const F: usize> Session<'a, F> {
         if identity.public == peer || local_info.contains(&0) {
             return Err(Error::InvalidInput);
         }
-        let minimum = INITIATOR_PREFIX + INITIATOR_PAYLOAD + 16;
-        if F < minimum || local_info.len() > F - minimum {
+        if F < MIN_INITIATOR_HELLO || local_info.len() > Self::MAX_LOCAL_INFO_BYTES {
             return Err(Error::Capacity);
         }
         let initiator = wire::is_initiator(identity.public.as_bytes(), peer.as_bytes(), order);
@@ -203,8 +246,7 @@ impl<'a, const F: usize> Session<'a, F> {
             },
             handshake: Handshake::Idle,
             association: None,
-            flight: [0; F],
-            flight_len: 0,
+            flight: Flight::default(),
             peer_flight: None,
             retransmit_at: u64::MAX,
             retransmit_delay: SECOND,
@@ -264,33 +306,50 @@ impl<'a, const F: usize> Session<'a, F> {
     }
     /// Encode application messages only after explicit peer confirmation.
     pub fn send(&mut self, now: u64, messages: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-        let association = self
-            .association
+        self.confirmed_sender()?.seal(now, messages, output)
+    }
+
+    /// Encode an already validated message sequence on the confirmed association.
+    ///
+    /// # Errors
+    /// Unconfirmed sessions return `NotReady`. Record size, output capacity and
+    /// cryptographic failures remain the same as for [`Self::send`].
+    pub fn send_messages(
+        &mut self,
+        now: u64,
+        messages: MessageSequence<'_>,
+        output: &mut [u8],
+    ) -> Result<usize, Error> {
+        self.confirmed_sender()?
+            .seal_messages(now, messages, output)
+    }
+
+    fn confirmed_sender(&mut self) -> Result<&mut Sender, Error> {
+        self.association
             .as_mut()
             .filter(|a| a.confirmed)
-            .ok_or(Error::NotReady)?;
-        association.sender.seal(now, messages, output)
+            .map(|a| &mut a.sender)
+            .ok_or(Error::NotReady)
     }
     fn capacity(&self, output: &[u8], size: usize) -> Result<(), Error> {
-        if size > F || size > usize::from(u16::MAX) || output.len() < size {
+        if size > Self::FLIGHT_LIMIT || output.len() < size {
             Err(Error::Capacity)
         } else {
             Ok(())
         }
     }
-    fn remember(&mut self, now: u64, output: &[u8], size: usize) {
-        self.flight[..size].copy_from_slice(&output[..size]);
-        self.flight_len = size;
+    fn remember(&mut self, now: u64, bytes: &[u8]) -> Result<(), Error> {
+        self.flight.store(bytes)?;
         self.retransmits = 0;
         self.retransmit_delay = SECOND;
         self.retransmit_at = now.saturating_add(SECOND);
+        Ok(())
     }
-    fn repeat(&self, output: &mut [u8]) -> Result<Event, Error> {
-        if output.len() < self.flight_len {
-            return Err(Error::Capacity);
-        }
-        output[..self.flight_len].copy_from_slice(&self.flight[..self.flight_len]);
-        Ok(Event::Send(self.flight_len))
+    fn repeat<P>(&self, output: &mut [u8]) -> Result<Event<P>, Error> {
+        let bytes = self.flight.bytes();
+        let destination = output.get_mut(..bytes.len()).ok_or(Error::Capacity)?;
+        destination.copy_from_slice(bytes);
+        Ok(Event::Send(bytes.len()))
     }
     fn activity(&mut self, now: u64) {
         self.idle_at = now.saturating_add(IDLE);
@@ -298,8 +357,7 @@ impl<'a, const F: usize> Session<'a, F> {
         self.unanswered = 0;
     }
     fn forget_flight(&mut self) {
-        self.flight[..self.flight_len].zeroize();
-        self.flight_len = 0;
+        self.flight.clear();
         self.retransmit_at = u64::MAX;
         self.handshake = Handshake::Idle;
     }
@@ -340,14 +398,17 @@ impl<'a, const F: usize> Session<'a, F> {
         now: u64,
         entropy: &mut impl Entropy,
         output: &mut [u8],
-    ) -> Result<Event, Error> {
+    ) -> Result<Event<Infallible>, Error> {
         if self.expire_association(now) == Some(true) {
             return Ok(Event::Lost);
         }
         if self.phase == Phase::Ready {
             return self.initiate(now, entropy, output);
         }
-        if self.flight_len != 0 && self.retransmit_at != u64::MAX && now >= self.retransmit_at {
+        if !self.flight.bytes().is_empty()
+            && self.retransmit_at != u64::MAX
+            && now >= self.retransmit_at
+        {
             if self.retransmits == 5 {
                 // These keys belonged to an exchange that never received its
                 // explicit confirmation. Once that exchange is abandoned, a
@@ -401,8 +462,8 @@ impl<'a, const F: usize> Session<'a, F> {
         now: u64,
         entropy: &mut impl Entropy,
         output: &mut [u8],
-    ) -> Result<Event, Error> {
-        let size = INITIATOR_PREFIX + INITIATOR_PAYLOAD + self.local_info.len() + 16;
+    ) -> Result<Event<Infallible>, Error> {
+        let size = MIN_INITIATOR_HELLO + self.local_info.len();
         self.capacity(output, size)?;
         let recipient = EcdhePublic::from_edwards(self.peer.as_bytes())?;
         let (encapsulation, shared) = exchange::kem_encapsulate_random(recipient, entropy)?;
@@ -423,6 +484,7 @@ impl<'a, const F: usize> Session<'a, F> {
         output[178..size - 16].copy_from_slice(self.local_info);
         seal_part(&traffic, 0, &mut output[INITIATOR_PREFIX..size])?;
         transcript.update(&output[INITIATOR_PREFIX..size]);
+        self.remember(now, &output[..size])?;
         self.handshake = Handshake::Initiator {
             ephemeral,
             early,
@@ -430,11 +492,10 @@ impl<'a, const F: usize> Session<'a, F> {
         };
         self.phase = Phase::InitiatorHelloSent;
         self.peer_flight = None;
-        self.remember(now, output, size);
         Ok(Event::Send(size))
     }
-    /// Consume one complete peer frame. Scratch contains plaintext only after
-    /// successful authentication. Invalid frames do not refresh peer liveness.
+    /// Consume one complete peer frame. A payload event reports the validated
+    /// plaintext length within caller scratch.
     pub fn receive(
         &mut self,
         now: u64,
@@ -444,46 +505,92 @@ impl<'a, const F: usize> Session<'a, F> {
         scratch: &mut [u8],
     ) -> Result<Event, Error> {
         self.receive_classified(now, input, entropy, output, scratch)
+            .map(|event| event.map_payload(|messages| messages.bytes().len()))
             .map_err(ReceiveError::cause)
     }
     /// Consume the same original input with precise record-rejection provenance.
     /// Only a public epoch-policy rejection is `RejectedEpoch`; handshake,
     /// local resource and crypto errors retain their original `Failed` cause.
-    /// Rejected records do not refresh activity or mutate replay/session state.
-    pub fn receive_classified(
+    /// Epoch rejections do not refresh activity or mutate replay/session state.
+    /// A payload event borrows a validated sequence from scratch; release that
+    /// borrow before reusing or erasing the scratch space.
+    pub fn receive_classified<'plain>(
         &mut self,
         now: u64,
         input: &[u8],
         entropy: &mut impl Entropy,
         output: &mut [u8],
-        scratch: &mut [u8],
-    ) -> Result<Event, ReceiveError> {
-        match wire::kind(input)? {
+        scratch: &'plain mut [u8],
+    ) -> Result<Event<MessageSequence<'plain>>, ReceiveError> {
+        self.receive_buffer(
+            now,
+            ReceiveBuffer::Separate {
+                wire: input,
+                scratch,
+            },
+            entropy,
+            output,
+        )
+    }
+
+    /// Authenticate one mutable peer frame and decrypt in its existing storage.
+    /// A payload event borrows the validated plaintext directly from `input`.
+    /// Treat the frame as consumed after this call and erase or reuse its storage.
+    ///
+    /// # Errors
+    /// Uses the same classifications as [`Self::receive_classified`]. Epoch
+    /// and replay refusal leave the frame intact. An invalid AEAD tag erases
+    /// the destination of that decryption. Earlier regions may already have
+    /// been opened before a later handshake or payload validation fails.
+    pub fn receive_in_place<'plain>(
+        &mut self,
+        now: u64,
+        input: &'plain mut [u8],
+        entropy: &mut impl Entropy,
+        output: &mut [u8],
+    ) -> Result<Event<MessageSequence<'plain>>, ReceiveError> {
+        self.receive_buffer(now, ReceiveBuffer::InPlace(input), entropy, output)
+    }
+
+    pub(crate) fn receive_buffer<'plain>(
+        &mut self,
+        now: u64,
+        input: ReceiveBuffer<'_, 'plain>,
+        entropy: &mut impl Entropy,
+        output: &mut [u8],
+    ) -> Result<Event<MessageSequence<'plain>>, ReceiveError> {
+        match wire::kind(input.wire())? {
             80 if !self.initiator => self
-                .initiator_hello(now, input, entropy, output, scratch)
+                .initiator_hello(now, input, entropy, output)
                 .map_err(ReceiveError::Failed),
             81 if self.initiator => self
-                .responder_hello(now, input, output, scratch)
+                .responder_hello(now, input, output)
                 .map_err(ReceiveError::Failed),
             82 if !self.initiator => self
-                .initiator_done(now, input, output)
+                .initiator_done(now, input.wire(), output)
                 .map_err(ReceiveError::Failed),
-            83 => self.record(now, input, output, scratch),
+            83 => self.record(now, input, output),
             _ => Ok(Event::None),
         }
     }
-    fn initiator_hello(
+    fn initiator_hello<P>(
         &mut self,
         now: u64,
-        input: &[u8],
+        input: ReceiveBuffer<'_, '_>,
         entropy: &mut impl Entropy,
         output: &mut [u8],
-        scratch: &mut [u8],
-    ) -> Result<Event, Error> {
-        if input.len() < INITIATOR_PREFIX + INITIATOR_PAYLOAD + 16 {
+    ) -> Result<Event<P>, Error> {
+        let wire = input.wire();
+        let end = wire.len();
+        if end < MIN_INITIATOR_HELLO {
             return Err(Error::Truncated);
         }
-        let hash = hash512(input);
+        let mut transcript = Hash512State::new();
+        transcript.update(&wire[..INITIATOR_PREFIX]);
+        let prefix_hash = snapshot(&transcript);
+        // Save both checkpoints from the original ciphertext, before opening it.
+        transcript.update(&wire[INITIATOR_PREFIX..]);
+        let hash = snapshot(&transcript);
         if self.peer_flight == Some(hash) {
             return if self.phase == Phase::ResponderHelloSent {
                 self.repeat(output)
@@ -491,28 +598,24 @@ impl<'a, const F: usize> Session<'a, F> {
                 Ok(Event::None)
             };
         }
-        if !bool::from(input[80..144].ct_eq(&hash512(self.identity.public.as_bytes()))) {
+        if !bool::from(wire[80..144].ct_eq(&hash512(self.identity.public.as_bytes()))) {
             return Err(Error::Authentication);
         }
         let size = RESPONDER_PREFIX + RESPONDER_PAYLOAD + self.local_info.len() + 96;
         self.capacity(output, size)?;
         let shared = exchange::kem_decapsulate(
             &self.identity.kem,
-            EcdhePublic::from_bytes(wire::array(input, 48)?),
+            EcdhePublic::from_bytes(wire::array(wire, 48)?),
         )?;
-        let mut transcript = Hash512State::new();
-        transcript.update(&input[..INITIATOR_PREFIX]);
-        let (early, traffic) = crypto::early(&shared, &snapshot(&transcript))?;
-        let plain = open_part(&traffic, 0, &input[INITIATOR_PREFIX..], scratch)?;
-        if plain < INITIATOR_PAYLOAD || !bool::from(scratch[..32].ct_eq(self.peer.as_bytes())) {
+        let initiator_ephemeral = EcdhePublic::from_bytes(wire::array(wire, 16)?);
+        let (early, traffic) = crypto::early(&shared, &prefix_hash)?;
+        let plain = open_part(&traffic, 0, input, INITIATOR_PREFIX..end)?;
+        if plain.len() < INITIATOR_PAYLOAD || !bool::from(plain[..32].ct_eq(self.peer.as_bytes())) {
             return Err(Error::Authentication);
         }
-        let peer_class = u16::from_be_bytes(wire::array(scratch, 32)?);
-        transcript.update(&input[INITIATOR_PREFIX..]);
-        let (ephemeral, ephemeral_shared) = exchange::kem_encapsulate_random(
-            EcdhePublic::from_bytes(wire::array(input, 16)?),
-            entropy,
-        )?;
+        let peer_class = u16::from_be_bytes(wire::array(plain, 32)?);
+        let (ephemeral, ephemeral_shared) =
+            exchange::kem_encapsulate_random(initiator_ephemeral, entropy)?;
         let (challenge, identity_shared) = exchange::kem_encapsulate_random(
             EcdhePublic::from_edwards(self.peer.as_bytes())?,
             entropy,
@@ -544,6 +647,7 @@ impl<'a, const F: usize> Session<'a, F> {
         transcript.update(&output[first_end..size]);
         let traffic =
             crypto::application_traffic(&master, &snapshot(&transcript), Role::Responder)?;
+        self.remember(now, &output[..size])?;
         self.handshake = Handshake::Responder {
             ihts,
             master,
@@ -553,20 +657,19 @@ impl<'a, const F: usize> Session<'a, F> {
         };
         self.phase = Phase::ResponderHelloSent;
         self.peer_flight = Some(hash);
-        self.remember(now, output, size);
         Ok(Event::Send(size))
     }
-    fn responder_hello(
+    fn responder_hello<P>(
         &mut self,
         now: u64,
-        input: &[u8],
+        mut input: ReceiveBuffer<'_, '_>,
         output: &mut [u8],
-        scratch: &mut [u8],
-    ) -> Result<Event, Error> {
-        if input.len() < RESPONDER_PREFIX + RESPONDER_PAYLOAD + 96 {
+    ) -> Result<Event<P>, Error> {
+        let wire = input.wire();
+        if wire.len() < RESPONDER_PREFIX + RESPONDER_PAYLOAD + 96 {
             return Err(Error::Truncated);
         }
-        let hash = hash512(input);
+        let hash = hash512(wire);
         if self.phase == Phase::InitiatorDoneSent && self.peer_flight == Some(hash) {
             return self.repeat(output);
         }
@@ -580,23 +683,24 @@ impl<'a, const F: usize> Session<'a, F> {
         };
         self.capacity(output, 104)?;
         let shared =
-            exchange::kem_decapsulate(ephemeral, EcdhePublic::from_bytes(wire::array(input, 16)?))?;
+            exchange::kem_decapsulate(ephemeral, EcdhePublic::from_bytes(wire::array(wire, 16)?))?;
         let handshake = crypto::handshake(early, &shared)?;
         let mut transcript = transcript.clone();
-        transcript.update(&input[..RESPONDER_PREFIX]);
+        transcript.update(&wire[..RESPONDER_PREFIX]);
         let rhts = crypto::handshake_traffic(&handshake, &snapshot(&transcript), Role::Responder)?;
         let ihts = crypto::handshake_traffic(&handshake, &snapshot(&transcript), Role::Initiator)?;
-        let first_end = input.len() - 80;
-        open_part(&rhts, 0, &input[RESPONDER_PREFIX..first_end], scratch)?;
-        let peer_class = u16::from_be_bytes(wire::array(scratch, 32)?);
+        let first_end = wire.len() - 80;
+        transcript.update(&wire[RESPONDER_PREFIX..first_end]);
+        let plain = open_part(&rhts, 0, input.reborrow(), RESPONDER_PREFIX..first_end)?;
+        let peer_class = u16::from_be_bytes(wire::array(plain, 32)?);
         let identity_shared = exchange::kem_decapsulate(
             &self.identity.kem,
-            EcdhePublic::from_bytes(wire::array(scratch, 0)?),
+            EcdhePublic::from_bytes(wire::array(plain, 0)?),
         )?;
         let master = crypto::master(&handshake, &identity_shared)?;
-        transcript.update(&input[RESPONDER_PREFIX..first_end]);
+        let sealed = &input.wire()[first_end..];
         let mut finished = Zeroizing::new([0; 64]);
-        open_part(&rhts, 1, &input[first_end..], finished.as_mut())?;
+        open_part_into(&rhts, 1, sealed, finished.as_mut())?;
         if !bool::from(finished.ct_eq(&crypto::finished(
             &master,
             &snapshot(&transcript),
@@ -604,7 +708,7 @@ impl<'a, const F: usize> Session<'a, F> {
         )?)) {
             return Err(Error::Authentication);
         }
-        transcript.update(&input[first_end..]);
+        transcript.update(sealed);
         let peer_traffic =
             crypto::application_traffic(&master, &snapshot(&transcript), Role::Responder)?;
         let finished = Zeroizing::new(crypto::finished(
@@ -622,6 +726,7 @@ impl<'a, const F: usize> Session<'a, F> {
         output[84..88].copy_from_slice(&ACK);
         seal_part(&traffic, 0, &mut output[84..104])?;
         let receiver = Receiver::new(peer_traffic, true, false)?;
+        self.remember(now, &output[..104])?;
         self.association = Some(Association {
             sender: Sender::new(traffic, 1, now),
             receiver,
@@ -632,15 +737,14 @@ impl<'a, const F: usize> Session<'a, F> {
         self.handshake = Handshake::Confirming;
         self.phase = Phase::InitiatorDoneSent;
         self.peer_flight = Some(hash);
-        self.remember(now, output, 104);
         Ok(Event::Send(104))
     }
-    fn initiator_done(
+    fn initiator_done<P>(
         &mut self,
         now: u64,
         input: &[u8],
         output: &mut [u8],
-    ) -> Result<Event, Error> {
+    ) -> Result<Event<P>, Error> {
         if input.len() < 104 {
             return Err(Error::Truncated);
         }
@@ -665,7 +769,7 @@ impl<'a, const F: usize> Session<'a, F> {
         };
         self.capacity(output, 40)?;
         let mut finished = Zeroizing::new([0; 64]);
-        open_part(ihts, 0, &input[4..84], finished.as_mut())?;
+        open_part_into(ihts, 0, &input[4..84], finished.as_mut())?;
         if !bool::from(finished.ct_eq(&crypto::finished(
             master,
             &snapshot(transcript),
@@ -678,7 +782,7 @@ impl<'a, const F: usize> Session<'a, F> {
         let peer_traffic =
             crypto::application_traffic(master, &snapshot(&transcript), Role::Initiator)?;
         let mut ack = [0; 4];
-        open_part(&peer_traffic, 0, &input[84..104], &mut ack)?;
+        open_part_into(&peer_traffic, 0, &input[84..104], &mut ack)?;
         if ack != ACK {
             return Err(Error::Authentication);
         }
@@ -708,13 +812,12 @@ impl<'a, const F: usize> Session<'a, F> {
         self.activity(now);
         Ok(Event::Established(40))
     }
-    fn record(
+    fn record<'plain>(
         &mut self,
         now: u64,
-        input: &[u8],
+        input: ReceiveBuffer<'_, 'plain>,
         output: &mut [u8],
-        scratch: &mut [u8],
-    ) -> Result<Event, ReceiveError> {
+    ) -> Result<Event<MessageSequence<'plain>>, ReceiveError> {
         // Reserve the largest control response before consuming any record/credit.
         if output.len() < 40 {
             return Err(Error::Capacity.into());
@@ -722,16 +825,17 @@ impl<'a, const F: usize> Session<'a, F> {
         let Some(association) = &mut self.association else {
             return Ok(Event::None);
         };
-        let (_, size) = association.receiver.open_classified(input, scratch)?;
+        let (_, plain) = association.receiver.open_buffer(input)?;
         self.activity(now);
-        let kind = u16::from_be_bytes([scratch[2], scratch[3]]);
-        let declared = usize::from(u16::from_be_bytes([scratch[0], scratch[1]]));
-        let control = (kind == 85 && declared == 4) || (kind == 84 && declared == 8 && size >= 8);
+        let kind = u16::from_be_bytes([plain[2], plain[3]]);
+        let declared = usize::from(u16::from_be_bytes([plain[0], plain[1]]));
+        let control =
+            (kind == 85 && declared == 4) || (kind == 84 && declared == 8 && plain.len() >= 8);
         if control {
             let was_confirmed = self.established();
             let association = self.association.as_mut().ok_or(Error::NotReady)?;
             if kind == 84 {
-                let flags = wire::array(scratch, 4)?;
+                let flags = wire::array(plain, 4)?;
                 let flags = match self.order {
                     WordOrder::Little => u32::from_le_bytes(flags),
                     WordOrder::Big => u32::from_be_bytes(flags),
@@ -760,26 +864,38 @@ impl<'a, const F: usize> Session<'a, F> {
         if !self.established() {
             return Ok(Event::None);
         }
-        wire::messages(&scratch[..size])?;
-        Ok(Event::Payload(size))
+        Ok(Event::Payload(MessageSequence::decode(plain)?))
     }
 }
 fn snapshot(transcript: &Hash512State) -> [u8; 64] {
     transcript.clone().finish()
 }
 fn seal_part(key: &Prk, sequence: u64, bytes: &mut [u8]) -> Result<(), Error> {
-    let split = bytes.len().checked_sub(16).ok_or(Error::Truncated)?;
+    let split = bytes.len().checked_sub(TAG_LEN).ok_or(Error::Truncated)?;
     let (plaintext, tag) = bytes.split_at_mut(split);
-    tag.copy_from_slice(&crypto::record_material(key, sequence)?.seal(&[], plaintext)?);
+    let payload = Payload::in_place(plaintext);
+    tag.copy_from_slice(&crypto::record_material(key, sequence)?.seal(&[], payload)?);
     Ok(())
 }
-fn open_part(key: &Prk, sequence: u64, bytes: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-    let size = bytes.len().checked_sub(16).ok_or(Error::Truncated)?;
-    if output.len() < size {
-        return Err(Error::Capacity);
-    }
-    let tag = wire::array(bytes, size)?;
-    output[..size].copy_from_slice(&bytes[..size]);
-    crypto::record_material(key, sequence)?.open(&[], &mut output[..size], &tag)?;
-    Ok(size)
+fn open_part<'plain>(
+    key: &Prk,
+    sequence: u64,
+    input: ReceiveBuffer<'_, 'plain>,
+    region: Range<usize>,
+) -> Result<&'plain [u8], Error> {
+    let tag_at = region.end.checked_sub(TAG_LEN).ok_or(Error::Truncated)?;
+    let tag = wire::array(input.wire(), tag_at)?;
+    let part = input.ciphertext(region.start..tag_at)?;
+    let material = crypto::record_material(key, sequence)?;
+    material.open(&[], part, &tag)
+}
+
+fn open_part_into(key: &Prk, sequence: u64, wire: &[u8], scratch: &mut [u8]) -> Result<(), Error> {
+    open_part(
+        key,
+        sequence,
+        ReceiveBuffer::Separate { wire, scratch },
+        0..wire.len(),
+    )
+    .map(|_| ())
 }

@@ -5,7 +5,7 @@ pub(super) use events::{OutputStop, PendingOutput, SourceEvent, Write};
 pub use events::{PacketExposure, Retirement};
 mod input;
 use input::ReplyOwner;
-pub(super) use input::{OriginalInput, ReplyPermit};
+pub(super) use input::{InputRefusal, OriginalInput, ReplyPermit};
 mod raw;
 use raw::Route;
 #[cfg(target_os = "linux")]
@@ -518,7 +518,7 @@ impl<'id> PacketSource<'id> {
 }
 fn convert(event: HelperEvent<'_>) -> SourceEvent<'_> {
     match event {
-        HelperEvent::Frame(frame) => SourceEvent::Input(raw::helper(frame)),
+        HelperEvent::Frame(frame) => SourceEvent::Input(OriginalInput::from_helper(frame)),
         HelperEvent::Written {
             effect,
             bytes,

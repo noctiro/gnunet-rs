@@ -112,6 +112,11 @@ fn wrong_peer_lower_duplicate_unknown_and_closed_owner_ack_cannot_mint_new_key_c
         cmac: [0; 64],
     };
     assert_eq!(sender.acknowledge(b.peer(), unknown, 100)?, Grant::Unknown);
+    {
+        let refused = sender.prepare_acknowledgement(b.peer(), ack, 101)?;
+        assert_eq!(refused.delta().map(|delta| delta.get()), Some(128));
+    }
+    assert_eq!(sender.available(), 0);
     assert_eq!(
         sender.acknowledge(b.peer(), ack, 100)?,
         Grant::Increased {

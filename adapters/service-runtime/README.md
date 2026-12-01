@@ -88,13 +88,29 @@ owners unchanged. CLIENT endpoint selection and Resolver effects are owned by
 ## Framing and cancellation
 
 `framing::Framed<Origin>` owns the connection, persistent RX/TX cursors and immutable
-`OwnedFrame` bodies. Canceling a waiting future retains the socket, bytes, cursor
+frame bodies. Canceling a waiting future retains the socket, bytes, cursor
 and origin. Only zero-written frames can be removed; a started tail must drain or
 retire its whole physical connection. Fatal I/O requires retiring that owner
 before reconnecting; Interrupted and canceled waits preserve the cursor.
+`retire_for_replacement` closes the original stream and yields an empty FIFO.
+Frames admitted to that FIFO while offline move to a new owner on attachment.
 
-`reserve` preflights queue metadata. `enqueue_owned` moves the final allocation
-without copying; rejection returns its original secure bytes and origin.
+`reserve` preflights queue metadata for the current admission step. Each growth
+request is bounded by the selected class's frame limit. An empty TX queue releases
+large spare capacity when the connection next polls idle. `enqueue_owned` moves
+the final allocation without copying; rejection returns its original secure bytes
+and origin.
+Short copied and directly encoded frames reuse storage owned by the queue. The
+storage grows with demand, is counted once, and is wiped when slots are released
+or the queue retires.
+`enqueue_frame` also accepts shared storage. `SendQueue::enqueue_parts` moves
+a prepared prefix and shared suffix into the queue as one frame, without
+joining them. `enqueue_shared_parts` also shares the prefix. The suffix can be
+a `SharedFrameTail` that exposes part of an original allocation and retains the
+whole backing buffer. To cancel a split frame before its first write, use
+`remove_unwritten_by_origin`.
+Each connection owns its budget and cursor. Shared storage is wiped when its
+last reference drops.
 Whole-frame or remaining-wire accounting and separate control budgets are
 explicit choices. These budgets exclude spare vector capacity, RX storage and
 metadata; they are not exact resident-memory caps. Domains own deadlines,
@@ -103,10 +119,26 @@ fairness, resource policy and nonce admission.
 Each tagged positive write reports its original origin and byte count once.
 Report progress to the domain before handling subsequent RX. `Framed<()>` also
 supports untracked batching with up to 64 stack IoSlices, bounded by the original
-I/O quantum and one native write per poll. Reads do not overread the next header.
-A completed frame remains borrowed until explicit `release_frame`; `frame_mut`
-permits erasing its secrets. Release, retirement and Drop wipe retained RX and
-removed TX bodies. No payload Debug or mutable admitted-body API is exposed.
+I/O quantum and one native write per poll. Exact reads stop at the current frame.
+`Framed<Origin, ReceiveAhead<N>>` can stage up to `N` additional bytes inline.
+It exposes one frame at a time and counts only newly read bytes as native progress.
+A receive cursor stores the header inline and allocates body storage only after
+validating the declared length. It can reuse that storage during a burst and
+discards large buffers on the next idle read between frames. A service with its
+own write scheduling can use `FrameReader` and transfer a completed cached
+body with `take_cached_frame`. Use
+`retained_storage_bytes` to observe the storage attributed to one connection and
+`storage_commitment_bytes` to include the maximum receive allocation in an
+admission budget. These counts attribute the full body to each queue sharing it.
+A completed frame remains readable until explicit release or transfer.
+`ReceiveStorage::TransferLarge` lets a consumer take an eligible large frame
+with `take_large_frame` without copying. The small receive cache and current
+body together stay within the receive bound. Partial frames remain on their
+original connection. `frame_mut` permits erasing secrets before consumption.
+Release, retirement and Drop wipe retained RX; transferred storage is wiped
+when its final owner drops.
+Removed TX bodies are wiped when their last owner drops. No payload Debug or
+mutable admitted-body API is exposed.
 
 `poll_shutdown` begins only with an empty TX queue. The first native shutdown
 poll freezes new TX admission across canceled waits; the original connection
@@ -153,6 +185,28 @@ one cooperative turn to register the current waker; it does not retry the syscal
 internally, replace the descriptor or relax the deadline.
 Typed native descriptors remain inside the readiness registration. Receive and
 send callbacks borrow that same owner, including its native I/O contract.
+
+`readiness::FramedSources` combines packed source ownership, coalesced readiness
+and an index of native frame deadlines. The first complete input clears the
+admission deadline. Input and output keep their original targets until the
+retained frame is consumed or all queued output drains. Removing a slot
+invalidates its original waker and deadlines before reuse. Services still
+validate the identity of the current occupant and select the next timer target.
+
+`network::DatagramScratch` lets independent UDP sockets share one cached buffer
+with a fixed receive limit. A receive leases storage after readiness and returns
+it when processing ends. A caller can retain the original buffer beyond the
+workspace borrow without copying the payload. `DatagramScratch::zeroizing`
+erases the received bytes before the storage returns to the cache. An oversized
+receive exposes its sender and reported length, without exposing a truncated
+payload.
+
+`network_change::RouteMonitor` owns one native subscription. The caller polls
+its hints to request a scan. A transient failure retires the original
+subscription before a paced retry can open another. Recovery and restoration
+signal that changes may have been missed. An unavailable platform relies on
+timed scans. A cancellation failure retains the original owner for explicit
+cleanup and prevents reopening.
 
 ## Configured local listeners
 

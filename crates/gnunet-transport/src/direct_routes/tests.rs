@@ -9,6 +9,49 @@ fn identity(key: &EddsaPrivateKey) -> PeerId {
     PeerId(*key.public_key().as_bytes())
 }
 
+#[test]
+fn carrier_renewal_tracks_the_live_deadline_across_slot_reuse() -> Result<(), Error> {
+    let local = identity(&EddsaPrivateKey::from_seed([17; 32]));
+    let first_peer = identity(&EddsaPrivateKey::from_seed([18; 32]));
+    let second_peer = identity(&EddsaPrivateKey::from_seed([19; 32]));
+    let instance = Instance::new();
+    let mut neighbours = [NeighbourSlot::empty(), NeighbourSlot::empty()];
+    let mut slots = [routes::RouteSlot::empty()];
+    let mut probe = routes::ProbeSlot::empty();
+    let mut sources = [routes::SourceSlot::empty()];
+    let mut router = Router::new(
+        &instance,
+        local,
+        Storage {
+            neighbours: &mut neighbours,
+            routes: &mut slots,
+            probe: &mut probe,
+            sources: &mut sources,
+        },
+        routes::Limits::default(),
+    )?;
+    let first = router.attach(first_peer, MonoInstant(5), MonoInstant(0))?;
+    let second = router.attach(second_peer, MonoInstant(12), MonoInstant(0))?;
+    router.renew(first, MonoInstant(20), MonoInstant(1))?;
+    assert_eq!(router.peer(first, MonoInstant(5))?, first_peer);
+    router.renew(second, MonoInstant(8), MonoInstant(5))?;
+    assert_eq!(router.peer(second, MonoInstant(7))?, second_peer);
+    assert_eq!(
+        router.peer(second, MonoInstant(8)),
+        Err(Error::StaleGeneration)
+    );
+    let replacement = router.attach(second_peer, MonoInstant(30), MonoInstant(8))?;
+    assert_ne!(second, replacement);
+    assert_eq!(router.detach(second), Err(Error::StaleGeneration));
+    assert_eq!(router.peer(replacement, MonoInstant(8))?, second_peer);
+    assert_eq!(
+        router.peer(first, MonoInstant(20)),
+        Err(Error::StaleGeneration)
+    );
+    assert_eq!(router.peer(replacement, MonoInstant(20))?, second_peer);
+    Ok(())
+}
+
 fn append(
     packet: Learn<'_>,
     previous: PeerId,

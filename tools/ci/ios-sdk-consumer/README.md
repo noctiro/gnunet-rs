@@ -1,29 +1,26 @@
 # iOS SDK consumer
 
-The Xcode `Consumer` scheme links the generated `GNUnetNode` package into an
+The Xcode `Consumer` scheme links the distributed `GNUnetNode` package into an
 iOS app and its Packet Tunnel and DNS Proxy app extensions. Both extensions
 enable extension-safe API checking. The app and Packet Tunnel target iOS 15
 and later. The DNS Proxy targets iOS 18 and later.
 
 ## Build the app and extensions
 
-Build the [iOS Swift package](../../../platform/ios/README.md#build-and-import).
-From the repository root, set `package` to the absolute path printed by
-`platform/ios/build-sdk.sh`:
+Build or download the [iOS Swift package archive](../../../platform/ios/README.md#build-and-import).
+From the repository root, run:
 
 ```sh
-consumer=$(mktemp -d "$PWD/target/ios/consumer.XXXXXXXX")
-cp -R tools/ci/ios-sdk-consumer/. "$consumer/"
-ln -s "$package" "$consumer/GNUnetNode"
-xcodebuild -project "$consumer/Consumer.xcodeproj" -scheme Consumer \
-  -destination 'generic/platform=iOS' -derivedDataPath "$consumer/build" \
-  -jobs 1 CODE_SIGNING_ALLOWED=NO build
+archive=$(platform/ios/build-sdk.sh --archive)
+bash tools/ci/ios-sdk-consumer/verify.sh "$archive"
 ```
 
-The build embeds `TunnelProvider.appex` and `DnsProxyProvider.appex` under
-`Build/Products/Debug-iphoneos/Consumer.app/PlugIns/` in the derived data
-directory. Use `generic/platform=iOS Simulator` for the simulator library slice.
-The unsigned build checks app packaging and linkage without developer credentials.
+Add `--intel-simulator` to both commands to include the Intel simulator slice.
+The verifier extracts the archive into a fresh consumer directory under
+`target/ios/` and checks the app and both embedded extensions for each selected
+device and simulator architecture. The unsigned build checks packaging and
+linkage without developer credentials. Signing and provisioning use the same
+consumer project with a deployment team's own identities and profiles.
 
 ## Packet Tunnel deployment
 

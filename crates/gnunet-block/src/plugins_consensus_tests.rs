@@ -9,14 +9,14 @@ fn installed_old_set_and_consensus_callbacks_keep_actual_no_group_contract() -> 
     let ctx = Context::new(&selected, NativeEndian::native());
     let (mut hello, mut pow) = ([], []);
     let mut work = Work {
-        hello: &mut hello,
+        hello: gnunet_hello::Scratch::Fixed(&mut hello),
         hello_limits: gnunet_hello::Limits {
             maximum_input_bytes: 0,
             maximum_address_bytes: 0,
             maximum_addresses: 0,
         },
         hello_profile: gnunet_hello::SignatureProfile::Gnunet029,
-        pow: &mut pow,
+        pow: revocation::Scratch::Fixed(&mut pow),
     };
     let mut clock = || 0;
     check(ctx.check_query(BlockType::SET_TEST, &[0; 64], &[1, 2]) == ReturnValue::Yes)?;
@@ -67,9 +67,7 @@ fn installed_old_set_and_consensus_callbacks_keep_actual_no_group_contract() -> 
         ctx.check_reply(
             BlockType::CONSENSUS_ELEMENT,
             None,
-            &[0; 64],
-            None,
-            &[0, 0, 1],
+            Reply::new(&[0; 64], None, &[0, 0, 1]),
             &mut work,
             &mut clock,
         )? == ReplyEvaluation::More,
@@ -112,11 +110,7 @@ fn installed_old_set_and_consensus_callbacks_keep_actual_no_group_contract() -> 
         callbacks.check_reply(
             BlockType::CONSENSUS_ELEMENT,
             None,
-            crate::callbacks::Reply {
-                query: &[0; 64],
-                xquery: None,
-                block: &[0, 24, 0, 0],
-            },
+            Reply::new(&[0; 64], None, &[0, 24, 0, 0]),
             &mut work,
             &mut clock,
         )? == ReplyEvaluation::More,
@@ -135,4 +129,52 @@ fn installed_old_set_and_consensus_callbacks_keep_actual_no_group_contract() -> 
             &mut clock,
         )? == ReturnValue::SysErr,
     )
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Assert both dispatch paths on the same preseeded Bloom group"
+)]
+fn wrapper_does_not_reuse_its_digest_for_the_nested_block() -> Result<(), Error> {
+    let plugins = [Plugin::Consensus, Plugin::Test];
+    let profile = NativeEndian::native();
+    let context = Context::new(&plugins, profile);
+    let callbacks = crate::callbacks::CallbackContext::new(plugins, profile);
+    let mut work = Work {
+        hello: gnunet_hello::Scratch::Fixed(&mut []),
+        hello_limits: gnunet_hello::Limits {
+            maximum_input_bytes: 0,
+            maximum_address_bytes: 0,
+            maximum_addresses: 0,
+        },
+        hello_profile: gnunet_hello::SignatureProfile::Gnunet029,
+        pow: revocation::Scratch::Fixed(&mut []),
+    };
+    let mut now = || 0;
+    let wrapped = b"\x00\x08\x00content";
+    let outer_hash = hash512(wrapped);
+    let reply = Reply::new(&[0; 64], None, wrapped).with_payload_hash(&outer_hash);
+    let mut bits = [0; 128];
+    let mut group = BloomGroup::new(&mut bits, BlockType::TEST, 16, None, 0, profile)?;
+    assert!(!group.test_and_set(&hash512(b"content")));
+    for result in [
+        context.check_reply(
+            BlockType::CONSENSUS_ELEMENT,
+            Some(&mut group),
+            reply,
+            &mut work,
+            &mut now,
+        )?,
+        callbacks.check_reply(
+            BlockType::CONSENSUS_ELEMENT,
+            Some(&mut group),
+            reply,
+            &mut work,
+            &mut now,
+        )?,
+    ] {
+        assert_eq!(result, ReplyEvaluation::Duplicate);
+    }
+    Ok(())
 }

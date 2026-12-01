@@ -15,6 +15,9 @@ port/channel metadata, explicit Core/native limits, SERVICE ACL/Unix access,
 exact shared-clock CADET/PILS EndpointSources, and an explicit Entropy owner. It creates no resolver, socket, worker or task until the caller polls IO. `admit`, `poll`/`drive`, `request_shutdown`, `close_client`, `close_all` and
 `take_cleanup_error` expose ownership. Callback return precedes the next
 external operation. The PROGRAM supplies one shared Resolver and clock.
+When no work is runnable, the host waits for I/O, clock changes or the earliest
+room, connection or history deadline. A native alarm wakes the service;
+the next logical clock sample determines whether a room timer has elapsed.
 
 `Limits.pils_profile` selects the official PILS/HELLO semantics and defaults
 to normal `Reference029`; it is separate from the local and remote Messenger
@@ -88,17 +91,28 @@ Implemented production paths:
   explicit local commit. Admitted, request-written, applied and refusal events
   are distinct; none is a remote publication/delivery receipt. No seed is read.
 * Actual peer PEER/CONNECTION/MISS controls, frontier MERGE and local SYNC,
-  signature-attributed app notifications, TALK subscription gates, member
-  and epoch bootstrap, known REQUEST history responses and unanswerable request
-  forwarding. GET uses bounded original tombstone edges plus daemon history/auth
-  checks; it does not require client-only recipient crypto to have completed.
+  signature-attributed app notifications, TALK subscription gates, and member
+  and epoch bootstrap.
+* Signed peer REQUEST follows authenticated deletion links across working and
+  selected history.
+  If nothing resolves locally, the original request can be forwarded. One
+  reply per requesting channel advances as delivery slots become available.
+  Framing rechecks the request's live source and history rights.
+* Local GET uses the same history lookup. A resolved but
+  unreadable original suppresses the missing notice. One reply per app can
+  wait for delivery slots and advance one original at a time. The requester
+  must still have history rights when a reply is framed. Closing its room
+  lease cancels unframed replies, including `LOCAL_REQUEST` fanout.
 * A per-room first-write epoch-alias Core dependency preserves known mappings
   for missing predecessor hashes. Missing placeholders remain normal lookup
   targets and do not gate raw notification/forwarding. They grant no membership.
-* One original application TX per MQ, fixed small control queues, global bounded
-  delivery/message/retrieval metadata, actual-length retained CADET input per
-  channel, and one shared CADET TX. Slow owners have original finite
-  deadlines. Metadata pressure never manufactures credit or success.
+* App and peer bootstrap use a resumable cursor over a bounded prefix of the
+  combined working and selected history. Fanout reserves all needed delivery
+  slots before queueing any destination. Deliveries queue per connection and share a pool that grows
+  on demand to the configured limit. Completion and cancellation free slots
+  without changing other deliveries' original deadlines. Each app has one TX
+  and a bounded control queue. CADET retains input per channel and uses one
+  shared TX; channels without send credit do not block others.
 * Core's original outer `MessageRef::padding()` is used to strip/repack signed
   frames. Binary IPC tails are never guessed with Detect. The public
   CADET message bound64348 is enforced; no private fragmentation/truncation is
@@ -154,20 +168,32 @@ source cleanup, preserves independent errors and does not claim remote drain.
 ## Owned history and producer layouts
 
 The history owner provides `history::History::open`, exact
-`Server::install_history`, a single explicit shared snapshot worker, bounded
-microbatch cuts, and durable receipt gating. See the core
-[archive contract](../../crates/gnunet-messenger-core/ARCHIVE.md). `close_all` first stops app/CADET/PILS physical owners without sampling the
-logical clock. `finish_history` then submits the final accepted cut, preserves
-its original outcome, drains and joins the worker. Socket grace is finite;
-filesystem fsync and emergency worker join have no fabricated finite cancel.
+`Server::try_install_history`, one [snapshot worker](../snapshot-std/README.md#selected-objects),
+bounded microbatch cuts and durable receipts. See the core
+[archive contract](../../crates/gnunet-messenger-core/ARCHIVE.md). `close_all`
+first stops app, CADET and PILS connections without sampling the logical clock.
+`finish_history` submits the final accepted cut, preserves its outcome, drains
+and joins the worker. The socket deadline does not cancel filesystem sync.
 
 New app/peer payload notifications and CADET receive_done wait for the exact
 current accepted cut to commit. Existing queued partial writes continue on their
 original owners. At most one prepared/worker image exists; mutations of retained
 business state pause while that original immutable image is pending. Socket IO,
-original cursors, PILS completions and physical retirement still progress. The bounded batching policy uses actual-length raw frames, not per-peer maximum
-buffers. Snapshot serialization is a full bounded image per batch; append-only
-WAL/compaction are not implemented.
+original cursors, PILS completions and physical retirement still progress.
+The selected root pairs a working checkpoint with archive pages. Settled
+originals and epochs, completed sessions and their unreferenced contact rows
+free working slots only after the worker confirms that root. In-flight
+deliveries pin originals until they are framed or canceled. GET, REQUEST and
+bootstrap share one verified page cache and recheck their delivery scope after
+a pending read. Application replay sets `SENT`
+only when the recipient's current session signed the original. Replacing a
+page for DELETE invalidates its old cached bytes. New page selection requires directory sync;
+a fresh store without that barrier keeps originals in its working checkpoint.
+
+The Core's first applied PILS identity enables working and archived history
+timers after recovery. A stop during this wait leaves the recovered cut
+unchanged. Once applied, the Core peer remains available for the final cut
+after the signing connection closes.
 
 `layout::Policy` separates the declared original signed body layout from the
 relay's incoming/outgoing padding encoder/decoder layout and room-port
@@ -197,8 +223,7 @@ Local room closure, refusal and original expiry still revoke held input; later
 Destroyed cannot revive it. Expiry checks remain outside the history-freeze
 gate and keep their original targets. History failure still fails closed and
 permanent shutdown physically closes sources before its independent worker
-drain/join. Archive format, transient projection, epoch/room recovery and
-original storage transactions are unchanged.
+drain and join.
 
 `history_committed` reports the durable event cut independently of live
 PILS identity readiness; explicit volatile mode returns no durable receipt. `history_ready` remains the live-output/identity gate. Revoking physical-source

@@ -1,0 +1,25 @@
+{
+  "app": {
+    "products": [
+      {
+        "name": "default",
+        "runtimeOS": "OpenHarmony",
+        "compileSdkVersion": 23,
+        "compatibleSdkVersion": 23,
+        "targetSdkVersion": 23,
+        "buildOption": {
+          "strictMode": { "useNormalizedOHMUrl": true }
+        }
+      }
+    ],
+    "buildModeSet": [{ "name": "debug" }]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [{ "name": "default", "applyToProducts": ["default"] }]
+    },
+    { "name": "gnunet_node", "srcPath": "./gnunet_node" }
+  ]
+}

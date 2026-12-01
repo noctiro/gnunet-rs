@@ -277,6 +277,13 @@ changes only ctime after publication, confirmation and later checks require
 bounded SHA-256 readback from the same file, with stable metadata and a matching
 name, before caching the new timestamp.
 
+`BoundDirectory` requalifies the namespace and checks that its canonical path
+still names the held directory. `WriterNamespace` also retains an exclusive
+native lock and verifies that its original private, single-link file still
+occupies the relative lock name. These checks observe current state; callers
+still serialize namespace administration around use. Dropping the writer
+releases the lock without unlinking its name.
+
 On Windows, `Directory::sync` qualifies the original handle's volume as local
 NTFS and reopens that same directory with `FILE_ADD_FILE` access. If access is
 denied, it retries with `FILE_ADD_SUBDIRECTORY` access. Either lease can request

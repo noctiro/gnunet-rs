@@ -7,3 +7,5 @@ mod files;
 mod model;
 /// Caller-driven accepted connections, bounded TX, expiry and source cleanup.
 pub mod server;
+#[cfg(test)]
+mod test_support;

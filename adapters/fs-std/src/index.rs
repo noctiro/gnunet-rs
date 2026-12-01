@@ -3,23 +3,17 @@
 //! All methods perform synchronous filesystem work and belong on the enclosing
 //! service's serialized worker. The private metadata store reuses the Rust WAL
 //! backend; its values are never public DATASTORE blocks or a wire extension.
-use gnunet_crypto::Hash512State;
 use gnunet_datastore::backend::{
-    Backend, BackendError, ENTRY_OVERHEAD, Failure, Put, PutPolicy, Selection,
+    Backend, BackendError, ENTRY_OVERHEAD, Failure, Put, PutPolicy, SelectedValue,
 };
 use gnunet_datastore_host::backend::{self, Store};
-use gnunet_fs::content::{self, BLOCK_BYTES, BlockKey};
+use gnunet_fs::content::BlockKey;
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{AbsoluteTime, datastore::MAX_VALUE_BYTES};
 mod filename;
 mod source;
 use filename::Filename;
-use std::{
-    fmt,
-    io::{self, Read, Seek, SeekFrom},
-    path::Path,
-    slice,
-};
+use std::{fmt, io, path::Path, slice};
 
 const MAGIC: &[u8; 8] = b"RFSIDX01";
 const HEADER: usize = 12;
@@ -268,7 +262,6 @@ pub struct Index {
     path_bytes: usize,
     limits: Limits,
     quota: u64,
-    scratch: Vec<u8>,
 }
 impl Index {
     /// Open/create the selected private metadata directory beneath an existing
@@ -286,53 +279,51 @@ impl Index {
             .and_then(|v| v.checked_add(limits.max_total_path_bytes as u128))
             .and_then(|v| u64::try_from(v).ok())
             .ok_or(ProtocolError::Overflow)?;
-        let mut store = Store::open(
-            directory,
-            backend::Limits {
-                max_records: limits.max_entries,
-                ..backend::Limits::default()
-            },
-        )?;
-        let mut entries: Vec<OwnedEntry> = Vec::new();
         let mut path_bytes = 0_usize;
-        let mut next_uid = 0;
-        while let Some(record) = store.select(
-            Selection::Get {
-                key: None,
-                kind: 0,
-                next_uid,
-                random: false,
-            },
-            0,
-        )? {
-            if record.meta.kind != KIND
-                || record.meta.anonymity != 0
-                || record.meta.replication != 0
-                || record.meta.priority != u32::MAX
-                || record.meta.expiration != AbsoluteTime::NEVER
-            {
-                return Err(ProtocolError::Malformed.into());
-            }
-            let filename = decode(record.value, limits)?;
-            path_bytes = path_bytes
-                .checked_add(filename.as_bytes().len())
-                .ok_or(ProtocolError::Overflow)?;
-            if path_bytes > limits.max_total_path_bytes || entries.len() == limits.max_entries {
-                return Err(ProtocolError::Capacity.into());
-            }
-            entries
-                .try_reserve(1)
-                .map_err(|_| ProtocolError::Capacity)?;
-            entries.push(OwnedEntry {
-                file_id: record.meta.key,
-                filename,
-            });
-            let uid = record.meta.uid;
-            if uid == u64::MAX {
-                break;
-            }
-            next_uid = uid + 1;
-        }
+        let (store, mut entries) = {
+            let mut encoded = Vec::new();
+            Store::open_and_fold(
+                directory,
+                backend::Limits {
+                    max_records: limits.max_entries,
+                    ..backend::Limits::default()
+                },
+                Vec::new(),
+                |entries, record| -> Result<(), Error> {
+                    let meta = record.metadata();
+                    let length = record.value_bytes();
+                    if meta.kind != KIND
+                        || meta.anonymity != 0
+                        || meta.replication != 0
+                        || meta.priority != u32::MAX
+                        || meta.expiration != AbsoluteTime::NEVER
+                        || !(HEADER..=HEADER + limits.max_path_bytes).contains(&length)
+                    {
+                        return Err(ProtocolError::Malformed.into());
+                    }
+                    encoded
+                        .try_reserve_exact(length.saturating_sub(encoded.len()))
+                        .map_err(|_| ProtocolError::Capacity)?;
+                    encoded.resize(length, 0);
+                    record.read(&mut encoded)?;
+                    let filename = decode(&encoded, limits)?;
+                    path_bytes = path_bytes
+                        .checked_add(filename.as_bytes().len())
+                        .ok_or(ProtocolError::Overflow)?;
+                    if path_bytes > limits.max_total_path_bytes {
+                        return Err(ProtocolError::Capacity.into());
+                    }
+                    entries
+                        .try_reserve(1)
+                        .map_err(|_| ProtocolError::Capacity)?;
+                    entries.push(OwnedEntry {
+                        file_id: meta.key,
+                        filename,
+                    });
+                    Ok(())
+                },
+            )?
+        };
         entries.sort_unstable_by_key(|entry| entry.file_id);
         if entries
             .windows(2)
@@ -340,33 +331,13 @@ impl Index {
         {
             return Err(ProtocolError::Malformed.into());
         }
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(BLOCK_BYTES)
-            .map_err(|_| ProtocolError::Capacity)?;
-        scratch.resize(BLOCK_BYTES, 0);
         Ok(Self {
             store,
             entries,
             path_bytes,
             limits,
             quota,
-            scratch,
         })
-    }
-    fn ready(&mut self) -> Result<(), Error> {
-        // A non-random read has no logical side effect and verifies the original
-        // store's directory/WAL/writer authority even for a memory-only list.
-        let _check = self.store.select(
-            Selection::Get {
-                key: None,
-                kind: 0,
-                next_uid: u64::MAX,
-                random: false,
-            },
-            0,
-        )?;
-        Ok(())
     }
     /// Original active uncertain index mutation, if any. Reopen explicitly to
     /// settle it; the service must not send a false failed/empty response.
@@ -395,7 +366,7 @@ impl Index {
     }
     /// Lend the complete sorted list after checking the actual store authority.
     pub fn entries(&mut self) -> Result<Entries<'_>, Error> {
-        self.ready()?;
+        self.store.check_ready()?;
         Ok(Entries {
             inner: self.entries.iter(),
         })
@@ -404,7 +375,7 @@ impl Index {
     /// binary partitioning; a native list owner can serialize mutations and emit
     /// one bounded frame without cloning the complete metadata list.
     pub fn entry_after(&mut self, after: Option<&[u8; 64]>) -> Result<Option<Entry<'_>>, Error> {
-        self.ready()?;
+        self.store.check_ready()?;
         let position = after.map_or(0, |after| {
             self.entries
                 .partition_point(|entry| entry.file_id <= *after)
@@ -434,7 +405,7 @@ impl Index {
         inode: u64,
         mut keep_going: impl FnMut(u64) -> bool,
     ) -> Result<Registered, Error> {
-        self.ready()?;
+        self.store.check_ready()?;
         if crate::input::protocol_filename(filename)?.len() > self.limits.max_path_bytes {
             return Err(ProtocolError::TooLarge.into());
         }
@@ -474,31 +445,10 @@ impl Index {
         if !keep_going(0) {
             return Err(ProtocolError::Cancelled.into());
         }
-        let fast = source::identifiers(&source, before, device, inode);
-        let verification = if fast {
+        let verification = if source::identifiers(&source, before, device, inode) {
             Verification::Identifiers
         } else {
-            let mut hash = Hash512State::new();
-            let mut read = 0_u64;
-            while read < before.bytes {
-                let amount = (before.bytes - read).min(self.scratch.len() as u64) as usize;
-                source.read_exact(&mut self.scratch[..amount])?;
-                hash.update(&self.scratch[..amount]);
-                read += amount as u64;
-                if !keep_going(read) {
-                    return Err(ProtocolError::Cancelled.into());
-                }
-            }
-            let mut extra = [0];
-            loop {
-                match source.read(&mut extra) {
-                    Ok(0) => break,
-                    Ok(_) => return Err(Error::SourceChanged),
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            if hash.finish() != file_id {
+            if source::whole_file_hash(&mut source, before.bytes, &mut keep_going)? != file_id {
                 return Err(Error::HashMismatch);
             }
             Verification::WholeFileHash
@@ -554,7 +504,7 @@ impl Index {
     /// which still permits the official UNINDEX_OK. Public DATASTORE block
     /// removal is a separate operation and is not fabricated here.
     pub fn remove(&mut self, file_id: &[u8; 64]) -> Result<bool, Error> {
-        self.ready()?;
+        self.store.check_ready()?;
         let Ok(position) = self
             .entries
             .binary_search_by_key(file_id, |entry| entry.file_id)
@@ -572,50 +522,45 @@ impl Index {
     /// Resolve one actual FS_ONDEMAND value into the official DBLOCK. The file
     /// is read through its original regular descriptor at the requested offset;
     /// original metadata stability and the ciphertext query must both match.
-    /// Complete source payloads and unrelated tree nodes are never buffered.
+    /// Capacity refusal leaves output unchanged. After reading starts, a failure
+    /// erases the block's output prefix. The unused tail is untouched.
     pub fn resolve<'a>(
         &mut self,
         query: &[u8; 64],
         record: &[u8],
         output: &'a mut [u8],
     ) -> Result<Resolved<'a>, Error> {
+        self.open_block(record)?.write(query, output)
+    }
+
+    pub(crate) fn resolve_owned(
+        &mut self,
+        query: &[u8; 64],
+        record: &[u8],
+    ) -> Result<Vec<u8>, Error> {
+        let block = self.open_block(record)?;
+        let length = block.encoded_len();
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(length)
+            .map_err(|_| ProtocolError::Capacity)?;
+        bytes.resize(length, 0);
+        block.write(query, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn open_block(&mut self, record: &[u8]) -> Result<source::Block, Error> {
         let record = OnDemand::decode(record)?;
-        self.ready()?;
+        self.store.check_ready()?;
         let position = self
             .entries
             .binary_search_by_key(&record.file_id, |entry| entry.file_id)
             .map_err(|_| Error::NotIndexed)?;
-        let mut source = crate::input::open(self.entries[position].filename.as_path())?;
-        let before = source::info(&source)?;
-        if before.bytes > self.limits.max_file_bytes {
-            return Err(ProtocolError::TooLarge.into());
-        }
-        source.seek(SeekFrom::Start(record.offset))?;
-        let mut bytes = 0;
-        while bytes < self.scratch.len() {
-            match source.read(&mut self.scratch[bytes..]) {
-                Ok(0) => break,
-                Ok(read) => bytes += read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if source::info(&source)? != before {
-            return Err(Error::SourceChanged);
-        }
-        let (key, length) = {
-            let encoded = content::encode_data(&self.scratch[..bytes], output)?;
-            (encoded.key(), encoded.bytes().len())
-        };
-        if key.query != *query {
-            output[..length].fill(0);
-            return Err(Error::BlockMismatch);
-        }
-        Ok(Resolved {
-            bytes: &output[..length],
-            key,
-            source: record,
-        })
+        source::Block::open(
+            self.entries[position].filename.as_path(),
+            record,
+            self.limits.max_file_bytes,
+        )
     }
 }
 fn encode(path: &Filename) -> Result<Vec<u8>, Error> {

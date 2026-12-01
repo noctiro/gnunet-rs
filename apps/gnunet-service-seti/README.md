@@ -3,6 +3,7 @@
 `gnunet-service-seti` implements the official GNUnet SETI IPC and Bloom exchanges
 through the configured CADET client. The protocol core, bounded slot pools and
 source/operation retirement stay in the SETI core and host layers.
+Element and Bloom payloads allocate on demand within their configured limits.
 
 ## Startup and configuration
 

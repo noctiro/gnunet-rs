@@ -25,12 +25,12 @@ fn access(config: &Configuration, key: &[u8]) -> Result<bool, Box<dyn Error>> {
         .transpose()?
         .unwrap_or(false))
 }
-pub(super) fn filled<T: Clone>(length: usize, value: T) -> Result<Vec<T>, Box<dyn Error>> {
+pub(super) fn pool<T>(length: usize, make: impl FnMut() -> T) -> Result<Vec<T>, ProtocolError> {
     let mut values = Vec::new();
     values
         .try_reserve_exact(length)
         .map_err(|_| ProtocolError::Capacity)?;
-    values.resize(length, value);
+    values.resize_with(length, make);
     Ok(values)
 }
 /// Validated CADET resource and native admission policy for one service.
@@ -40,10 +40,7 @@ pub struct Settings {
     pub(super) clients: usize,
     pub(super) ports: usize,
     pub(super) channels: usize,
-    pub(super) source_buffers: usize,
-    pub(super) ingress_bytes: usize,
-    pub(super) source_bytes: usize,
-    pub(super) source_payload_bytes: usize,
+    pub(super) message_slots: usize,
     pub(super) protocol: service::Limits,
     pub(super) native: server::Limits,
     pub(super) options: ServiceOptions,
@@ -83,9 +80,15 @@ impl Settings {
         let ports = number(config, b"PORTS", 128)?;
         let channels = number(config, b"CHANNELS", 128)?;
         let source_buffers = number(config, b"SOURCE_BUFFERS", channels)?;
-        let window = u8::try_from(number(config, b"WINDOW", 4)?)?;
-        let loop_payload_bytes = number(config, b"LOOP_PAYLOAD_BYTES", 65523)?;
-        let remote_payload_bytes = number(config, b"REMOTE_PAYLOAD_BYTES", 64348)?;
+        let defaults = service::Limits::default();
+        let window = u8::try_from(number(config, b"WINDOW", usize::from(defaults.window))?)?;
+        let loop_payload_bytes =
+            number(config, b"LOOP_PAYLOAD_BYTES", defaults.loop_payload_bytes)?;
+        let remote_payload_bytes = number(
+            config,
+            b"REMOTE_PAYLOAD_BYTES",
+            defaults.remote_payload_bytes,
+        )?;
         let io_slice_bytes = number(config, b"IO_SLICE_BYTES", 65535)?;
         let timeout = config
             .get(b"cadet-rust", b"PILS_STARTUP_TIMEOUT")
@@ -96,9 +99,9 @@ impl Settings {
             || ports == 0
             || channels < 2
             || source_buffers < channels
-            || !(1..=4).contains(&window)
-            || !(4..=65523).contains(&loop_payload_bytes)
-            || !(4..=64348).contains(&remote_payload_bytes)
+            || !(1..=defaults.window).contains(&window)
+            || !(4..=defaults.loop_payload_bytes).contains(&loop_payload_bytes)
+            || !(4..=defaults.remote_payload_bytes).contains(&remote_payload_bytes)
             || io_slice_bytes == 0
             || timeout == 0
             || timeout == u64::MAX
@@ -125,11 +128,8 @@ impl Settings {
         let source_bytes = source_buffers
             .checked_mul(source_payload_bytes)
             .ok_or(ProtocolError::Overflow)?;
-        clients
+        let message_slots = clients
             .checked_add(source_buffers)
-            .ok_or(ProtocolError::Overflow)?;
-        ingress_bytes
-            .checked_add(source_bytes)
             .ok_or(ProtocolError::Overflow)?;
         let peer =
             super::peer::Settings::read(config, remote_payload_bytes, io_slice_bytes, monotime)?;
@@ -139,7 +139,7 @@ impl Settings {
             .and_then(|n| n.checked_add(peer_bytes))
             .is_none_or(|n| n > 256 * 1024 * 1024)
         {
-            return Err("CADET combined application/peer payload memory exceeds256MiB".into());
+            return Err("CADET combined application/peer payload capacity exceeds 256 MiB".into());
         }
         Ok(Self {
             pils_profile,
@@ -149,10 +149,7 @@ impl Settings {
             clients,
             ports,
             channels,
-            source_buffers,
-            ingress_bytes,
-            source_bytes,
-            source_payload_bytes,
+            message_slots,
             protocol: service::Limits {
                 window,
                 loop_payload_bytes,

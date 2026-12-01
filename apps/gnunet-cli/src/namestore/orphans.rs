@@ -650,10 +650,7 @@ async fn execute(
                 if (settings.action == Action::PurgeOrphans && inventory.contains(&marked.key))
                     || (settings.action == Action::PurgeZone && !inventory.contains(&marked.key))
                 { return Err(Cause::DirectoryChanged); }
-                let set = ns::ipc::StoreSet { label: ns::ipc::CString::new(&marked.label)?, records: ns::ipc::Records::empty()?, reserved: 0 };
-                let mut bytes = [0; ns::ipc::SET_PREFIX + 256];
-                let count = ns::ipc::encode_sets(&[set], &mut bytes)?;
-                let operation = client.store(&marked.key, ns::ipc::RecordSets::new(&bytes[..count], 1)?, true, time.until).map_err(Cause::Namestore)?;
+                let operation = client.store_records(&marked.key, &marked.label, &[], true, time.until).map_err(Cause::Namestore)?;
                 pending = Some((operation, index + 1));
                 loop {
                     let event = guarded(|cx, drive| match drive {

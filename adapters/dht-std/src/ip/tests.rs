@@ -66,6 +66,80 @@ async fn next<'id>(client: &mut Client<'id>) -> Result<Event<'id>, Error> {
         }
     }
 }
+
+#[test]
+fn receive_credit_wakes_a_parked_owner_and_preserves_held_packets() -> Result<(), Error> {
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        task::{Context, Wake, Waker},
+    };
+
+    #[derive(Default)]
+    struct WakeFlag(AtomicBool);
+    impl Wake for WakeFlag {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+            let mut instance = Instance::new();
+            let mut client = Client::new(
+                &mut instance,
+                Config {
+                    packets: 2,
+                    ..config(ip)
+                },
+            )?;
+            client.set_identity([1; 32])?;
+            let remote = raw_socket(SocketAddr::new(ip, 0))?;
+            let destination = client.local_addrs()[0];
+            let mut bytes = [2; DATAGRAM_PREFIX_LEN + 5];
+            bytes[DATAGRAM_PREFIX_LEN..].copy_from_slice(&frame(5)?);
+            remote.send_to(&bytes, destination).await?;
+            let Event::Connected(peer) = next(&mut client).await? else {
+                return Err(Fault::Conflict.into());
+            };
+            let Event::Message(first) = next(&mut client).await? else {
+                return Err(Fault::NotReady.into());
+            };
+            bytes[DATAGRAM_PREFIX_LEN + 4] = 2;
+            remote.send_to(&bytes, destination).await?;
+            let Event::Message(second) = next(&mut client).await? else {
+                return Err(Fault::NotReady.into());
+            };
+            assert_eq!(first.peer(), peer);
+            assert_eq!(second.peer(), peer);
+            assert_ne!(first.frame().as_ptr(), second.frame().as_ptr());
+            let recycled = first.frame().as_ptr();
+
+            bytes[DATAGRAM_PREFIX_LEN + 4] = 3;
+            remote.send_to(&bytes, destination).await?;
+            let wake = Arc::new(WakeFlag::default());
+            let waker = Waker::from(Arc::clone(&wake));
+            assert!(client.poll(&mut Context::from_waker(&waker)).is_pending());
+            assert!(!wake.0.load(Ordering::Relaxed));
+            drop(first);
+            assert!(wake.0.load(Ordering::Relaxed));
+
+            let Event::Message(third) = next(&mut client).await? else {
+                return Err(Fault::NotReady.into());
+            };
+            assert_eq!(third.frame().as_ptr(), recycled);
+            assert_eq!(third.frame(), &bytes[DATAGRAM_PREFIX_LEN..]);
+            client.close();
+            assert_eq!(second.frame(), &[0, 5, 0, 135, 2]);
+            client.release(third)?;
+            drop(client);
+            assert_eq!(second.frame(), &[0, 5, 0, 135, 2]);
+            Ok(())
+        })
+}
+
 async fn closed(client: &mut Client<'_>) -> Result<(), Error> {
     client.close();
     for _ in 0..1024 {
@@ -118,7 +192,7 @@ fn isolated_receive_error_preserves_original_send_and_actual_udp_source() -> Res
         assert!(matches!(remote.try_recv_from(&mut received), Err(error) if error.kind() == io::ErrorKind::WouldBlock));
 
         // Resource/descriptor failures are not granted the isolated-error
-        // contract. The same buffer loan and branch preserve each native cause.
+        // contract. The receive branch preserves each native cause.
         for kind in [io::ErrorKind::OutOfMemory, io::ErrorKind::ResourceBusy, io::ErrorKind::InvalidInput] {
             assert!(matches!(client.inject_receive_error(io::Error::from(kind)),
                 Err(Error::Io(error)) if error.kind() == kind));

@@ -1,7 +1,7 @@
-//! Bounded per-room frontier, peer and completion state.
+//! Caller-owned graph buffers and bounded per-room processing queues.
 
 #[cfg(feature = "alloc")]
-use crate::state::RecipientKey;
+use crate::recipient::RecipientKeys;
 use crate::{
     Error, Hash, HistoryCell, HistorySlotCell, Limits, ServiceConnection, ShortHash, Slot,
     graph::completion::Completion,
@@ -93,7 +93,6 @@ impl<'id> RoomQueueStorage<'id> {
 }
 
 pub(crate) struct RoomQueues<'id> {
-    pub frontier: BoundedList<'id, Hash>,
     pub peers: RoomPeers<'id>,
     #[cfg(feature = "alloc")]
     pub hpke_keys: RecipientKeys,
@@ -104,27 +103,29 @@ impl<'id> RoomQueues<'id> {
     #[cfg(feature = "alloc")]
     pub(crate) fn owned(limits: Limits) -> Result<Self, Error> {
         Ok(Self {
-            frontier: BoundedList::owned(limits.messages_per_room)?,
-            peers: RoomPeers(BoundedList::owned(limits.sources_per_room)?),
-            hpke_keys: RecipientKeys::owned(limits.sessions_per_room)?,
-            completion: Completion::owned(limits.messages_per_room, limits.sessions_per_room)?,
+            peers: RoomPeers(BoundedList::owned(
+                limits.sources_per_room,
+                limits.sources_per_room,
+            )?),
+            hpke_keys: RecipientKeys::new(limits.sessions_per_room),
+            completion: Completion::owned(limits.sessions_per_room)?,
         })
     }
 
-    pub(crate) fn fixed(storage: RoomQueueStorage<'id>) -> Self {
-        Self {
-            frontier: BoundedList::fixed(storage.frontier),
+    pub(crate) fn fixed(storage: RoomQueueStorage<'id>) -> (&'id mut [Hash], Self) {
+        let queues = Self {
             peers: RoomPeers(BoundedList::fixed(storage.peers)),
             #[cfg(feature = "alloc")]
             hpke_keys: RecipientKeys::default(),
             completion: Completion::fixed(storage.completion_marks, storage.completion_queue),
-        }
+        };
+        (storage.frontier, queues)
     }
 
-    pub(crate) fn into_fixed(self) -> Option<RoomQueueStorage<'id>> {
+    pub(crate) fn into_fixed(self, frontier: &'id mut [Hash]) -> Option<RoomQueueStorage<'id>> {
         let (marks, pending) = self.completion.into_fixed()?;
         Some(RoomQueueStorage::new(
-            self.frontier.storage.into_fixed()?,
+            frontier,
             self.peers.0.storage.into_fixed()?,
             marks,
             pending,
@@ -133,7 +134,7 @@ impl<'id> RoomQueues<'id> {
 
     pub(crate) fn has_recipient_keys(&self) -> bool {
         #[cfg(feature = "alloc")]
-        let present = !self.hpke_keys.cells.is_empty();
+        let present = !self.hpke_keys.is_empty();
         #[cfg(not(feature = "alloc"))]
         let present = false;
         present
@@ -143,41 +144,25 @@ impl<'id> RoomQueues<'id> {
         limits: Limits,
         fixed_marks: Option<usize>,
     ) -> Result<usize, Error> {
-        let bytes = Self::bytes_for([
-            limits.messages_per_room,
+        Self::bytes_for([
             limits.sources_per_room,
-            fixed_marks.unwrap_or(limits.messages_per_room),
+            fixed_marks.unwrap_or_default(),
             limits.sessions_per_room,
-        ])?;
-        #[cfg(feature = "alloc")]
-        let bytes = if fixed_marks.is_some() {
-            bytes
-        } else {
-            bytes
-                .checked_add(RecipientKeys::bytes_for(limits.sessions_per_room)?)
-                .ok_or(Fault::Overflow)?
-        };
-        Ok(bytes)
+        ])
     }
 
     pub(crate) fn bytes(&self) -> Result<usize, Error> {
         let [marks, pending] = self.completion.capacities();
-        let bytes = Self::bytes_for([
-            self.frontier.storage.capacity(),
-            self.peers.0.storage.capacity(),
-            marks,
-            pending,
-        ])?;
+        let bytes = Self::bytes_for([self.peers.0.capacity(), marks, pending])?;
         #[cfg(feature = "alloc")]
         let bytes = bytes
-            .checked_add(RecipientKeys::bytes_for(self.hpke_keys.cells.capacity())?)
+            .checked_add(self.hpke_keys.bytes()?)
             .ok_or(Fault::Overflow)?;
         Ok(bytes)
     }
 
-    fn bytes_for(counts: [usize; 4]) -> Result<usize, Error> {
+    fn bytes_for(counts: [usize; 3]) -> Result<usize, Error> {
         [
-            size_of::<Hash>(),
             size_of::<RoomPeerCell>(),
             size_of::<HistoryCell>(),
             size_of::<Slot>(),
@@ -212,15 +197,18 @@ pub(crate) struct List<T, B> {
 
 impl<T, B: AsRef<[T]> + AsMut<[T]>> List<T, B> {
     #[cfg(feature = "alloc")]
-    fn owned(count: usize) -> Result<Self, Error> {
+    pub(crate) fn owned(limit: usize, capacity: usize) -> Result<Self, Error> {
+        if capacity > limit {
+            return Err(Fault::InvalidInput.into());
+        }
         Ok(Self {
-            storage: Backing::Owned(reserve(count)?),
-            limit: count,
+            storage: Backing::Owned(reserve(capacity)?),
+            limit,
             fixed_len: 0,
         })
     }
 
-    fn fixed(cells: B) -> Self {
+    pub(crate) fn fixed(cells: B) -> Self {
         let limit = cells.as_ref().len();
         Self {
             storage: Backing::fixed(cells),
@@ -241,17 +229,24 @@ impl<T, B: AsRef<[T]> + AsMut<[T]>> List<T, B> {
         &self.storage.as_ref()[..self.length()]
     }
 
+    pub(crate) fn capacity(&self) -> usize {
+        self.storage.capacity()
+    }
+
+    pub(crate) fn into_fixed(self) -> Option<B> {
+        self.storage.into_fixed()
+    }
+
     fn as_mut_slice(&mut self) -> &mut [T] {
         let len = self.length();
         &mut self.storage.as_mut()[..len]
     }
 
     pub(crate) fn push(&mut self, value: T) -> Result<(), Error> {
-        if self.length() == self.limit {
+        if self.length() >= self.limit.min(self.capacity()) {
             return Err(Fault::Capacity.into());
         }
         match &mut self.storage {
-            // The full logical limit was reserved at construction.
             #[cfg(feature = "alloc")]
             Backing::Owned(cells) => cells.push(value),
             Backing::Fixed(cells, _) => {
@@ -286,6 +281,19 @@ impl<T, B: AsRef<[T]> + AsMut<[T]>> List<T, B> {
 }
 
 impl<T: Copy, B: AsRef<[T]> + AsMut<[T]>> List<T, B> {
+    #[cfg(feature = "alloc")]
+    pub(crate) fn copy_with_capacity(&self, capacity: usize) -> Result<Self, Error> {
+        if capacity < self.length() {
+            return Err(Fault::Capacity.into());
+        }
+        let mut result = Self::owned(self.limit, capacity)?;
+        let Backing::Owned(cells) = &mut result.storage else {
+            return Err(Fault::Conflict.into());
+        };
+        cells.extend_from_slice(self.as_slice());
+        Ok(result)
+    }
+
     #[cfg(feature = "alloc")]
     pub(crate) fn clear(&mut self) {
         match &mut self.storage {
@@ -399,54 +407,5 @@ impl<'a> IntoIterator for &'a RoomPeers<'_> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.0.as_slice().iter().map(RoomPeerCell::row)
-    }
-}
-
-#[cfg(feature = "alloc")]
-#[derive(Default)]
-pub(crate) struct RecipientKeys {
-    cells: Vec<RecipientKey>,
-    limit: usize,
-}
-
-#[cfg(feature = "alloc")]
-impl RecipientKeys {
-    fn owned(limit: usize) -> Result<Self, Error> {
-        Ok(Self {
-            cells: reserve(limit)?,
-            limit,
-        })
-    }
-
-    fn bytes_for(count: usize) -> Result<usize, Error> {
-        count
-            .checked_mul(size_of::<RecipientKey>())
-            .ok_or_else(|| Fault::Overflow.into())
-    }
-
-    pub(crate) fn iter(&self) -> slice::Iter<'_, RecipientKey> {
-        self.cells.iter()
-    }
-
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut RecipientKey> {
-        self.cells.get_mut(index)
-    }
-
-    pub(crate) fn push(&mut self, key: RecipientKey) -> Result<(), Error> {
-        if self.cells.len() == self.limit {
-            return Err(Fault::Capacity.into());
-        }
-        self.cells.push(key);
-        Ok(())
-    }
-}
-
-#[cfg(feature = "alloc")]
-impl<'a> IntoIterator for &'a RecipientKeys {
-    type Item = &'a RecipientKey;
-    type IntoIter = slice::Iter<'a, RecipientKey>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
     }
 }

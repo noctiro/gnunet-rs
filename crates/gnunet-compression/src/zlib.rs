@@ -11,18 +11,15 @@ use miniz_oxide::{
 /// Explicit allocation-backed compression state and fixed inflater state. This
 /// capability is caller-owned/shared across sequential pure operations, not per peer.
 pub struct Zlib {
-    compressor: CompressorOxide,
+    compressor: Option<CompressorOxide>,
     inflater: Inflater,
 }
 impl Zlib {
-    /// Allocate miniz's fixed local state once. No input/output allocation or IO.
+    /// Create a codec. The compression workspace is allocated on its first use.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            compressor: CompressorOxide::with_format_and_level(
-                DataFormat::Zlib,
-                CompressionLevel::BestCompression,
-            ),
+            compressor: None,
             inflater: Inflater::new(),
         }
     }
@@ -36,11 +33,19 @@ impl Zlib {
     /// Compress one complete zlib member into explicitly bounded caller storage.
     /// Capacity failure does not create a partial successful member.
     pub fn compress(&mut self, input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-        self.compressor.reset();
+        if let Some(compressor) = &mut self.compressor {
+            compressor.reset();
+        }
+        let compressor = self.compressor.get_or_insert_with(|| {
+            CompressorOxide::with_format_and_level(
+                DataFormat::Zlib,
+                CompressionLevel::BestCompression,
+            )
+        });
         let (mut consumed, mut produced) = (0, 0);
         loop {
             let (status, read, written) = compress(
-                &mut self.compressor,
+                compressor,
                 &input[consumed..],
                 &mut output[produced..],
                 TDEFLFlush::Finish,

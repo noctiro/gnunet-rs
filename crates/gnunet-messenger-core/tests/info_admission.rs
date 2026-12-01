@@ -80,7 +80,7 @@ fn info_admission_requires_the_channel_peer() -> Result<(), Error> {
         .receive_owned(source, META, info(&signer, &peer, 10)?)
         .map_err(|rejected| rejected.error)?;
     core.advance(room, 10)?;
-    let attribution = core.service_attribution(room, &hash)?;
+    let attribution = core.service_attribution(room, &hash, None)?;
     assert_eq!(attribution.source, Some(source));
     assert_eq!(attribution.sender, gnunet_crypto::hash512(&peer));
 

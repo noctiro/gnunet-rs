@@ -2,6 +2,11 @@
 use super::*;
 use gnunet_wire::official::transport_monitor::{self as wire, Monitor, Request, Response};
 
+mod queues;
+#[cfg(test)]
+mod tests;
+use queues::Queues;
+
 /// Diagnostic absolute target. An unrepresentable timestamp is NEVER, never
 /// a new routing/validation failure or a wrapped finite clock value.
 pub(super) fn next_absolute(times: Times, delay: u64) -> u64 {
@@ -49,12 +54,6 @@ pub struct Retirement {
     pub reason: Error,
 }
 
-#[derive(Eq, PartialEq)]
-struct QueueView {
-    serial: u64,
-    peer: PeerId,
-    frame: Vec<u8>,
-}
 struct Subscriber {
     client: ClientId,
     selector: PeerId,
@@ -66,7 +65,7 @@ struct Subscriber {
 }
 pub(super) struct Book {
     subscribers: Vec<Subscriber>,
-    previous: Vec<QueueView>,
+    queues: Queues,
     clients: usize,
     frames: usize,
     bytes: usize,
@@ -103,7 +102,7 @@ impl Book {
             .map_err(|_| Error::Capacity)?;
         Ok(Self {
             subscribers,
-            previous: Vec::new(),
+            queues: Queues::default(),
             clients: l.clients,
             frames,
             bytes,
@@ -134,47 +133,103 @@ impl Book {
         s.pending.clear();
         s.bytes = 0;
     }
-    fn broadcast(&mut self, peer: PeerId, frame: &[u8]) {
-        for s in &mut self.subscribers {
-            if !s.continuous || s.failed.is_some() || !selected(s.selector, peer) {
-                continue;
+    fn watching(&self) -> bool {
+        self.subscribers
+            .iter()
+            .any(|s| s.continuous && s.failed.is_none())
+    }
+    fn broadcast(subscribers: &mut [Subscriber], report: Monitor<'_>, frames: usize, bytes: usize) {
+        let mut targets = subscribers.iter_mut().filter(|s| {
+            s.continuous && s.failed.is_none() && selected(s.selector, PeerId(report.peer))
+        });
+        let Some(mut last) = targets.next() else {
+            return;
+        };
+        match encode(Response::Monitor(report)) {
+            Ok(frame) => {
+                // Encode once; the last subscriber takes that allocation.
+                for next in targets {
+                    if let Err(error) =
+                        copy(&frame).and_then(|b| Self::append(last, b, frames, bytes))
+                    {
+                        Self::fail(last, error);
+                    }
+                    last = next;
+                }
+                if let Err(error) = Self::append(last, frame, frames, bytes) {
+                    Self::fail(last, error);
+                }
             }
-            let result = copy(frame).and_then(|b| Self::append(s, b, self.frames, self.bytes));
-            if let Err(e) = result {
-                Self::fail(s, e)
+            Err(error) => {
+                Self::fail(last, error);
+                for target in targets {
+                    Self::fail(target, error);
+                }
             }
         }
     }
-    fn observe(&mut self, views: Vec<QueueView>) -> Result<(), Error> {
-        for i in 0..self.previous.len() {
-            if views.iter().any(|v| v.serial == self.previous[i].serial) {
-                continue;
+    fn refresh(&mut self, routes: &Routes, callbacks: &Callbacks) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        if self.watching() {
+            let subscribers = &mut self.subscribers;
+            let result = self.queues.update(routes, callbacks, self.bytes, |report| {
+                Self::broadcast(subscribers, report, self.frames, self.bytes);
+            });
+            if let Err(error) = result {
+                self.fail_all(error);
             }
-            let old = &self.previous[i];
-            let Response::Monitor(m) = Response::decode(&old.frame)? else {
-                return Err(Error::Malformed);
+        }
+        self.release_idle_queues();
+    }
+    fn release_idle_queues(&mut self) {
+        if !self.watching() {
+            self.queues = Queues::default();
+        }
+    }
+    fn initial_frames<'a>(
+        views: impl ExactSizeIterator<Item = Monitor<'a>>,
+        peer: PeerId,
+        one_shot: bool,
+    ) -> Result<Vec<Vec<u8>>, Error> {
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(views.len() + usize::from(one_shot))
+            .map_err(|_| Error::Capacity)?;
+        for report in views.filter(|report| selected(peer, PeerId(report.peer))) {
+            frames.push(encode(Response::Monitor(report))?);
+        }
+        if one_shot {
+            frames.push(encode(Response::MonitorEnd)?);
+        }
+        Ok(frames)
+    }
+    fn subscribe(
+        &mut self,
+        client: ClientId,
+        peer: PeerId,
+        one_shot: bool,
+        routes: &Routes,
+        callbacks: &Callbacks,
+    ) -> Result<(), Error> {
+        self.refresh(routes, callbacks);
+        let result = (|| {
+            let frames = if self.watching() {
+                Self::initial_frames(self.queues.reports(), peer, one_shot)?
+            } else if one_shot {
+                Queues::once(routes, callbacks, self.bytes, |current| {
+                    Self::initial_frames(current.reports(), peer, true)
+                })?
+            } else {
+                self.queues.update(routes, callbacks, self.bytes, |_| {})?;
+                Self::initial_frames(self.queues.reports(), peer, false)?
             };
-            let peer = old.peer;
-            let down = encode(Response::Monitor(Monitor {
-                status: -1,
-                pending_messages: 0,
-                pending_bytes: 0,
-                ..m
-            }))?;
-            self.broadcast(peer, &down);
-        }
-        for view in &views {
-            if self
-                .previous
-                .iter()
-                .any(|p| p.serial == view.serial && p.frame == view.frame)
-            {
-                continue;
-            }
-            self.broadcast(view.peer, &view.frame);
-        }
-        self.previous = views;
-        Ok(())
+            self.admit(client, peer, !one_shot, None, frames)
+        })();
+        self.release_idle_queues();
+        result
     }
     fn fail_all(&mut self, error: Error) {
         for s in &mut self.subscribers {
@@ -246,7 +301,10 @@ impl Book {
                 s.bytes -= bytes.len();
                 let client = s.client.clone();
                 self.cursor = (i + 1) % count;
-                return Some(Output::Frame { client, bytes });
+                return Some(Output::Frame {
+                    client,
+                    bytes: OwnedFrame::new(bytes).into(),
+                });
             }
         }
         None
@@ -260,6 +318,7 @@ impl Book {
     }
     pub(super) fn close(&mut self, id: &ClientId) {
         self.subscribers.retain(|s| s.client != *id);
+        self.release_idle_queues();
     }
 }
 impl Engine {
@@ -267,66 +326,8 @@ impl Engine {
     pub fn monitor_link_limit(&self) -> usize {
         self.limits.peers
     }
-    fn monitor_views(&self) -> Result<Vec<QueueView>, Error> {
-        let mut result = Vec::new();
-        result
-            .try_reserve_exact(self.routes.len())
-            .map_err(|_| Error::Capacity)?;
-        let mut retained = 0usize;
-        for q in &self.routes {
-            let pending = self
-                .attempts
-                .iter()
-                .filter(|a| a.route == q.serial && !a.retired)
-                .try_fold((0u32, 0u32), |(n, b), a| {
-                    Ok::<_, Error>((
-                        n.checked_add(1).ok_or(Error::Overflow)?,
-                        b.checked_add(u32::try_from(a.bytes).map_err(|_| Error::Overflow)?)
-                            .ok_or(Error::Overflow)?,
-                    ))
-                })?;
-            let frame = encode(Response::Monitor(Monitor {
-                network: q.description.network,
-                peer: q.description.peer.0,
-                last_validation: q.monitor_last_validation,
-                valid_until: q.monitor_valid_until,
-                next_validation: q.monitor_next_validation,
-                rtt: q.monitor_rtt.unwrap_or(u64::MAX),
-                status: q.description.status as i32,
-                pending_messages: pending.0,
-                pending_bytes: pending.1,
-                address: &q.address,
-            }))?;
-            retained = retained.checked_add(frame.len()).ok_or(Error::Overflow)?;
-            if retained > self.monitor.bytes {
-                return Err(Error::Capacity);
-            }
-            result.push(QueueView {
-                serial: q.serial,
-                peer: q.description.peer,
-                frame,
-            });
-        }
-        Ok(result)
-    }
     pub(super) fn refresh_monitors(&mut self) {
-        if !self.monitor.dirty {
-            return;
-        }
-        self.monitor.dirty = false;
-        if self
-            .monitor
-            .subscribers
-            .iter()
-            .all(|s| !s.continuous || s.failed.is_some())
-        {
-            self.monitor.previous.clear();
-            return;
-        }
-        let result = self.monitor_views().and_then(|v| self.monitor.observe(v));
-        if let Err(e) = result {
-            self.monitor.fail_all(e)
-        }
+        self.monitor.refresh(&self.routes, &self.callbacks);
     }
     /// Take a real original observation refusal; the host physically closes
     /// this exact source and reports the original cause, without a private gap.
@@ -354,23 +355,13 @@ impl Engine {
         if self.clients[i].role != Role::Unregistered {
             return Err(Error::PermissionDenied);
         }
-        self.refresh_monitors();
-        let views = self.monitor_views()?;
-        let mut frames = Vec::new();
-        frames
-            .try_reserve_exact(views.len() + usize::from(one_shot))
-            .map_err(|_| Error::Capacity)?;
-        for v in &views {
-            if selected(PeerId(peer), v.peer) {
-                frames.push(copy(&v.frame)?);
-            }
-        }
-        if one_shot {
-            frames.push(encode(Response::MonitorEnd)?);
-        }
-        self.monitor
-            .admit(id.clone(), PeerId(peer), !one_shot, None, frames)?;
-        self.monitor.previous = views;
+        self.monitor.subscribe(
+            id.clone(),
+            PeerId(peer),
+            one_shot,
+            &self.routes,
+            &self.callbacks,
+        )?;
         self.clients[i].role = Role::Monitor;
         Ok(ReceiveOutcome::Accepted)
     }
@@ -433,18 +424,16 @@ impl Engine {
         frames
             .try_reserve_exact(capacity.min(self.monitor.frames))
             .map_err(|_| Error::Capacity)?;
-        for p in &self.peers {
-            if !selected(PeerId(peer), p.id) {
+        for p in self.peers.iter() {
+            if !selected(PeerId(peer), p.id()) {
                 continue;
             }
-            let direct = self
-                .routes
-                .iter()
-                .any(|q| q.description.peer == p.id && q.valid_until > self.last_monotonic);
-            if !direct && links.rows.iter().any(|r| r.target == p.id) {
+            let paths = self.routes.direct_paths(p.id(), self.last_monotonic);
+            let direct = paths == PathState::Reachable;
+            if !direct && links.rows.iter().any(|r| r.target == p.id()) {
                 continue;
             }
-            if self.routes.iter().all(|q| q.description.peer != p.id) {
+            if paths == PathState::Absent {
                 continue;
             }
             if !include_unconfirmed && !direct {
@@ -453,7 +442,7 @@ impl Engine {
             self.prepare_observation(
                 &mut frames,
                 &mut retained,
-                self.link_frame(p.id, p.id, direct, 0, 0)?,
+                self.link_frame(p.id(), p.id(), direct, 0, 0)?,
             )?;
         }
         for (i, r) in links.rows.iter().enumerate() {
@@ -465,15 +454,15 @@ impl Engine {
             }
             if self
                 .routes
-                .iter()
-                .any(|q| q.description.peer == r.target && q.valid_until > self.last_monotonic)
+                .for_peer(r.target)
+                .any(|q| q.valid_until() > self.last_monotonic)
             {
                 continue;
             }
             if self
                 .routes
-                .iter()
-                .all(|q| q.description.peer != r.first_hop || q.valid_until <= self.last_monotonic)
+                .for_peer(r.first_hop)
+                .all(|q| q.valid_until() <= self.last_monotonic)
             {
                 continue;
             }
@@ -513,11 +502,12 @@ impl Engine {
         route: u32,
         distance: u32,
     ) -> Result<Vec<u8>, Error> {
-        let p = self.peers.iter().find(|p| p.id == target);
+        let slot = self.peers.position(target);
+        let p = slot.map(|slot| &self.peers[slot]);
         let mut names = Vec::new();
         let mut prefixes: Vec<&[u8]> = Vec::new();
         let mut queues = 0u32;
-        for q in self.routes.iter().filter(|q| q.description.peer == hop) {
+        for q in self.routes.for_peer(hop) {
             queues = queues.checked_add(1).ok_or(Error::Overflow)?;
             if let Some(prefix) = self
                 .clients
@@ -575,7 +565,7 @@ impl Engine {
             pending: u32::try_from(
                 self.jobs
                     .iter()
-                    .filter(|j| j.peer == target && !j.control)
+                    .filter(|j| Some(j.peer_slot) == slot && !j.traffic.is_control())
                     .count(),
             )
             .map_err(|_| Error::Overflow)?,

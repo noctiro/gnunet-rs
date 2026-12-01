@@ -20,7 +20,8 @@ use gnunet_crypto::{EddsaPrivateKey, Entropy};
 use gnunet_service_runtime::connection::Connection;
 use gnunet_tcp_communicator_core::{
     session::{
-        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, Phase, Policy, Scope, Session, Time,
+        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, Phase, Policy, REPLAY_CAPACITY,
+        ReplaySlot, Scope, Session, Time,
     },
     wire,
 };
@@ -103,6 +104,15 @@ async fn ps(mut s: TcpStream, done: Rc<Cell<bool>>) -> io::Result<TcpStream> {
     }
     Ok(s)
 }
+const PAYLOAD_BYTES: u16 = 16 * 1024;
+
+fn payload() -> Vec<u8> {
+    let mut message = vec![0xa5; usize::from(PAYLOAD_BYTES)];
+    message[..2].copy_from_slice(&PAYLOAD_BYTES.to_be_bytes());
+    message[2..4].copy_from_slice(&17u16.to_be_bytes());
+    message
+}
+
 async fn tr(
     mut s: TcpStream,
     send: bool,
@@ -122,18 +132,18 @@ async fn tr(
                 65535
             );
             if send {
-                let mut message = vec![0; 56];
-                message[..2].copy_from_slice(&56u16.to_be_bytes());
+                let mut message = vec![0; 48];
+                message[..2].copy_from_slice(&(48 + PAYLOAD_BYTES).to_be_bytes());
                 message[2..4].copy_from_slice(&1209u16.to_be_bytes());
                 message[4..8].copy_from_slice(&b[4..8]);
                 message[8..16].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
                 message[16..48].copy_from_slice(&b[8..40]);
-                message[48..].copy_from_slice(&[0, 8, 0, 17, 1, 2, 3, 4]);
+                message.extend_from_slice(&payload());
                 s.write_all(&message).await?;
             }
         } else if kind == 1202 {
             assert!(!send);
-            assert_eq!(b.len(), 96);
+            assert_eq!(b.len(), 88 + usize::from(PAYLOAD_BYTES));
             result = b[88..].to_vec();
             let mut ack = [0; 48];
             ack[..2].copy_from_slice(&48u16.to_be_bytes());
@@ -177,17 +187,11 @@ async fn actual_tcp_fragmented_service_replies_box_and_original_completion()
     let ae = gnunet_session_crypto::exchange::EcdheSecret::from_eddsa_seed([1; 32]);
     let be = gnunet_session_crypto::exchange::EcdheSecret::from_eddsa_seed([2; 32]);
     let (mut ascope, mut bscope) = (Scope::new(), Scope::new());
-    let (mut arx, mut atx, mut apl) = (
-        vec![0; wire::MAX_RECORD],
-        vec![0; CIPHERTEXT_CAPACITY],
-        vec![0; wire::MAX_RECORD],
-    );
-    let (mut brx, mut btx, mut bpl) = (
-        vec![0; wire::MAX_RECORD],
-        vec![0; CIPHERTEXT_CAPACITY],
-        vec![0; wire::MAX_RECORD],
-    );
+    let (mut arx, mut atx) = (vec![0; wire::MAX_RECORD], vec![0; CIPHERTEXT_CAPACITY]);
+    let (mut brx, mut btx) = (vec![0; wire::MAX_RECORD], vec![0; CIPHERTEXT_CAPACITY]);
     let (mut ac, mut bc) = ([CompletionSlot::default()], [CompletionSlot::default()]);
+    let mut a_replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
+    let mut b_replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
     let mut p = Policy::reference(NonZeroUsize::new(128).ok_or(Error::InvalidInput)?);
     p.max_backpressure = 1;
     let (mut ra, mut rb) = (Random(1987), Random(2977));
@@ -195,12 +199,7 @@ async fn actual_tcp_fragmented_service_replies_box_and_original_completion()
         &mut ascope,
         Identity::new(&ak, &ae)?,
         Some(bk.public_key()),
-        Buffers {
-            receive: &mut arx,
-            transmit: &mut atx,
-            plaintext: &mut apl,
-            completions: &mut ac,
-        },
+        Buffers::borrowed(&mut arx, &mut atx, &mut ac, &mut a_replay),
         p,
         clock()?,
         &mut ra,
@@ -209,12 +208,7 @@ async fn actual_tcp_fragmented_service_replies_box_and_original_completion()
         &mut bscope,
         Identity::new(&bk, &be)?,
         None,
-        Buffers {
-            receive: &mut brx,
-            transmit: &mut btx,
-            plaintext: &mut bpl,
-            completions: &mut bc,
-        },
+        Buffers::borrowed(&mut brx, &mut btx, &mut bc, &mut b_replay),
         p,
         clock()?,
         &mut rb,
@@ -258,7 +252,7 @@ async fn actual_tcp_fragmented_service_replies_box_and_original_completion()
     let _b_peerstore = results.3?;
     let (_sent, _a_transport) = results.4?;
     let (received, _b_transport) = results.5?;
-    assert_eq!(received, [0, 8, 0, 17, 1, 2, 3, 4]);
+    assert_eq!(received, payload());
     assert_eq!(a.core().phase(), Phase::Established);
     assert_eq!(b.core().phase(), Phase::Established);
     assert_eq!(b.core().backpressure(), 0);

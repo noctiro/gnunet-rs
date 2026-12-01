@@ -1,5 +1,5 @@
 //! Caller-driven composition of the actual local SERVICE, one CADET MQ and one
-//! verified TUN. All packet storage belongs to the caller's pure engine pools.
+//! verified TUN. Device ingress and the engine's forwarding pools have separate owners.
 //! Native writes, control receipts and processing credit remain distinct facts.
 use crate::server;
 use gnunet_cadet_host as cadet;
@@ -29,6 +29,10 @@ pub use device::{Device, PacketIo};
 /// Bounded application VPN mailbox and controller.
 pub mod application;
 mod control;
+mod ingress;
+use ingress::TunInput;
+mod links;
+use links::{AttachmentState, Link, Links, OpeningProgress, Work};
 mod packets;
 mod peer;
 /// Application packet and routing provider boundary.
@@ -42,11 +46,10 @@ struct Input<'cadet, 'id> {
     frame: cadet::Received<'cadet>,
     offset: usize,
     processing: Option<(core::Delivery<'id>, usize)>,
-    until: Instant,
 }
 #[derive(Clone, Copy)]
 struct Discovery<'id> {
-    request: core::DiscoveryRequest<'id>,
+    token: core::Discovery<'id>,
     queued: bool,
 }
 #[derive(Clone, Copy)]
@@ -102,72 +105,24 @@ mod peer_route_tests {
         Ok(())
     }
 }
-struct Link<'id, 'cadet> {
-    flow: core::Flow<'id>,
-    selected_route: Option<PeerRoute>,
-    attachment: Option<Attachment<'id, 'cadet>>,
-    input: Option<Input<'cadet, 'id>>,
-    discovery: Option<Discovery<'id>>,
-}
-impl<'id, 'cadet> Link<'id, 'cadet> {
-    fn peer(&self) -> Option<core::Peer<'id>> {
-        match self.attachment.as_ref()?.state {
-            AttachmentState::Bound(peer) => Some(peer),
-            AttachmentState::Opening { .. } => None,
-        }
-    }
-
-    fn remote_closed(&self) -> bool {
-        self.attachment.as_ref().is_some_and(|a| a.remote_closed)
-    }
-}
-struct Attachment<'id, 'cadet> {
-    channel: cadet::Channel<'cadet>,
-    state: AttachmentState<'id>,
-    remote_closed: bool,
-}
-enum AttachmentState<'id> {
-    Opening {
-        open: core::Open<'id>,
-        route: PeerRoute,
-        progress: OpeningProgress,
-    },
-    Bound(core::Peer<'id>),
-}
-enum OpeningProgress {
-    WritingCreate { until: Instant },
-    WaitingForCredit { until: Instant },
-    Expired,
-}
-impl AttachmentState<'_> {
-    fn open_deadline(&self) -> Option<Instant> {
-        match self {
-            Self::Opening {
-                progress:
-                    OpeningProgress::WritingCreate { until }
-                    | OpeningProgress::WaitingForCredit { until },
-                ..
-            } => Some(*until),
-            _ => None,
-        }
-    }
-}
 #[derive(Clone, Copy)]
 enum Action<'id> {
-    Open(usize),
+    Open(core::Flow<'id>),
     Data {
-        link: usize,
+        flow: core::Flow<'id>,
         effect: core::Effect<'id>,
         retired: bool,
     },
-    Ack(usize),
-    Destroy(usize),
+    Ack(core::Flow<'id>),
+    Destroy(core::Flow<'id>),
     Auxiliary,
 }
-impl Action<'_> {
-    fn link(self) -> Option<usize> {
+impl<'id> Action<'id> {
+    fn flow(self) -> Option<core::Flow<'id>> {
         match self {
-            Self::Open(i) | Self::Ack(i) | Self::Destroy(i) | Self::Data { link: i, .. } => Some(i),
+            Self::Open(flow) | Self::Ack(flow) | Self::Destroy(flow) | Self::Data { flow, .. } => {
+                Some(flow)
+            }
             Self::Auxiliary => None,
         }
     }
@@ -196,22 +151,6 @@ struct TunOutput<'id> {
     write: PacketWrite,
     effect: core::Effect<'id>,
 }
-enum IncomingPacket {
-    Native(tun::Received),
-    Provider(Vec<u8>),
-}
-impl IncomingPacket {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Self::Native(packet) => packet.bytes(),
-            Self::Provider(packet) => packet,
-        }
-    }
-}
-struct TunInput {
-    packet: IncomingPacket,
-    until: Instant,
-}
 /// Actual bounded VPN runtime. It creates no hidden worker, task or discovery
 /// connection. The caller owns the runtime and repeatedly drives this owner.
 pub struct Coordinator<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy> {
@@ -221,12 +160,10 @@ pub struct Coordinator<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy> {
     policies: &'policy [ConfiguredExit],
     profiles: &'policy PeerProfiles,
     limits: Limits,
-    links: Vec<Option<Link<'id, 'cadet>>>,
-    cursor: usize,
-    receive_cursor: usize,
+    links: Links<'id, 'cadet>,
     native: Option<Pending<'id, 'cadet>>,
     output: Option<TunOutput<'id>>,
-    input: Option<TunInput>,
+    input: TunInput,
     source: Option<core::Tun<'id>>,
     control: control::Control<'id>,
     ipc_stopped: bool,
@@ -241,8 +178,8 @@ pub struct Coordinator<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy> {
 impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
     Coordinator<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
 {
-    /// Validate and allocate only bounded native metadata. All original physical
-    /// owners are returned on refusal. No configuration is changed here.
+    /// Validate the original owners and native budgets before binding them.
+    /// All original physical owners are returned on refusal.
     #[expect(
         clippy::result_large_err,
         reason = "Refusal returns every original physical owner for explicit independent cleanup"
@@ -291,14 +228,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         if let Err(error) = validate() {
             return Err(BuildFailure { error, parts });
         }
-        let mut links = Vec::new();
-        if links.try_reserve_exact(limits.flows).is_err() {
-            return Err(BuildFailure {
-                error: Fault::Capacity.into(),
-                parts,
-            });
-        }
-        links.resize_with(limits.flows, || None);
         Ok(Self {
             server: parts.server,
             cadet: parts.cadet,
@@ -306,12 +235,10 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             policies,
             profiles,
             limits,
-            links,
-            cursor: 0,
-            receive_cursor: 0,
+            links: Links::new(limits),
             native: None,
             output: None,
-            input: None,
+            input: TunInput::default(),
             source: None,
             control: control::Control::new(),
             ipc_stopped: false,
@@ -401,7 +328,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             discoveries: self
                 .links
                 .iter()
-                .flatten()
                 .filter(|l| l.discovery.is_some_and(|d| d.queued))
                 .count(),
         }
@@ -465,45 +391,12 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
     fn again(cx: &Context<'_>) {
         cx.waker().wake_by_ref();
     }
-    fn find(&self, channel: cadet::Channel<'cadet>) -> Option<usize> {
-        self.links.iter().position(|l| {
-            l.as_ref()
-                .and_then(|l| l.attachment.as_ref())
-                .is_some_and(|a| a.channel == channel)
-        })
-    }
-    fn flow_index(&self, flow: core::Flow<'id>) -> Option<usize> {
-        self.links
-            .iter()
-            .position(|l| l.as_ref().is_some_and(|l| l.flow == flow))
-    }
-    fn insert(&mut self, flow: core::Flow<'id>) -> Result<usize, Error> {
-        if let Some(i) = self.flow_index(flow) {
-            return Ok(i);
-        }
-        let i = self
-            .links
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::Capacity)?;
-        self.links[i] = Some(Link {
-            flow,
-            selected_route: None,
-            attachment: None,
-            input: None,
-            discovery: None,
-        });
-        Ok(i)
-    }
     fn fail_flow(&mut self, i: usize, reason: Fault) -> Result<(), Error> {
-        let flow = self
-            .links
-            .get(i)
-            .and_then(Option::as_ref)
-            .ok_or(Fault::StaleGeneration)?
-            .flow;
-        self.server.engine_mut().close_flow(flow, reason)?;
-        self.links[i].as_mut().ok_or(Fault::StaleGeneration)?.input = None;
+        self.server
+            .engine_mut()
+            .close_flow(self.links[i].flow(), reason)?;
+        self.links.clear_input(i)?;
+        self.reconsider(i)?;
         Ok(())
     }
     /// Original external discovery actually admitted. Merely observing Discovery
@@ -515,8 +408,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         }
         self.server.engine_mut().discovery_queued(d)?;
         self.links[i]
-            .as_mut()
-            .ok_or(Fault::StaleGeneration)?
             .discovery
             .as_mut()
             .ok_or(Fault::StaleGeneration)?
@@ -525,12 +416,8 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
     }
     fn discovery_index(&self, d: core::Discovery<'id>) -> Result<usize, Error> {
         self.links
-            .iter()
-            .position(|l| {
-                l.as_ref()
-                    .and_then(|l| l.discovery)
-                    .is_some_and(|x| x.request.discovery == d)
-            })
+            .flow_index(d.flow())
+            .filter(|&i| self.links[i].discovery.is_some_and(|job| job.token == d))
             .ok_or_else(|| Fault::StaleGeneration.into())
     }
     /// Apply one result from the original Internet gateway discovery.
@@ -545,10 +432,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         if self.stopping.is_some() || self.closed.is_some() {
             return Err(Fault::Closed.into());
         }
-        let discovery = self.links[i]
-            .as_ref()
-            .and_then(|link| link.discovery)
-            .ok_or(Fault::StaleGeneration)?;
+        let discovery = self.links[i].discovery.ok_or(Fault::StaleGeneration)?;
         if !discovery.queued
             || self.server.engine().flow_info(d.flow())?.phase != core::Phase::Discovering
         {
@@ -556,10 +440,8 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         }
         let af = self.profiles.gateway_profile(&peer);
         self.server.engine_mut().select_exit(d, peer)?;
-        self.links[i]
-            .as_mut()
-            .ok_or(Fault::StaleGeneration)?
-            .selected_route = Some(PeerRoute { identity: peer, af });
+        self.links[i].select(PeerRoute { identity: peer, af })?;
+        self.links.schedule(i, Work::Review);
         Ok(af)
     }
     /// Record a genuine original discovery failure without claiming retirement.
@@ -576,10 +458,8 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
     pub fn retire_discovery(&mut self, d: core::Discovery<'id>) -> Result<(), Error> {
         let i = self.discovery_index(d)?;
         self.server.engine_mut().retire_discovery(d)?;
-        self.links[i]
-            .as_mut()
-            .ok_or(Fault::StaleGeneration)?
-            .discovery = None;
+        self.links[i].discovery = None;
+        self.reconsider(i)?;
         if self.closed.is_some() {
             let budget = self
                 .server
@@ -614,61 +494,65 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
                     .unwrap_or_else(Instant::now),
             );
             self.server.request_shutdown(ShutdownMode::Soft);
+            self.links.begin_shutdown();
         }
+    }
+    fn reconsider(&mut self, i: usize) -> Result<(), Error> {
+        let work = if self.links[i].detached()
+            && self.server.engine().flow_info(self.links[i].flow())?.phase == core::Phase::Closing
+        {
+            Work::Retire
+        } else {
+            Work::Review
+        };
+        self.links.schedule(i, work);
+        Ok(())
+    }
+    fn collect_closures(&mut self) -> Result<(), Error> {
+        while let Some(flow) = self.server.engine_mut().take_flow_close_notice()? {
+            let i = self.links.flow_index(flow).ok_or(Fault::StaleGeneration)?;
+            self.links.clear_input(i)?;
+            self.reconsider(i)?;
+        }
+        Ok(())
     }
     fn release_finished(&mut self) -> Result<bool, Error> {
         // At most one row per pass. Never recycle a buffer held by a real native
         // attempt, even after its logical peer was destroyed on the same MQ.
+        self.collect_closures()?;
         let keep_peer = self.native.as_ref().and_then(|p| match p.action {
             Action::Data { effect, .. } => effect.buffer(),
             _ => None,
         });
         let keep_tun = self.output.as_ref().and_then(|p| p.effect.buffer());
-        let candidate = self.server.engine().buffers().find(|b| {
-            Some(*b) != keep_peer
-                && Some(*b) != keep_tun
-                && self.server.engine().buffer_outcome(*b).is_ok_and(|o| {
-                    matches!(
-                        o,
-                        core::Outcome::Written
-                            | core::Outcome::Unsent
-                            | core::Outcome::Canceled
-                            | core::Outcome::Lost { .. }
-                    )
-                })
+        let candidate = self.server.engine().oldest_releasable_buffer(|buffer| {
+            Some(buffer) != keep_peer && Some(buffer) != keep_tun
         });
-        if let Some(b) = candidate {
-            match self.server.engine_mut().release_buffer(b) {
-                Ok(()) => return Ok(true),
-                Err(Fault::WouldBlock) => {}
-                Err(e) => return Err(e.into()),
+        if let Some((buffer, flow)) = candidate {
+            self.server.engine_mut().release_buffer(buffer)?;
+            let i = self.links.flow_index(flow).ok_or(Fault::StaleGeneration)?;
+            if self.links[i].detached() {
+                self.reconsider(i)?;
             }
+            return Ok(true);
         }
-        for i in 0..self.links.len() {
+        if let Some(i) = self.links.take_work(Work::Retire) {
+            let flow = self.links[i].flow();
             if self
                 .native
                 .as_ref()
-                .is_some_and(|p| p.action.link() == Some(i))
+                .is_some_and(|p| p.action.flow() == Some(flow))
             {
-                continue;
+                // The original receipt will schedule the link again.
+                return Ok(true);
             }
-            let Some(l) = self.links[i].as_ref() else {
-                continue;
-            };
-            if l.attachment.is_none()
-                && l.input.is_none()
-                && l.discovery.is_none()
-                && self.server.engine().flow_info(l.flow)?.phase == core::Phase::Closing
-            {
-                match self.server.engine_mut().retire_flow(l.flow) {
-                    Ok(()) => {
-                        self.links[i] = None;
-                        return Ok(true);
-                    }
-                    Err(Fault::WouldBlock) => {}
-                    Err(e) => return Err(e.into()),
-                }
+            match self.server.engine_mut().retire_flow(flow) {
+                Ok(()) => self.links.remove(i)?,
+                // Releasing the remaining original buffer schedules another try.
+                Err(Fault::WouldBlock) => {}
+                Err(e) => return Err(e.into()),
             }
+            return Ok(true);
         }
         Ok(false)
     }
@@ -697,16 +581,11 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         {
             put(request.deadline);
         }
-        if let Some(p) = self.input.as_ref() {
-            put(p.until);
+        if let Some(t) = self.input.deadline() {
+            put(t);
         }
-        for l in self.links.iter().flatten() {
-            if let Some(p) = l.input.as_ref() {
-                put(p.until);
-            }
-            if let Some(t) = l.attachment.as_ref().and_then(|a| a.state.open_deadline()) {
-                put(t);
-            }
+        if let Some(t) = self.links.deadline() {
+            put(t);
         }
         if let Some(t) = self.control_deadline() {
             put(t);
@@ -811,11 +690,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
             && self.server.ipc_quiescent()
             && self.native.is_none()
             && self.output.is_none()
-            && self
-                .links
-                .iter()
-                .flatten()
-                .all(|l| l.attachment.is_none() && l.input.is_none() && l.discovery.is_none())
+            && self.links.iter().all(Link::detached)
         {
             self.close(observe);
             return Poll::Ready(Ok(Progress::Stopped));

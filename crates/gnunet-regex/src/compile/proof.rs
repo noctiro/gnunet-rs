@@ -180,8 +180,9 @@ impl Arena<'_, '_> {
     }
 }
 
-/// Caller-owned K-path proof workspace. Cells are the capacity of each matrix;
-/// text holds the combined state proofs and the language expression.
+/// Caller-owned K-path proof workspace. `CELLS` is the square path matrix's
+/// capacity; `STATES` also bounds one scratch row. `TEXT` holds the combined
+/// state proofs and language expression.
 pub struct ProofMemory<
     const CELLS: usize,
     const NODES: usize,
@@ -189,8 +190,8 @@ pub struct ProofMemory<
     const STATES: usize,
     const TEXT: usize,
 > {
-    first: [usize; CELLS],
-    second: [usize; CELLS],
+    paths: [usize; CELLS],
+    row_scratch: [usize; STATES],
     nodes: [Expr; NODES],
     stack: [Task; STACK],
     states: [Span; STATES],
@@ -209,8 +210,8 @@ impl<
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            first: [EMPTY; CELLS],
-            second: [EMPTY; CELLS],
+            paths: [EMPTY; CELLS],
+            row_scratch: [EMPTY; STATES],
             nodes: [Expr {
                 kind: Kind::Empty,
                 len: 0,
@@ -224,8 +225,8 @@ impl<
     /// Borrow this storage exclusively for proof generation.
     pub fn workspace(&mut self) -> ProofWorkspace<'_> {
         ProofWorkspace {
-            first: Buffer::fixed(&mut self.first),
-            second: Buffer::fixed(&mut self.second),
+            paths: Buffer::fixed(&mut self.paths),
+            row_scratch: Buffer::fixed(&mut self.row_scratch),
             nodes: Buffer::fixed(&mut self.nodes),
             stack: Buffer::fixed(&mut self.stack),
             states: Buffer::fixed(&mut self.states),
@@ -249,8 +250,8 @@ impl<
 
 /// Exclusive workspace borrowed from [`ProofMemory`].
 pub struct ProofWorkspace<'a> {
-    first: Buffer<'a, usize>,
-    second: Buffer<'a, usize>,
+    paths: Buffer<'a, usize>,
+    row_scratch: Buffer<'a, usize>,
     nodes: Buffer<'a, Expr>,
     stack: Buffer<'a, Task>,
     states: Buffer<'a, Span>,
@@ -261,8 +262,8 @@ pub struct ProofWorkspace<'a> {
 impl ProofWorkspace<'static> {
     pub(super) fn heap() -> Self {
         Self {
-            first: Buffer::heap(),
-            second: Buffer::heap(),
+            paths: Buffer::heap(),
+            row_scratch: Buffer::heap(),
             nodes: Buffer::heap(),
             stack: Buffer::heap(),
             states: Buffer::heap(),
@@ -287,14 +288,59 @@ impl<'a> Proofs<'a> {
     }
 }
 
+fn close_paths(
+    paths: &mut [usize],
+    n: usize,
+    destinations: &mut Buffer<'_, usize>,
+    arena: &mut Arena<'_, '_>,
+    b: &mut Budget,
+) -> Result<(), BuildError> {
+    for k in 0..n {
+        let (before, from_pivot) = paths.split_at_mut(k * n);
+        let (pivot, after) = from_pivot.split_at_mut(n);
+        let looped = arena.star(pivot[k], b)?;
+
+        // Account for finding the outgoing columns and checking each incoming row.
+        b.charge(2 * n as u64)?;
+        destinations.clear();
+        for (j, &suffix) in pivot.iter().enumerate() {
+            if suffix != EMPTY {
+                destinations.push(j, b.limits.dfa_states, Limit::DfaStates)?;
+            }
+        }
+
+        // R_ij becomes R_ij | R_ik (R_kk)* R_kj. Keep the old pivot row
+        // until every other row has used it. Each source reads R_ik before
+        // writing any of its own cells, so no second matrix is necessary.
+        for row in before.chunks_exact_mut(n).chain(after.chunks_exact_mut(n)) {
+            if row[k] == EMPTY {
+                continue;
+            }
+            b.charge(destinations.len() as u64)?;
+            let prefix = arena.concat(row[k], looped, b)?;
+            for &j in &**destinations {
+                let via = arena.concat(prefix, pivot[j], b)?;
+                row[j] = arena.union(row[j], via, b)?;
+            }
+        }
+        b.charge(destinations.len() as u64)?;
+        let prefix = arena.concat(pivot[k], looped, b)?;
+        for &j in &**destinations {
+            let via = arena.concat(prefix, pivot[j], b)?;
+            pivot[j] = arena.union(pivot[j], via, b)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn create<'work>(
     dfa: &Graph<'_>,
     workspace: &'work mut ProofWorkspace<'_>,
     b: &mut Budget,
 ) -> Result<Proofs<'work>, BuildError> {
     let ProofWorkspace {
-        first,
-        second,
+        paths,
+        row_scratch,
         nodes,
         stack,
         states,
@@ -302,19 +348,16 @@ pub(super) fn create<'work>(
     } = workspace;
     let n = dfa.len();
     let cells = n.checked_mul(n).ok_or(BuildError::Overflow)?;
-    first.clear();
-    second.clear();
+    paths.clear();
+    row_scratch.clear();
     nodes.clear();
     states.clear();
     text.clear();
-    first.resize(cells, EMPTY, b.limits.matrix_cells, Limit::MatrixCells)?;
-    second.resize(cells, EMPTY, b.limits.matrix_cells, Limit::MatrixCells)?;
+    paths.resize(cells, EMPTY, b.limits.matrix_cells, Limit::MatrixCells)?;
     let mut arena = Arena { nodes };
     arena.add(Kind::Empty, Some(0), b)?;
     arena.add(Kind::Epsilon, Some(0), b)?;
     let mut literals = [EMPTY; 256];
-    let mut last = &mut first[..];
-    let mut next = &mut second[..];
     for (i, row) in dfa.rows().enumerate() {
         for edge in row.edges {
             b.step()?;
@@ -323,32 +366,28 @@ pub(super) fn create<'work>(
                 literals[byte] = arena.add(Kind::Byte(edge.byte), Some(1), b)?;
             }
             let at = i * n + edge.to;
-            last[at] = arena.union(last[at], literals[byte], b)?;
+            paths[at] = arena.union(paths[at], literals[byte], b)?;
         }
-        last[i * n + i] = arena.union(last[i * n + i], EPSILON, b)?;
+        paths[i * n + i] = arena.union(paths[i * n + i], EPSILON, b)?;
     }
-    for k in 0..n {
-        let looped = arena.star(last[k * n + k], b)?;
-        for i in 0..n {
-            for j in 0..n {
-                b.step()?;
-                let prefix = arena.concat(last[i * n + k], looped, b)?;
-                let via = arena.concat(prefix, last[k * n + j], b)?;
-                next[i * n + j] = arena.union(last[i * n + j], via, b)?;
-            }
-        }
-        core::mem::swap(&mut last, &mut next);
-    }
+    close_paths(paths, n, row_scratch, &mut arena, b)?;
+    // Rendering needs only paths from the start state, always row zero.
+    row_scratch.clear();
+    row_scratch.extend_from_slice(&paths[..n], b.limits.dfa_states, Limit::DfaStates)?;
+    paths.release();
     let mut language = EMPTY;
-    for (i, row) in dfa.rows().enumerate() {
+    for (row, &node) in dfa.rows().zip(row_scratch.iter()) {
         b.step()?;
-        let proof = arena.render(last[i], stack, text, b)?; // start row is always row 0.
+        let proof = arena.render(node, stack, text, b)?;
         states.push(proof, b.limits.dfa_states, Limit::DfaStates)?;
         if row.accept {
-            language = arena.union(language, last[i], b)?;
+            language = arena.union(language, node, b)?;
         }
     }
     let language = arena.render(language, stack, text, b)?;
+    row_scratch.release();
+    nodes.release();
+    stack.release();
     Ok(Proofs {
         states,
         text,

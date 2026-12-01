@@ -3,17 +3,21 @@
 //! This owner attaches only actual accepted MQs. Ordinary application traffic,
 //! original partial cursors and immutable output effects are owned here; real
 //! remote channel/tunnel work remains an explicit external peer coordinator.
+mod drains;
+
 use crate::management;
+use drains::Drains;
 use gnunet_cadet::{peer, service as core};
+use gnunet_resources::{PackedSlot, PackedSlots};
 /// Shared actual kernel Unix credential admission policy.
 pub use gnunet_service_runtime::credentials::UnixAccess;
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
-    clock::{ClockSubscription, RuntimeClock},
+    clock::RuntimeClock,
     framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
-use gnunet_types::{AbsoluteTime, Error as ProtocolError};
+use gnunet_types::{Error as ProtocolError, MonoInstant};
 use gnunet_wire::official::{MessageHeader, cadet::Request};
 use std::{
     fmt,
@@ -22,7 +26,6 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll, Waker},
-    time::Duration,
 };
 use tokio::time::{Instant, Sleep};
 
@@ -217,14 +220,6 @@ struct Stopped<'id> {
     loss: core::Loss<'id>,
     management: Option<management::Report<'id>>,
 }
-#[derive(Clone, Copy)]
-struct Drain<'id> {
-    channel: core::Channel<'id>,
-    expires: AbsoluteTime,
-    hard: Instant,
-}
-// Native local policy, not a field or acknowledgement on the public wire.
-const DESTROY_DRAIN: Duration = Duration::from_secs(120);
 struct Peer<'id> {
     client: core::Client<'id>,
     framed: Framed<Origin<'id>>,
@@ -248,7 +243,7 @@ struct Peer<'id> {
 pub struct Server<'id, 'slots, 'bytes> {
     // Physical owners drop before pure state. Drop also explicitly retires every
     // stream before detaching its original pure source.
-    peers: Vec<Option<Peer<'id>>>,
+    peers: PackedSlots<Peer<'id>>,
     core: core::Service<'id, 'slots, 'bytes>,
     limits: Limits,
     options: ServiceOptions,
@@ -265,14 +260,11 @@ pub struct Server<'id, 'slots, 'bytes> {
     management: Option<management::Limits>,
     next_query: u64,
     management_cursor: usize,
-    drains: Vec<Option<Drain<'id>>>,
-    drain_clock: Box<dyn ClockSubscription>,
-    drain_revision: u64,
-    drain_timer: Option<Pin<Box<Sleep>>>,
+    drains: Drains<'id>,
 }
 impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
-    /// Reserve native metadata before admitting any socket. The caller supplies
-    /// actual identity/configured ACLs/Unix policy and one shared clock domain.
+    /// Set native admission bounds; peer metadata grows with actual connections.
+    /// The caller supplies the configured access policy and shared clock domain.
     pub fn new(
         service: core::Service<'id, 'slots, 'bytes>,
         limits: Limits,
@@ -284,18 +276,8 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             return Err(ProtocolError::InvalidInput.into());
         }
         limits.framing().validate()?;
-        let drain_clock = clock.subscribe()?;
-        let drain_revision = clock.sample()?.revision;
-        let mut drains = Vec::new();
-        drains
-            .try_reserve_exact(service.channel_capacity())
-            .map_err(|_| ProtocolError::Capacity)?;
-        drains.resize(service.channel_capacity(), None);
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| ProtocolError::Capacity)?;
-        peers.resize_with(limits.clients, || None);
+        let drains = Drains::new(service.channel_capacity(), clock.as_ref())?;
+        let peers = PackedSlots::new(limits.clients)?;
         Ok(Self {
             peers,
             core: service,
@@ -315,9 +297,6 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             next_query: 0,
             management_cursor: 0,
             drains,
-            drain_clock,
-            drain_revision,
-            drain_timer: None,
         })
     }
     /// Same original shared clock for an explicit external peer coordinator.
@@ -357,7 +336,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     }
     /// Enumerate only actual currently attached native MQ generations.
     pub fn clients(&self) -> impl Iterator<Item = core::Client<'id>> + '_ {
-        self.peers.iter().flatten().map(|peer| peer.client)
+        self.peers.ordered_from(0).map(|(_, peer)| peer.client)
     }
     /// Current exact local endpoint state; no output/write receipt is created.
     pub fn channel_info(
@@ -395,7 +374,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         if self.management == Some(limits) {
             return Ok(());
         }
-        if self.peers.iter().flatten().any(|p| p.management.is_some()) {
+        if self.peers.values().any(|p| p.management.is_some()) {
             return Err(ProtocolError::WouldBlock);
         }
         self.management = Some(limits);
@@ -405,18 +384,18 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     /// One original query awaiting its actual complete provider capture. Calls
     /// rotate across MQs; another slow query/output cannot own this cursor.
     pub fn pending_management(&mut self) -> Option<management::Query<'id>> {
-        for offset in 0..self.peers.len() {
-            let i = (self.management_cursor + offset) % self.peers.len();
-            if let Some(query) = self.peers[i]
-                .as_ref()
-                .and_then(|p| p.management.as_ref())
-                .and_then(management::Stream::awaiting)
-            {
-                self.management_cursor = (i + 1) % self.peers.len();
-                return Some(query);
-            }
-        }
-        None
+        let start = self.management_cursor;
+        let (slot, query) = self
+            .peers
+            .ordered_from(start)
+            .chain(
+                self.peers
+                    .ordered_from(0)
+                    .take_while(|(slot, _)| slot.offset() < start),
+            )
+            .find_map(|(slot, peer)| Some((slot, peer.management.as_ref()?.awaiting()?)))?;
+        self.management_cursor = slot.after();
+        Some(query)
     }
     /// Bind this exact completed actual snapshot to its original MQ/query. A
     /// stale source or mismatched kind cannot replace a current query or emit END.
@@ -431,8 +410,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         }
         let peer = self
             .peers
-            .iter_mut()
-            .flatten()
+            .values_mut()
             .find(|p| p.client == query.client())
             .ok_or(ProtocolError::StaleGeneration)?;
         peer.management
@@ -450,8 +428,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     ) -> Result<Option<management::Report<'id>>, ProtocolError> {
         let peer = self
             .peers
-            .iter()
-            .flatten()
+            .values()
             .find(|p| p.client == client)
             .ok_or(ProtocolError::StaleGeneration)?;
         Ok(peer
@@ -461,21 +438,18 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     }
     fn accept_management(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         kind: management::Kind,
     ) -> Result<management::Query<'id>, ProtocolError> {
         let limits = self.management.ok_or(ProtocolError::Unsupported)?;
-        let peer = self.peers[index]
-            .as_ref()
-            .ok_or(ProtocolError::StaleGeneration)?;
+        let peer = self.peers.get(slot).ok_or(ProtocolError::StaleGeneration)?;
         if peer.application {
             return Err(ProtocolError::Unsupported);
         }
         if peer.management.is_none()
             && self
                 .peers
-                .iter()
-                .flatten()
+                .values()
                 .filter(|p| p.management.is_some())
                 .count()
                 >= limits.queries
@@ -487,8 +461,9 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             .checked_add(1)
             .ok_or(ProtocolError::Overflow)?;
         let query = management::Query::new(peer.client, serial, kind);
-        let peer = self.peers[index]
-            .as_mut()
+        let peer = self
+            .peers
+            .get_mut(slot)
             .ok_or(ProtocolError::StaleGeneration)?;
         let stream = peer.management.get_or_insert_with(management::Stream::new);
         stream.request(query)?;
@@ -533,10 +508,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             drop(connection);
             return Err(ProtocolError::Closed.into());
         }
-        let Some(index) = self.peers.iter().position(Option::is_none) else {
-            drop(connection);
-            return Err(ProtocolError::Capacity.into());
-        };
+        let entry = self.peers.reserve_entry()?;
         let mut framed = Framed::new(connection, self.limits.framing())?;
         let client = match self.core.attach() {
             Ok(client) => client,
@@ -545,7 +517,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                 return Err(error.into());
             }
         };
-        self.peers[index] = Some(Peer {
+        entry.insert(Peer {
             client,
             framed,
             held: None,
@@ -564,9 +536,10 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         self.changed();
         Ok(Some(client))
     }
-    fn stop_index(&mut self, index: usize) -> Result<Stopped<'id>, Error> {
-        let mut peer = self.peers[index]
-            .take()
+    fn stop_peer(&mut self, slot: PackedSlot) -> Result<Stopped<'id>, Error> {
+        let mut peer = self
+            .peers
+            .remove_retaining_initial_capacity(slot)
             .ok_or(ProtocolError::StaleGeneration)?;
         let management = peer
             .management
@@ -577,21 +550,18 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         self.accept.client_closed();
         self.report.closed = self.report.closed.saturating_add(1);
         let loss = self.core.detach(peer.client)?;
-        for slot in &mut self.drains {
-            if slot.is_some_and(|d| d.channel.client() == peer.client) {
-                *slot = None;
-            }
-        }
+        self.drains.forget_client(peer.client);
+        self.peers.reclaim_sparse_capacity();
         self.changed();
         Ok(Stopped { loss, management })
     }
-    fn close_index(
+    fn close_peer(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         cause: CloseCause,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<core::Loss<'id>, Error> {
-        let stopped = self.stop_index(index)?;
+        let stopped = self.stop_peer(slot)?;
         if let Some(report) = stopped.management {
             observe(Event::Management(management::Event::Stopped(report)));
         }
@@ -604,9 +574,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     /// Official observations from the original application service domain.
     #[must_use]
     pub fn statistics(&self) -> gnunet_cadet::statistics::Snapshot {
-        self.core
-            .statistics()
-            .with_native_clients(self.peers.iter().filter(|p| p.is_some()).count())
+        self.core.statistics().with_native_clients(self.peers.len())
     }
     /// Physically stop one exact original native MQ, then detach it and return
     /// original pending/exposure facts. Useful for explicitly retiring a source
@@ -617,12 +585,12 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         cause: CloseCause,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<core::Loss<'id>, Error> {
-        let index = self
+        let slot = self
             .peers
             .iter()
-            .position(|peer| peer.as_ref().is_some_and(|peer| peer.client == client))
+            .find_map(|(slot, peer)| (peer.client == client).then_some(slot))
             .ok_or(ProtocolError::StaleGeneration)?;
-        self.close_index(index, cause, observe)
+        self.close_peer(slot, cause, observe)
     }
     /// Physically retire all currently accepted MQs without sampling a clock.
     /// Every successful original detach emits its exact Loss. A refused pure
@@ -630,9 +598,10 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     pub fn close_all(&mut self, observe: &mut impl FnMut(Event<'id>)) -> Result<(), Error> {
         self.request_shutdown(ShutdownMode::Immediate);
         let mut first = None;
-        for index in 0..self.peers.len() {
-            if self.peers[index].is_some()
-                && let Err(error) = self.close_index(index, CloseCause::Shutdown, observe)
+        let mut next = 0;
+        while let Some(slot) = self.peers.first_slot_from(next) {
+            next = slot.after();
+            if let Err(error) = self.close_peer(slot, CloseCause::Shutdown, observe)
                 && first.is_none()
             {
                 first = Some(error);
@@ -673,55 +642,47 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         });
         Poll::Ready(Progress::Activity)
     }
-    fn has_destroy_drain(&self, client: core::Client<'id>) -> bool {
-        self.drains.iter().flatten().any(|drain| {
-            drain.channel.client() == client
-                && self
-                    .core
-                    .channel_info(drain.channel)
-                    .is_ok_and(|info| info.draining)
-        })
-    }
-    fn lost_index(
+    fn lost_peer(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         cause: CloseCause,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Error> {
-        let client = self.peers[index]
-            .as_ref()
+        let client = self
+            .peers
+            .get(slot)
             .ok_or(ProtocolError::StaleGeneration)?
             .client;
-        if self.has_destroy_drain(client) {
+        if self.drains.has_client(client, &self.core) {
             self.core.retire_ingress(client)?;
             // Explicit Destroy was accepted before this loss. Preserve those
             // immutable outgoing effects on their existing destination owners;
             // detaching now would discard their final DATA. No new command,
             // source output or replacement MQ is admitted from this row.
-            self.peers[index]
-                .as_mut()
+            self.peers
+                .get_mut(slot)
                 .ok_or(ProtocolError::StaleGeneration)?
                 .retiring = Some(cause);
             self.changed();
             Ok(())
         } else {
-            self.close_index(index, cause, observe).map(|_| ())
+            self.close_peer(slot, cause, observe).map(|_| ())
         }
     }
     fn poll_write(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        let Some(peer) = self.peers[index].as_mut() else {
+        let Some(peer) = self.peers.get_mut(slot) else {
             return Poll::Pending;
         };
         let progress = match peer.framed.poll_write(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => {
                 return Poll::Ready(
-                    self.lost_index(index, CloseCause::Fault(Error::Io(error)), observe)
+                    self.lost_peer(slot, CloseCause::Fault(Error::Io(error)), observe)
                         .map(|_| Progress::Activity),
                 );
             }
@@ -746,8 +707,9 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                     }
                 })
                 .map(|()| None),
-            Origin::Management(output) => self.peers[index]
-                .as_mut()
+            Origin::Management(output) => self
+                .peers
+                .get_mut(slot)
                 .and_then(|p| p.management.as_mut())
                 .ok_or(ProtocolError::StaleGeneration)
                 .and_then(|stream| stream.written(output, progress.bytes, progress.complete))
@@ -755,7 +717,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         };
         let (report, stopped) = match settled {
             Ok(report) => (report, None),
-            Err(reason) => match self.stop_index(index) {
+            Err(reason) => match self.stop_peer(slot) {
                 Ok(stopped) => (None, Some((stopped, reason))),
                 Err(error) => return Poll::Ready(Err(error)),
             },
@@ -790,129 +752,13 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         }
         Poll::Ready(Ok(Progress::Activity))
     }
-    fn destroy_bound(&self) -> Result<(AbsoluteTime, Instant), ProtocolError> {
-        let hard = Instant::now()
-            .checked_add(DESTROY_DRAIN)
-            .ok_or(ProtocolError::Overflow)?;
-        let expires = AbsoluteTime::from_micros(
-            self.clock
-                .sample()?
-                .now
-                .as_micros()
-                .checked_add(120_000_000)
-                .filter(|v| *v != u64::MAX)
-                .ok_or(ProtocolError::Overflow)?,
-        );
-        if Instant::now() >= hard {
-            return Err(ProtocolError::Deadline);
-        }
-        Ok((expires, hard))
-    }
-    fn register_drain(
-        &mut self,
-        channel: core::Channel<'id>,
-        bound: (AbsoluteTime, Instant),
-    ) -> Result<(), ProtocolError> {
-        if self.drains.iter().flatten().any(|d| d.channel == channel) {
-            return Ok(());
-        }
-        // The table was reserved before native admission, one row per pure
-        // channel. Old generations are removed before any subsequent dispatch.
-        let slot = self
-            .drains
-            .iter_mut()
-            .find(|d| d.is_none())
-            .ok_or(ProtocolError::Conflict)?;
-        *slot = Some(Drain {
-            channel,
-            expires: bound.0,
-            hard: bound.1,
-        });
-        Ok(())
-    }
-    fn poll_drains(
-        &mut self,
-        cx: &mut Context<'_>,
-        observe: &mut impl FnMut(Event<'id>),
-    ) -> Result<bool, Error> {
-        if self.drains.iter().all(Option::is_none) {
-            self.drain_timer = None;
-            return Ok(false);
-        }
-        // Native expiry wins before any possibly failing clock provider.
-        let mut native_change = false;
-        for slot in &mut self.drains {
-            let Some(drain) = *slot else {
-                continue;
-            };
-            if !self
-                .core
-                .channel_info(drain.channel)
-                .is_ok_and(|i| i.draining)
-            {
-                *slot = None;
-                native_change = true;
-                continue;
-            }
-            if Instant::now() >= drain.hard {
-                self.core.expire_destroy(drain.channel)?;
-                *slot = None;
-                self.report.destroy_timeouts = self.report.destroy_timeouts.saturating_add(1);
-                observe(Event::DrainExpired(drain.channel));
-                native_change = true;
-            }
-        }
-        if native_change {
-            return Ok(true);
-        }
-        if let Poll::Ready(result) = self.drain_clock.poll_changed(cx, self.drain_revision) {
-            self.drain_revision = result?.revision;
-        }
-        let sample = self.clock.sample()?;
-        self.drain_revision = sample.revision;
-        let mut changed = false;
-        for slot in &mut self.drains {
-            let Some(drain) = *slot else {
-                continue;
-            };
-            if !self
-                .core
-                .channel_info(drain.channel)
-                .is_ok_and(|i| i.draining)
-            {
-                *slot = None;
-                changed = true;
-                continue;
-            }
-            if Instant::now() >= drain.hard || sample.now >= drain.expires {
-                self.core.expire_destroy(drain.channel)?;
-                *slot = None;
-                self.report.destroy_timeouts = self.report.destroy_timeouts.saturating_add(1);
-                observe(Event::DrainExpired(drain.channel));
-                changed = true;
-            }
-        }
-        let target = self.drains.iter().flatten().map(|d| d.hard).min();
-        if let Some(target) = target {
-            let timer = self
-                .drain_timer
-                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(target)));
-            timer.as_mut().reset(target);
-            if timer.as_mut().poll(cx).is_ready() {
-                cx.waker().wake_by_ref();
-            }
-        } else {
-            self.drain_timer = None;
-        }
-        Ok(changed)
-    }
     fn poll_input(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        let Some(peer) = self.peers[index].as_ref() else {
+        let Some(peer) = self.peers.get(slot) else {
             return Poll::Pending;
         };
         let client = peer.client;
@@ -929,16 +775,17 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                 Ok(query) => query,
                 Err(reason) => {
                     return Poll::Ready(
-                        self.close_index(index, CloseCause::Fault(reason.into()), observe)
+                        self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
                             .map(|_| Progress::Activity),
                     );
                 }
             };
             if let Some(kind) = query {
-                match self.accept_management(index, kind) {
+                match self.accept_management(slot, kind) {
                     Ok(query) => {
-                        let peer = self.peers[index]
-                            .as_mut()
+                        let peer = self
+                            .peers
+                            .get_mut(slot)
                             .ok_or(ProtocolError::StaleGeneration)?;
                         peer.framed.release_frame();
                         peer.input_blocked = None;
@@ -948,8 +795,8 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                     }
                     Err(reason @ (ProtocolError::Capacity | ProtocolError::WouldBlock)) => {
                         return Self::mark_blocked(
-                            self.peers[index]
-                                .as_mut()
+                            self.peers
+                                .get_mut(slot)
                                 .ok_or(ProtocolError::StaleGeneration)?,
                             BlockedAt::Input,
                             reason,
@@ -959,27 +806,25 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                     }
                     Err(reason) => {
                         return Poll::Ready(
-                            self.close_index(index, CloseCause::Fault(reason.into()), observe)
+                            self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
                                 .map(|_| Progress::Activity),
                         );
                     }
                 }
             }
-            if self.peers[index]
-                .as_ref()
-                .is_some_and(|p| p.management.is_some())
-            {
+            if self.peers.get(slot).is_some_and(|p| p.management.is_some()) {
                 return Poll::Ready(
-                    self.close_index(
-                        index,
+                    self.close_peer(
+                        slot,
                         CloseCause::Fault(ProtocolError::Unsupported.into()),
                         observe,
                     )
                     .map(|_| Progress::Activity),
                 );
             }
-            let bytes = self.peers[index]
-                .as_ref()
+            let bytes = self
+                .peers
+                .get(slot)
                 .and_then(|p| p.framed.frame())
                 .ok_or(ProtocolError::StaleGeneration)?;
             enum Dispatch<'id> {
@@ -989,25 +834,16 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             }
             let dispatch = match Request::decode(bytes) {
                 Ok(request) => {
-                    // Capture before this original Destroy admission; duplicates
-                    // never replace the first row's targets. No phase renews it.
-                    let bound = if matches!(request, Request::ChannelDestroy { .. }) {
-                        Some(self.destroy_bound()?)
-                    } else {
-                        None
-                    };
-                    match self.core.receive(client, request) {
-                        Ok(event) => {
-                            if let core::Event::ChannelDraining(channel) = event {
-                                self.register_drain(
-                                    channel,
-                                    bound.ok_or(ProtocolError::Conflict)?,
-                                )?;
-                            }
-                            Dispatch::Input(event)
+                    let result = match request {
+                        Request::ChannelDestroy { channel } => {
+                            let bounds = drains::bounds(self.clock.as_ref())?;
+                            self.core.receive_destroy(client, channel, |channel| {
+                                self.drains.insert(channel, bounds)
+                            })
                         }
-                        Err(error) => Dispatch::Refused(error),
-                    }
+                        _ => self.core.receive(client, request),
+                    };
+                    result.map_or_else(Dispatch::Refused, Dispatch::Input)
                 }
                 Err(ProtocolError::Unsupported) if self.options.tolerant => {
                     match MessageHeader::decode(bytes) {
@@ -1021,14 +857,14 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                 Dispatch::Refused(
                     reason @ (ProtocolError::Capacity | ProtocolError::WouldBlock),
                 ) => {
-                    let Some(peer) = self.peers[index].as_mut() else {
+                    let Some(peer) = self.peers.get_mut(slot) else {
                         return Poll::Ready(Err(ProtocolError::StaleGeneration.into()));
                     };
                     return Self::mark_blocked(peer, BlockedAt::Input, reason, observe).map(Ok);
                 }
                 Dispatch::Refused(error) => {
                     return Poll::Ready(
-                        self.close_index(index, CloseCause::Fault(error.into()), observe)
+                        self.close_peer(slot, CloseCause::Fault(error.into()), observe)
                             .map(|_| Progress::Activity),
                     );
                 }
@@ -1044,7 +880,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                     }
                 }
             };
-            let Some(peer) = self.peers[index].as_mut() else {
+            let Some(peer) = self.peers.get_mut(slot) else {
                 return Poll::Ready(Err(ProtocolError::StaleGeneration.into()));
             };
             peer.input_blocked = None;
@@ -1057,17 +893,17 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             observe(event);
             return Poll::Ready(Ok(Progress::Activity));
         }
-        let Some(peer) = self.peers[index].as_mut() else {
+        let Some(peer) = self.peers.get_mut(slot) else {
             return Poll::Pending;
         };
         match peer.framed.poll_read(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(
-                self.lost_index(index, CloseCause::Fault(Error::Io(error)), observe)
+                self.lost_peer(slot, CloseCause::Fault(Error::Io(error)), observe)
                     .map(|_| Progress::Activity),
             ),
             Poll::Ready(Ok(ReadStep::Eof)) => Poll::Ready(
-                self.lost_index(index, CloseCause::Eof, observe)
+                self.lost_peer(slot, CloseCause::Eof, observe)
                     .map(|_| Progress::Activity),
             ),
             Poll::Ready(Ok(ReadStep::Progress { bytes, .. })) => {
@@ -1078,10 +914,10 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     }
     fn poll_output(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        let Some(peer) = self.peers[index].as_mut() else {
+        let Some(peer) = self.peers.get_mut(slot) else {
             return Poll::Pending;
         };
         if let Some((frame, output)) = peer.held.take() {
@@ -1100,7 +936,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                             .map(Ok);
                     }
                     return Poll::Ready(
-                        self.close_index(index, CloseCause::Fault(reason.into()), observe)
+                        self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
                             .map(|_| Progress::Activity),
                     );
                 }
@@ -1110,7 +946,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             return Poll::Pending;
         }
         if peer.management.is_some() {
-            return self.poll_management_output(index, observe);
+            return self.poll_management_output(slot, observe);
         }
         let client = peer.client;
         let needed = match self.core.next_output_len(client) {
@@ -1118,7 +954,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             Ok(None) => return Poll::Pending,
             Err(error) => {
                 return Poll::Ready(
-                    self.close_index(index, CloseCause::Fault(error.into()), observe)
+                    self.close_peer(slot, CloseCause::Fault(error.into()), observe)
                         .map(|_| Progress::Activity),
                 );
             }
@@ -1130,7 +966,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                 return Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok);
             }
             return Poll::Ready(
-                self.close_index(index, CloseCause::Fault(reason.into()), observe)
+                self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
                     .map(|_| Progress::Activity),
             );
         }
@@ -1153,7 +989,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             Err(error) => {
                 drop(OwnedFrame::new(bytes));
                 return Poll::Ready(
-                    self.close_index(index, CloseCause::Fault(error.into()), observe)
+                    self.close_peer(slot, CloseCause::Fault(error.into()), observe)
                         .map(|_| Progress::Activity),
                 );
             }
@@ -1176,7 +1012,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                     Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok)
                 } else {
                     Poll::Ready(
-                        self.close_index(index, CloseCause::Fault(reason.into()), observe)
+                        self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
                             .map(|_| Progress::Activity),
                     )
                 }
@@ -1185,11 +1021,12 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     }
     fn poll_management_output(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        let peer = self.peers[index]
-            .as_mut()
+        let peer = self
+            .peers
+            .get_mut(slot)
             .ok_or(ProtocolError::StaleGeneration)?;
         let stream = peer
             .management
@@ -1204,7 +1041,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                 return Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok);
             }
             return Poll::Ready(
-                self.close_index(index, CloseCause::Fault(reason.into()), observe)
+                self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
                     .map(|_| Progress::Activity),
             );
         }
@@ -1235,7 +1072,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                     Self::mark_blocked(peer, BlockedAt::Output, reason, observe).map(Ok)
                 } else {
                     Poll::Ready(
-                        self.close_index(index, CloseCause::Fault(reason.into()), observe)
+                        self.close_peer(slot, CloseCause::Fault(reason.into()), observe)
                             .map(|_| Progress::Activity),
                     )
                 }
@@ -1245,28 +1082,29 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     fn poll_peer(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        let Some(peer) = &self.peers[index] else {
+        let Some(peer) = self.peers.get(slot) else {
             return Poll::Pending;
         };
         if self.shutdown == Some(ShutdownMode::Immediate) {
             return Poll::Ready(
-                self.close_index(index, CloseCause::Shutdown, observe)
+                self.close_peer(slot, CloseCause::Shutdown, observe)
                     .map(|_| Progress::Activity),
             );
         }
         if peer.retiring.is_some() {
-            if self.has_destroy_drain(peer.client) {
+            if self.drains.has_client(peer.client, &self.core) {
                 return Poll::Pending;
             }
-            let cause = self.peers[index]
-                .as_mut()
+            let cause = self
+                .peers
+                .get_mut(slot)
                 .and_then(|peer| peer.retiring.take())
                 .ok_or(ProtocolError::StaleGeneration)?;
             return Poll::Ready(
-                self.close_index(index, cause, observe)
+                self.close_peer(slot, cause, observe)
                     .map(|_| Progress::Activity),
             );
         }
@@ -1274,14 +1112,38 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         for offset in 0..3 {
             let class = (cursor + offset) % 3;
             let result = match class {
-                0 => self.poll_write(cx, index, observe),
-                1 => self.poll_input(cx, index, observe),
-                _ => self.poll_output(index, observe),
+                0 => self.poll_write(cx, slot, observe),
+                1 => self.poll_input(cx, slot, observe),
+                _ => self.poll_output(slot, observe),
             };
             if result.is_ready() {
-                if let Some(peer) = self.peers[index].as_mut() {
+                if let Some(peer) = self.peers.get_mut(slot) {
                     peer.cursor = (class + 1) % 3;
                 }
+                return result;
+            }
+        }
+        Poll::Pending
+    }
+    fn poll_peers(
+        &mut self,
+        cx: &mut Context<'_>,
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Poll<Result<Progress, Error>> {
+        let mut next = self.cursor;
+        for _ in 0..self.peers.len() {
+            // Packed rows can move on removal; the original slot order cannot.
+            let Some(slot) = self
+                .peers
+                .first_slot_from(next)
+                .or_else(|| self.peers.first_slot_from(0))
+            else {
+                break;
+            };
+            next = slot.after();
+            let result = self.poll_peer(cx, slot, observe);
+            if result.is_ready() {
+                self.cursor = next;
                 return result;
             }
         }
@@ -1293,8 +1155,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         listeners: &[Listener<'_>],
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        if self.shutdown.is_some() || !self.accept.ready() || self.peers.iter().all(Option::is_some)
-        {
+        if self.shutdown.is_some() || !self.accept.ready() || self.peers.is_full() {
             return Poll::Pending;
         }
         for offset in 0..listeners.len() {
@@ -1336,11 +1197,17 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
         self.wake = Some(cx.waker().clone());
-        if self.shutdown.is_some() && self.peers.iter().all(Option::is_none) {
+        if self.shutdown.is_some() && self.peers.is_empty() {
             self.wait = None;
             return Poll::Ready(Ok(Progress::Stopped));
         }
-        if self.poll_drains(cx, observe)? {
+        if self
+            .drains
+            .poll(cx, &mut self.core, self.clock.as_ref(), |channel| {
+                self.report.destroy_timeouts = self.report.destroy_timeouts.saturating_add(1);
+                observe(Event::DrainExpired(channel));
+            })?
+        {
             return Poll::Ready(Ok(Progress::Activity));
         }
         for offset in 0..3 {
@@ -1354,19 +1221,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
                     Ok(None) | Err(ProtocolError::Capacity) => Poll::Pending,
                     Err(error) => Poll::Ready(Err(error.into())),
                 },
-                1 => {
-                    let mut ready = Poll::Pending;
-                    for offset in 0..self.peers.len() {
-                        let index = (self.cursor + offset) % self.peers.len();
-                        let result = self.poll_peer(cx, index, observe);
-                        if result.is_ready() {
-                            self.cursor = (index + 1) % self.peers.len();
-                            ready = result;
-                            break;
-                        }
-                    }
-                    ready
-                }
+                1 => self.poll_peers(cx, observe),
                 2 => self.poll_accept(cx, listeners, observe),
                 _ => Poll::Pending,
             };
@@ -1491,15 +1346,15 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
     ) -> Option<core::Sending<'id, '_>> {
         self.core.next_send_where(eligible)
     }
-    /// Associate only the actual peer copy of the same original bytes and claim.
-    pub fn send_admitted<'peer>(
+    /// Transfer the original retained payload into its bound peer owner.
+    pub fn admit_send<'peer>(
         &mut self,
         effect: core::Send<'id>,
         binding: core::Binding<'id, 'peer>,
-        owner: &peer::ChannelOwner<'peer, '_, '_>,
-        send: peer::Send<'peer>,
+        owner: &mut peer::ChannelOwner<'peer, '_, '_>,
+        now: MonoInstant,
     ) -> Result<core::Admitted<'id, 'peer>, ProtocolError> {
-        let result = self.core.send_admitted(effect, binding, owner, send);
+        let result = self.core.admit_send(effect, binding, owner, now);
         if result.is_ok() {
             self.changed();
         }
@@ -1517,7 +1372,7 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
         }
         result
     }
-    /// Copy/handoff one actual peer in-order delivery to its original MQ.
+    /// Transfer one original peer in-order delivery to its MQ.
     pub fn receive_peer<'peer>(
         &mut self,
         binding: core::Binding<'id, 'peer>,
@@ -1585,11 +1440,11 @@ impl<'id, 'slots, 'bytes> Server<'id, 'slots, 'bytes> {
 impl Drop for Server<'_, '_, '_> {
     fn drop(&mut self) {
         // Retire every original physical cursor before any pure source loss.
-        for peer in self.peers.iter_mut().flatten() {
+        for peer in self.peers.values_mut() {
             peer.framed.retire();
             drop(peer.held.take());
         }
-        for peer in self.peers.iter_mut().filter_map(Option::take) {
+        for (_, peer) in self.peers.ordered_from(0) {
             let _original_detach = self.core.detach(peer.client);
         }
         // Explicit shutdown/close is required to observe each original Loss and

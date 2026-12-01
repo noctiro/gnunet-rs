@@ -1,6 +1,7 @@
 //! Caller-driven native NSE host over the original CORE and PILS clients.
 //! Protocol, history, proof and lease authority remain in the pure NSE owner.
 #![forbid(unsafe_code)]
+mod egress;
 mod histogram;
 /// Actual raw8 proof persistence, OS fencing and explicit unknown recovery.
 pub mod proof;
@@ -8,17 +9,16 @@ pub mod proof;
 pub mod startup;
 /// Injected source-independent statistics driver/factory ports.
 pub mod statistics;
+mod subscribers;
 #[cfg(test)]
 mod test_support;
+use egress::Egress;
 use gnunet_client_host::EndpointSource;
 use gnunet_core_client_host::{self as core, Client as CoreClient};
 use gnunet_crypto::pow;
 /// Original NSE domain statistics snapshot and exact ordinary metric names.
 pub use gnunet_nse::metrics::{METRIC_NAMES, Metrics};
-use gnunet_nse::owner::{
-    self as pure, Alarm, Notification, PersistRequest, Retirement, Service, SignRequest,
-    Transmission,
-};
+use gnunet_nse::owner::{self as pure, Alarm, PersistRequest, Retirement, Service, SignRequest};
 use gnunet_pils::{
     HelloLimits, Profile,
     client::{self as pc, KeyTarget},
@@ -27,16 +27,15 @@ use gnunet_pils_host::client::{self as pils, Client as PilsClient};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, Deadline, RuntimeClock},
-    connection::Connection,
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::Budget,
     service::{Listener, PeerAddress, ServiceOptions},
 };
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{
     self,
     core::{ClassOrder, Direction},
-    nse::{self, flood},
+    nse::flood,
 };
 use std::{
     future::{Future, poll_fn},
@@ -45,6 +44,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use subscribers::{Event as SubscriberEvent, Subscribers};
 use tokio::time::{Instant, Sleep};
 const NSE_TYPES: [u16; 1] = [official::message_type::NSE_P2P_FLOOD.value()];
 /// Explicit finite resource and CPU slices; protocol defaults remain15/1h/5ms.
@@ -243,22 +243,11 @@ pub enum Progress {
 #[derive(Clone, Copy)]
 struct Peer<'a> {
     core: core::Peer<'a>,
-    epoch: core::ConnectionEpoch<'a>,
     nse: pure::PeerId<'a>,
 }
 struct Sign<'a> {
     request: SignRequest<'a>,
     operation: pc::OperationId<'a>,
-}
-struct Send<'a> {
-    request: Transmission<'a>,
-    operation: core::SendId<'a>,
-    epoch: core::ConnectionEpoch<'a>,
-}
-struct Subscriber<'a> {
-    framed: Framed<Notification<'a>>,
-    id: Option<pure::SubscriberId<'a>>,
-    refresh: bool,
 }
 struct NoRandom;
 impl pure::Random for NoRandom {
@@ -287,20 +276,17 @@ pub struct Host<'a, const P: usize = 64, const S: usize = 32> {
     unix: UnixAccess,
     peers: Vec<Peer<'a>>,
     signs: Vec<Sign<'a>>,
-    sends: Vec<Send<'a>>,
-    subscribers: Vec<Option<Subscriber<'a>>>,
+    egress: Egress<'a, P>,
+    subscribers: Subscribers<'a>,
     pils_identity: Option<pc::Identity<'a>>,
-    core_local: Option<(core::ConnectionEpoch<'a>, core::Peer<'a>)>,
+    core_local: Option<core::Peer<'a>>,
     barrier: Option<Retirement<'a>>,
     waiting_sign: Option<SignRequest<'a>>,
-    waiting_send: Option<Transmission<'a>>,
     alarm: Option<Alarm<'a>>,
     sleep: Option<Pin<Box<Deadline>>>,
     wait: Option<Pin<Box<Sleep>>>,
-    notification_bytes: Option<Vec<u8>>,
     cursor: usize,
     yield_due: bool,
-    subscriber_cursor: usize,
     listener_cursor: usize,
     accept: AcceptState,
     closed: bool,
@@ -312,14 +298,10 @@ fn reserve<T>(capacity: usize) -> Result<Vec<T>, ProtocolError> {
         .map_err(|_| ProtocolError::Capacity)?;
     Ok(v)
 }
-fn bytes(len: usize) -> Result<Vec<u8>, ProtocolError> {
-    let mut v = reserve(len)?;
-    v.resize(len, 0);
-    Ok(v)
-}
 impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
-    /// Reserve native owners and heap scratch exactly once. Sources must explicitly
-    /// share the supplied clock; no lookup, background task or application I/O occurs.
+    /// Initialize the bounded runtime and proof scratch. Subscriber storage grows on
+    /// admission. Sources must share the supplied clock; no lookup, background task
+    /// or application I/O occurs.
     pub fn new(
         instances: Instances<'a>,
         ports: Ports,
@@ -418,8 +400,6 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 maximum_addresses: 128,
             },
         )?;
-        let mut subscribers = reserve(limits.subscribers)?;
-        subscribers.resize_with(limits.subscribers, || None);
         Ok(Self {
             core,
             pils,
@@ -439,20 +419,17 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             unix,
             peers: reserve(limits.peers)?,
             signs: reserve(P)?,
-            sends: reserve(P)?,
-            subscribers,
+            egress: Egress::new()?,
+            subscribers: Subscribers::new(limits.subscribers)?,
             pils_identity: None,
             core_local: None,
             barrier,
             waiting_sign: None,
-            waiting_send: None,
             alarm: None,
             sleep: None,
             wait: None,
-            notification_bytes: Some(bytes(nse::ESTIMATE_LEN)?),
             cursor: 0,
             yield_due: true,
-            subscriber_cursor: 0,
             listener_cursor: 0,
             accept: AcceptState::default(),
             closed: false,
@@ -469,14 +446,15 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
     pub fn peer_count(&self) -> usize {
         self.service.peer_count()
     }
-    /// Current original native operation counts and selected absolute alarm.
+    /// Counts of submitted signatures and sends, pending signing and send
+    /// work, and the selected absolute alarm.
     #[must_use]
     pub fn pending_effects(&self) -> (usize, usize, bool, bool, Option<u64>) {
         (
             self.signs.len(),
-            self.sends.len(),
+            self.egress.len(),
             self.waiting_sign.is_some(),
-            self.waiting_send.is_some(),
+            self.service.has_transmission(),
             self.alarm.map(|a| a.deadline()),
         )
     }
@@ -539,12 +517,8 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         self.sleep = None;
         Ok(())
     }
-    fn close_subscriber(&mut self, index: usize) {
-        if let Some(mut sub) = self.subscribers[index].take() {
-            sub.framed.retire();
-            if let Some(id) = sub.id {
-                let _retired = self.service.unsubscribe(id);
-            }
+    fn close_subscribers(&mut self) {
+        if self.subscribers.close_all(&mut self.service) {
             self.accept.client_closed();
         }
     }
@@ -578,13 +552,10 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             }
         }
         self.cancel_signs(None)?;
-        for i in 0..self.subscribers.len() {
-            self.close_subscriber(i);
-        }
+        self.close_subscribers();
         self.service.core_lost();
         self.peers.clear();
         self.core_local = None;
-        self.waiting_send = None;
         self.waiting_sign = None;
         self.alarm = None;
         self.sleep = None;
@@ -594,7 +565,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         if self.backend_fault || !self.store.quiescent()? {
             return Ok(None);
         }
-        let (Some(identity), Some((_, local)), Some(barrier)) =
+        let (Some(identity), Some(local), Some(barrier)) =
             (self.pils_identity, self.core_local, self.barrier.as_ref())
         else {
             return Ok(None);
@@ -615,22 +586,17 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         epoch: core::ConnectionEpoch<'a>,
         peer: core::Peer<'a>,
     ) -> Result<(), Error> {
+        if peer.epoch() != epoch {
+            return Err(ProtocolError::Stale.into());
+        }
         if self.peers.len() >= self.limits.peers {
             return Err(ProtocolError::Capacity.into());
         }
-        if self
-            .peers
-            .iter()
-            .any(|p| p.core == peer && p.epoch == epoch)
-        {
+        if self.peers.iter().any(|p| p.core == peer) {
             return Err(ProtocolError::Conflict.into());
         }
         let nse = self.service.connect_peer(peer.identity().0)?;
-        self.peers.push(Peer {
-            core: peer,
-            epoch,
-            nse,
-        });
+        self.peers.push(Peer { core: peer, nse });
         Ok(())
     }
     fn handle_core(&mut self, progress: core::Progress<'a>, now: u64) -> Result<Progress, Error> {
@@ -644,7 +610,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                         self.retire_identity()?;
                         return Ok(Progress::Retired);
                     }
-                    self.core_local = Some((epoch, local));
+                    self.core_local = Some(local);
                     self.connect_peer(epoch, local)?;
                 }
                 core::Inbound::Connected(peer) => self.connect_peer(epoch, peer)?,
@@ -652,7 +618,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                     if let Some(i) = self
                         .peers
                         .iter()
-                        .position(|p| p.core == peer && p.epoch == epoch)
+                        .position(|p| p.core == peer && p.core.epoch() == epoch)
                     {
                         let p = self.peers.remove(i);
                         self.cancel_signs(Some(p.nse))?;
@@ -668,7 +634,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                     if let Some(p) = self
                         .peers
                         .iter()
-                        .find(|p| p.core == peer && p.epoch == epoch)
+                        .find(|p| p.core == peer && p.core.epoch() == epoch)
                     {
                         let bytes = bytes.as_ref();
                         if let Some(histogram) = self.histogram.as_mut()
@@ -709,26 +675,13 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 _ => {}
             },
             core::Progress::Finished {
-                epoch,
-                send,
-                completion,
-                ..
+                send, completion, ..
             } => {
-                if let Some(i) = self
-                    .sends
-                    .iter()
-                    .position(|s| s.operation == send && s.epoch == epoch)
+                if self
+                    .egress
+                    .finish(&mut self.service, send, completion.outcome)?
                 {
-                    let s = self.sends.remove(i);
-                    if completion.outcome == core::SendOutcome::Written {
-                        match self.service.transmitted(&s.request) {
-                            Ok(()) => {
-                                self.report.submissions = self.report.submissions.saturating_add(1)
-                            }
-                            Err(ProtocolError::Stale) => {}
-                            Err(e) => return Err(e.into()),
-                        }
-                    }
+                    self.report.submissions = self.report.submissions.saturating_add(1);
                 }
             }
             core::Progress::Lost { .. } => {
@@ -737,7 +690,6 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 self.service.core_lost();
                 self.peers.clear();
                 self.core_local = None;
-                self.waiting_send = None;
                 self.alarm = None;
                 self.sleep = None;
             }
@@ -747,7 +699,6 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 self.service.core_lost();
                 self.peers.clear();
                 self.core_local = None;
-                self.waiting_send = None;
             }
             core::Progress::Closed => return Err(ProtocolError::Closed.into()),
             _ => {}
@@ -764,7 +715,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 if changed
                     || self
                         .core_local
-                        .is_some_and(|(_, p)| p.identity().0 != *identity.peer().as_bytes())
+                        .is_some_and(|p| p.identity().0 != *identity.peer().as_bytes())
                 {
                     self.retire_identity()?;
                     return Ok(Progress::Retired);
@@ -831,104 +782,22 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             Poll::Pending => Poll::Pending,
         }
     }
-    fn subscriber_frame(&mut self, index: usize) -> Result<(), Error> {
-        let sub = self.subscribers[index]
-            .as_mut()
-            .ok_or(ProtocolError::Stale)?;
-        let frame = sub.framed.frame().ok_or(ProtocolError::NotReady)?;
-        let valid = nse::decode_start(frame);
-        if valid.is_err() {
-            let unknown = official::Frame::decode(frame)?.header().message_type()
-                != official::message_type::NSE_START;
-            if self.options.tolerant && unknown {
-                let _released = sub.framed.release_frame();
-                return Ok(());
-            }
-            return Err(ProtocolError::Malformed.into());
-        }
-        if let Some(id) = sub.id {
-            if sub.framed.queued_frames() == 0 {
-                self.service.unsubscribe(id)?;
-                sub.id = Some(self.service.subscribe(frame)?);
-            } else {
-                sub.refresh = true;
-            }
-        } else {
-            sub.id = Some(self.service.subscribe(frame)?);
-        }
-        if !sub.framed.release_frame() {
-            return Err(ProtocolError::NotReady.into());
-        }
-        Ok(())
-    }
     fn poll_subscribers(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
-        let len = self.subscribers.len();
-        for offset in 0..len {
-            let i = (self.subscriber_cursor + offset) % len;
-            if self.subscribers[i].is_none() {
-                continue;
-            }
-            if self.subscribers[i]
-                .as_ref()
-                .is_some_and(|s| s.framed.frame().is_some())
-            {
-                if self.subscriber_frame(i).is_err() {
-                    self.close_subscriber(i);
-                    return Poll::Ready(Ok(Progress::SubscriberClosed));
-                }
-                self.subscriber_cursor = (i + 1) % len;
-                return Poll::Ready(Ok(Progress::Activity));
-            }
-            let write = self.subscribers[i]
-                .as_mut()
-                .ok_or(ProtocolError::Stale)?
-                .framed
-                .poll_write(cx);
-            match write {
-                Poll::Ready(Ok(p)) => {
-                    if p.complete {
-                        self.service.notified(&p.origin)?;
-                        self.report.estimates = self.report.estimates.saturating_add(1);
-                        let sub = self.subscribers[i].as_mut().ok_or(ProtocolError::Stale)?;
-                        if sub.refresh {
-                            if let Some(id) = sub.id {
-                                self.service.unsubscribe(id)?;
-                            }
-                            sub.id = Some(self.service.subscribe(&[0, 4, 1, 65])?);
-                            sub.refresh = false;
-                        }
+        self.subscribers
+            .poll(cx, &mut self.service, self.options.tolerant)
+            .map(|result| {
+                Ok(match result? {
+                    SubscriberEvent::Activity => Progress::Activity,
+                    SubscriberEvent::Closed => {
+                        self.accept.client_closed();
+                        Progress::SubscriberClosed
                     }
-                    self.subscriber_cursor = (i + 1) % len;
-                    return Poll::Ready(Ok(if p.complete {
+                    SubscriberEvent::EstimateWritten => {
+                        self.report.estimates = self.report.estimates.saturating_add(1);
                         Progress::EstimateWritten
-                    } else {
-                        Progress::Activity
-                    }));
-                }
-                Poll::Ready(Err(_)) => {
-                    self.close_subscriber(i);
-                    return Poll::Ready(Ok(Progress::SubscriberClosed));
-                }
-                Poll::Pending => {}
-            }
-            match self.subscribers[i]
-                .as_mut()
-                .ok_or(ProtocolError::Stale)?
-                .framed
-                .poll_read(cx)
-            {
-                Poll::Ready(Ok(ReadStep::Eof)) | Poll::Ready(Err(_)) => {
-                    self.close_subscriber(i);
-                    return Poll::Ready(Ok(Progress::SubscriberClosed));
-                }
-                Poll::Ready(Ok(_)) => {
-                    self.subscriber_cursor = (i + 1) % len;
-                    return Poll::Ready(Ok(Progress::Activity));
-                }
-                Poll::Pending => {}
-            }
-        }
-        Poll::Pending
+                    }
+                })
+            })
     }
     /// Admit one actual canonically initialized stream. Original diagnostics are
     /// observed first; ACL/kernel credentials and all framing allocation precede
@@ -956,12 +825,8 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 self.report.rejected = self.report.rejected.saturating_add(1);
                 return Ok(false);
             }
-            let slot = self
-                .subscribers
-                .iter()
-                .position(Option::is_none)
-                .ok_or(ProtocolError::Capacity)?;
-            self.attach(slot, connection)?;
+            self.subscribers
+                .attach(connection, self.limits.io_slice_bytes)?;
             self.report.accepted = self.report.accepted.saturating_add(1);
             Ok(true)
         })();
@@ -979,7 +844,7 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         if !self.accept.ready() {
             return Poll::Pending;
         }
-        if self.subscribers.iter().all(Option::is_some) {
+        if self.subscribers.is_full() {
             return Poll::Pending;
         }
         for offset in 0..listeners.len() {
@@ -1004,52 +869,6 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         }
         Poll::Pending
     }
-    fn attach(&mut self, index: usize, connection: Connection) -> Result<(), Error> {
-        let mut framed = Framed::new(
-            connection,
-            FrameLimits {
-                frame_bytes: nse::ESTIMATE_LEN,
-                ordinary: Budget {
-                    frames: 1,
-                    bytes: nse::ESTIMATE_LEN,
-                },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: self.limits.io_slice_bytes,
-            },
-        )?;
-        framed.reserve(nse::ESTIMATE_LEN, Class::Ordinary)?;
-        self.subscribers[index] = Some(Subscriber {
-            framed,
-            id: None,
-            refresh: false,
-        });
-        Ok(())
-    }
-    fn notification(&mut self, now: u64) -> Result<bool, Error> {
-        if self.notification_bytes.is_none() {
-            self.notification_bytes = Some(bytes(nse::ESTIMATE_LEN)?);
-        }
-        let Some(notification) = self.service.next_notification(now)? else {
-            return Ok(false);
-        };
-        let sub = self
-            .subscribers
-            .iter_mut()
-            .flatten()
-            .find(|s| s.id == Some(notification.subscriber()))
-            .ok_or(ProtocolError::Stale)?;
-        let mut output = self
-            .notification_bytes
-            .take()
-            .ok_or(ProtocolError::NotReady)?;
-        let n = notification.encode(&mut output)?;
-        output.truncate(n);
-        sub.framed
-            .enqueue_owned(OwnedFrame::new(output), notification, Class::Ordinary)
-            .map_err(|r| r.reason)?;
-        Ok(true)
-    }
     fn effects(&mut self, now: u64, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
         match self.activate(now) {
             Ok(Some(progress)) => return Poll::Ready(Ok(progress)),
@@ -1061,7 +880,11 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
             }
             Err(error) => return Poll::Ready(Err(error)),
         }
-        if self.notification(now)? {
+        if self
+            .service
+            .admit_notification(now, |notification| self.subscribers.queue(notification))?
+            .is_some()
+        {
             return Poll::Ready(Ok(Progress::Activity));
         }
         if self.service.identity().is_none() {
@@ -1105,39 +928,11 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
                 Err(error) => return Poll::Ready(Err(error.into())),
             }
         }
-        if self.waiting_send.is_none() && self.sends.len() < P {
-            self.waiting_send = self.service.next_transmission()?;
-        }
-        if let Some(request) = self.waiting_send {
-            if let Some(peer) = self.peers.iter().find(|p| p.nse == request.peer()) {
-                let mut output = bytes(flood::MESSAGE_LEN)?;
-                let n = request.encode(&mut output)?;
-                output.truncate(n);
-                let message = core::Message::try_from_owned(output).map_err(|r| r.reason)?;
-                match self.core.send(peer.core, 0, u64::MAX, message) {
-                    Ok(operation) => {
-                        self.sends.push(Send {
-                            request,
-                            operation,
-                            epoch: peer.epoch,
-                        });
-                        self.waiting_send = None;
-                        // The actual original CORE SendId/source is retained.
-                        // Count this local admission once; later whole writes
-                        // and loss remain independent original observations.
-                        let _observed = self.service.transmission_admitted(&request);
-                        return Poll::Ready(Ok(Progress::Activity));
-                    }
-                    Err(r)
-                        if matches!(
-                            r.reason,
-                            ProtocolError::Capacity | ProtocolError::WouldBlock
-                        ) => {}
-                    Err(r) => return Poll::Ready(Err(r.reason.into())),
-                }
-            } else {
-                self.waiting_send = None;
-            }
+        if self
+            .egress
+            .offer(&mut self.service, &mut self.core, &self.peers)?
+        {
+            return Poll::Ready(Ok(Progress::Activity));
         }
         if let Some(request) = self.service.work_request() {
             let progress =
@@ -1216,15 +1011,14 @@ impl<'a, const P: usize, const S: usize> Host<'a, P, S> {
         }
         let core_closed = self.core.close();
         let _pils = self.pils.close();
-        for i in 0..self.subscribers.len() {
-            self.close_subscriber(i);
-        }
+        self.close_subscribers();
         self.subscription = None;
         self.sleep = None;
         self.wait = None;
         // Permanent closure is set before a fallible flush, so Drop cannot replay
         // a failed original native commit after this close attempt returns.
         self.closed = true;
+        self.egress.close();
         let flush = (|| {
             if self.backend_fault {
                 return Ok(());

@@ -6,9 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = []
-alloc = ["gnunet-regex/alloc"]
+alloc = ["dep:gnunet-resources", "gnunet-regex/alloc"]
 [dependencies]
 gnunet-regex.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-crypto.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

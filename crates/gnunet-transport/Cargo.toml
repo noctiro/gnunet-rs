@@ -7,13 +7,14 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["zeroize/alloc", "dep:gnunet-nat"]
+alloc = ["zeroize/alloc", "gnunet-wire/shared-frame", "dep:gnunet-nat", "dep:gnunet-resources"]
 
 [dependencies]
 zeroize.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-nat = { workspace = true, optional = true }
+gnunet-resources = { workspace = true, optional = true, features = ["alloc"] }
 gnunet-crypto.workspace = true
 gnunet-client.workspace = true
 gnunet-hello.workspace = true

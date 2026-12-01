@@ -9,12 +9,13 @@ license.workspace = true
 default = []
 
 [dependencies]
-gnunet-wire.workspace = true
+gnunet-wire = { workspace = true, features = ["shared-frame"] }
 zeroize = { workspace = true, features = ["alloc"] }
 gnunet-native.workspace = true
 gnunet-config.workspace = true
 gnunet-types.workspace = true
 gnunet-crypto.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "signal", "io-util", "sync"] }
 socket2.workspace = true
 

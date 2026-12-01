@@ -7,17 +7,21 @@
 use super::{
     LocalDeliveryMetadata, PeerProgress, PeerRouter, PeerShutdown, ProviderFailure, RouteAdmission,
 };
-use gnunet_cadet_host::{Channel, Client, Error, Loss, LossCause, Received, Step, Transmit};
+use gnunet_cadet_host::{
+    Channel, Client, Delivery, Error, Loss, LossCause, Received, Step, Transmit,
+};
 use gnunet_crypto::hash512;
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
-    framing::OwnedFrame,
+    framing::{OwnedFrame, ReceiveLayout, ReceiveStorage},
 };
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{
     AbsoluteTime, Frames,
-    fs::{BlockType, SEARCH_LOOPBACK_ONLY, Search},
-    fs_cadet::{PORT_LABEL, QUERY_BYTES, Query, Reply},
+    cadet::DATA_PREFIX,
+    fs::{BlockType, CLIENT_PUT_PREFIX, SEARCH_LOOPBACK_ONLY, Search},
+    fs_cadet::{PORT_LABEL, QUERY_BYTES, Query, REPLY_PREFIX, Reply},
+    message_type::CADET_LOCAL_DATA,
 };
 use std::{
     future::Future,
@@ -28,6 +32,12 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+
+const DATA_HEADROOM: usize = CLIENT_PUT_PREFIX.saturating_sub(DATA_PREFIX + REPLY_PREFIX);
+const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
+    message_type: CADET_LOCAL_DATA,
+    headroom: DATA_HEADROOM,
+}]);
 
 /// Explicit local route bounds. CADET's own supplied native limits bound each
 /// packet and all original channel slots; no whole-file buffer is allocated.
@@ -79,14 +89,22 @@ pub struct Report<'id> {
     pub last_retirement: Option<Retirement<'id>>,
 }
 
-struct Packet<'id> {
-    original: Received<'id>,
-    /// One matching complete inner frame within original.messages().
-    candidate: Option<Range<usize>>,
-    /// False only while a matching original result awaits consumer capacity.
-    processed: bool,
-    /// An actual source loss retires its receipt, but not already observed data.
-    needs_ack: bool,
+struct ObservedReply {
+    frame: OwnedFrame,
+    metadata: LocalDeliveryMetadata,
+    /// Still relative to the envelope if compacting it ran out of memory.
+    selection: Option<Range<usize>>,
+}
+impl ObservedReply {
+    fn compact(&mut self) -> Result<(), ProtocolError> {
+        if let Some(range) = &self.selection {
+            // A retained reply should cost no more than its eventual local PUT.
+            let limit = range.len() - REPLY_PREFIX + CLIENT_PUT_PREFIX;
+            self.frame.retain_range(range.clone(), limit)?;
+            self.selection = None;
+        }
+        Ok(())
+    }
 }
 struct Route<'id> {
     serial: u64,
@@ -96,7 +114,8 @@ struct Route<'id> {
     channel: Option<Channel<'id>>,
     query_write: Option<Transmit<'id>>,
     metadata: Option<LocalDeliveryMetadata>,
-    packet: Option<Packet<'id>>,
+    reply: Option<ObservedReply>,
+    receipt: Option<Delivery<'id>>,
     destroy: Option<Transmit<'id>>,
     deadline: Option<Deadline>,
     // Captured before the fallible source-clock deadline registration. Neither
@@ -107,17 +126,13 @@ struct Route<'id> {
 }
 impl Route<'_> {
     fn positive(&self) -> bool {
-        self.active
-            && self
-                .packet
-                .as_ref()
-                .is_some_and(|packet| packet.candidate.is_some())
+        self.reply.is_some()
     }
     fn native_debt(&self) -> bool {
         self.channel.is_some()
             || self.query_write.is_some()
             || self.destroy.is_some()
-            || self.packet.as_ref().is_some_and(|packet| packet.needs_ack)
+            || self.receipt.is_some()
     }
     fn needs_hard_bound(&self) -> bool {
         if self.active {
@@ -132,33 +147,25 @@ impl Route<'_> {
         self.active = false;
         self.end_pending = notify;
         self.deadline = None;
-        if let Some(packet) = &mut self.packet {
-            packet.candidate = None;
-            packet.processed = true;
-        }
+        self.reply = None;
     }
     fn channel_retired(&mut self) {
         self.channel = None;
         self.query_write = None;
         self.destroy = None;
         self.deadline = None;
-        if self.active
-            && let Some(packet) = &mut self.packet
-            && packet.candidate.is_some()
-        {
-            // Preserve an actual positive observed before EOF/destruction while
-            // its consumer was blocked. The old processing token is now stale.
-            packet.needs_ack = false;
-        } else {
+        self.receipt = None;
+        // Preserve a positive observed before EOF/destruction while its
+        // consumer was blocked. The old receipt is now stale.
+        if !self.positive() {
             self.end(self.active || self.end_pending);
-            self.packet = None;
         }
     }
 }
 
-/// Caller-driven direct CADET PeerRouter. At most Limits.routes original packet
-/// buffers are retained, each bounded by the native Client's frame_bytes. A
-/// matching result remains original raw application bytes until handed off.
+/// Caller-driven direct CADET PeerRouter. Each route can retain one matching
+/// application frame bounded by the native CADET frame limit. A processing
+/// receipt can outlive the bytes it acknowledges.
 pub struct Router<'id, 'slots> {
     client: Client<'id, 'slots>,
     clock: Arc<dyn RuntimeClock>,
@@ -196,7 +203,7 @@ impl<'id, 'slots> Router<'id, 'slots> {
             .map_err(|_| ProtocolError::Capacity)?;
         let clock = client.clock();
         Ok(Self {
-            client,
+            client: client.with_receive_storage(RECEIVE_STORAGE),
             clock,
             port: hash512(PORT_LABEL),
             limits,
@@ -219,16 +226,7 @@ impl<'id, 'slots> Router<'id, 'slots> {
     /// Reading this count performs no IO and grants no application credit.
     #[must_use]
     pub fn retained_results(&self) -> usize {
-        self.routes
-            .iter()
-            .filter(|route| {
-                route.active
-                    && route
-                        .packet
-                        .as_ref()
-                        .is_some_and(|packet| packet.candidate.is_some())
-            })
-            .count()
+        self.routes.iter().filter(|route| route.positive()).count()
     }
     /// Cumulative local observations and the latest actual physical cause.
     #[must_use]
@@ -279,7 +277,8 @@ impl<'id, 'slots> Router<'id, 'slots> {
             channel: None,
             query_write: None,
             metadata: None,
-            packet: None,
+            reply: None,
+            receipt: None,
             destroy: None,
             deadline: Some(deadline),
             hard,
@@ -328,9 +327,7 @@ impl<'id, 'slots> Router<'id, 'slots> {
             .iter_mut()
             .find(|route| route.destroy == Some(transmit))
         {
-            route.destroy = None;
-            route.channel = None;
-            route.packet = None;
+            route.channel_retired();
         }
         Ok(())
     }
@@ -343,31 +340,31 @@ impl<'id, 'slots> Router<'id, 'slots> {
             .ok_or(ProtocolError::StaleGeneration)?;
         let info = self.client.channel_info(channel)?;
         let route = &mut self.routes[index];
-        if info.peer != route.peer || info.port != self.port || route.packet.is_some() {
+        if info.peer != route.peer || info.port != self.port || route.receipt.is_some() {
             return Err(ProtocolError::Conflict.into());
         }
         let mut candidate = None;
-        let mut offset = 0_usize;
+        let mut offset = DATA_PREFIX;
         let mut invalid = false;
+        let metadata = route.metadata.filter(|_| route.active);
         for frame in Frames::new(original.messages()) {
             let frame = frame?;
             let end = offset
                 .checked_add(frame.encoded_len())
                 .ok_or(ProtocolError::Overflow)?;
-            let reply = match Reply::decode(&original.messages()[offset..end]) {
+            let reply = match Reply::from_frame(frame) {
                 Ok(reply) => reply,
                 Err(_) => {
                     invalid = true;
                     break;
                 }
             };
-            if route.active
-                && route.metadata.is_some()
+            if candidate.is_none()
+                && let Some(metadata) = metadata
                 && reply.block_type == route.block_type
                 && hash512(reply.block) == route.query
-                && candidate.is_none()
             {
-                candidate = Some(offset..end);
+                candidate = Some((offset..end, metadata));
             }
             offset = end;
         }
@@ -402,12 +399,20 @@ impl<'id, 'slots> Router<'id, 'slots> {
                 route.deadline = None;
             }
         }
-        route.packet = Some(Packet {
-            original,
-            processed: candidate.is_none(),
-            candidate,
-            needs_ack: true,
-        });
+        route.receipt = Some(original.delivery());
+        if let Some((range, metadata)) = candidate {
+            let mut reply = ObservedReply {
+                frame: original.into_frame(),
+                metadata,
+                selection: Some(range),
+            };
+            match reply.compact() {
+                // Preserve the original positive for a later admission attempt.
+                Ok(()) | Err(ProtocolError::Capacity) => {}
+                Err(error) => return Err(error.into()),
+            }
+            route.reply = Some(reply);
+        }
         Ok(())
     }
     fn native_target(&self) -> Option<Instant> {
@@ -497,49 +502,30 @@ impl<'id, 'slots> Router<'id, 'slots> {
         Ok(changed)
     }
     fn reclaim(&mut self) {
-        for route in &mut self.routes {
-            if route
-                .packet
-                .as_ref()
-                .is_some_and(|packet| packet.processed && !packet.needs_ack)
-            {
-                // An actual source retirement already invalidated this receipt;
-                // release it without waiting for another MQ attachment or ACK.
-                route.packet = None;
-            }
-        }
         self.routes.retain(|route| {
             route.active
                 || route.end_pending
                 || route.channel.is_some()
                 || route.query_write.is_some()
                 || route.destroy.is_some()
-                || route.packet.is_some()
+                || route.receipt.is_some()
         });
         self.cursor %= self.routes.len().max(1);
     }
     fn result(&mut self) -> Result<Option<PeerProgress>, Error> {
         for route in &mut self.routes {
-            if !route.active {
+            let Some(mut reply) = route.reply.take() else {
                 continue;
+            };
+            if let Err(error) = reply.compact() {
+                route.reply = Some(reply);
+                return Err(error.into());
             }
-            let Some(packet) = &mut route.packet else {
-                continue;
-            };
-            let Some(range) = packet.candidate.clone() else {
-                continue;
-            };
-            let metadata = route.metadata.ok_or(ProtocolError::NotReady)?;
-            // The only payload copy is the exact inner application frame sent
-            // to its one still-live local owner. The original native packet is
-            // retained until its receive_done is admitted below.
-            let frame = OwnedFrame::copy_from(&packet.original.messages()[range])?;
-            let serial = route.serial;
             route.end(true);
             return Ok(Some(PeerProgress::CadetReply {
-                route: serial,
-                frame,
-                metadata,
+                route: route.serial,
+                frame: reply.frame,
+                metadata: reply.metadata,
             }));
         }
         Ok(None)
@@ -558,14 +544,12 @@ impl<'id, 'slots> Router<'id, 'slots> {
         for offset in 0..self.routes.len() {
             let index = (self.cursor + offset) % self.routes.len();
             let route = &mut self.routes[index];
-            if let Some(packet) = &route.packet
-                && packet.processed
+            if route.reply.is_none()
+                && let Some(receipt) = route.receipt
             {
-                if packet.needs_ack {
-                    let transmit = self.client.receive_done(packet.original.delivery())?;
-                    self.pending_write = Some((transmit, route.hard));
-                }
-                route.packet = None;
+                let transmit = self.client.receive_done(receipt)?;
+                route.receipt = None;
+                self.pending_write = Some((transmit, route.hard));
                 self.cursor = (index + 1) % self.routes.len();
                 return Ok(true);
             }
@@ -585,11 +569,7 @@ impl<'id, 'slots> Router<'id, 'slots> {
                 }
                 continue;
             }
-            if route
-                .packet
-                .as_ref()
-                .is_some_and(|packet| packet.candidate.is_some())
-            {
+            if route.positive() {
                 continue;
             }
             if route.channel.is_none() {

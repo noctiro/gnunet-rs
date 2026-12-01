@@ -1,5 +1,6 @@
 //! Actual original standard communicator MQ; no backend or peer proof is hidden.
 mod gate;
+mod output;
 use crate::types::TransportLoss;
 use gnunet_client_host::{
     EndpointSource,
@@ -8,8 +9,8 @@ use gnunet_client_host::{
 use gnunet_service_runtime::framing::{Accounting, Budget, Class, Limits, OwnedFrame, ReadStep};
 use gnunet_types::Error as Protocol;
 use gnunet_wire::official::communicator::{Request, Response};
+use output::Outputs;
 use std::{
-    collections::VecDeque,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -31,12 +32,6 @@ pub(crate) enum Role {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Write {
     serial: u64,
-}
-struct Output {
-    id: Write,
-    role: Role,
-    hard: Instant,
-    bytes: usize,
 }
 #[derive(Debug)]
 pub(crate) enum Failure {
@@ -78,7 +73,7 @@ pub(crate) enum Step {
 pub(crate) struct Ipc {
     channel: Channel<Write>,
     gate: Arc<gate::Gate>,
-    outputs: VecDeque<Output>,
+    outputs: Outputs,
     next: u64,
     frames: usize,
     bytes: usize,
@@ -105,10 +100,7 @@ impl Ipc {
         if frames < 4 || bytes < 131070 || slice == 0 || operation.is_zero() {
             return Err(Protocol::InvalidInput.into());
         }
-        let mut outputs = VecDeque::new();
-        outputs
-            .try_reserve_exact(frames)
-            .map_err(|_| Protocol::Capacity)?;
+        let outputs = Outputs::new(frames)?;
         let gate = Arc::new(gate::Gate::new(hard, source.clock()));
         let connect = gate.clone();
         let channel = Channel::new_guarded(
@@ -205,12 +197,7 @@ impl Ipc {
         ) {
             self.announcement_fence = next;
         }
-        self.outputs.push_back(Output {
-            id,
-            role,
-            hard,
-            bytes: 0,
-        });
+        self.outputs.push(id, role, hard);
         Ok(())
     }
     /// Exact whole-write prefix of current announcement intents, including a
@@ -247,9 +234,7 @@ impl Ipc {
     }
     pub(crate) fn earliest(&self) -> Instant {
         self.outputs
-            .iter()
-            .map(|o| o.hard)
-            .fold(self.input.unwrap_or(self.hard).min(self.hard), Instant::min)
+            .bound(self.input.unwrap_or(self.hard).min(self.hard))
     }
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Result<Step, Failure> {
         // Native bounds/independent physical MQ close precede any canonical
@@ -307,18 +292,9 @@ impl Ipc {
             Poll::Pending => Ok(Step::Pending),
             Poll::Ready(Err(error)) => Err(error.into()),
             Poll::Ready(Ok(progress)) => {
-                let output = self.outputs.front_mut().ok_or(Protocol::Stale)?;
-                if output.id != progress.origin {
-                    return Err(Protocol::Stale.into());
-                }
-                output.bytes = output
-                    .bytes
-                    .checked_add(progress.bytes)
-                    .ok_or(Protocol::Overflow)?;
-                let role = output.role;
+                let role = self.outputs.written(&progress)?;
                 if progress.complete {
-                    self.whole_write = output.id.serial;
-                    self.outputs.pop_front();
+                    self.whole_write = progress.origin.serial;
                 }
                 Ok(Step::Written {
                     role,
@@ -398,7 +374,7 @@ impl Ipc {
         // Physical detach precedes retirement callbacks. No retained bytes or
         // tags cross this boundary, including zero-exposure control/SEND input.
         self.channel.detach();
-        for output in self.outputs.drain(..) {
+        for output in self.outputs.drain() {
             facts.exposed_outputs += usize::from(output.bytes != 0);
             facts.output_bytes = facts
                 .output_bytes

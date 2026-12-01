@@ -6,8 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = []
-alloc = []
+alloc = ["dep:gnunet-resources", "gnunet-wire/alloc"]
 [dependencies]
+gnunet-resources = { workspace = true, optional = true, features = ["alloc"] }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-vpn.workspace = true

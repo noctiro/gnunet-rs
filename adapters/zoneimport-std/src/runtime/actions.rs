@@ -72,28 +72,13 @@ impl<'id> Runtime<'id> {
         }
         Ok(())
     }
-    fn ns_room(&self, bytes: usize) -> bool {
-        let Some(client) = &self.namestore else {
-            return true;
-        };
-        if client.pending() >= self.limits.namestore.operations {
-            return false;
+    fn ns_room(&self, bytes: usize) -> Result<bool, Error> {
+        let limits = self.limits.namestore;
+        if bytes > limits.frame_bytes || bytes > limits.source_bytes {
+            return Err(Fault::TooLarge.into());
         }
-        let queued = self
-            .pending
-            .iter()
-            .flatten()
-            .filter(|row| {
-                !row.written
-                    && matches!(
-                        row.native,
-                        Native::Check { .. } | Native::Delegate { .. } | Native::Store { .. }
-                    )
-            })
-            .fold(0usize, |sum, row| sum.saturating_add(row.wire_bytes));
-        queued
-            .checked_add(bytes)
-            .is_some_and(|sum| sum <= self.limits.namestore.source_bytes)
+        let client = self.namestore.as_ref().ok_or(Fault::NotReady)?;
+        Ok(bytes <= client.available_frame_bytes())
     }
     fn deferred(
         &mut self,
@@ -245,7 +230,7 @@ impl<'id> Runtime<'id> {
                     unused: 0,
                 }
                 .encoded_len()?;
-                if !self.ns_room(length) {
+                if !self.ns_room(length)? {
                     self.deferred(index, job, kind, bounds, budget)?;
                     return Ok(true);
                 }
@@ -266,25 +251,24 @@ impl<'id> Runtime<'id> {
             } => {
                 self.ns_ready()?;
                 let label = self.names.label(&label)?;
-                let sets = records.set(&label, self.limits.namestore)?;
+                let sets = [records.set(&label)?];
                 let key = self.key(&parent)?.try_clone_secret();
-                let length = namestore::ipc::STORE_PREFIX
-                    .checked_add(identity::ipc::KEY_LEN)
-                    .and_then(|n| n.checked_add(sets.len()))
-                    .ok_or(Fault::Overflow)?;
-                if !self.ns_room(length) {
+                let length = namestore::ipc::StoreEncoding::from_sets(&sets)?.encoded_len();
+                if !self.ns_room(length)? {
                     self.deferred(index, job, kind, bounds, budget)?;
                     return Ok(true);
                 }
                 budget.check(&self.clock)?;
-                let operation = self.namestore.as_mut().ok_or(Fault::NotReady)?.store(
+                let stored = self.namestore.as_mut().ok_or(Fault::NotReady)?.store_sets(
                     &key,
-                    namestore::ipc::RecordSets::new(&sets, 1)?,
+                    &sets,
                     true,
                     budget.until,
                 )?;
-                wire_bytes = length;
-                Native::Delegate { operation }
+                wire_bytes = stored.frame_bytes;
+                Native::Delegate {
+                    operation: stored.operation,
+                }
             }
             Owned::Scan { zone } => {
                 let key = self.key(&zone)?.try_clone_secret();
@@ -363,25 +347,25 @@ impl<'id> Runtime<'id> {
                     .ok_or(Fault::StaleGeneration)?
                     .records;
                 let label = self.names.label(&label)?;
-                let sets = records.set(&label, self.limits.namestore)?;
+                let sets = [records.set(&label)?];
                 let key = self.key(&zone)?.try_clone_secret();
-                let length = namestore::ipc::STORE_PREFIX
-                    .checked_add(identity::ipc::KEY_LEN)
-                    .and_then(|n| n.checked_add(sets.len()))
-                    .ok_or(Fault::Overflow)?;
-                if !self.ns_room(length) {
+                let length = namestore::ipc::StoreEncoding::from_sets(&sets)?.encoded_len();
+                if !self.ns_room(length)? {
                     self.deferred(index, job, kind, bounds, budget)?;
                     return Ok(true);
                 }
                 budget.check(&self.clock)?;
-                let operation = self.namestore.as_mut().ok_or(Fault::NotReady)?.store(
+                let stored = self.namestore.as_mut().ok_or(Fault::NotReady)?.store_sets(
                     &key,
-                    namestore::ipc::RecordSets::new(&sets, 1)?,
+                    &sets,
                     true,
                     budget.until,
                 )?;
-                wire_bytes = length;
-                Native::Store { operation, answer }
+                wire_bytes = stored.frame_bytes;
+                Native::Store {
+                    operation: stored.operation,
+                    answer,
+                }
             }
             Owned::Retire { .. } => return Err(Fault::Conflict.into()),
         };

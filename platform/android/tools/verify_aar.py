@@ -14,8 +14,9 @@ import zipfile
 from pathlib import Path
 
 from sdk_profile import read_profile
+from verify_consumer import build_consumer
 
-project, readelf, logs, output, version = sys.argv[1:]
+project, readelf, logs, output, version, *consumer = sys.argv[1:]
 project, logs, output = map(Path, (project, logs, output))
 settings, targets = read_profile(project / 'sdk-profile.properties')
 artifacts = list((project / 'build/outputs/aar').glob('*-release.aar'))
@@ -151,6 +152,8 @@ report = {'artifact': flat.name, 'abis': list(targets), 'min_sdk': int(settings[
                                         'sha256': sha256(maven_zip)}}
 receipt = project / 'build/artifact.json'
 receipt.write_text(json.dumps(report, indent=2) + '\n')
+if consumer:
+    build_consumer(receipt, settings, targets, *consumer)
 with (output / '.publish.lock').open('a') as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     # The receipt is published only once both named artifacts are in place.

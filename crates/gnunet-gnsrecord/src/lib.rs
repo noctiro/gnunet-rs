@@ -25,7 +25,7 @@ mod zone;
 
 pub use base32::{base32_encoded_len, decode_base32, encode_base32};
 pub use records::{
-    MAX_BLOCK_SIZE, RECORD_HEADER_LEN, RecordData, RecordIter, RecordSet, serialize,
+    MAX_BLOCK_SIZE, RECORD_HEADER_LEN, RecordData, RecordEncoding, RecordIter, RecordSet, serialize,
     serialize_to_size, serialized_len,
 };
 pub use registry::{RecordFlags, RecordType};

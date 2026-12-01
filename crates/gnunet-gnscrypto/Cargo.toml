@@ -10,6 +10,8 @@ workspace = true
 
 [features]
 default = []
+alloc = []
+shared-frame = ["gnunet-wire/shared-frame"]
 
 [dependencies]
 gnunet-types.workspace = true

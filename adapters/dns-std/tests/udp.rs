@@ -4,7 +4,8 @@
     reason = "These tests assert original UDP bytes, callback identity and finite resource ownership."
 )]
 use gnunet_dnsstub_host::{
-    Discard, DnsStub, DropReason, Event, Family, Flow, HostError, Progress, RequestId, SocketId,
+    DatagramScratch, Discard, DnsStub, DropReason, Event, Family, Flow, HostError, Progress,
+    RequestId, SocketId,
 };
 use gnunet_types::{Duration, Error};
 use std::{
@@ -77,6 +78,7 @@ async fn datagram(h: &mut Stub) -> Result<(RequestId, Vec<u8>, SocketAddr)> {
             Some(Instant::now() + StdDuration::from_secs(2)),
             |event, _| {
                 if let Event::Datagram(data) = event {
+                    let data = data.as_unverified();
                     actual = Some((data.request, data.bytes.to_vec(), data.source));
                     Flow::Return
                 } else {
@@ -124,6 +126,62 @@ fn construction_configuration_and_resolve_have_no_network_io() -> Result {
         Ok::<(), Box<dyn std::error::Error>>(())
     })
 }
+
+#[test]
+fn shared_receive_storage_keeps_socket_and_callback_ownership_separate() -> Result {
+    runtime()?.block_on(async {
+        let server = server4().await?;
+        let address = server.local_addr()?;
+        let scratch = DatagramScratch::new(64)?;
+        let mut first = Stub::start_with_datagram_scratch(1, scratch.clone(), Default::default())?;
+        let mut second = Stub::start_with_datagram_scratch(1, scratch, Default::default())?;
+        first.add_dns_sa(address)?;
+        second.add_dns_sa(address)?;
+        let one = first.resolve(b"first query!")?.request;
+        let two = second.resolve(b"second query")?.request;
+        assert_eq!(send_query(&mut first).await?.0, one);
+        let (query, peer_one) = recv(&server).await?;
+        assert_eq!(query, b"first query!");
+        assert_eq!(send_query(&mut second).await?.0, two);
+        let (query, peer_two) = recv(&server).await?;
+        assert_eq!(query, b"second query");
+        assert_ne!(peer_one, peer_two);
+
+        let long = [0x41; 64];
+        let short = [0x42; 12];
+        assert_eq!(server.send_to(&long, peer_one).await?, long.len());
+        assert_eq!(server.send_to(&short, peer_two).await?, short.len());
+        let mut retained = None;
+        first
+            .drive(
+                Some(Instant::now() + StdDuration::from_secs(2)),
+                |event, ctx| {
+                    if let Event::Datagram(data) = event {
+                        let original = data.as_unverified().bytes.as_ptr();
+                        assert_eq!(ctx.stop().requests, 1);
+                        let data = data.into_retained();
+                        assert_eq!(data.as_unverified().bytes.as_ptr(), original);
+                        retained = Some(data);
+                        Flow::Return
+                    } else {
+                        Flow::Continue
+                    }
+                },
+            )
+            .await?;
+        assert!(first.is_stopped());
+        drop(first);
+        assert!(second.owns_request(two));
+        assert_eq!(datagram(&mut second).await?, (two, short.to_vec(), address));
+        let retained = retained.ok_or("first stub did not retain its datagram")?;
+        let retained = retained.as_unverified();
+        assert_eq!(retained.request, one);
+        assert_eq!(retained.source, address);
+        assert_eq!(retained.bytes, long);
+        Ok(())
+    })
+}
+
 #[test]
 fn any_configured_source_repeats_and_id_qr_are_raw_while_short_and_foreign_drop() -> Result {
     runtime()?.block_on(async {
@@ -155,6 +213,7 @@ fn any_configured_source_repeats_and_id_qr_are_raw_while_short_and_foreign_drop(
                     Flow::Continue
                 }
                 Event::Datagram(data) => {
+                    let data = data.as_unverified();
                     response = Some((data.request, data.source, data.bytes.to_vec()));
                     Flow::Return
                 }
@@ -271,6 +330,7 @@ fn over_limit_datagrams_never_deliver_silently_truncated_payload() -> Result {
                     Flow::Continue
                 }
                 Event::Datagram(data) => {
+                    let data = data.as_unverified();
                     delivered = Some((data.request, data.bytes.to_vec()));
                     Flow::Return
                 }
@@ -306,6 +366,7 @@ fn callbacks_cancel_resolve_reconfigure_and_stop_synchronously_without_lost_evic
             Some(Instant::now() + StdDuration::from_secs(2)),
             |event, ctx| {
                 if let Event::Datagram(data) = event {
+                    let data = data.as_unverified();
                     assert_eq!(data.request, old);
                     let result = (|| -> Result<RequestId> {
                         ctx.resolve_cancel(old)?;
@@ -350,6 +411,7 @@ fn callbacks_cancel_resolve_reconfigure_and_stop_synchronously_without_lost_evic
                 Some(Instant::now() + StdDuration::from_secs(2)),
                 |event, ctx| {
                     if let Event::Datagram(data) = event {
+                        let data = data.as_unverified();
                         callbacks += 1;
                         assert_eq!(data.request, new);
                         match ctx.resolve(b"evict") {
@@ -394,6 +456,36 @@ fn callbacks_cancel_resolve_reconfigure_and_stop_synchronously_without_lost_evic
         Ok::<(), Box<dyn std::error::Error>>(())
     })
 }
+#[test]
+fn a_due_drive_deadline_leaves_ready_io_untouched_before_the_timer_tick() -> Result {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()?
+        .block_on(async {
+            let mut stub = Stub::start(1, 64)?;
+            stub.add_dns_sa((Ipv4Addr::LOCALHOST, 53).into())?;
+            let request = stub.resolve(b"pending query")?.request;
+            let step = StdDuration::from_micros(1);
+            let deadline = Instant::now() + step;
+            tokio::time::advance(step).await;
+            assert_eq!(Instant::now(), deadline);
+
+            let mut callbacks = 0;
+            let progress = stub
+                .drive(Some(deadline), |_, _| {
+                    callbacks += 1;
+                    Flow::Return
+                })
+                .await?;
+            assert_eq!(progress, Progress::WaitDeadline);
+            assert_eq!(callbacks, 0);
+            assert_eq!(stub.cached_socket_count(), 0);
+            assert!(stub.owns_request(request));
+            Ok(())
+        })
+}
+
 #[test]
 fn future_cancel_and_drive_budget_preserve_original_retry_and_socket() -> Result {
     runtime()?.block_on(async {
@@ -456,7 +548,7 @@ fn future_cancel_and_drive_budget_preserve_original_retry_and_socket() -> Result
     })
 }
 #[test]
-fn early_return_between_lazy_open_and_send_retains_exact_effect() -> Result {
+fn lazy_socket_waits_for_send_before_delivering_queued_datagrams() -> Result {
     runtime()?.block_on(async {
         let server = server4().await?;
         let mut h = Stub::start(1, 64)?;
@@ -475,6 +567,11 @@ fn early_return_between_lazy_open_and_send_retains_exact_effect() -> Result {
             .await?;
         assert_eq!(progress, Progress::Activity);
         assert_eq!(h.cached_socket_count(), 1);
+        let (_, local) = h.cached_socket(0, Family::V4).ok_or("missing cache")?;
+        let response = [7; 12];
+        server
+            .send_to(&response, (Ipv4Addr::LOCALHOST, local.port()))
+            .await?;
         let mut buffer = [0; 64];
         assert_eq!(
             server
@@ -491,6 +588,9 @@ fn early_return_between_lazy_open_and_send_retains_exact_effect() -> Result {
         assert_eq!(sent, id);
         assert_eq!(Some(cache), opened);
         assert_eq!(recv(&server).await?.0, b"one send");
+        let (request, bytes, _) = datagram(&mut h).await?;
+        assert_eq!(request, id);
+        assert_eq!(bytes, response);
         let mut callbacks = 0;
         assert_eq!(
             h.drive(
@@ -666,6 +766,7 @@ fn zero_retry_cannot_starve_readable_results_with_continue_callbacks() -> Result
                 |event, _| {
                     match event {
                         Event::Datagram(data) => {
+                            let data = data.as_unverified();
                             assert_eq!(data.request, request);
                             assert_eq!(data.bytes, &[0xab; 12]);
                             responses += 1

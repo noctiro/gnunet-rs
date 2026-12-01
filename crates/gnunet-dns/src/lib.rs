@@ -32,7 +32,10 @@
 //! ```
 #![no_std]
 #![forbid(unsafe_code)]
+#[cfg(feature = "alloc")]
+extern crate alloc;
 pub mod dnssec;
+mod edns;
 mod header;
 mod hex;
 mod name;
@@ -42,13 +45,16 @@ mod record;
 pub mod svcb;
 /// TLSA association parsing and optional no-allocator SHA-2 comparison.
 pub mod tlsa;
+pub use edns::Opt;
 pub use gnunet_types::Error;
 pub use gnunet_wire::official::AbsoluteTime;
 pub use header::{Flags, Header, class, opcode, return_code};
 pub use hex::{decode_hex_native, encode_hex_lower};
-pub use name::{Idna, Name, check_label, check_name};
+pub use name::{Idna, MAX_NATIVE_NAME_BYTES, Name, check_label, check_name};
 pub use native::{NativePackReport, NativeScratch};
-pub use packet::{Counts, PackReport, Packet, Query, Reader};
+pub use packet::{Counts, PackReport, Packet, ParsedPacket, Query, Reader};
+#[cfg(feature = "alloc")]
+pub use packet::{PacketDecodeError, PacketScratch};
 pub use record::{CaaHeader, Cert, Mx, RData, Record, Soa, Srv, Uri, cert_algorithm, cert_type};
 /// Numeric public DNS assignment HEADER_LEN=12.
 pub const HEADER_LEN: usize = 12;
@@ -93,6 +99,7 @@ impl Limits {
 pub struct Arena<'a> {
     free: &'a mut [u8],
     used: usize,
+    capacity_exceeded: bool,
 }
 impl<'a> Arena<'a> {
     /// Construct the explicit caller-owned view/state without allocating.
@@ -100,6 +107,7 @@ impl<'a> Arena<'a> {
         Self {
             free: storage,
             used: 0,
+            capacity_exceeded: false,
         }
     }
     /// Number of arena bytes committed so far.
@@ -110,9 +118,16 @@ impl<'a> Arena<'a> {
     pub fn remaining(&self) -> usize {
         self.free.len()
     }
-    /// Copy into disjoint arena storage; insufficient capacity changes no arena state.
+    /// Whether a copy was refused for insufficient space since construction.
+    /// This distinguishes arena exhaustion from other parser capacity errors.
+    pub const fn capacity_exceeded(&self) -> bool {
+        self.capacity_exceeded
+    }
+    /// Copy into disjoint arena storage. Insufficient capacity leaves storage
+    /// and the allocation cursor unchanged.
     pub fn copy(&mut self, bytes: &[u8]) -> Result<&'a [u8], Error> {
         if bytes.len() > self.free.len() {
+            self.capacity_exceeded = true;
             return Err(Error::Capacity);
         }
         let free = core::mem::take(&mut self.free);
@@ -166,6 +181,8 @@ impl Type {
     pub const CERT: Self = Self(37);
     /// Numeric public DNS assignment DNAME=39.
     pub const DNAME: Self = Self(39);
+    /// EDNS OPT pseudo-record.
+    pub const OPT: Self = Self(41);
     /// Numeric public DNS assignment APL=42.
     pub const APL: Self = Self(42);
     /// Numeric public DNS assignment DS=43.

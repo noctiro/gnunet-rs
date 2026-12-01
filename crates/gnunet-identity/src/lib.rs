@@ -87,8 +87,8 @@ impl Code {
     }
 }
 
-/// Opaque private key owner. All retained key bytes are erased on drop. Copying
-/// for an immutable snapshot requires the explicit sensitive-copy operation.
+/// Opaque private key owner. All retained key bytes are erased on drop. Creating
+/// an independent owner requires the explicit sensitive-copy operation.
 /// There is no ordinary Clone, equality/hash implementation, or secret Debug.
 pub struct SecretKey {
     bytes: Zeroizing<[u8; KEY_LEN]>,
@@ -138,8 +138,8 @@ impl SecretKey {
     pub fn view(&self) -> Result<SecretKeyView<'_>, Error> {
         SecretKeyView::new(self.expose_serialized())
     }
-    /// Explicitly make a separately zeroizing secret owner for a new immutable
-    /// snapshot. This copies fixed storage and allocates no heap memory.
+    /// Explicitly make a separately zeroizing secret owner. This copies fixed
+    /// storage and allocates no heap memory.
     pub fn try_clone_secret(&self) -> Self {
         Self {
             bytes: Zeroizing::new(*self.bytes),

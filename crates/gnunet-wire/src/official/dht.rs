@@ -8,7 +8,7 @@
 //! Bloom-filter operations, block validation and routing belong to their owners.
 /// Official local DHT application and monitor IPC.
 pub mod ipc;
-use super::{AbsoluteTime, Frame, HEADER_LEN, MessageHeader, message_type};
+use super::{AbsoluteTime, Frame, FrameParts, HEADER_LEN, MessageHeader, message_type};
 mod cursor;
 use cursor::{Reader, Writer};
 use gnunet_types::Error;
@@ -547,9 +547,15 @@ impl<'a> CoreEnvelope<'a> {
     }
     /// Encode only after full validation, preserving original bytes exactly.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
-        let size = self.encoded_len()?;
+        Self::encode_parts(FrameParts::new(self.inner, &[])?, output)
+    }
+    /// Wrap a validated split frame directly in the final CORE buffer.
+    pub fn encode_parts(inner: FrameParts<'a>, output: &mut [u8]) -> Result<usize, Error> {
+        let [prefix, suffix] = inner.slices();
+        let size = total_len(HEADER_LEN, &[prefix, suffix])?;
         let mut writer = start(output, size, message_type::DHT_CORE)?;
-        writer.put(self.inner)?;
+        writer.put(prefix)?;
+        writer.put(suffix)?;
         Ok(size)
     }
 }
@@ -625,6 +631,22 @@ mod tests {
             truncated_peer: result.truncated_peer,
             payload: result.payload,
         };
+        let local_result = ipc::ResultMessage {
+            block_type: result.block_type,
+            options: u32::from(result.options.bits()),
+            put_path: result.put_path,
+            get_path: result.get_path,
+            id: ipc::RequestId([0xfe; 8]),
+            expiration: result.expiration,
+            key: result.key,
+            truncated_peer: result.truncated_peer,
+            payload: result.payload,
+        };
+        check_prefix(
+            local_result.payload,
+            |out| local_result.encode(out),
+            |out| local_result.encode_prefix(out),
+        )?;
         check_prefix(
             monitor_put.payload,
             |out| monitor_put.encode(out),
@@ -635,5 +657,31 @@ mod tests {
             |out| monitor_result.encode(out),
             |out| monitor_result.encode_prefix(out),
         )
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "compare the split CORE encoding and capacity refusal with an official inner vector"
+    )]
+    fn core_envelope_writes_one_exact_split_frame() -> Result<(), Error> {
+        let wire = include_bytes!("../../tests/official_vectors/dht-result-tracked.bin");
+        let result = ResultMessage::decode(wire)?;
+        let (prefix, suffix) = wire.split_at(wire.len() - result.payload.len());
+        assert_eq!(FrameParts::new(prefix, &[]), Err(Error::Truncated));
+        assert_eq!(FrameParts::new(wire, suffix), Err(Error::InvalidInput));
+
+        let inner = FrameParts::new(prefix, suffix)?;
+        let mut buf = [0x5a; 512];
+        let size = HEADER_LEN + wire.len();
+        assert_eq!(
+            CoreEnvelope::encode_parts(inner, &mut buf[..size - 1]),
+            Err(Error::Capacity)
+        );
+        assert_eq!(buf, [0x5a; 512]);
+        assert_eq!(CoreEnvelope::encode_parts(inner, &mut buf)?, size);
+        assert_eq!(CoreEnvelope::decode(&buf[..size])?.inner(), wire);
+        assert!(buf[size..].iter().all(|&byte| byte == 0x5a));
+        Ok(())
     }
 }

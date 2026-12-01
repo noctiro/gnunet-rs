@@ -277,7 +277,14 @@ mod tests {
             (b"\x1b-H", b"\xfd", None),
             (b"\x1b-H", b"\xfe", None),
             (b"\x1b.H", b"\x1bN/", Some("‾")),
-            (b"\x1b-N", b"\xaf\xfd\xfe", Some("¯\u{200e}\u{200f}")),
+            (b"\x1b-^", b"\xaf\xe0\xfd\xfe", Some("¯א\u{200e}\u{200f}")),
+            (
+                b"\x1b-N",
+                b"\xaa\xba\xd4\xe0\xe6\xee",
+                Some("“”™\u{2126}ĲŸ"),
+            ),
+            (b"\x1b-N", b"\xb9", None),
+            (b"\x1b-N", b"\xc2e", None),
             (b"\x1b-b", b"\xa4", Some("€")),
             (b"\x1b(J", b"\\~", Some("¥‾")),
             (b"\x1b)I", b"\xa1\xb6\xc5\xdf", Some("｡ｶﾅﾟ")),
@@ -364,6 +371,49 @@ mod tests {
     }
 
     #[test]
+    fn viewdata_and_ocr_use_the_registered_graphic_positions() -> Result<(), String> {
+        check_declarations(&[
+            (b"\x1b(V", b"#[\\]^_`{|}~", Some("£←½→↑⌗―¼‖¾÷")),
+            (b"\x1b(m", b"A<>=\\]|", Some("A⑀⑁=¥⑂⑃")),
+            (b"\x1b(m", b"A[", None),
+            (b"\x1b(n", b"abc[\\]{|}", Some("abc〈¥〉{|}")),
+            (b"\x1b(n", b"`", None),
+            (
+                b"\x1b(n\x1b*o",
+                b"A\x1bN#\x1bN$\x1bN%\x1bN'B",
+                Some("A£¤\\§B"),
+            ),
+            (b"\x1b(o", b"&", None),
+            (b"\x1b(p", b"[A]|", Some("〈A〉|")),
+            (b"\x1b(p", b"a", None),
+            (b"\x1b)q", b"path\xa5name", Some("path\\name")),
+            (b"\x1b)q", b"\xa3", None),
+            (b"\x1b(r", b"\"&0<BT^_#", Some("「ヲーシツヤ゛゜」")),
+            (b"\x1b(r", b"'", None),
+            (b"\x1b(s", b":0123456789;<=", Some("⑆0123456789⑇⑈⑉")),
+            (b"\x1b(s", b">", None),
+        ])
+    }
+
+    #[test]
+    fn inis_designations_preserve_the_printed_register_positions() -> Result<(), String> {
+        check_declarations(&[
+            (b"\x1b(W", b"IAEA | [1975]", Some("IAEA | [1975]")),
+            (b"\x1b(W", b"IAEA?", None),
+            (b"\x1b(W", b"IAEA~", None),
+            (b"\x1b)]", b"v\xba\xbd\xbe\xec\xf0\xfe", Some("vασΞ√₀π")),
+            (b"\x1b)]", b"\xbf", None),
+            (b"\x1b)^", b"\x0e,./=>?_`}~\x0f!", Some("√→∫Ъ⁻⁺ъЮЩЧ!")),
+            (b"\x1b*^", b"\x1bN,\x1bN~", Some("√Ч")),
+            (b"\x1b(^", b"34", Some("σΣ")),
+            (b"\x1b(^", b"-", None),
+            (b"\x1b!B\x1b(W", b"a\x1db\x1ec", Some("a\nb\nc")),
+            (b"\x1b!B\x1b(W", b"a\nb", None),
+            (b"\x1b!B\x1b)^", b"a\x0e~", None),
+        ])
+    }
+
+    #[test]
     fn announced_width_and_ecma43_levels_constrain_invocations() -> Result<(), String> {
         check_declarations(&[
             (b"\x1b D\x1b)K", b"x\x0e{\x0fy", Some("xäy")),
@@ -397,6 +447,98 @@ mod tests {
     }
 
     #[test]
+    fn command_strings_use_the_selected_c1_delimiter_and_payload_range() -> Result<(), String> {
+        let c1 = b"\x1b\"C";
+        check_declarations(&[
+            (c1, b"A\x1b]title\x1b\\B", Some("AB")),
+            (c1, b"A\x90\xa0\xfe\x9cB", Some("AB")),
+            (c1, b"A\x1b^note\x1b\\B\x1b_command\x1b\\C", Some("ABC")),
+            (c1, b"A\x1bP\t\x00\x1b\\B", None),
+            (c1, b"A\x1b]title\x9cB", None),
+            (c1, b"A\x9dtitle\x1b\\B", None),
+            (c1, b"A\x90\xff\x9cB", None),
+            (c1, b"A\x1b]title\x1b", None),
+            (c1, b"A\x1b\\B", None),
+        ])
+    }
+
+    #[test]
+    fn revised_character_strings_skip_opaque_bytes_without_truncating_the_dataset()
+    -> Result<(), String> {
+        let registered = b"\x1b\"C";
+        let revised = b"\x1b&@\x1b\"C";
+        check_declarations(&[
+            (registered, b"A\x1bXdata\x1b\\B", None),
+            (revised, b"A\x1bDb", None),
+            (revised, b"A\x1bX\0\x1b(G\x7fdata\x1b\\B", Some("AB")),
+            (revised, b"A\x98\0\xff\x1b\\data\x9cB", Some("AB")),
+            (revised, b"A\x1bXstart\x1bXnested\x1b\\B", None),
+            (revised, b"A\x98start\x98nested\x9cB", None),
+            (revised, b"A\x1bXstart\x9cB", None),
+            (revised, b"A\x98start\x1b\\B", None),
+            (revised, b"A\x1bX\0B", None),
+            (revised, b"A\0B", Some("AB")),
+        ])
+    }
+
+    #[test]
+    fn shifts_inside_control_strings_act_only_at_seven_bit_width() -> Result<(), String> {
+        let registered = b"\x1b\"C\x1b)K";
+        let revised = b"\x1b&@\x1b\"C\x1b)K";
+        check_declarations(&[
+            (registered, b"A\x1bPpayload\x0e\x1b\\{\x0fB", Some("AäB")),
+            (registered, b"A\x90payload\x0e\x9cB", None),
+            (revised, b"A\x1bXpayload\x0e\x1b\\{\x0fB", Some("AäB")),
+            (revised, b"A\x98payload\x0e\x9c{B", Some("A{B")),
+            (revised, b"A\x1bX\x0e\xff\x1b\\{B", Some("A{B")),
+            (revised, b"A\x1bXpayload\x0e\x1b\\{\xfbB", Some("A{äB")),
+            (
+                b"\x1b K\x1b F\x1b&@\x1b\"C",
+                b"A\x1bX\x0e\x1b\\{B",
+                Some("A{B"),
+            ),
+            (b"\x1b J\x1b&@\x1b\"C", b"A\x1bX\x0e\x1b\\B", None),
+        ])
+    }
+
+    #[test]
+    fn converted_control_sequences_preserve_arguments_and_the_following_invocation()
+    -> Result<(), String> {
+        let c1 = b"\x1b\"C\x1b)K";
+        check_declarations(&[
+            (c1, b"A\x1b[2\x0eb{\x0fB", Some("AAAäB")),
+            (c1, b"A\x9b\xb2\xe2B", Some("AAAB")),
+            (c1, b"A\x1b[3\xa0\xd6B", Some("AB")),
+            (c1, b"A\x9b2\x0eb{B", None),
+            (c1, b"A\x9b3\xa0\xb2\xd6B", None),
+            (c1, b"A\x9b2\xffbB", None),
+            (
+                b"\x1b\"C\x1b)A",
+                b"id\x1b[7;35\x0e c\t12\x0f#34",
+                Some("id  12#34"),
+            ),
+            (b"\x1b J\x1b\"C", b"A\x1b[\xb2\xe2B", None),
+            (b"\x1b!E\x1b\"H", b"A\x9b\xb4\xedB", None),
+        ])
+    }
+
+    #[test]
+    fn converted_single_shifts_keep_their_operand_and_update_later_graphics() -> Result<(), String>
+    {
+        let c1 = b"\x1b\"C\x1b)K\x1b.B";
+        check_declarations(&[
+            (c1, b"A\x1bN\x0e?{\x0fB", Some("AżäB")),
+            (c1, b"A\x8e\xbfB", Some("AżB")),
+            (c1, b"A\x8e\x0e?{B", None),
+            (c1, b"A\x1bN\x0e", None),
+            (b"\x1b\"C\x1b$*B", b"A\x8e\xc6\xfcB", Some("A日B")),
+            (b"\x1b\"C\x1b$*B", b"A\x8e\xc6|B", None),
+            (b"\x1b J\x1b\"C\x1b.B", b"A\x1bN\xbfB", None),
+            (b"\x1b.B", b"A\x8e\xbfB", None),
+        ])
+    }
+
+    #[test]
     fn registered_graphics_and_returning_utf8_preserve_the_iso2022_state() -> Result<(), String> {
         check_declarations(&[
             (b"\x1b-T", b"\xa0\xa1\xdf\xfb", Some("\u{a0}ก฿๛")),
@@ -421,6 +563,73 @@ mod tests {
     }
 
     #[test]
+    fn registered_national_sets_keep_their_distinct_graphics() -> Result<(), String> {
+        check_declarations(&[
+            (b"\x1b(H", b"@$^`~", Some("É¤Üéü")),
+            (b"\x1b(R", b"#`{|}", Some("£`éùè")),
+            (b"\x1b(T", b"$\\~", Some("¥\\‾")),
+            (b"\x1b(a", b"#[|~", Some("§Æø|")),
+            (b"\x1b(z", b"@Zagreb i [ibenik", Some("ŽZagreb i Šibenik")),
+            (b"\x1b({", b"QW\\]", Some("ЉЊЂЋ")),
+            (b"\x1b(}", b"QW\\]", Some("ЉЊЃЌ")),
+            (b"\x1b(!@", b"ASGLA", Some("ΑΣΗΜΑ")),
+            (b"\x1b(!@", b"RrS~", Some("ΣςΣ¯")),
+            (b"\x1b(!@", b"Z", None),
+            (b"\x1b(!A", b"[Se|or^}", Some("¡Señor¿[")),
+            (b"\x1b*!A", b"Se\x1bN|or", Some("Señor")),
+            (b"\x1b(B", b"Se\x1b*!A\x1bN|or", Some("Señor")),
+            (b"\x1b(!", b"abc", None),
+            (b"\x1b(!?", b"abc", None),
+            (b"\x1b(B", b"abc\x1b(!", None),
+        ])
+    }
+
+    #[test]
+    fn registered_greek_arabic_and_supplementary_sets_project_their_own_positions()
+    -> Result<(), String> {
+        check_declarations(&[
+            (b"\x1b(\\", b"LATIN acs~", Some("LATIN ΑΨΣ¨")),
+            (b"\x1b(\\", b"q", None),
+            (b"\x1b(j", b"CSY csyw~", Some("ΓΣΨ γσψς‾")),
+            (b"\x1b(j", b"W", None),
+            (b"\x1b(k", b"(SdGe,!1;?)", Some("(سلام،!1؛؟)")),
+            (b"\x1b(k", b"Hn", Some("ب\u{064e}")),
+            (b"\x1b(k", b"s~", None),
+            (
+                b"\x1b-E",
+                b"Qu\xe5bec \xa8\xb4\xa9 \xff",
+                Some("Québec ⁽⁴⁾ █"),
+            ),
+            (b"\x1b-E", b"\xf5\xf8\xf9\xfb", Some("└┌├┤")),
+            (b"\x1b-O", b"\xa1\xb0\xcf\xd0\xef\xf1", Some("ЁАЯаяё")),
+            (b"\x1b-O", b"\xb0\xa2", None),
+        ])
+    }
+
+    #[test]
+    fn iso_ir_165_decodes_registered_han_and_width_variants() -> Result<(), String> {
+        check_declarations(&[
+            (b"\x1b$(E", b"VP9z,!(?(@+?+@*g#g", Some("中国厾ǹｇǹggɡ")),
+            (b"\x1b$)E", b"a\x0e,!\x0fb", Some("a厾b")),
+            (b"\x1b$*E", b"a\x1bN+!b", Some("aāb")),
+            (b"\x1b$+E\x1b|", b"\xac\xa1", Some("厾")),
+            (b"\x1b$(E", b"VP+A", None), // No Unicode projection for this position.
+            (b"\x1b$(E", b"VP,", None),
+            (b"\x1b$E", b"VP", None),
+        ])
+    }
+
+    #[test]
+    fn iso_ir_165_background_patterns_separate_text_in_gl_and_gr() -> Result<(), String> {
+        check_declarations(&[
+            (b"\x1b$(E", b"VP&\\&q9z", Some("中  国")),
+            (b"\x1b$)E", b"north\xa6\xdcsouth", Some("north south")),
+            (b"\x1b$(E", b"VP&[9z", None),
+            (b"\x1b$(E", b"VP&r9z", None),
+        ])
+    }
+
+    #[test]
     fn iso6937_projects_only_registered_accented_graphics() -> Result<(), String> {
         check_declarations(&[
             (b"\x1b-R", b"Caf\xc2e", Some("Café")),
@@ -440,6 +649,94 @@ mod tests {
             (b"\x1b-R", b"\xc2\ne", None),
             (b"\x1b-R", b"\xa4", None),
             (b"\x1b-R", b"\xccA", None),
+        ])
+    }
+
+    #[test]
+    fn teletex_composes_only_with_basic_teletex_letters_or_space() -> Result<(), String> {
+        check_declarations(&[
+            (b"\x1b(u\x1b)v", b"#$\xa4\xa6\xb7\xe1\xfe", Some("#¤$#·Æŋ")),
+            (b"\x1b(u\x1b)v", b"\xc2g\xcbG\xc7I", Some("ǵĢİ")),
+            (b"\x1b(u\x1b)v", b"\xc1 \xc2 \xc3 \xc4 \xcf ", Some("`´^~ˇ")),
+            (b"\x1b(u\x1b*v", b"\x1bNCe", Some("ê")),
+            (b"\x1b)v", b"\xc2 ", Some("´")),
+            (b"\x1b)v", b"\xc2A", None),
+            (b"\x1b(u\x1b)v", b"\xc2\x1b(ug", None),
+            (b"\x1b(u\x1b)v", b"\xc2\ng", None),
+            (b"\x1b(u\x1b)v", b"\xcbg", None),
+            (b"\x1b(u\x1b)v", b"\xc7i", None),
+            (b"\x1b(u\x1b)v", b"\xc2", None),
+            (b"\x1b(u\x1b)v", b"\\", None),
+            (b"\x1b(u\x1b)v", b"\xc0", None),
+            (b"\x1b(u\x1b)v", b"\xc9", None),
+            (b"\x1b(u\x1b-R", b"\xc2g", None),
+        ])
+    }
+
+    #[test]
+    fn teletex_underline_projects_the_next_graphic_without_styling() -> Result<(), String> {
+        check_declarations(&[
+            (b"\x1b(u\x1b)v", b"a\xcc\xc2Ab", Some("aÁb")),
+            (b"\x1b(u\x1b)v", b"a\xcc\x1b(u\nb", Some("a\nb")),
+            (b"\x1b(u\x1b)v", b"a\xcc b", Some("a b")),
+            (
+                b"\x1b(u\x1b)v",
+                b"a\xcc\x1b%G\xe6\x9d\xb1\x1b%@b",
+                Some("a東b"),
+            ),
+            (b"\x1b(u\x1b)v", b"\xc2\xccA", None),
+            (b"\x1b(u\x1b)v", b"a\xcc", None),
+        ])
+    }
+
+    #[test]
+    fn teletex_primary_controls_move_text_and_shift_in_gl() -> Result<(), String> {
+        let teletex = b"\x1b!E\x1b(u\x1b*v\x1b+J\x1b)K";
+        check_declarations(&[
+            (teletex, b"Caf\x19Ce\x1d\\\x0e{\x0fz", Some("Cafê¥äz")),
+            (teletex, b"AB\x08C\nX\rY\r\nZ", Some("AC\nY X\nZ")),
+            (teletex, b"A\r\x0cB\x1aC", Some("A\x0cB C")),
+            (teletex, b"A\x0cB", Some("A\x0c B")),
+            (teletex, b"A\tB", None),
+            (teletex, b"A\x0bB", None),
+            (teletex, b"A\x19", None),
+            (teletex, b"A\x19\xc3e", None),
+            (b"\x1b!E\x1b*I", b"A\x19\x31B", Some("AｱB")),
+            (b"\x1b!E\x1b*A\x1b \\", b"A\x19#B", Some("A£B")),
+            (b"\x1b!E\x1b*A\x1b \\", b"A\x19\xa3B", None),
+            (b"\x1b!E\x1b$*B", b"A\x19F|B", Some("A日B")),
+            (b"\x1b!E\x1b.A", b"A\x19iB", None),
+        ])
+    }
+
+    #[test]
+    fn teletex_supplementary_controls_pair_offsets_and_validate_teletex_csi() -> Result<(), String>
+    {
+        let raw = b"\x1b!E\x1b\"H\x1b(u\x1b*v\x1b}";
+        let escaped = b"\x1b!E\x1b\"H\x1b F";
+        check_declarations(&[
+            (raw, b"H\x8b2\x8cO and x\x8c2\x8b", Some("H2O and x2")),
+            (raw, b"H\x8b\x9b4m2\x9bm\x8cO", Some("H2O")),
+            (raw, b"x\x8b2\r3\x8c", Some("32")),
+            (raw, b"x\x9b4;0mY", Some("xY")),
+            (raw, b"\x9b1 J\x9b K\x9b3 L\r\x0cQ\x19Ce", Some("\x0cQê")),
+            (escaped, b"x\x1bL2\x1bKy\x1b[0 L", Some("x2y")),
+            (b"\x1b(B", b"x\x1b\"H\x8c2\x8by", Some("x2y")),
+            (raw, b"x\x8c2", None),
+            (raw, b"x\x8c2\x8c3\x8b", None),
+            (raw, b"x\x8c2\n3\x8b", None),
+            (raw, b"x\x8c2\x0c3\x8b", None),
+            (raw, b"x\x8c2\x1b%G\n\x1b%@\x8b", None),
+            (raw, b"x\x8c2\x1b\"C\x9b1B\x1b\"H3\x8b", None),
+            (raw, b"x\x8eCe", None),
+            (raw, b"x\x9b31mY", None),
+            (raw, b"x\x9b4;31mY", None),
+            (raw, b"x\x9b01 JY", None),
+            (raw, b"x\x9b1 KY", None),
+            (raw, b"x\x9b4 LY", None),
+            (raw, b"x\x9b2JY", None),
+            (raw, b"x\x9b1 ", None),
+            (escaped, b"x\x8c2\x8b", None),
         ])
     }
 

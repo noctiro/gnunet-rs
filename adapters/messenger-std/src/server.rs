@@ -3,7 +3,11 @@ use crate::{EndpointSource, cadet, carrier, core};
 use core::wire::{self, Response, body::Body, envelope::Kind, padding};
 use core::{
     Binding, Core, EntryRoute, EntryStep, EntryTarget, Hash, OwnedBytes, PeerHandshake, PublicKey,
-    ReceiveMeta, Room, Source, SourceRole,
+    ReceiveMeta, RetainedId, Room, ServiceBootstrap, Source, SourceRole,
+};
+use delivery::{
+    ArchivedOriginal, Delivery, Destination, Fanout, Lane, LiveMessages, LiveRoute, OutputOriginal,
+    PeerAnswer, TaskId, Tasks,
 };
 use gnunet_crypto::Entropy;
 use gnunet_pils::client as pc;
@@ -30,10 +34,16 @@ use tokio::time::{Instant, Sleep};
 use zeroize::Zeroizing;
 mod admission;
 mod application;
+mod delivery;
+#[cfg(test)]
+mod fixtures;
 mod identity;
 mod lifecycle;
+mod local_get;
+mod peer_request;
 mod persistence;
 mod relay;
+mod replay;
 mod rooms;
 mod signer;
 mod statistics;
@@ -57,7 +67,7 @@ struct Output<'c> {
     sent: usize,
     until: Instant,
     action: WrittenAction<'c>,
-    task: Option<u64>,
+    task: Option<TaskId>,
 }
 struct Notice<'c> {
     frame: OwnedFrame,
@@ -144,6 +154,34 @@ struct OpenInput {
     key: Hash,
     until: Instant,
 }
+enum RoomInput {
+    Open(OpenInput),
+    Entry(EntryInput),
+}
+impl RoomInput {
+    const fn until(&self) -> Instant {
+        match self {
+            Self::Open(input) => input.until,
+            Self::Entry(input) => input.until,
+        }
+    }
+
+    fn failed(self, client: Client, reason: Error) -> Event {
+        match self {
+            Self::Open(input) => Event::OpenFailed {
+                client,
+                key: input.key,
+                reason,
+            },
+            Self::Entry(input) => Event::EntryFailed {
+                client,
+                key: input.key,
+                door: input.door,
+                reason,
+            },
+        }
+    }
+}
 #[derive(Clone, Copy)]
 struct PendingOpen<'c> {
     request: OpenInput,
@@ -170,7 +208,7 @@ struct Lease<'c> {
     pending_entry: Option<PendingEntry<'c>>,
     pending_open: Option<PendingOpen<'c>>,
     counted: bool,
-    bootstrap: usize,
+    bootstrap: Option<ServiceBootstrap<'c>>,
     proposed_id: Option<core::ShortHash>,
     proposal_until: Option<Instant>,
     sync_until: Option<Instant>,
@@ -186,10 +224,49 @@ struct App<'c> {
     output: Option<Output<'c>>,
     until: Instant,
     input_until: Option<Instant>,
-    entry_input: Option<EntryInput>,
-    open_input: Option<OpenInput>,
+    room_input: Option<RoomInput>,
+    admitted_send: Option<AdmittedSend<'c>>,
+    history_reply: Option<local_get::Reply<'c>>,
     entry_cursor: usize,
     read_first: bool,
+}
+impl<'c> App<'c> {
+    fn can_deliver(&self, source: Source<'c>) -> bool {
+        self.rooms
+            .iter()
+            .any(|lease| lease.source == source && !lease.phase.is_closing())
+    }
+
+    const fn open_input(&self) -> Option<OpenInput> {
+        match &self.room_input {
+            Some(RoomInput::Open(input)) => Some(*input),
+            _ => None,
+        }
+    }
+
+    const fn entry_input(&self) -> Option<EntryInput> {
+        match &self.room_input {
+            Some(RoomInput::Entry(input)) => Some(*input),
+            _ => None,
+        }
+    }
+
+    fn has_complete_input(&self) -> bool {
+        self.admitted_send.is_some() || self.io.frame().is_some()
+    }
+
+    fn input_deadline(&self) -> Option<Instant> {
+        self.admitted_send
+            .map(|send| send.until)
+            .or(self.input_until)
+    }
+
+    fn release_input(&mut self) {
+        self.io.release_frame();
+        self.input_until = None;
+        self.room_input = None;
+        self.admitted_send = None;
+    }
 }
 struct RoomEntry<'c> {
     room: Room<'c>,
@@ -211,30 +288,9 @@ struct Tunnel<'c> {
     // Local room/error/timeout revocation, distinct from physical remote loss.
     closing: bool,
     remote_closed: bool,
-    bootstrap: usize,
+    bootstrap: Option<ServiceBootstrap<'c>>,
+    history_reply: Option<peer_request::Reply<'c>>,
     until: Instant,
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Destination<'c> {
-    App { client: u64, source: Source<'c> },
-    Peer(cadet::Channel<'c>),
-}
-struct Task<'c> {
-    sequence: u64,
-    room: Room<'c>,
-    hash: Hash,
-    destination: Destination<'c>,
-    recent: bool,
-    requested: bool,
-    queued: bool,
-    until: Instant,
-}
-struct MessageWork<'c> {
-    room: Room<'c>,
-    hash: Hash,
-    exclude: Option<cadet::Channel<'c>>,
-    recent: bool,
-    fanned: bool,
 }
 struct MissingPeer<'c> {
     room: Room<'c>,
@@ -251,13 +307,28 @@ struct Receive<'c> {
     room: Room<'c>,
     source: Source<'c>,
     offset: usize,
+    admitted: Option<AdmittedCarrier<'c>>,
     until: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct AdmittedSend<'c> {
+    original: RetainedId<'c>,
+    session_source: Option<Source<'c>>,
+    until: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct AdmittedCarrier<'c> {
+    original: Option<RetainedId<'c>>,
+    next: usize,
+    info: bool,
 }
 struct PeerOutput<'c> {
     transmit: cadet::Transmit<'c>,
     target: PeerTarget<'c>,
     sequence: u64,
-    task: Option<u64>,
+    task: Option<TaskId>,
     until: Instant,
 }
 #[derive(Clone, Copy)]
@@ -291,29 +362,28 @@ enum SignRetirement {
     Room,
     Operation,
 }
-#[derive(Clone, Copy)]
-enum SignPhase<'p> {
-    Draft,
-    Pending(OriginalSign<'p>),
-    Verified(OriginalSign<'p>),
-    PreparedCore(OriginalSign<'p>),
-    Committed {
-        original: OriginalSign<'p>,
-        hash: Hash,
+enum SignState<'p> {
+    Draft {
+        peer: [u8; 32],
+        frame: Zeroizing<Vec<u8>>,
     },
+    Pending {
+        original: OriginalSign<'p>,
+        frame: Zeroizing<Vec<u8>>,
+    },
+    Verified {
+        original: OriginalSign<'p>,
+        frame: OwnedBytes,
+    },
+    PreparedCore(OriginalSign<'p>),
+    Committed(OriginalSign<'p>),
     Cancelling(OriginalSign<'p>),
-}
-impl<'p> SignPhase<'p> {
-    fn original(self) -> Option<OriginalSign<'p>> {
-        match self {
-            Self::Draft => None,
-            Self::Pending(original)
-            | Self::Verified(original)
-            | Self::PreparedCore(original)
-            | Self::Committed { original, .. }
-            | Self::Cancelling(original) => Some(original),
-        }
-    }
+    /// Some(original) has actually quiesced; None never entered the SDK.
+    Retiring {
+        original: Option<OriginalSign<'p>>,
+        reason: Fault,
+        stage: SignRetirement,
+    },
 }
 struct Sign<'c, 'p> {
     room: Room<'c>,
@@ -323,46 +393,25 @@ struct Sign<'c, 'p> {
     until: Instant,
     hard: Instant,
 }
-struct Signing<'p> {
-    peer: [u8; 32],
-    frame: OwnedBytes,
-    phase: SignPhase<'p>,
-}
-enum SignState<'p> {
-    Crypto(Signing<'p>),
-    /// Some(original) has actually quiesced; None never entered the SDK.
-    Retiring {
-        original: Option<OriginalSign<'p>>,
-        reason: Fault,
-        stage: SignRetirement,
-    },
-}
 impl<'p> Sign<'_, 'p> {
-    fn crypto(&self) -> Result<&Signing<'p>, Error> {
-        match &self.state {
-            SignState::Crypto(signing) => Ok(signing),
-            SignState::Retiring { .. } => Err(Fault::Conflict.into()),
-        }
-    }
-    fn crypto_mut(&mut self) -> Result<&mut Signing<'p>, Error> {
-        match &mut self.state {
-            SignState::Crypto(signing) => Ok(signing),
-            SignState::Retiring { .. } => Err(Fault::Conflict.into()),
-        }
-    }
     fn original(&self) -> Option<OriginalSign<'p>> {
         match &self.state {
-            SignState::Crypto(signing) => signing.phase.original(),
+            SignState::Draft { .. } => None,
+            SignState::Pending { original, .. }
+            | SignState::Verified { original, .. }
+            | SignState::PreparedCore(original)
+            | SignState::Committed(original)
+            | SignState::Cancelling(original) => Some(*original),
             SignState::Retiring { original, .. } => *original,
         }
     }
 }
-/// One caller-driven daemon. All app, channel, output and signing capacities are
-/// fixed metadata pools; variable frames allocate only their actual lengths.
+/// One caller-driven daemon with bounded app, channel, delivery and signing work.
 /// External CADET and PILS are dependencies, not a claim of a complete GNUnet node.
 pub struct Server<'c, 'slots, 'p, E: Entropy, const O: usize = 16> {
     core: Core<'c>,
     history: Option<crate::history::History>,
+    history_reader: Option<TaskId>,
     layouts: crate::layout::Policy,
     limits: Limits,
     ports: Ports,
@@ -372,8 +421,11 @@ pub struct Server<'c, 'slots, 'p, E: Entropy, const O: usize = 16> {
     apps: Vec<Option<App<'c>>>,
     rooms: Vec<Option<RoomEntry<'c>>>,
     tunnels: Vec<Option<Tunnel<'c>>>,
-    tasks: Vec<Option<Task<'c>>>,
-    messages: Vec<Option<MessageWork<'c>>>,
+    tasks: Tasks<'c>,
+    fanout: Fanout<'c>,
+    history_workspace: core::HistoryWorkspace<'static>,
+    live_messages: LiveMessages<'c>,
+    replay_due: bool,
     retrievals: Vec<Option<Retrieval<'c>>>,
     misses: Vec<Option<MissingPeer<'c>>>,
     signs: Vec<Option<Sign<'c, 'p>>>,
@@ -392,11 +444,12 @@ pub struct Server<'c, 'slots, 'p, E: Entropy, const O: usize = 16> {
     subscription: Box<dyn ClockSubscription>,
     revision: u64,
     last_now: u64,
-    timer: Pin<Box<Sleep>>,
+    timer: Option<Pin<Box<Sleep>>>,
     class: usize,
     app_cursor: usize,
-    task_cursor: usize,
+    peer_delivery_cursor: usize,
     room_cursor: usize,
+    room_schedule: lifecycle::RoomSchedule<'c>,
     listener_cursor: usize,
     shutdown: Option<ShutdownMode>,
     cleanup: Option<Error>,
@@ -503,6 +556,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         Ok(Self {
             core,
             history: None,
+            history_reader: None,
             layouts,
             limits,
             ports,
@@ -512,8 +566,11 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             apps: slots(limits.clients)?,
             rooms: slots(limits.rooms)?,
             tunnels: slots(limits.tunnels)?,
-            tasks: slots(limits.deliveries)?,
-            messages: slots(limits.deliveries)?,
+            tasks: Tasks::new(limits.deliveries, limits.clients, limits.tunnels)?,
+            fanout: Fanout::default(),
+            history_workspace: core::HistoryWorkspace::growable(core_limits.messages_per_room),
+            live_messages: LiveMessages::new(limits.deliveries),
+            replay_due: false,
             retrievals: slots(limits.deliveries)?,
             misses: slots(limits.tunnels)?,
             signs: slots(limits.signatures)?,
@@ -532,11 +589,12 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             subscription,
             revision: 0,
             last_now: 0,
-            timer: Box::pin(tokio::time::sleep(Duration::from_secs(3600))),
+            timer: None,
             class: 0,
             app_cursor: 0,
-            task_cursor: 0,
+            peer_delivery_cursor: 0,
             room_cursor: 0,
+            room_schedule: lifecycle::RoomSchedule::new(core_limits.rooms)?,
             listener_cursor: 0,
             shutdown: None,
             cleanup: None,
@@ -627,37 +685,10 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         let s = self.core.service_state(room)?;
         Ok((r.key, s.previous, s.epoch, *door))
     }
-    fn track(
-        &mut self,
-        room: Room<'c>,
-        hash: Hash,
-        exclude: Option<cadet::Channel<'c>>,
-        recent: bool,
-    ) -> Result<(), Fault> {
-        if self
-            .messages
-            .iter()
-            .flatten()
-            .any(|m| m.room == room && m.hash == hash)
-        {
-            return Ok(());
-        }
-        let row = self
-            .messages
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::Capacity)?;
-        self.messages[row] = Some(MessageWork {
-            room,
-            hash,
-            exclude,
-            recent,
-            fanned: false,
-        });
-        Ok(())
-    }
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self) -> bool {
+        let mut drained = false;
         while let Some(event) = self.core.pop_event() {
+            drained = true;
             if matches!(
                 event,
                 core::Event::RoomChanged(..)
@@ -672,5 +703,6 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 self.remember(e.into());
             }
         }
+        drained
     }
 }

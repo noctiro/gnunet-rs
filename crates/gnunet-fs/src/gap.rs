@@ -1,5 +1,5 @@
 //! Bounded GAP content-hash query/return-path ownership; allocation-free by default.
-//! Larger official filters use caller-owned route storage or bounded optional `alloc`.
+//! Route results and larger official filters can use bounded optional `alloc`.
 //!
 //! This composable layer handles official CORE FS137/138 D/I/UBLOCK/ANY routing.
 //! Hosts supply actual CORE neighbor generations, logical source microseconds,
@@ -11,6 +11,7 @@
 //! this alone is no global anonymity proof.
 //! Unsolicited migration remains separate. UBLOCK result groups use
 //! the official BLOCK Bloom logic; each original request keeps independent state.
+mod frame_storage;
 mod group;
 /// Bounded history of actual DATASTORE service times.
 pub mod load;
@@ -22,12 +23,13 @@ pub mod storage;
 mod timing;
 use core::num::NonZeroU16;
 use gnunet_crypto::hash512;
-use gnunet_types::Error;
+use gnunet_types::{AbsoluteTime, Error};
 /// Inline per-request official BLOCK Bloom bits, independent of result buffers.
 /// The full query table is bounded by caller-provided RouteSlots.
 pub const GROUP_FILTER_BYTES: usize = group::BYTES;
 /// Largest official serialized group's bit array; its nonce is four extra wire bytes.
 pub const MAX_GROUP_FILTER_BYTES: usize = gnunet_wire::official::fs_gap::MAX_BLOOM_BYTES;
+use frame_storage::Frame as ResultFrame;
 use gnunet_wire::official::{
     datastore::Data,
     fs::BlockType,
@@ -182,29 +184,6 @@ enum StoredSource {
     Peer { from: Ref, is_local: bool },
 }
 
-enum ResultFrame<'bytes> {
-    Encoded(&'bytes [u8]),
-    Datastore(Put<'bytes>),
-}
-
-impl ResultFrame<'_> {
-    fn wire_size(&self) -> Result<usize, Error> {
-        match self {
-            Self::Encoded(frame) => Ok(frame.len()),
-            Self::Datastore(put) => put.encoded_len(),
-        }
-    }
-
-    fn write(self, output: &mut [u8]) -> Result<(), Error> {
-        match self {
-            Self::Encoded(frame) => output.copy_from_slice(frame),
-            Self::Datastore(put) => {
-                put.encode(output)?;
-            }
-        }
-        Ok(())
-    }
-}
 /// Actual provenance/anonymity kept outside the original PUT138 bytes.
 #[derive(Clone, Copy, Debug)]
 pub enum ResultSource<'id> {
@@ -235,6 +214,26 @@ pub struct ResultInfo<'id> {
     /// Exact complete original application frame bytes.
     pub bytes: usize,
 }
+
+/// Local observations of fully written GAP GETs for one original route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct QueryTransmissions {
+    /// Time of the latest observed full write, or NEVER before the first.
+    pub last_transmission: AbsoluteTime,
+    /// Number of observed full writes, saturating at the field width.
+    pub num_transmissions: u32,
+    /// Sum of the actual wire priorities of those GETs, saturating at the field width.
+    pub respect_offered: u32,
+}
+
+impl QueryTransmissions {
+    const EMPTY: Self = Self {
+        last_transmission: AbsoluteTime::NEVER,
+        num_transmissions: 0,
+        respect_offered: 0,
+    };
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Query {
     serial: u64,
@@ -249,7 +248,6 @@ struct Query {
     forbidden: u64,
     attempted: u64,
     forwards: u16,
-    positive: usize,
     result_serial: u64,
     terminal: bool,
     request_group: [u8; 64],
@@ -258,11 +256,11 @@ struct Query {
     result_source: StoredSource,
     unsolicited: bool,
 }
-/// One caller-provided route and immutable positive frame buffer. It is a real
-/// retained result for active reverse paths, not an invented datastore cache hit.
+/// One caller-provided route slot and storage for its retained result.
 pub struct RouteSlot<'bytes> {
     record: Option<Query>,
-    bytes: &'bytes mut [u8],
+    transmissions: QueryTransmissions,
+    result: frame_storage::Slot<'bytes>,
     group: group::Group<'bytes>,
 }
 impl<'bytes> RouteSlot<'bytes> {
@@ -279,8 +277,21 @@ impl<'bytes> RouteSlot<'bytes> {
     pub fn with_group_filter(bytes: &'bytes mut [u8], filter: &'bytes mut [u8]) -> Self {
         Self {
             record: None,
-            bytes,
+            transmissions: QueryTransmissions::EMPTY,
+            result: frame_storage::Slot::borrowed(bytes),
             group: group::Group::empty(filter),
+        }
+    }
+
+    /// Allocate result bytes on admission and release them with their return paths.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub fn with_result_limit(bytes: usize) -> Self {
+        Self {
+            record: None,
+            transmissions: QueryTransmissions::EMPTY,
+            result: frame_storage::Slot::limited(bytes),
+            group: group::Group::empty(&mut []),
         }
     }
 }
@@ -468,6 +479,7 @@ struct Sending {
     length: usize,
     admitted: bool,
     exposed: bool,
+    full_write_observed: bool,
 }
 
 /// Authority to plan the next query attempt on the same route and neighbor.
@@ -615,7 +627,7 @@ pub struct Router<'id, 'slots, 'bytes> {
     neighbors: &'slots mut [NeighborSlot],
     routes: &'slots mut [RouteSlot<'bytes>],
     paths: &'slots mut [PathSlot],
-    output: &'bytes mut [u8],
+    output: &'slots mut [u8],
     pending: Option<Sending>,
     serial: u64,
     limits: Limits,
@@ -632,7 +644,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         neighbors: &'slots mut [NeighborSlot],
         routes: &'slots mut [RouteSlot<'bytes>],
         paths: &'slots mut [PathSlot],
-        output: &'bytes mut [u8],
+        output: &'slots mut [u8],
         limits: Limits,
     ) -> Result<Self, Error> {
         if neighbors.is_empty()
@@ -785,7 +797,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                 .filter(|q| {
                     !q.retiring
                         && q.source == Source::Done
-                        && q.positive == 0
+                        && !r.result.has_result()
                         && !q.terminal
                         && self.relay_origin_live(q.forwarding)
                         && q.forwards < self.limits.fanout
@@ -817,7 +829,9 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                 .filter(|p| {
                     !p.done
                         && self.query(p.route).is_ok_and(|q| {
-                            !q.retiring && q.positive != 0 && p.delivered != q.result_serial
+                            !q.retiring
+                                && self.routes[p.route.slot].result.has_result()
+                                && p.delivered != q.result_serial
                         })
                 })
                 .map(|p| {
@@ -835,6 +849,13 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             kind: q.kind,
             query: q.key,
         })
+    }
+
+    /// Read actual local GET write observations, independent of the returned peer frame.
+    pub fn query_transmissions(&self, route: Route<'id>) -> Result<QueryTransmissions, Error> {
+        let route = self.route(route)?;
+        self.query(route)?;
+        Ok(self.routes[route.slot].transmissions)
     }
     /// Original path destination; a stale neighbor never grants replacement
     /// authority. Prepare still verifies actual current connectivity.
@@ -906,7 +927,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         self.routes
             .iter()
             .enumerate()
-            .filter(|(_, route)| route.record.is_none() && route.bytes.len() >= result_bytes)
+            .filter(|(_, route)| route.record.is_none() && route.result.limit() >= result_bytes)
             .filter_map(|(slot, route)| {
                 let fixed = route.group.fixed_capacity();
                 let needs_heap = fixed < filter_bytes;
@@ -1087,7 +1108,6 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                 forbidden,
                 attempted: 0,
                 forwards: 0,
-                positive: 0,
                 result_serial: 0,
                 terminal: false,
                 request_group,
@@ -1184,7 +1204,9 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             slot: route_slot,
             serial: route_serial,
         };
-        self.routes[route_slot].bytes[..frame.len()].copy_from_slice(frame);
+        let result = &mut self.routes[route_slot].result;
+        result.stage(ResultFrame::Encoded(frame))?;
+        result.publish()?;
         self.routes[route_slot].record = Some(Query {
             serial: route_serial,
             kind: put.block_type,
@@ -1198,7 +1220,6 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             forbidden: 0,
             attempted: 0,
             forwards: 0,
-            positive: frame.len(),
             result_serial: 1,
             terminal: true,
             request_group: [0; 64],
@@ -1572,21 +1593,22 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         if q.key != *key || q.kind != BlockType::ANY && q.kind != put.block_type {
             return Err(Error::Authentication);
         }
-        if q.positive != 0 {
-            let retained = Put::decode(&self.routes[route.slot].bytes[..q.positive])?;
+        let slot = &mut self.routes[route.slot];
+        if slot.result.has_result() {
+            let retained = Put::decode(slot.result.as_slice())?;
             return if retained.block_type == put.block_type && hash512(retained.block) == *digest {
                 Ok(ResultState::Duplicate)
             } else {
                 Err(Error::WouldBlock)
             };
         }
-        if put.block_type == BlockType::UBLOCK && self.routes[route.slot].group.duplicate(digest)? {
+        if put.block_type == BlockType::UBLOCK && slot.group.duplicate(digest)? {
             return Ok(ResultState::Duplicate);
         }
         if q.result_serial == u64::MAX {
             return Err(Error::Overflow);
         }
-        if self.routes[route.slot].bytes.len() < size {
+        if slot.result.limit() < size {
             return Err(Error::Capacity);
         }
         Ok(ResultState::Retained)
@@ -1594,28 +1616,25 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
     fn commit_result(
         &mut self,
         route: Ref,
-        frame: ResultFrame<'_>,
         kind: BlockType,
         digest: &[u8; 64],
         source: StoredSource,
         observed_us: Option<u64>,
     ) -> Result<u32, Error> {
-        let size = frame.wire_size()?;
+        let slot = &mut self.routes[route.slot];
+        let q = slot.record.as_mut().ok_or(Error::StaleGeneration)?;
         let lifetime = if kind == BlockType::UBLOCK {
             None
         } else {
-            let started_us = self.query(route)?.started_us;
-            observed_us.and_then(|now| now.checked_sub(started_us))
+            observed_us.and_then(|now| now.checked_sub(q.started_us))
         };
-        if kind == BlockType::UBLOCK {
-            self.routes[route.slot].group.mark(digest)?;
+        if kind == BlockType::UBLOCK
+            && let Err(error) = slot.group.mark(digest)
+        {
+            slot.result.clear();
+            return Err(error);
         }
-        frame.write(&mut self.routes[route.slot].bytes[..size])?;
-        let q = self.routes[route.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?;
-        q.positive = size;
+        slot.result.publish()?;
         q.result_serial += 1;
         q.terminal = kind != BlockType::UBLOCK;
         q.result_source = source;
@@ -1656,21 +1675,19 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let key = Self::result_key(put, &digest)?;
         let state = self.preflight(route, put, &key, &digest, frame.len())?;
         if state == ResultState::Retained {
-            let _consumed = self.commit_result(
-                route,
-                ResultFrame::Encoded(frame),
-                put.block_type,
-                &digest,
-                source,
-                observed_us,
-            )?;
+            self.routes[route.slot]
+                .result
+                .stage(ResultFrame::Encoded(frame))?;
+            let _consumed =
+                self.commit_result(route, put.block_type, &digest, source, observed_us)?;
         }
         Ok(state)
     }
     /// Whether an actual result is still owned for any original consumer. A
     /// streaming source must pause unadmitted UID continuation while this holds.
     pub fn positive_pending(&self, route: Route<'id>) -> Result<bool, Error> {
-        Ok(self.query(self.route(route)?)?.positive != 0)
+        let route = self.route(route)?;
+        Ok(self.routes[route.slot].result.has_result())
     }
 
     /// Whether this live original request has yet to accept its first result.
@@ -1748,9 +1765,11 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         }
         let result = self.preflight(r, put, &key, &digest, size)?;
         if result == ResultState::Retained {
+            self.routes[r.slot]
+                .result
+                .stage(ResultFrame::Datastore(put))?;
             let _credit = self.commit_result(
                 r,
-                ResultFrame::Datastore(put),
                 put.block_type,
                 &digest,
                 StoredSource::Local(record.anonymity),
@@ -1901,29 +1920,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let key = checked.key;
         let mut state = ResultState::Unmatched;
         let mut credit = 0_u32;
-        // Preflight all matching requests before any original group/result
-        // changes. A busy consumer retains the caller's exact original frame.
-        for slot in 0..self.routes.len() {
-            if let Some(q) = self.routes[slot].record
-                && !q.unsolicited
-                && q.key == key
-                && (q.kind == put.block_type || q.kind == BlockType::ANY)
-            {
-                let found = self.preflight(
-                    Ref {
-                        slot,
-                        serial: q.serial,
-                    },
-                    put,
-                    &key,
-                    &digest,
-                    frame.len(),
-                )?;
-                if found == ResultState::Retained || state == ResultState::Unmatched {
-                    state = found;
-                }
-            }
-        }
+        // Stage all matching results before changing a group or spending credit.
         for slot in 0..self.routes.len() {
             if let Some(q) = self.routes[slot].record
                 && !q.unsolicited
@@ -1934,19 +1931,43 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                     slot,
                     serial: q.serial,
                 };
-                if self.preflight(route, put, &key, &digest, frame.len())? == ResultState::Retained
-                {
-                    let settled = self.commit_result(
-                        route,
-                        ResultFrame::Encoded(frame),
-                        put.block_type,
-                        &digest,
-                        source,
-                        observed_us,
-                    )?;
-                    if !is_local {
-                        credit = credit.saturating_add(settled);
+                let prepared = self
+                    .preflight(route, put, &key, &digest, frame.len())
+                    .and_then(|found| {
+                        if found == ResultState::Retained {
+                            self.routes[slot]
+                                .result
+                                .stage(ResultFrame::Encoded(frame))?;
+                        }
+                        Ok(found)
+                    });
+                let found = match prepared {
+                    Ok(found) => found,
+                    Err(error) => {
+                        for route in &mut self.routes[..slot] {
+                            if route.result.is_staged() {
+                                route.result.clear();
+                            }
+                        }
+                        return Err(error);
                     }
+                };
+                if found == ResultState::Retained || state == ResultState::Unmatched {
+                    state = found;
+                }
+            }
+        }
+        for slot in 0..self.routes.len() {
+            if self.routes[slot].result.is_staged() {
+                let q = self.routes[slot].record.ok_or(Error::Conflict)?;
+                let route = Ref {
+                    slot,
+                    serial: q.serial,
+                };
+                let settled =
+                    self.commit_result(route, put.block_type, &digest, source, observed_us)?;
+                if !is_local {
+                    credit = credit.saturating_add(settled);
                 }
             }
         }
@@ -1971,6 +1992,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             length,
             admitted: false,
             exposed: false,
+            full_write_observed: false,
         });
         Ok(self.t(serial))
     }
@@ -2027,7 +2049,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let r = self.route(route)?;
         let n = self.neighbor(neighbor)?;
         let q = self.forwarding_query(r)?;
-        if q.source != Source::Done || q.positive != 0 {
+        if q.source != Source::Done || self.routes[r.slot].result.has_result() {
             return Err(Error::NotReady);
         }
         self.check_attempt(&q, n, previous)?;
@@ -2099,10 +2121,11 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let p = self.path(path)?;
         let ret = self.paths[p.slot].record.ok_or(Error::StaleGeneration)?;
         let q = self.query(ret.route)?;
-        if q.positive == 0 {
+        let bytes = self.routes[ret.route.slot].result.as_slice();
+        if bytes.is_empty() {
             return Err(Error::NotReady);
         }
-        let put = Put::decode(&self.routes[ret.route.slot].bytes[..q.positive])?;
+        let put = Put::decode(bytes)?;
         let source = match q.result_source {
             StoredSource::Unspecified => ResultSource::Unspecified,
             StoredSource::Local(anonymity) => ResultSource::Local { anonymity },
@@ -2115,7 +2138,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             serial: q.result_serial,
             source,
             block_type: put.block_type,
-            bytes: q.positive,
+            bytes: bytes.len(),
         })
     }
     /// Actual reply requirement. Local publisher metadata above1 requires real
@@ -2127,7 +2150,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         if ret.done || q.retiring {
             return Err(Error::Closed);
         }
-        if q.positive == 0 || ret.delivered == q.result_serial {
+        if !self.routes[ret.route.slot].result.has_result() || ret.delivered == q.result_serial {
             return Err(Error::NotReady);
         }
         let Target::Peer(target) = ret.target else {
@@ -2166,10 +2189,11 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let p = self.path(path)?;
         let ret = self.paths[p.slot].record.ok_or(Error::StaleGeneration)?;
         let q = self.query(ret.route)?;
-        if ret.done || q.retiring || q.positive == 0 || ret.delivered == q.result_serial {
+        let bytes = self.routes[ret.route.slot].result.as_slice();
+        if ret.done || q.retiring || bytes.is_empty() || ret.delivered == q.result_serial {
             return Ok(None);
         }
-        Ok(Some(&self.routes[ret.route.slot].bytes[..q.positive]))
+        Ok(Some(bytes))
     }
     /// Check a queued metadata intent against this exact current generation and
     /// result. Retired paths/updated source facts cannot mint a stale admission.
@@ -2257,7 +2281,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         if now >= q.retain_until {
             return Err(Error::Closed);
         }
-        if q.source != Source::Done || q.positive != 0 {
+        if q.source != Source::Done || self.routes[r.slot].result.has_result() {
             return Err(Error::NotReady);
         }
         self.check_attempt(&q, n, previous)?;
@@ -2326,19 +2350,21 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         }
         let ret = self.paths[p.slot].record.ok_or(Error::StaleGeneration)?;
         let q = self.query(ret.route)?;
-        if ret.done || q.retiring || ret.delivered == q.result_serial && q.positive != 0 {
+        let bytes = self.routes[ret.route.slot].result.as_slice();
+        if ret.done || q.retiring || ret.delivered == q.result_serial && !bytes.is_empty() {
             return Err(Error::Closed);
         }
         let Target::Peer(neighbor) = ret.target else {
             return Err(Error::InvalidInput);
         };
         self.neighbor(self.n(neighbor))?;
-        if q.positive == 0 {
+        if bytes.is_empty() {
             return Err(Error::NotReady);
         }
-        let out = self.output.get_mut(..q.positive).ok_or(Error::Capacity)?;
-        out.copy_from_slice(&self.routes[ret.route.slot].bytes[..q.positive]);
-        self.begin_send(neighbor, ret.route, SendTarget::Reply(p), 0, q.positive)
+        let length = bytes.len();
+        let out = self.output.get_mut(..length).ok_or(Error::Capacity)?;
+        out.copy_from_slice(bytes);
+        self.begin_send(neighbor, ret.route, SendTarget::Reply(p), 0, length)
     }
     fn sending(&self, tx: Transmit<'id>) -> Result<Sending, Error> {
         if !core::ptr::eq(self.owner, tx.owner) {
@@ -2378,6 +2404,29 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
             return Err(Error::NotReady);
         }
         self.pending.as_mut().ok_or(Error::StaleGeneration)?.exposed = true;
+        Ok(())
+    }
+
+    /// Record a full local write once, before the original operation retires.
+    /// A reply carries no GET observations. This does not settle the send or
+    /// imply remote receipt; the host reports the actual original write time.
+    pub fn observe_full_write(&mut self, tx: Transmit<'id>, at: AbsoluteTime) -> Result<(), Error> {
+        let send = self.sending(tx)?;
+        if !send.admitted || !send.exposed {
+            return Err(Error::NotReady);
+        }
+        if send.full_write_observed || !matches!(send.target, SendTarget::Query(_)) {
+            return Ok(());
+        }
+        self.query(send.route)?;
+        let history = &mut self.routes[send.route.slot].transmissions;
+        history.last_transmission = at;
+        history.num_transmissions = history.num_transmissions.saturating_add(1);
+        history.respect_offered = history.respect_offered.saturating_add(send.priority);
+        self.pending
+            .as_mut()
+            .ok_or(Error::StaleGeneration)?
+            .full_write_observed = true;
         Ok(())
     }
     fn settle_send(&mut self, p: Sending, success: bool) -> Result<SendRetired<'id>, Error> {
@@ -2470,13 +2519,11 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         let Target::Local(tag) = ret.target else {
             return Err(Error::InvalidInput);
         };
-        if ret.done || q.retiring || q.positive == 0 || ret.delivered == q.result_serial {
+        let bytes = self.routes[ret.route.slot].result.as_slice();
+        if ret.done || q.retiring || bytes.is_empty() || ret.delivered == q.result_serial {
             return Ok(None);
         }
-        Ok(Some((
-            tag,
-            &self.routes[ret.route.slot].bytes[..q.positive],
-        )))
+        Ok(Some((tag, bytes)))
     }
     /// Commit only actual local consumer ownership, independently of network IO.
     pub fn commit_local(&mut self, path: Path<'id>) -> Result<(), Error> {
@@ -2499,18 +2546,13 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
     }
     fn release_positive(&mut self, route: Ref) -> Result<(), Error> {
         let q = self.query(route)?;
-        if q.positive != 0
+        if self.routes[route.slot].result.has_result()
             && self.paths.iter().all(|p| {
                 p.record
                     .is_none_or(|p| p.route != route || p.done || p.delivered == q.result_serial)
             })
         {
-            self.routes[route.slot].bytes[..q.positive].fill(0);
-            self.routes[route.slot]
-                .record
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .positive = 0;
+            self.routes[route.slot].result.clear();
             self.retire_if_unused(route);
         }
         Ok(())
@@ -2613,7 +2655,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                         && !self.pending.is_some_and(|p| p.route == reference)
                         && q.retain_until > now)
                         .then_some(q.retain_until)
-                } else if q.positive != 0
+                } else if r.result.has_result()
                     && self
                         .paths
                         .iter()
@@ -2635,7 +2677,7 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
                 .filter(|q| {
                     !q.retiring
                         && now >= q.retain_until
-                        && (q.positive == 0
+                        && (!r.result.has_result()
                             || !self.paths.iter().any(|p| {
                                 p.record.is_some_and(|p| {
                                     p.route
@@ -2712,13 +2754,10 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         }
         for slot in 0..self.routes.len() {
             if let Some(query) = self.routes[slot].record {
-                self.clear_route(
-                    Ref {
-                        slot,
-                        serial: query.serial,
-                    },
-                    query.positive,
-                )?;
+                self.clear_route(Ref {
+                    slot,
+                    serial: query.serial,
+                })?;
             }
         }
         Ok(())
@@ -2745,16 +2784,17 @@ impl<'id, 'slots, 'bytes> Router<'id, 'slots, 'bytes> {
         {
             return Err(Error::WouldBlock);
         }
-        self.clear_route(r, q.positive)
+        self.clear_route(r)
     }
 
-    fn clear_route(&mut self, r: Ref, positive: usize) -> Result<(), Error> {
+    fn clear_route(&mut self, r: Ref) -> Result<(), Error> {
         let heap = self
             .filter_heap_bytes
             .checked_sub(self.routes[r.slot].group.heap_bytes())
             .ok_or(Error::Overflow)?;
-        self.routes[r.slot].bytes[..positive].fill(0);
+        self.routes[r.slot].result.clear();
         self.routes[r.slot].record = None;
+        self.routes[r.slot].transmissions = QueryTransmissions::EMPTY;
         self.routes[r.slot].group.reset();
         self.filter_heap_bytes = heap;
         for p in &mut *self.paths {

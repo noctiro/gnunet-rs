@@ -1,7 +1,7 @@
 //! Owned metadata snapshots. Names remain in never-evicted original core rows.
 use super::{ClientId, Row, Statistics};
 use crate::{
-    Reply, SET_PERSISTENT, Selector, Set, Statistic,
+    PERSIST_BIT, Reply, SET_PERSISTENT, Selector, Set, Statistic,
     protocol::{names_len, raw_uid},
 };
 use alloc::vec::Vec;
@@ -16,11 +16,21 @@ pub struct SnapshotId {
     generation: u64,
 }
 struct Frozen {
-    row: usize,
-    uid: u32,
-    raw_uid: u32,
     value: u64,
-    order: (u64, u64),
+    raw_uid: u32,
+}
+impl Frozen {
+    fn from_row<const N: usize>(row: &Row<N>) -> Self {
+        Self {
+            value: row.value,
+            raw_uid: raw_uid(row.uid, row.persistent),
+        }
+    }
+
+    // Rows keep their original slots and names for the life of the service.
+    fn slot(&self) -> usize {
+        (self.raw_uid & !PERSIST_BIT) as usize
+    }
 }
 pub(super) struct Active {
     generation: u64,
@@ -35,6 +45,33 @@ impl Active {
 impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: usize>
     Statistics<R, N, C, W, E>
 {
+    fn sort_newest<T>(&self, entries: &mut [T], slot: impl Fn(&T) -> usize) {
+        entries.sort_unstable_by_key(|entry| {
+            core::cmp::Reverse(self.rows[slot(entry)].as_ref().map(Row::order))
+        });
+    }
+
+    fn reserve_snapshot<T>(&self, count: usize) -> Result<(Vec<T>, usize), Error> {
+        let available = self
+            .limits
+            .max_retained_bytes
+            .checked_sub(self.retained_bytes()?)
+            .ok_or(Error::Capacity)?;
+        let bytes = |entries: usize| entries.checked_mul(size_of::<T>()).ok_or(Error::Overflow);
+        if bytes(count)? > available {
+            return Err(Error::Capacity);
+        }
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Capacity)?;
+        let retained = bytes(entries.capacity())?;
+        if retained > available {
+            return Err(Error::Capacity);
+        }
+        Ok((entries, retained))
+    }
+
     /// Capture the original matching set and values once, before releasing its
     /// immutable view. Row names never change or disappear during this core's
     /// lifetime; the original client generation owns this metadata allocation.
@@ -53,54 +90,13 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             .next_snapshot
             .checked_add(1)
             .ok_or(Error::Overflow)?;
-        let matches = |row: &Row<N>| {
-            let names = row.selector();
-            (selector.subsystem.is_empty() || selector.subsystem == names.subsystem)
-                && (selector.name.is_empty() || selector.name == names.name)
-        };
-        let count = self.rows.iter().flatten().filter(|r| matches(r)).count();
-        let bytes = count
-            .checked_mul(size_of::<Frozen>())
-            .ok_or(Error::Overflow)?;
-        if self
-            .retained_bytes()?
-            .checked_add(bytes)
-            .ok_or(Error::Overflow)?
-            > self.limits.max_retained_bytes
-        {
-            return Err(Error::Capacity);
+        let (count, matching) = self.matching_rows(selector);
+        let (mut rows, bytes) = self.reserve_snapshot(count)?;
+        for row in matching {
+            rows.push(Frozen::from_row(row));
         }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(count).map_err(|_| Error::Capacity)?;
-        let bytes = rows
-            .capacity()
-            .checked_mul(size_of::<Frozen>())
-            .ok_or(Error::Overflow)?;
-        if self
-            .retained_bytes()?
-            .checked_add(bytes)
-            .ok_or(Error::Overflow)?
-            > self.limits.max_retained_bytes
-        {
-            return Err(Error::Capacity);
-        }
-        for (index, row) in self
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, r)| r.as_ref().map(|r| (i, r)))
-        {
-            if matches(row) {
-                rows.push(Frozen {
-                    row: index,
-                    uid: row.uid,
-                    raw_uid: raw_uid(row.uid, row.persistent),
-                    value: row.value,
-                    order: row.order(),
-                });
-            }
-        }
-        rows.sort_unstable_by_key(|row| core::cmp::Reverse(row.order));
+        // The vector preserves the admission order through any later SET.
+        self.sort_newest(&mut rows, Frozen::slot);
         self.snapshots_retained += bytes;
         self.clients[slot].next_snapshot = generation;
         self.clients[slot].snapshot = Some(Active {
@@ -125,9 +121,8 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
         let reply = if let Some(frozen) = snapshot.rows.get(snapshot.cursor) {
             let row = self
                 .rows
-                .get(frozen.row)
+                .get(frozen.slot())
                 .and_then(Option::as_ref)
-                .filter(|r| r.uid == frozen.uid)
                 .ok_or(Error::StaleGeneration)?;
             Reply::Value(Statistic {
                 raw_uid: frozen.raw_uid,
@@ -167,41 +162,13 @@ impl<const R: usize, const N: usize, const C: usize, const W: usize, const E: us
             .flatten()
             .filter(|row| row.persistent)
             .count();
-        let bytes = count
-            .checked_mul(size_of::<usize>())
-            .ok_or(Error::Overflow)?;
-        if self
-            .retained_bytes()?
-            .checked_add(bytes)
-            .ok_or(Error::Overflow)?
-            > self.limits.max_retained_bytes
-        {
-            return Err(Error::Capacity);
-        }
-        let mut order = Vec::new();
-        order
-            .try_reserve_exact(count)
-            .map_err(|_| Error::Capacity)?;
-        let bytes = order
-            .capacity()
-            .checked_mul(size_of::<usize>())
-            .ok_or(Error::Overflow)?;
-        if self
-            .retained_bytes()?
-            .checked_add(bytes)
-            .ok_or(Error::Overflow)?
-            > self.limits.max_retained_bytes
-        {
-            return Err(Error::Capacity);
-        }
+        let (mut order, bytes) = self.reserve_snapshot(count)?;
         for (index, row) in self.rows.iter().enumerate() {
             if row.as_ref().is_some_and(|r| r.persistent) {
                 order.push(index);
             }
         }
-        order.sort_unstable_by_key(|&index| {
-            core::cmp::Reverse(self.rows[index].as_ref().map(Row::order))
-        });
+        self.sort_newest(&mut order, |&slot| slot);
         self.persistent_retained.set(
             self.persistent_retained
                 .get()

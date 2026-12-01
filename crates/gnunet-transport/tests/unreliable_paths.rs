@@ -10,6 +10,7 @@ use gnunet_transport::{
     p2p::{Challenge, Validation},
 };
 use gnunet_types::Error;
+use gnunet_wire::official::FrameStorage;
 
 #[path = "support/monotime.rs"]
 mod monotime;
@@ -139,7 +140,7 @@ impl Harness {
     fn wire(&mut self, b: &[u8]) -> Result<(), Error> {
         self.receive(false, &incoming(self.remote.identity(), b, self.now))
     }
-    fn drain(&mut self) -> Result<Vec<Vec<u8>>, Error> {
+    fn drain(&mut self) -> Result<Vec<FrameStorage>, Error> {
         let mut out = Vec::new();
         for _ in 0..8192 {
             let Some(effect) = self.engine.output() else {
@@ -198,7 +199,7 @@ fn official_reliability_box_dispatches_inner_payload_and_acks_its_exact_uuid() -
 }
 
 impl Harness {
-    fn send(&mut self, body: &[u8], preferences: u32) -> Result<Vec<Vec<u8>>, Error> {
+    fn send(&mut self, body: &[u8], preferences: u32) -> Result<Vec<FrameStorage>, Error> {
         let mut b = vec![0; 40 + body.len()];
         gnunet_client::transport::Request::Send {
             peer: self.remote.identity(),
@@ -209,17 +210,17 @@ impl Harness {
         self.receive(true, &b)?;
         self.drain()
     }
-    fn after(&mut self, delta: u64) -> Result<Vec<Vec<u8>>, Error> {
+    fn after(&mut self, delta: u64) -> Result<Vec<FrameStorage>, Error> {
         self.now += delta;
         self.engine.tick(self.now, &mut self.random)?;
         self.drain()
     }
-    fn flow_after(&mut self, delta: u64) -> Result<Vec<Vec<u8>>, Error> {
+    fn flow_after(&mut self, delta: u64) -> Result<Vec<FrameStorage>, Error> {
         self.now += delta;
         monotime::tick_with_monotime_provider(&mut self.engine, self.now, &mut self.random)?;
         self.drain()
     }
-    fn remote_ack(&mut self, ids: &[[u8; 16]]) -> Result<Vec<Vec<u8>>, Error> {
+    fn remote_ack(&mut self, ids: &[[u8; 16]]) -> Result<Vec<FrameStorage>, Error> {
         let entries: Vec<_> = ids.iter().map(|id| (0, *id)).collect();
         let mut b = vec![0; 8 + 24 * entries.len()];
         gnunet_transport::p2p::encode_acknowledgements(7, &entries, &mut b)?;
@@ -232,8 +233,8 @@ fn network_kind(b: &[u8], expected: u16) -> bool {
 }
 #[test]
 fn reliability_retry_uses_original_uuid_and_one_credit_until_remote_ack() -> Result<(), Error> {
-    let mut h = Harness::new(256, 2)?;
-    let body = frame(0, 32);
+    let mut h = Harness::new(1500, 2)?;
+    let body = frame(0, 1200);
     let first = h.send(&body, 0)?;
     let packet = first
         .iter()
@@ -244,6 +245,7 @@ fn reliability_retry_uses_original_uuid_and_one_credit_until_remote_ack() -> Res
     assert_eq!(first.iter().filter(|b| kind(b) == 364).count(), 1);
     assert_eq!(h.engine.snapshot().pending_remote_acks, 1);
     assert_eq!(h.engine.snapshot().pending, 1);
+    assert_eq!(h.engine.snapshot().retry_bitmap_bytes, 0);
     assert!(!h.after(39_000)?.iter().any(|b| network_kind(b, 1216)));
     let retry = h.after(2_000)?;
     let packet = retry
@@ -255,6 +257,7 @@ fn reliability_retry_uses_original_uuid_and_one_credit_until_remote_ack() -> Res
     assert_eq!(retried.message, body);
     assert_eq!(retry.iter().filter(|b| kind(b) == 364).count(), 0);
     assert_eq!(h.engine.snapshot().retransmissions, 1);
+    assert_eq!(h.engine.snapshot().retry_bitmap_bytes, 0);
     h.remote_ack(&[[0x77; 16]])?;
     assert_eq!(h.engine.snapshot().pending_remote_acks, 1);
     h.remote_ack(&[original.uuid])?;
@@ -272,6 +275,7 @@ fn fragment_retry_keeps_original_message_id_and_consumes_out_of_order_and_old_at
     let first = h.send(&body, 0)?;
     let packets: Vec<_> = first.iter().filter(|b| network_kind(b, 1214)).collect();
     assert_eq!(packets.len(), 3);
+    assert_eq!(h.engine.snapshot().retry_bitmap_bytes, 64);
     assert_eq!(first.iter().filter(|b| kind(b) == 364).count(), 1);
     let parts: Vec<_> = packets
         .iter()
@@ -353,7 +357,7 @@ fn best_effort_preference_and_later_heartbeat_do_not_wait_for_an_unrelated_remot
 }
 
 impl Harness {
-    fn update(&mut self, mtu: u32, grant: u64) -> Result<Vec<Vec<u8>>, Error> {
+    fn update(&mut self, mtu: u32, grant: u64) -> Result<Vec<FrameStorage>, Error> {
         let mut b = frame(1222, 64);
         b[4..8].copy_from_slice(&3u32.to_be_bytes());
         b[8..40].copy_from_slice(&self.remote.identity().0);
@@ -362,7 +366,7 @@ impl Harness {
         self.receive(false, &b)?;
         self.drain()
     }
-    fn sent(&mut self, packet: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    fn sent(&mut self, packet: &[u8]) -> Result<Vec<FrameStorage>, Error> {
         let mut b = frame(1210, 52);
         b[4..8].copy_from_slice(&1u32.to_be_bytes());
         b[8..16].copy_from_slice(&packet[8..16]);
@@ -400,6 +404,7 @@ fn cached_box_can_change_to_flat_fragments_on_mtu_shrink_and_old_whole_ack_remai
     let second = gnunet_transport::p2p::Fragment::decode(&next[48..])?;
     assert_eq!(second.offset, 96);
     assert_eq!(second.message_id, f.message_id);
+    assert_eq!(h.engine.snapshot().retry_bitmap_bytes, 0);
     h.update(1024, u64::MAX)?;
     let next = h.remote_ack(&[second.ack])?;
     let next = next
@@ -1138,7 +1143,7 @@ fn ineligible_high_priority_queue_preserves_credit_and_control_mtu_guards() -> R
 
 // Extract actual normal outgoing communicator messages; never synthesize a
 // FLOW from private peer state or turn a local callback into a remote receipt.
-fn flow_messages(effects: &[Vec<u8>]) -> Result<Vec<gnunet_transport::p2p::Flow>, Error> {
+fn flow_messages(effects: &[FrameStorage]) -> Result<Vec<gnunet_transport::p2p::Flow>, Error> {
     effects
         .iter()
         .filter(|b| network_kind(b, 1221))

@@ -4,8 +4,8 @@ An independent Rust implementation of GNUnet, targeting its full feature set and
 interoperability with official C nodes, clients and services. Protocol and service
 logic are implemented in Rust; official C software is used for reference checks.
 
-Known implementation and interoperability gaps are tracked in
-[Implementation status](IMPLEMENTATION_STATUS.md).
+See [Implementation status](IMPLEMENTATION_STATUS.md) for known gaps and
+[Release criteria](spec/gnunet/external/RELEASE.md) for qualification.
 
 ## Getting started
 
@@ -13,9 +13,10 @@ Run commands from the repository root. Rust is pinned by
 [rust-toolchain.toml](rust-toolchain.toml); native features may also require a C
 compiler and platform SDK.
 
-GNUnet targets Linux, macOS, Windows, FreeBSD,
-[Android](platform/android/README.md), [iOS](platform/ios/README.md) and
-[OpenHarmony](platform/openharmony/README.md).
+Linux, macOS, Windows and FreeBSD are native release targets. Application and
+system deployments for [Android](platform/android/README.md),
+[iOS](platform/ios/README.md) and [OpenHarmony](platform/openharmony/README.md)
+have their own SDK and deployment profiles.
 The [test matrix](tests/README.md#continuous-integration) records execution coverage.
 
 Build the CLI and inspect its commands:

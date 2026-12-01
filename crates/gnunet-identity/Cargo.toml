@@ -7,17 +7,19 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["dep:gnunet-idna"]
+alloc = ["dep:atomic-waker", "dep:gnunet-idna", "dep:triomphe"]
 fixed = ["dep:gnunet-idna"]
 std = ["alloc", "gnunet-types/std"]
 
 [dependencies]
+atomic-waker = { workspace = true, optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-crypto.workspace = true
 zeroize.workspace = true
 subtle.workspace = true
 gnunet-idna = { workspace = true, optional = true }
+triomphe = { workspace = true, optional = true }
 
 [lints]
 workspace = true

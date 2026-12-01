@@ -15,12 +15,14 @@ types without granting an input admission or renewing the first-input deadline.
 
 accept applies the TCP ACL or original kernel Unix UID/GID policy. Unix
 socket/parent filesystem permissions belong to the caller's listener startup
-and must use the same matching flags. Unadmitted failures close their own original
-stream and retain errors. Physical Core-client rows remain reserved while
-backend/output retirement debt exists, preventing source/token reuse.
+and must use the same matching flags. Unadmitted failures close their original
+streams and retain errors. The host allocates client rows as connections are
+admitted. A row still counts against the client limit after socket close until
+Core releases the backend and output work. Polling skips vacant slots, and the
+host releases the table storage after the last client has settled.
 
-Each accepted MQ allocates one bounded RX arena. One shared encode arena serves
-all clients. Each MQ retains at most one original result frame/output coordinate;
+Each accepted MQ has bounded receive storage. The send queue encodes each
+result directly into its final buffer. Each MQ retains at most one result;
 slow writes backpressure Core results until their original native deadline closes
 that source. Limits default to32 clients,65535-byte frames, one frame/output per
 client,15s first/partial input and30s original output lifetime. Live subscribed
@@ -60,8 +62,9 @@ that same original MQ. The default300s signing bound has its own single native
 Sleep anchored at original submission; silent peers cannot hide it behind an
 indefinite outer wait. Native guard scans allocate no per-poll workspace.
 
-The coordinator reserves a finite original-operation table (default1024), keeps
-Core JobIds through DHT submission/results/retirement, compares all three
+The coordinator grows its operation table on admission up to the configured
+limit (default 1,024). It reserves tracking space before calling PILS or DHT, keeps
+Core JobIds through DHT submission, results and retirement, compares all three
 clock Arcs, and rotates host/PILS/DHT progress fairly. Single-slot signing
 backpressure does not lease another signature or block retirement work. Each64
 turns yield before new effects, including refresh0. Fatal errors latch before
@@ -73,8 +76,11 @@ sample is needed to acknowledge that existing fact. Stop/drain retains the same
 original owners and independent errors; physical host close, signer close and
 provider retirement remain distinct.
 
-`dht::Native` implements the explicit Provider contract with one existing
-DHT client/reader and stable caller-owned Instance. The standard SERVICE frontend
+`dht::Native` implements the explicit Provider contract with one existing DHT
+client and a caller-owned Instance. It grows its tracking table on admission
+and keeps the original job available for quiescence and release if admission
+fails. Both tables reuse storage while running and free it after shutdown once
+their operations have settled. The standard SERVICE frontend
 and official STATISTICS publisher live in `adapters/regex-program-std`;
 its production `NativeFactory` is installed by `gnunet-service-regex`.
 Embedded callers use `startup::serve_embedded` with private REGEX, DHT and
@@ -96,7 +102,7 @@ arrays and separately bounded path storage; the Core still validates the block. 
 source is closed only after its events/cursors/debts have settled.
 
 `Driver::try_new` returns `ConstructionFailure` with the same original
-Server/Signer/Provider on validation or allocation failure. It does not discard
+Server/Signer/Provider on validation failure. It does not discard
 an already-created provider or hide its native/worker debts in Drop. Readonly
 peer/provider/metrics views support foreground readiness and diagnostics;
 they create no work or success receipt. Diagnostic PUT counters advance only

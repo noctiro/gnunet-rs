@@ -6,12 +6,27 @@
     reason = "One focused pure protocol model asserts immutable original scopes and actual algorithm output"
 )]
 use gnunet_setu::{
-    set::{Limits as SetLimits, Set},
+    Codec,
+    ibf::{BUCKET_WIRE_BYTES, Cell, Ibf, Order},
+    set::{Element as OwnedElement, Limits as SetLimits, Set},
+    strata::{ALL_CELLS, BUCKETS, Strata},
     union::{Limits, Phase, ResultEntry, Union},
     wire::{Abi, Element, Options, Peer, Status},
     zlib::Zlib,
 };
 use gnunet_types::Error;
+
+fn receive_peer(
+    union: &mut Union,
+    peer: Peer<'_>,
+    abi: Abi,
+    codec: &mut Zlib,
+) -> Result<(), Error> {
+    let mut frame = vec![0; peer.encoded_len()?];
+    peer.encode(abi, &mut frame)?;
+    union.receive(&frame, codec)
+}
+
 fn set(range: core::ops::Range<u32>, abi: Abi) -> Result<Set, Error> {
     let mut set = Set::new(SetLimits::default(), abi)?;
     for n in range {
@@ -21,6 +36,250 @@ fn set(range: core::ops::Range<u32>, abi: Abi) -> Result<Set, Error> {
         })?;
     }
     Ok(set)
+}
+
+#[test]
+fn hosted_strata_prefixes_preserve_directional_mode_inputs() -> Result<(), Error> {
+    let abi = Abi::native();
+    let order = Order::native();
+    let (left, right) = (0..6u32, 2..42u32);
+    let local = set(left.clone(), abi)?;
+    let mut local_cells = vec![Cell::EMPTY; ALL_CELLS];
+    let mut remote_cells = vec![Cell::EMPTY; ALL_CELLS];
+    let mut local_strata = Strata::clear(&mut local_cells, order)?;
+    let mut remote_strata = Strata::clear(&mut remote_cells, order)?;
+    for (range, strata) in [
+        (left, &mut local_strata),
+        (right.clone(), &mut remote_strata),
+    ] {
+        for number in range {
+            strata.insert(
+                OwnedElement::new(
+                    Element {
+                        kind: 7,
+                        data: &number.to_be_bytes(),
+                    },
+                    abi,
+                )?
+                .key(),
+            )?;
+        }
+    }
+    let mut codec = Zlib::new();
+    let mut scratch = vec![Cell::EMPTY; BUCKETS];
+    for (count, compressed) in [(1, false), (1, true), (2, true), (4, true), (8, true)] {
+        let expected = remote_strata.estimate_difference(&local_strata, count, &mut scratch)?;
+        assert_ne!(expected.positive, expected.negative);
+        let mut raw = vec![0; Strata::wire_len(count)?];
+        remote_strata.write_raw(count, &mut raw)?;
+        let mut encoded = vec![0; usize::from(u16::MAX) - 13];
+        let data = if compressed {
+            let len = codec.compress(&raw, &mut encoded)?;
+            &encoded[..len]
+        } else {
+            &raw
+        };
+        let options = Options {
+            force_full: 1,
+            ..Options::default()
+        };
+        let mut union =
+            Union::initiate(local.snapshot(), options, Limits::default(), [0; 64], None)?;
+        let request = union.outbound().ok_or(Error::NotReady)?.transmission;
+        union.sent(&request)?;
+        receive_peer(
+            &mut union,
+            Peer::Strata {
+                compressed,
+                count,
+                set_size: right.len() as u64,
+                data,
+            },
+            abi,
+            &mut codec,
+        )?;
+        assert_eq!(union.advance(&mut codec, local.len())?, local.len());
+        assert!(union.outbound().is_none());
+        assert_eq!(union.advance(&mut codec, 1)?, 1);
+        let decision = union.outbound().ok_or(Error::NotReady)?;
+        let Peer::Full {
+            remote_difference,
+            local_difference,
+            remote_size,
+            ..
+        } = Peer::decode(decision.bytes, abi)?
+        else {
+            return Err(Error::Malformed);
+        };
+        assert_eq!(u64::from(remote_difference), expected.negative);
+        assert_eq!(u64::from(local_difference), expected.positive);
+        assert_eq!(remote_size as usize, local.len());
+    }
+    Ok(())
+}
+
+#[test]
+fn differential_demand_admits_the_whole_symmetric_batch() -> Result<(), Error> {
+    let abi = Abi::native();
+    let set = set(0..2, abi)?;
+    let mut codec = Zlib::new();
+    for result_limit in [1, 2] {
+        let mut union = Union::accept(
+            set.snapshot(),
+            Options {
+                symmetric: 1,
+                force_delta: 1,
+                ..Options::default()
+            },
+            Limits {
+                output_frames: 2,
+                results: result_limit,
+                ..Limits::default()
+            },
+            0,
+        )?;
+        union.advance(&mut codec, 3)?;
+        let estimator = union.outbound().ok_or(Error::NotReady)?.transmission;
+        union.sent(&estimator)?;
+        let payload = [0; 37 * BUCKET_WIRE_BYTES];
+        for (offset, data) in [
+            (0, &payload[..7 * BUCKET_WIRE_BYTES]),
+            (7, &payload[7 * BUCKET_WIRE_BYTES..]),
+        ] {
+            receive_peer(
+                &mut union,
+                Peer::Ibf {
+                    size: 37,
+                    offset,
+                    salt_field: 0,
+                    counter_bits: 1,
+                    data,
+                },
+                abi,
+                &mut codec,
+            )?;
+        }
+        assert_eq!(union.phase(), Phase::Active);
+        union.advance(&mut codec, 8)?;
+        let mut hashes = [0; 128];
+        // Recover the expected batch from the actual local element fingerprints.
+        for (index, hash) in hashes.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            *hash = *OwnedElement::new(
+                Element {
+                    kind: 7,
+                    data: &(index as u32).to_be_bytes(),
+                },
+                abi,
+            )?
+            .hash();
+        }
+        let first = union.outbound().ok_or(Error::NotReady)?;
+        let first_token = first.transmission;
+        let first_bytes = first.bytes.to_vec();
+        assert_eq!(
+            receive_peer(&mut union, Peer::Demand(&hashes), abi, &mut codec),
+            Err(Error::WouldBlock)
+        );
+        let again = union.outbound().ok_or(Error::NotReady)?;
+        assert_eq!(again.transmission, first_token);
+        assert_eq!(again.bytes, first_bytes);
+        assert!(union.next_result().is_none());
+        for _ in 0..2 {
+            let offer = union.outbound().ok_or(Error::NotReady)?;
+            assert!(matches!(Peer::decode(offer.bytes, abi)?, Peer::Offer(_)));
+            let ticket = offer.transmission;
+            union.sent(&ticket)?;
+        }
+
+        let admitted = receive_peer(&mut union, Peer::Demand(&hashes), abi, &mut codec);
+        if result_limit == 1 {
+            assert_eq!(admitted, Err(Error::Capacity));
+            assert!(union.next_result().is_none());
+            assert!(union.outbound().is_none());
+            continue;
+        }
+        admitted?;
+        for value in 0..2u32 {
+            let report = union.next_result().ok_or(Error::NotReady)?;
+            assert_eq!(report.status, Status::AddRemote);
+            assert_eq!(
+                report.element.ok_or(Error::NotReady)?.borrowed().data,
+                value.to_be_bytes()
+            );
+            let element = union.outbound().ok_or(Error::NotReady)?;
+            let Peer::Element(sent) = Peer::decode(element.bytes, abi)? else {
+                return Err(Error::Malformed);
+            };
+            assert_eq!(sent.data, value.to_be_bytes());
+            let ticket = element.transmission;
+            union.sent(&ticket)?;
+        }
+        assert!(union.next_result().is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn stalled_received_filter_starts_a_larger_clean_round() -> Result<(), Error> {
+    let abi = Abi::native();
+    let set = set(0..0, abi)?;
+    let mut union = Union::accept(
+        set.snapshot(),
+        Options {
+            force_delta: 1,
+            ..Options::default()
+        },
+        Limits::default(),
+        1,
+    )?;
+    let mut codec = Zlib::new();
+    union.advance(&mut codec, 1)?;
+    let ticket = union.outbound().ok_or(Error::NotReady)?.transmission;
+    union.sent(&ticket)?;
+    let mut cells = [Cell::EMPTY; 37];
+    cells[0].count = 2;
+    let mut payload = [0; 37 * BUCKET_WIRE_BYTES];
+    Ibf::view(&mut cells, Options::default().hashes as u8, Order::native())?.encode_slice(
+        0,
+        37,
+        2,
+        &mut payload,
+    )?;
+    receive_peer(
+        &mut union,
+        Peer::Ibf {
+            size: 37,
+            offset: 0,
+            salt_field: 0,
+            counter_bits: 2,
+            data: &payload,
+        },
+        abi,
+        &mut codec,
+    )?;
+    assert_eq!(union.advance(&mut codec, 1)?, 1); // Finish the incoming build.
+    assert_eq!(union.rounds(), 1);
+    assert_eq!(union.advance(&mut codec, 1)?, 1); // Stall and start a new round.
+    assert_eq!(union.phase(), Phase::Passive);
+    assert_eq!(union.rounds(), 2);
+    assert!(union.outbound().is_none());
+    union.advance(&mut codec, 2)?;
+    let retry = union.outbound().ok_or(Error::NotReady)?;
+    let Peer::Ibf {
+        size,
+        offset,
+        salt_field,
+        counter_bits,
+        data,
+    } = Peer::decode(retry.bytes, abi)?
+    else {
+        return Err(Error::Malformed);
+    };
+    assert!(size > 37);
+    assert_eq!(data.len(), size as usize * BUCKET_WIRE_BYTES);
+    assert_eq!((offset, salt_field, counter_bits), (0, 0, 1));
+    assert!(data.iter().all(|byte| *byte == 0));
+    Ok(())
 }
 fn drain(union: &mut Union, reports: &mut Vec<ResultEntry>) {
     while let Some(result) = union.next_result() {
@@ -48,7 +307,7 @@ fn run(full: bool, abi: Abi) -> Result<(), Error> {
         symmetric: 1,
         ..Options::default()
     };
-    let snapshot = left_set.snapshot()?;
+    let snapshot = left_set.snapshot();
     let generation = snapshot.generation();
     assert!(left_set.remove(Element {
         kind: 7,
@@ -71,7 +330,7 @@ fn run(full: bool, abi: Abi) -> Result<(), Error> {
         return Err(Error::Malformed);
     };
     left.sent(&first_token)?;
-    let mut right = Union::accept(right_set.snapshot()?, options, Limits::default(), count)?;
+    let mut right = Union::accept(right_set.snapshot(), options, Limits::default(), count)?;
     assert_eq!(right.sent(&first_token), Err(Error::Stale));
     let mut left_codec = Zlib::new();
     let mut right_codec = Zlib::new();
@@ -150,7 +409,7 @@ fn immutable_snapshots_full_delta_and_original_retirement() -> Result<(), Error>
     run(false, abi)?;
     run(true, abi)?;
     let mut cancelled = Union::initiate(
-        set(0..1, abi)?.snapshot()?,
+        set(0..1, abi)?.snapshot(),
         Options::default(),
         Limits::default(),
         [0; 64],
@@ -185,7 +444,7 @@ fn symmetric_full_return_reports_only_proven_missing_after_queue_credit() -> Res
             output_frames: 1,
             ..Limits::default()
         };
-        let mut union = Union::accept(local.snapshot()?, options, limits, 2)?;
+        let mut union = Union::accept(local.snapshot(), options, limits, 2)?;
         let mut codec = Zlib::new();
         union.advance(&mut codec, 8)?;
         let strata = union.outbound().ok_or(Error::NotReady)?;

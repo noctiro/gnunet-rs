@@ -1,4 +1,5 @@
 use gnunet_namecache::Stats;
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     accepted::SocketEvent,
     clock::RuntimeClock,
@@ -44,6 +45,7 @@ pub(super) struct Domain;
 pub struct Client {
     pub(super) domain: Rc<Domain>,
     pub(super) serial: u64,
+    pub(super) slot: PackedSlot,
 }
 impl PartialEq for Client {
     fn eq(&self, other: &Self) -> bool {

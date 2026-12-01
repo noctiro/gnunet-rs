@@ -7,6 +7,9 @@ extern crate alloc;
 pub mod handshake;
 mod identity;
 #[cfg(feature = "alloc")]
+mod master;
+mod plaintext;
+#[cfg(feature = "alloc")]
 pub mod receive;
 #[cfg(feature = "alloc")]
 pub mod send;

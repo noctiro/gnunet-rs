@@ -15,7 +15,6 @@ type Blocks = Vec<(NodeRef, Vec<u8>)>;
 fn encode(bytes: &[u8]) -> Result<(Content, Blocks), Box<dyn std::error::Error>> {
     let mut keys = vec![BlockKey::default(); Layout::new(bytes.len() as u64).required_keys()];
     let mut encoder = FileEncoder::new(bytes.len() as u64, &mut keys)?;
-    let mut index = [0; 32768];
     let mut output = [0; 32784];
     let mut blocks = Vec::new();
     while let Some(node) = encoder.next() {
@@ -26,7 +25,7 @@ fn encode(bytes: &[u8]) -> Result<(Content, Blocks), Box<dyn std::error::Error>>
                 &mut output,
             )?
         } else {
-            encoder.emit_index(&mut index, &mut output)?
+            encoder.emit_index(&mut output)?
         };
         blocks.push((
             NodeRef::new(encoded.node(), encoded.block().key()),
@@ -63,8 +62,12 @@ fn directory(child: Content) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         dir::PreparedMetadata::validate(&root, &mut [], &mut md::NoCodec, md::Limits::default())?;
     let entry =
         dir::PreparedMetadata::validate(&entry, &mut [], &mut md::NoCodec, md::Limits::default())?;
-    let mut arena = vec![0; entry.bytes().len() + 512];
-    let entries = [dir::PreparedEntry::prepare(child.uri(), entry, &mut arena)?];
+    let mut prefix = vec![0; dir::PreparedEntry::prefix_bytes(child.uri())?];
+    let entries = [dir::PreparedEntry::prepare(
+        child.uri(),
+        entry,
+        &mut prefix,
+    )?];
     let mut placements = [dir::Placement::default()];
     let plan = dir::plan(
         root,

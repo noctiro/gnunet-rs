@@ -7,7 +7,8 @@
 //! No communicator, peer admission, network connection or transport handshake is
 //! implemented here. All storage, input limits and UTC times come from the caller.
 //!
-//! Values borrow address storage, never a private key or their original input.
+//! Values borrow canonical address bytes, never a private key. The slice-based
+//! parsers copy binary addresses into caller storage.
 //! A live address borrow prevents the builder from moving its bytes:
 //!
 //! ```compile_fail,E0502
@@ -102,20 +103,36 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 mod address;
+mod binary;
+mod dht;
+#[cfg(feature = "alloc")]
+mod order;
 mod url;
-pub use address::{AddAddress, Address, Addresses, HelloBuilder, address_to_prefix};
+mod workspace;
+pub use address::{AddAddress, Address, AddressSet, Addresses, HelloBuilder, address_to_prefix};
+use binary::{BODY_HEADER_LEN, Binary, MESSAGE_PREFIX_LEN, PEER_LEN};
+pub use binary::{BlockHeader, replace_message_signature};
+#[cfg(feature = "alloc")]
+pub use binary::{NormalizedMessage, canonical_block};
+pub use dht::DhtPrefix;
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature, hash512};
 use gnunet_types::Error;
 pub use gnunet_wire::official::{AbsoluteTime, RelativeTime};
 use gnunet_wire::official::{Frame, MessageHeader, message_type};
+pub use workspace::Scratch;
+#[cfg(feature = "alloc")]
+pub use workspace::{Workspace, WorkspaceError};
 
 /// Public peer32, EdDSA signature64, expiration64.
-pub const BLOCK_HEADER_LEN: usize = 104;
+pub const BLOCK_HEADER_LEN: usize = PEER_LEN + BODY_HEADER_LEN;
 /// Common header4, reserved16, count16 and the complete block header.
-pub const MESSAGE_FIXED_LEN: usize = 112;
+pub const MESSAGE_FIXED_LEN: usize = MESSAGE_PREFIX_LEN + BLOCK_HEADER_LEN;
 /// Common header4, reserved16, count16, signature64 and expiration64.
-pub const DHT_MESSAGE_FIXED_LEN: usize = 80;
+pub const DHT_MESSAGE_FIXED_LEN: usize = MESSAGE_PREFIX_LEN + BODY_HEADER_LEN;
 /// Official `GNUNET_SIGNATURE_PURPOSE_HELLO`.
 pub const SIGNATURE_PURPOSE: u32 = 7;
 /// Purpose8, expiration8 and SHA512 address hash64.
@@ -130,7 +147,7 @@ pub struct Limits {
     pub maximum_input_bytes: usize,
     /// Maximum canonical NUL-delimited bytes retained in caller storage.
     pub maximum_address_bytes: usize,
-    /// Maximum unique addresses; sorting and duplicate checks take bounded quadratic work.
+    /// Maximum unique addresses. Fixed storage may need quadratic work to insert them.
     pub maximum_addresses: usize,
 }
 impl Limits {
@@ -179,28 +196,14 @@ pub enum SignatureCoverage {
 /// Canonical HELLO bytes and public metadata, with no signature or time authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Hello<'a> {
-    peer: EddsaPublicKey,
-    signature: EddsaSignature,
-    expiration: AbsoluteTime,
-    addresses: &'a [u8],
-    count: usize,
+    header: BlockHeader,
+    addresses: AddressSet<'a>,
 }
 impl<'a> Hello<'a> {
     /// Parse a raw block and normalize its addresses into caller storage.
     /// Duplicate and invalid addresses fail; failed parsing may change scratch storage.
     pub fn parse_block(input: &[u8], storage: &'a mut [u8], limits: Limits) -> Result<Self, Error> {
-        limits.check_input(input)?;
-        if input.len() < BLOCK_HEADER_LEN {
-            return Err(Error::Truncated);
-        }
-        let peer =
-            EddsaPublicKey::from_bytes(input[..32].try_into().map_err(|_| Error::Truncated)?);
-        let signature =
-            EddsaSignature::from_bytes(input[32..96].try_into().map_err(|_| Error::Truncated)?);
-        let expiration = AbsoluteTime::decode(&input[96..104])?;
-        let mut builder = HelloBuilder::new(storage, limits);
-        builder.parse_raw(&input[104..])?;
-        Ok(builder.finish(peer, signature, expiration))
+        Binary::block(input, limits)?.copy_into(storage, limits)
     }
     /// Parse exactly one HELLO_URI or DHT_P2P_HELLO frame.
     ///
@@ -213,27 +216,7 @@ impl<'a> Hello<'a> {
         storage: &'a mut [u8],
         limits: Limits,
     ) -> Result<Self, Error> {
-        limits.check_input(input)?;
-        let frame = Frame::decode(input)?;
-        if frame.header().message_type() == message_type::HELLO_URI {
-            if input.len() < MESSAGE_FIXED_LEN {
-                return Err(Error::Truncated);
-            }
-            Self::parse_block(&input[8..], storage, limits)
-        } else if frame.header().message_type() == message_type::DHT_P2P_HELLO {
-            if input.len() < DHT_MESSAGE_FIXED_LEN {
-                return Err(Error::Truncated);
-            }
-            let peer = claimed_peer.ok_or(Error::InvalidInput)?;
-            let signature =
-                EddsaSignature::from_bytes(input[8..72].try_into().map_err(|_| Error::Truncated)?);
-            let expiration = AbsoluteTime::decode(&input[72..80])?;
-            let mut builder = HelloBuilder::new(storage, limits);
-            builder.parse_raw(&input[80..])?;
-            Ok(builder.finish(peer, signature, expiration))
-        } else {
-            Err(Error::Unsupported)
-        }
+        Binary::message(input, claimed_peer, limits)?.copy_into(storage, limits)
     }
     /// Parse an official `gnunet://hello/` URL without authenticating it.
     /// Text follows the C encoding, including literal `+` during decoding.
@@ -243,63 +226,84 @@ impl<'a> Hello<'a> {
     /// Claimed public identity; use signature verification before attributing metadata.
     #[must_use]
     pub const fn peer(self) -> EddsaPublicKey {
-        self.peer
+        self.header.peer
     }
     /// Signature bytes, without a validity claim.
     #[must_use]
     pub const fn signature(self) -> EddsaSignature {
-        self.signature
+        self.header.signature
     }
     /// Absolute microsecond expiration, including the never sentinel.
     #[must_use]
     pub const fn expiration(self) -> AbsoluteTime {
-        self.expiration
+        self.header.expiration
     }
     /// Unique canonical address count; raw blocks may exceed a message's 16-bit count.
     #[must_use]
     pub const fn address_count(self) -> usize {
-        self.count
+        self.addresses.len()
     }
     /// Canonical descending NUL-delimited address bytes.
     #[must_use]
     pub const fn address_bytes(self) -> &'a [u8] {
+        self.addresses.as_bytes()
+    }
+    /// Borrow the checked addresses without their block metadata.
+    #[must_use]
+    pub const fn address_set(self) -> AddressSet<'a> {
         self.addresses
     }
     /// Iterate over public address claims in reference canonical order.
     #[must_use]
     pub fn addresses(self) -> Addresses<'a> {
-        Addresses::new(self.addresses, self.count)
+        self.addresses.addresses()
     }
-    /// Copy the set into independently owned caller storage, preserving peer metadata separately.
+    /// Copy the already canonical set into builder storage, leaving metadata in this HELLO.
+    ///
+    /// # Errors
+    /// Insufficient storage or stricter address limits leave the destination unchanged.
     pub fn to_builder<'b>(
         self,
         storage: &'b mut [u8],
         limits: Limits,
     ) -> Result<HelloBuilder<'b>, Error> {
-        let mut builder = HelloBuilder::new(storage, limits);
-        builder.parse_raw(self.addresses)?;
-        Ok(builder)
+        let used = self.address_bytes().len();
+        if used > storage.len().min(limits.maximum_address_bytes)
+            || self.address_count() > limits.maximum_addresses
+        {
+            return Err(Error::Capacity);
+        }
+        storage[..used].copy_from_slice(self.address_bytes());
+        Ok(HelloBuilder {
+            storage,
+            used,
+            count: self.address_count(),
+            limits,
+        })
     }
     /// Compute the hash that the selected official C profile signs.
     #[must_use]
     pub fn address_hash(self, profile: SignatureProfile) -> [u8; 64] {
-        profile.hash(self.addresses)
+        profile.hash(self.address_bytes())
     }
     /// Exact purpose7 region; public and suitable for independent reference comparison.
     pub fn signed_payload(
         self,
         profile: SignatureProfile,
     ) -> Result<[u8; SIGNED_PAYLOAD_LEN], Error> {
-        signed_payload(self.expiration, &self.address_hash(profile))
+        signed_payload(self.expiration(), &self.address_hash(profile))
     }
     /// Check the ordinary Ed25519 signature without consulting a clock.
     pub fn verify_signature(self, profile: SignatureProfile) -> Result<SignatureCoverage, Error> {
-        self.peer.verify(
-            SIGNATURE_PURPOSE,
-            &self.signed_payload(profile)?,
-            &self.signature,
-        )?;
+        self.verify_signature_over_hash(&self.address_hash(profile))?;
         Ok(profile.coverage())
+    }
+    fn verify_signature_over_hash(self, address_hash: &[u8; 64]) -> Result<(), Error> {
+        self.peer().verify(
+            SIGNATURE_PURPOSE,
+            &signed_payload(self.expiration(), address_hash)?,
+            &self.signature(),
+        )
     }
     /// Check signature, then reject expiration strictly earlier than `now`.
     /// A successful result records this observation time; it is not a lasting dial capability.
@@ -308,21 +312,46 @@ impl<'a> Hello<'a> {
         profile: SignatureProfile,
         now: AbsoluteTime,
     ) -> Result<VerifiedHello<'a>, Error> {
-        let coverage = self.verify_signature(profile)?;
-        if self.expiration < now {
+        self.check_at(profile, now, None)
+    }
+    /// Check the signature and expiration, then require the matching announced address hash.
+    /// Both checks use the hash computed under `profile` from this HELLO. Coverage is
+    /// unchanged: a metadata-only profile still does not authenticate any address.
+    ///
+    /// # Errors
+    /// Returns a signature error, then `Timeout` for expiration before `now`, or
+    /// `Authentication` if the announced hash differs.
+    pub fn verify_at_matching_address_hash(
+        self,
+        profile: SignatureProfile,
+        now: AbsoluteTime,
+        announced_hash: &[u8; 64],
+    ) -> Result<VerifiedHello<'a>, Error> {
+        self.check_at(profile, now, Some(announced_hash))
+    }
+    fn check_at(
+        self,
+        profile: SignatureProfile,
+        now: AbsoluteTime,
+        announced_hash: Option<&[u8; 64]>,
+    ) -> Result<VerifiedHello<'a>, Error> {
+        let address_hash = self.address_hash(profile);
+        self.verify_signature_over_hash(&address_hash)?;
+        if self.expiration() < now {
             return Err(Error::Timeout);
+        }
+        if announced_hash.is_some_and(|hash| *hash != address_hash) {
+            return Err(Error::Authentication);
         }
         Ok(VerifiedHello {
             hello: self,
-            coverage,
+            coverage: profile.coverage(),
             checked_at: now,
         })
     }
     /// Raw block byte length.
     pub fn block_len(self) -> Result<usize, Error> {
-        BLOCK_HEADER_LEN
-            .checked_add(self.addresses.len())
-            .ok_or(Error::Overflow)
+        self.addresses.block_len()
     }
     /// HELLO_URI frame length, rejecting official 16-bit count or total-size overflow.
     pub fn message_len(self) -> Result<usize, Error> {
@@ -330,16 +359,23 @@ impl<'a> Hello<'a> {
     }
     /// DHT message length, rejecting official framing overflow.
     pub fn dht_message_len(self) -> Result<usize, Error> {
-        self.frame_len(DHT_MESSAGE_FIXED_LEN, message_type::DHT_P2P_HELLO)
+        Ok(DhtPrefix::header(self.address_count(), self.address_bytes().len())?.size())
+    }
+    /// Prepare the framing prefix for this HELLO's encoded raw block.
+    ///
+    /// # Errors
+    /// Rejects an address count or complete frame exceeding the wire width.
+    pub fn dht_prefix(self) -> Result<DhtPrefix, Error> {
+        DhtPrefix::new(self.address_count(), self.address_bytes().len())
     }
     fn frame_len(
         self,
         fixed: usize,
         kind: gnunet_wire::official::MessageType,
     ) -> Result<usize, Error> {
-        u16::try_from(self.count).map_err(|_| Error::TooLarge)?;
+        u16::try_from(self.address_count()).map_err(|_| Error::TooLarge)?;
         let n = fixed
-            .checked_add(self.addresses.len())
+            .checked_add(self.address_bytes().len())
             .ok_or(Error::Overflow)?;
         MessageHeader::from_total_size(kind, n)?;
         Ok(n)
@@ -350,10 +386,9 @@ impl<'a> Hello<'a> {
         if output.len() < n {
             return Err(Error::Capacity);
         }
-        output[..32].copy_from_slice(self.peer.as_bytes());
-        output[32..96].copy_from_slice(self.signature.as_bytes());
-        output[96..104].copy_from_slice(&self.expiration.to_be_bytes());
-        output[104..n].copy_from_slice(self.addresses);
+        self.header
+            .encode(output.first_chunk_mut().ok_or(Error::Capacity)?);
+        output[BLOCK_HEADER_LEN..n].copy_from_slice(self.address_bytes());
         Ok(n)
     }
     /// Encode HELLO_URI with zero reserved bits and the true canonical count.
@@ -364,8 +399,8 @@ impl<'a> Hello<'a> {
         }
         MessageHeader::from_total_size(message_type::HELLO_URI, n)?.encode(output)?;
         output[4..6].fill(0);
-        output[6..8].copy_from_slice(&(self.count as u16).to_be_bytes());
-        self.encode_block(&mut output[8..n])?;
+        output[6..8].copy_from_slice(&(self.address_count() as u16).to_be_bytes());
+        self.encode_block(&mut output[MESSAGE_PREFIX_LEN..n])?;
         Ok(n)
     }
     /// Encode direct DHT HELLO, whose claimed peer identity is carried externally.
@@ -374,12 +409,10 @@ impl<'a> Hello<'a> {
         if output.len() < n {
             return Err(Error::Capacity);
         }
-        MessageHeader::from_total_size(message_type::DHT_P2P_HELLO, n)?.encode(output)?;
-        output[4..6].fill(0);
-        output[6..8].copy_from_slice(&(self.count as u16).to_be_bytes());
-        output[8..72].copy_from_slice(self.signature.as_bytes());
-        output[72..80].copy_from_slice(&self.expiration.to_be_bytes());
-        output[80..n].copy_from_slice(self.addresses);
+        self.dht_prefix()?.encode(output);
+        self.header
+            .encode_body(&mut output[MESSAGE_PREFIX_LEN..DHT_MESSAGE_FIXED_LEN]);
+        output[DHT_MESSAGE_FIXED_LEN..n].copy_from_slice(self.address_bytes());
         Ok(n)
     }
     /// Number of bytes in the canonical textual URL, without a NUL terminator.

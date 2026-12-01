@@ -87,22 +87,22 @@ workspace = true
 
 [features]
 default = ["cadet", "did", "fs", "identity", "namestore", "peerstore", "reclaim", "regex", "revocation", "statistics", "transport", "vpn"]
-cadet = ["gnunet/official-cadet-client"]
-did = ["runtime", "gnunet/official-did-client"]
-fs = ["runtime", "gnunet/official-fs-network", "gnunet/official-identity-client", "gnunet/fs-compression"]
-identity = ["dep:gnunet-client-host", "dep:gnunet-config", "dep:gnunet-native", "dep:gnunet-program-host", "dep:gnunet-resolver-broker", "dep:gnunet-service-runtime", "gnunet/official-identity-client"]
+cadet = ["dep:gnunet", "gnunet/official-cadet-client"]
+did = ["runtime", "dep:gnunet", "gnunet/official-did-client"]
+fs = ["runtime", "dep:gnunet", "gnunet/official-fs-network", "gnunet/official-identity-client", "gnunet/fs-compression"]
+identity = ["dep:gnunet", "dep:gnunet-client-host", "dep:gnunet-config", "dep:gnunet-native", "dep:gnunet-program-host", "dep:gnunet-resolver-broker", "dep:gnunet-service-runtime", "gnunet/official-identity-client"]
 namestore = ["identity", "gnunet/official-namestore-client", "gnunet/gnsrecord-text"]
-peerstore = ["gnunet/official-peerstore-client"]
-reclaim = ["runtime", "gnunet/official-identity-client", "gnunet/official-reclaim-client", "gnunet/reclaim-credentials"]
-regex = ["runtime", "gnunet/official-regex-client"]
-revocation = ["runtime", "gnunet/revocation", "gnunet/official-identity-client", "gnunet/official-revocation-client"]
-statistics = ["runtime", "gnunet/official-ipc"]
-transport = ["runtime", "gnunet/official-transport-observation"]
-vpn = ["runtime", "gnunet/official-vpn-client"]
+peerstore = ["dep:gnunet", "gnunet/official-peerstore-client"]
+reclaim = ["runtime", "dep:gnunet", "gnunet/official-identity-client", "gnunet/official-reclaim-client", "gnunet/reclaim-credentials"]
+regex = ["runtime", "dep:gnunet", "gnunet/official-regex-client"]
+revocation = ["runtime", "dep:gnunet", "gnunet/revocation", "gnunet/official-identity-client", "gnunet/official-revocation-client"]
+statistics = ["runtime"]
+transport = ["runtime", "dep:gnunet", "gnunet/official-transport-observation"]
+vpn = ["runtime", "dep:gnunet", "gnunet/official-vpn-client"]
 runtime = ["dep:gnunet-native", "dep:gnunet-ipc-unix", "dep:gnunet-client", "dep:gnunet-client-host", "dep:gnunet-config", "dep:gnunet-program-host", "dep:gnunet-resolver-broker", "dep:gnunet-service-runtime", "dep:gnunet-service-startup", "dep:gnunet-types"]
 
 [dependencies]
-gnunet = { path = "../../crates/gnunet", default-features = false }
+gnunet = { path = "../../crates/gnunet", default-features = false, optional = true }
 serde_json = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "fs", "signal", "sync"] }
 zeroize.workspace = true

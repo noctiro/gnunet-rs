@@ -7,7 +7,8 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["zeroize/alloc"]
+alloc = ["gnunet-hello/alloc", "zeroize/alloc"]
+shared-frame = ["alloc", "gnunet-wire/shared-frame"]
 
 [dependencies]
 gnunet-types.workspace = true

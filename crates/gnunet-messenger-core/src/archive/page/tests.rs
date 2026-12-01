@@ -1,18 +1,14 @@
 use super::*;
-use crate::model::{node, structural_core};
+use crate::model::{member_auth_fixture, node, structural_core};
+
+mod members;
 
 const PEER: [u8; 32] = [9; 32];
 const ROOM: Hash = [54; 64];
 const ORIGINAL: &[u8] = b"mock original retained by the exact old archive";
 const NAMESPACE: [u8; 16] = [19; 16];
 const ACCEPTED: u64 = (1 << 32) + 1;
-const ID: GraphPageIdentity = GraphPageIdentity::new(
-    NAMESPACE,
-    EddsaPublicKey::from_bytes(PEER),
-    ROOM,
-    NonZeroU64::MIN,
-    4,
-);
+const ID: GraphPageIdentity = GraphPageIdentity::new(NAMESPACE, ROOM, NonZeroU64::MIN, 4);
 
 struct NativePage<'a>(&'a [u8]);
 
@@ -34,21 +30,37 @@ impl CommittedArchive for Working<'_> {
     }
 }
 
+impl ArchiveRead for Working<'_> {
+    fn generation(&self) -> NonZeroU64 {
+        NonZeroU64::MIN.saturating_add(1)
+    }
+
+    fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
+    fn read_exact(&mut self, output: &mut [u8]) -> Result<(), Error> {
+        let (bytes, remaining) = self
+            .0
+            .split_at_checked(output.len())
+            .ok_or(Fault::Truncated)?;
+        output.copy_from_slice(bytes);
+        self.0 = remaining;
+        Ok(())
+    }
+}
+
 fn fixture<'id>(instance: &'id mut Instance) -> Result<(Core<'id>, Room<'id>), Error> {
     let mut core = structural_core(instance)?;
     core.mode = Mode::Service;
     core.configure_local_peer(PEER)?;
     let room = core.room(ROOM, None)?;
+    let mut public = [3; 36];
+    public[..4].copy_from_slice(&wire::KeyType::Eddsa.value().to_be_bytes());
+    let auth = member_auth_fixture(&mut core, room.slot, public)?;
     for (hash, parent, sequence) in [(1, 0, ACCEPTED - 1), (2, 1, ACCEPTED)] {
         let mut row = node(core.instance, hash, parent, 1, 1, sequence)?;
-        let mut public = [3; 36];
-        public[..4].copy_from_slice(&wire::KeyType::Eddsa.value().to_be_bytes());
-        row.auth = Some(Authentication {
-            owner: None,
-            session: None,
-            public,
-            peer: None,
-        });
+        row.auth = Some(auth);
         row.origin = NodeOrigin::archived(
             ArchivedFact {
                 generation: 8,
@@ -101,7 +113,7 @@ fn detached_page_indexes_borrowed_rows_and_validates_its_identity() -> Result<()
     assert_eq!(GraphPageIdentity::read_prefix(raw)?, ID);
     let native = NativePage(raw);
     let mut cells = [ArchiveHistoryCell::EMPTY; 2];
-    let other = GraphPageIdentity::new([23; 16], ID.peer(), ROOM, ID.emission(), ID.ordinal());
+    let other = GraphPageIdentity::new([23; 16], ROOM, ID.emission(), ID.ordinal());
     assert!(matches!(
         CommittedGraphPage::open(&native, other, core.limits, &mut cells),
         Err(Error::Protocol(Fault::StaleGeneration))
@@ -176,7 +188,7 @@ fn committed_directory_follows_a_tombstone_across_pages() -> Result<(), Error> {
     let mut instance = Instance::new();
     let (mut core, room) = fixture(&mut instance)?;
     let limits = core.limits;
-    let right = GraphPageIdentity::new(NAMESPACE, ID.peer(), ROOM, ID.emission(), 5);
+    let right = GraphPageIdentity::new(NAMESPACE, ROOM, ID.emission(), 5);
     let mut parent_bytes = [0; 2048];
     let mut child_bytes = [0; 2048];
     let mut conflicting_bytes = [0; 2048];
@@ -195,12 +207,7 @@ fn committed_directory_follows_a_tombstone_across_pages() -> Result<(), Error> {
         CommittedGraphPage::open(&child, right, limits, core::slice::from_mut(right_index))?;
     let working = core.rooms.get_mut(room.slot)?;
     // Test the directory with old accepted nodes no longer in working storage.
-    working.index.retain(|_| false);
-    for index in 0..working.nodes.limit() {
-        if let Some(slot) = working.nodes.slot_at(index) {
-            working.nodes.remove(slot)?;
-        }
-    }
+    working.history.remove_matching(|_, _| true, |_| Ok(()))?;
     let body = core.prepare_archive(8192)?.into_body();
     let working = Working(&body);
     let history = CommittedRoomHistory::from_committed(&working, limits, 8192, &ROOM, &mut [])?
@@ -239,7 +246,7 @@ fn an_original_with_a_pending_deletion_stays_in_the_working_set() -> Result<(), 
     let (mut core, room) = fixture(&mut instance)?;
     let row = core.rooms.get_mut(room.slot)?;
     let slot = row.find_node(&[2; 64]).ok_or(Fault::NotFound)?;
-    row.nodes.get_mut(slot)?.delete_at = Some(30);
+    row.history.schedule_deletion(slot, 30, [7; 64])?;
     let mut bytes = [0; 2048];
     assert!(matches!(
         core.prepare_graph_page_into(room, ID, &[[2; 64]], &mut bytes, read_original),
@@ -273,9 +280,18 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
     core.configure_local_peer(PEER)?;
     let room = core.room(ROOM, None)?;
     let source = core.attach_source(room, SourceRole::Peer(peer), padding::Decode::Absent, None)?;
+    let other = [18; 32];
     let mut previous = [0; 64];
-    let mut hashes = [[0; 64]; 5];
+    let mut hashes = [[0; 64]; 6];
     let mut current = None;
+    let mut rejected = SensitiveBuffer::<512>::new();
+    let metadata = ReceiveMeta {
+        epoch: [0; 64],
+        flags: 4,
+        requested: false,
+        sender_hash: None,
+        context: None,
+    };
     for (index, (hash, body)) in hashes
         .iter_mut()
         .zip([
@@ -286,6 +302,7 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
             },
             Body::Miss { peer: &peer },
             Body::Peer { peer: &peer },
+            Body::Peer { peer: &other },
             Body::Connection {
                 amount: 1,
                 flags: 0,
@@ -294,8 +311,14 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
         .enumerate()
     {
         let now = index as u64 + 1;
+        let invalid = matches!(body, Body::Peer { peer: announced } if announced != &peer);
         let kind = body.kind();
-        let mut original = SensitiveBuffer::<512>::new();
+        let mut accepted = SensitiveBuffer::<512>::new();
+        let original = if invalid {
+            &mut rejected
+        } else {
+            &mut accepted
+        };
         original.encode_signed(
             &key,
             crypto::signature::SigningHeader {
@@ -309,18 +332,15 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
         )?;
         *hash = core.receive_borrowed(
             source,
-            ReceiveMeta {
-                epoch: [0; 64],
-                flags: 4,
-                requested: false,
-                sender_hash: None,
-                context: None,
-            },
+            metadata,
             OriginalLayout::same(PROFILE),
             original.expose(),
         )?;
         core.advance(room, now)?;
         match kind {
+            Kind::PEER if invalid => {
+                assert_eq!(core.message(room, hash)?.phase(), MessagePhase::Rejected);
+            }
             Kind::PEER => current = Some(*hash),
             Kind::MISS => current = None,
             _ => (),
@@ -330,15 +350,30 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
         previous = *hash;
     }
 
-    let [announcement, connection, withdrawal, current, frontier] = hashes;
-    let mut detached = [announcement, connection, withdrawal, current];
+    let [
+        announcement,
+        connection,
+        withdrawal,
+        current,
+        invalid,
+        frontier,
+    ] = hashes;
+    let mut detached = [announcement, connection, withdrawal, current, invalid];
     detached.sort_unstable();
-    let plan = core.begin_graph_detachment(room, &detached)?;
-    let mut bytes = [0; 4096];
+    let mut bytes = [0; MAXIMUM];
     let no_cold = |_, _: &mut [u8]| Err(Fault::Conflict.into());
-    let written = plan
-        .prepare_page_into(ID, &mut bytes, no_cold)?
+    let written = core
+        .prepare_graph_page_into(room, ID, &detached, &mut bytes, no_cold)?
         .into_len_for_storage();
+    let successor = [10; 32];
+    assert!(core.rotate_local_peer(successor)?);
+    let plan = core.begin_graph_detachment(room, &detached)?;
+    #[cfg(feature = "std")]
+    let (plan, streamed) = {
+        let mut plan = plan;
+        let streamed = plan.prepare_streamed_checkpoint(MAXIMUM)?;
+        (plan, streamed)
+    };
     let mut working = [0; MAXIMUM];
     let mut ranges = [const { ArchiveOriginalCell::EMPTY }; 1];
     let mut originals = ArchiveOriginals::new(&mut ranges);
@@ -346,11 +381,25 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
         .prepare_checkpoint_into(&mut working, &mut originals, no_cold)?
         .into_len_for_storage();
     plan.settle(&originals)?;
+    #[cfg(feature = "std")]
+    {
+        // The owned cut remains repeatable after the working slots are gone.
+        let mut remaining = &working[..working_len];
+        streamed.write_chunks(|chunk| {
+            let (expected, rest) = remaining
+                .split_at_checked(chunk.len())
+                .ok_or(Fault::Conflict)?;
+            assert_eq!(chunk, expected);
+            remaining = rest;
+            Ok::<_, Error>(())
+        })?;
+        assert!(remaining.is_empty());
+    }
     assert_eq!(core.retained_messages(room)?.count(), 1);
     assert!(core.message(room, &frontier)?.semantic_applied());
     assert_eq!(core.service_peer_announcement(room, &peer)?, Some(current));
 
-    let mut index = [ArchiveHistoryCell::EMPTY; 4];
+    let mut index = [ArchiveHistoryCell::EMPTY; 5];
     let page_bytes = NativePage(&bytes[..written]);
     let page = CommittedGraphPage::open(&page_bytes, ID, limits, &mut index)?;
     for (hash, kind) in [
@@ -363,22 +412,24 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
         assert_eq!(record.kind(), kind);
         assert!(record.original().is_some());
     }
+    let proof = page.get(&invalid)?.ok_or(Fault::NotFound)?;
+    assert_eq!(proof.phase(), MessagePhase::Rejected);
+    assert!(proof.original().is_none());
     assert_eq!(page.deletion_reserve()?, 0);
     let restore = |archive: &[u8], page: &CommittedGraphPage<'_, '_>| {
         let mut instance = Instance::new();
-        let cells = ArchiveGraphCell::required_cells_with_detached(limits, page.len())
-            .ok_or(Fault::Overflow)?;
-        let mut graph = alloc::vec![ArchiveGraphCell::empty(); cells];
-        let restored = Core::recover_archive_using(
-            &Working(archive),
-            limits,
-            MAXIMUM,
-            DagWorkspace::with_cells(&mut graph, limits)?,
-            RecoveryOriginals::Paged,
-            CommittedGraphPages::new(NAMESPACE, core::slice::from_ref(page)),
-            || Core::new(&mut instance, Mode::Service, limits, PROFILE),
-        )?;
-        let (restored, _, _) = restored.into_parts();
+        let mut source = Working(archive);
+        let generation = ArchiveRead::generation(&source);
+        let restored =
+            Core::stage_archive_recovery(&mut instance, &mut source, limits, PROFILE, MAXIMUM)?
+                .accept_with_pages(
+                    generation,
+                    CommittedGraphPages::new(NAMESPACE, core::slice::from_ref(page)),
+                )?;
+        let (restored, _, recorded_peer) = restored.into_parts();
+        assert_eq!(recorded_peer, Some(successor));
+        assert!(restored.is_own_signer(&PEER));
+        assert_eq!(restored.local_peer, None);
         let room = restored.retained_rooms().next().ok_or(Fault::NotFound)?;
         assert_eq!(restored.retained_messages(room)?.count(), 1);
         assert_eq!(restored.service_room_ring(room)?.members(), 0);
@@ -387,6 +438,93 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
         Ok::<_, Error>(())
     };
     restore(&working[..working_len], &page)?;
+
+    let index_result = |bytes: &NativePage<'_>| {
+        let mut instance = Instance::new();
+        let mut source = Working(&working[..working_len]);
+        let generation = ArchiveRead::generation(&source);
+        let (restored, index) =
+            Core::stage_archive_recovery(&mut instance, &mut source, limits, PROFILE, MAXIMUM)?
+                .index_pages(generation, NAMESPACE)?
+                .add_page(bytes, ID)?
+                .accept()?;
+        let (mut restored, _, _) = restored.into_parts();
+        let room = restored.retained_rooms().next().ok_or(Fault::NotFound)?;
+        assert_eq!(restored.retained_messages(room)?.count(), 1);
+        let history = index.room_history(&ROOM).ok_or(Fault::NotFound)?;
+        restored.configure_local_peer(successor)?;
+        let source =
+            restored.attach_source(room, SourceRole::Peer(peer), padding::Decode::Absent, None)?;
+        assert_eq!(
+            restored.receive_borrowed_with_history(
+                source,
+                metadata,
+                OriginalLayout::same(PROFILE),
+                rejected.expose(),
+                history
+            )?,
+            invalid
+        );
+        assert_eq!(restored.retained_messages(room)?.count(), 1);
+        assert_eq!(restored.service_peer_announcement(room, &other)?, None);
+        let mut cursor = Some(restored.service_bootstrap(room)?);
+        for hash in [announcement, connection, current] {
+            let (next, candidate) = restored.step_service_bootstrap(
+                cursor.ok_or(Fault::NotFound)?,
+                Some(history),
+                |_, _| true,
+            )?;
+            let location = history
+                .detached_original_location(&hash)
+                .ok_or(Fault::NotFound)?;
+            assert_eq!(
+                candidate,
+                Some(crate::ServiceBootstrapOriginal::Detached(location))
+            );
+            cursor = next;
+        }
+        let frontier = restored
+            .retained_id(room, &frontier)?
+            .ok_or(Fault::NotFound)?;
+        let (next, candidate) = restored.step_service_bootstrap(
+            cursor.ok_or(Fault::NotFound)?,
+            Some(history),
+            |_, _| true,
+        )?;
+        assert_eq!(
+            candidate,
+            Some(crate::ServiceBootstrapOriginal::Resident(frontier))
+        );
+        assert!(next.is_none());
+        Ok::<_, Error>(index)
+    };
+    // This proof only uses the selected facts; the page and its byte index
+    // are no longer borrowed when the application looks up an ancestor.
+    let selected = index_result(&page_bytes)?;
+    let indexed = selected.room_history(&ROOM).ok_or(Fault::NotFound)?;
+    assert!(indexed.is_ancestor(
+        &announcement,
+        &current,
+        &mut HistoryWorkspace::growable(limits.messages_per_room),
+    )?);
+    assert!(indexed.sequence_for(&connection)?.is_some());
+    let original = indexed
+        .detached_original_location(&connection)
+        .ok_or(Fault::NotFound)?;
+    let mut before_read = indexed;
+    let at = before_read.locate(&connection)?.ok_or(Fault::NotFound)?;
+    assert!(matches!(
+        before_read.original(at),
+        Err(Error::Protocol(Fault::NotReady))
+    ));
+    let with_bytes = indexed.with_indexed_page(original, page)?;
+    assert_eq!(
+        with_bytes.original(at)?.ok_or(Fault::NotFound)?.bytes(),
+        page.get(&connection)?
+            .ok_or(Fault::NotFound)?
+            .original()
+            .ok_or(Fault::NotFound)?
+    );
 
     // The accepted live PEER is detached while its signed successor is
     // resident. A recovered MISS must prove its way through both tiers.
@@ -397,6 +535,9 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
         CommittedRoomHistory::from_committed(&store, limits, MAXIMUM, &ROOM, &mut offsets)?
             .ok_or(Fault::NotFound)?
             .with_detached_pages(&NAMESPACE, ID.emission(), &pages)?;
+    // Input still needs the existing committed graph before the new
+    // identity's checkpoint has reached its storage receipt.
+    assert!(core.rotate_local_peer([11; 32])?);
     let mut recovered = SensitiveBuffer::<512>::new();
     recovered.encode_signed(
         &key,
@@ -425,6 +566,7 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
     core.advance_with_committed_history(room, 6, history)?;
     assert_eq!(core.service_peer_announcement(room, &peer)?, None);
     assert!(core.message(room, &miss)?.history_complete());
+    assert!(core.service_request_known(source, &connection, Some(indexed))?);
 
     let (offset, frame) = page
         .record(page.position(&connection).ok_or(Fault::NotFound)?)?
@@ -436,6 +578,10 @@ fn rooted_archive_authenticates_detached_peer_controls() -> Result<(), Error> {
     let page = CommittedGraphPage::open(&altered, ID, limits, &mut index)?;
     assert!(matches!(
         restore(&working[..working_len], &page),
+        Err(Error::Protocol(Fault::Authentication))
+    ));
+    assert!(matches!(
+        index_result(&altered),
         Err(Error::Protocol(Fault::Authentication))
     ));
     Ok(())
@@ -538,6 +684,52 @@ fn rooted_archive_preserves_signed_request_target_and_deletion() -> Result<(), E
     let (frame_at, frame) = row.frame.ok_or(Fault::NotFound)?;
     assert_eq!(frame, signed.expose());
     assert_eq!(page.deletion_reserve()?, DELETION_BYTES);
+
+    let mut read_instance = Instance::new();
+    let mut working_source = Working(&working[..working_len]);
+    let generation = ArchiveRead::generation(&working_source);
+    let (_, index) = Core::stage_archive_recovery(
+        &mut read_instance,
+        &mut working_source,
+        limits,
+        PROFILE,
+        MAXIMUM,
+    )?
+    .index_pages(generation, NAMESPACE)?
+    .add_page(&native, ID)?
+    .accept()?;
+    let archive = index.room_history(&ROOM).ok_or(Fault::NotFound)?;
+    let query = sign(&join, Body::Request { hash: &request }, 3)?;
+    let query =
+        core.receive_borrowed_with_history(source, meta(join), layout, query.expose(), archive)?;
+    core.advance_with_committed_history(room, 3, archive)?;
+    let authority = core
+        .service_request_authority(source, &query)?
+        .ok_or(Fault::NotFound)?;
+    let mut answer = None;
+    assert!(core.visit_service_request_history(
+        authority,
+        Some(archive),
+        &mut HistoryWorkspace::growable(limits.messages_per_room),
+        |item| {
+            if let ServiceHistoryItem::Detached(selected) = item {
+                answer = Some(selected);
+            }
+            Ok(())
+        },
+    )?);
+    let answer = answer.ok_or(Fault::NotFound)?;
+    let original = core
+        .service_detached_answer_location(answer, archive)?
+        .ok_or(Fault::NotFound)?;
+    assert_eq!(original.hash(), &request);
+    let with_bytes = archive.with_indexed_page(original, page)?;
+    assert_eq!(
+        core.read_service_detached_answer(answer, with_bytes)?
+            .ok_or(Fault::NotFound)?
+            .bytes(),
+        signed.expose(),
+    );
     let restore = |page: &CommittedGraphPage<'_, '_>| {
         let mut instance = Instance::new();
         let required = ArchiveGraphCell::required_cells_with_detached(limits, page.len())
@@ -572,18 +764,16 @@ fn rooted_archive_preserves_signed_request_target_and_deletion() -> Result<(), E
         Err(Error::Protocol(Fault::Malformed))
     ));
 
-    let member = core
+    let (_, member) = core
         .rooms
         .get(room.slot)?
-        .sessions
-        .get(row.session.ok_or(Fault::Authentication)?)?;
+        .resolve_signing_session(row.auth())?;
     let deletion = page
         .plan_deletion(0, member, 10, [9; 64], 3)?
         .ok_or(Fault::NotReady)?;
     assert!(!deletion.erases_original());
     let next = GraphPageIdentity::new(
         NAMESPACE,
-        ID.peer(),
         ROOM,
         NonZeroU64::new(2).ok_or(Fault::Conflict)?,
         ID.ordinal(),
@@ -598,7 +788,6 @@ fn rooted_archive_preserves_signed_request_target_and_deletion() -> Result<(), E
     assert!(expired.erases_original());
     let final_id = GraphPageIdentity::new(
         NAMESPACE,
-        ID.peer(),
         ROOM,
         NonZeroU64::new(3).ok_or(Fault::Conflict)?,
         ID.ordinal(),
@@ -611,5 +800,11 @@ fn rooted_archive_preserves_signed_request_target_and_deletion() -> Result<(), E
     let row = deleted.get(&request)?.ok_or(Fault::NotFound)?;
     assert_eq!(row.phase(), MessagePhase::Deleted);
     assert!(row.original().is_none());
-    restore(&deleted)
+    restore(&deleted)?;
+    core.source_stopped(source)?;
+    assert!(
+        core.read_service_detached_answer(answer, with_bytes)?
+            .is_none()
+    );
+    Ok(())
 }

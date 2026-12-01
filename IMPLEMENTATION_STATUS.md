@@ -1,14 +1,23 @@
 # Implementation status
 
-This page tracks functionality and interoperability gaps. Implement Android,
-iOS and OpenHarmony first. The remaining items are ordered by user impact and
-dependent workflows. Items marked **upstream C** require an upstream change.
+Order gaps by the required workflows or deployments they block. Start with the
+highest-impact gap this repository can resolve. Rank tooling work by the
+acceptance path it unlocks. For an external blocker, record the affected
+operation and what would unblock it. Identify the C revision and direction or
+the native profile. Continue with the next independent item. **Upstream C**
+indicates that the reference implementation needs a fix.
+
+Remove a source gap once its production path is implemented and focused checks
+cover the changed behavior and relevant failure paths. Keep any remaining
+external blocker scoped to the affected operation. Track qualification under
+[release acceptance](#release-acceptance).
 
 ## Reference target
 
-- GNUnet v0.29.1 baseline at `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`.
-- Selected upstream C revision
-  [`7e0f9c3640310fd406fcf32c271ab583ef83d6c9`](https://git.gnunet.org/gnunet/gnunet/commit/7e0f9c3640310fd406fcf32c271ab583ef83d6c9.html).
+The [compatibility policy](spec/gnunet/compatibility.md#reference-versions)
+records the published release and the pinned C comparison source. The
+[test guide](tests/README.md#official-c-comparisons) defines the comparison
+profiles.
 
 The reference scope includes installed services, plugins, commands, helpers,
 active contrib components and public behavior. The [public API inventory](spec/gnunet/api/README.md)
@@ -17,13 +26,24 @@ the comparison.
 
 ## Known limits
 
-- **NAT-AUTO client routing (upstream C).** The selected C API connects to
-  `nat` for the configuration request, but only `nat-auto` handles that
-  message. Route the client to the separate NAT-AUTO endpoint to use the
-  official request and response.
+- **NAT-AUTO client routing (upstream C).** The C client in `v0.29.1` sends
+  the configuration request to `nat`. The Rust service handles it on
+  `nat-auto`, the official NAT-AUTO endpoint. C-client to Rust-service
+  qualification requires the C client to select `nat-auto`.
+- **NAT-TEST listener discovery (upstream C).** The `v0.29.1` C server reads
+  `[nat-server]`, but its installed defaults and clients use
+  `[gnunet-nat-server]`. Testing with the C server currently requires
+  configuring its listener at the same endpoint the client uses. Default
+  deployment requires the C server to read the installed service section.
+- **NAT-TEST reversal (upstream C).** The published `0.29.0` C caller's
+  `PORT=0` path registers no bound address and sends a zero reversal
+  challenge, which the reversal helper rejects as a port. The C caller must
+  register its actual binding and send a nonzero challenge before the
+  C-caller to Rust-server reversal path can be qualified.
 - **Apple DNS Proxy site-local TCP.** NetworkExtension exposes the original
-  interface but no TCP local endpoint for qualifying legacy IPv6 site-local
-  zones. The proxy refuses those flows.
+  interface but no TCP local endpoint or authoritative legacy IPv6 site zone.
+  The proxy needs a public flow API that supplies one of those values and
+  preserves its binding when creating the upstream connection.
   [Apple DNS backend](adapters/dns-service-std/NATIVE_BACKENDS.md#apple-provider-path)
 - **CADET encrypted channels (upstream C).** The receiver selects the wrong
   header tag, inverts the next-header success check and includes the detached
@@ -59,11 +79,11 @@ the comparison.
   [Native backends](adapters/dns-service-std/NATIVE_BACKENDS.md) ·
   [WinDivert](adapters/native-std/WINDIVERT.md#packet-metadata-and-injection) ·
   [WFP package](platform/windows/wfp-driver/README.md#package-preparation)
-- **DATASTORE object publication recovery.** An interruption between creating
-  the final hard link and removing the staging link can leave both names.
-  Orphan collection currently requires a single link and cannot retire this
-  pair. Use exclusive rename where available or recover a verified staging
-  alias tied to the object's UID.
+- **DNS service startup (upstream C).** In C tag `v0.29.1`, the DNS
+  daemon clears the validated helper path before passing it to the launcher.
+  `SKIP_ROUTING_SETUP=YES` still uses this path. Rust-client to C-service
+  qualification requires C to retain the path through helper launch.
+  [C startup](https://git.gnunet.org/gnunet/gnunet/file/src/service/dns/gnunet-service-dns.c.html#l1114)
 - **NAMESTORE apex nicknames (upstream C).** C drops ordinary apex NICK records
   before persistence and from apex reads. Supplemental copies at other labels
   rewrite the original flags and expiration.
@@ -74,11 +94,8 @@ the comparison.
   a 16-bit conversion into a 32-bit field.
   [C client](https://git.gnunet.org/gnunet/gnunet/file/src/service/namestore/namestore_api.c.html#l524) ·
   [C editor cancel](https://git.gnunet.org/gnunet/gnunet/file/src/service/namestore/gnunet-service-namestore.c.html#l1491)
-- **Windows socket activation and UNIX datagrams.** A bare AF_UNIX transfer
-  cannot establish which access checks governed the listen queue. Windows
-  lacks the AF_UNIX datagrams required by the UNIX communicator.
-  [Windows identity](adapters/service-startup/README.md#windows-identity) ·
-  [Activation](adapters/native-std/SOCKET-ACTIVATION.md#local-endpoint-access) ·
+- **Windows UNIX communicator.** Windows lacks the AF_UNIX datagrams required
+  by this communicator.
   [UNIX communicator](adapters/unix-communicator-std/README.md#wire-format-and-platform-constraints)
 - **Generic SET (upstream C).** UNION can expose later insertions through a
   lazy copy and ignores `FORCE_DELTA`. INTERSECTION emits zero result sizes
@@ -111,13 +128,9 @@ the comparison.
   fails to return CADET receive credit, blocking later replies on that channel.
   [Request handler](https://git.gnunet.org/gnunet/gnunet/file/src/service/pt/gnunet-daemon-pt.c.html#l794) ·
   [Response handler](https://git.gnunet.org/gnunet/gnunet/file/src/service/pt/gnunet-daemon-pt.c.html#l866)
-- **FS publication metadata.** RAW extraction still needs additional Nikon
-  MakerNote layouts and Samsung Type 2 variants.
-  Minolta RD-175 MDC and Kodak C330 YRGB need format evidence beyond filenames
-  and file sizes.
-  [RAW samples](https://www.rawsamples.ch/index.php/en/)
-  IIM still needs further ISO 2375 graphic sets and device-dependent ISO 6429
-  layout controls.
+- **FS publication metadata.** Nikon 1 J5 ColorBalance `0405` uses the recorded
+  red/blue ratios when present. Extracting gains without them requires a fixed
+  field qualified across automatic and manual white balance modes.
   [FS extraction](adapters/fs-std/API.md#metadata-and-automatic-keywords)
 - **SECRETSHARING.** General multiparty `780→783` remains unavailable. The
   fixed FAIR fields lack a general construction within the nonce, response
@@ -136,9 +149,18 @@ the comparison.
 - **OpenID Connect key discovery (upstream C).** The optional `/jwks.json`
   endpoint returns one bare JWK. Standard clients expect a JSON Web Key Set
   with a `keys` array. [OpenID Connect contract](adapters/rest-std/API.md#conditional-oidc)
+- **STATISTICS WATCH persistence marker (upstream C).** The `v0.29.1` C client
+  checks the VALUE UID high bit. C-client parity for the persistence marker
+  requires reading the WATCH_VALUE persistence flag. Numeric WATCH cases do
+  not cover this marker.
+  [WATCH wire behavior](crates/gnunet-statistics/UPSTREAM.md)
 - **TESTING netjail configuration (upstream C).** The helper's zero-based
   topology lookups can miss one-based carrier and subnet overrides.
   [TESTING command helpers](adapters/testbed-std/README.md#testing-command-helpers)
+- **Android 32-bit x86 SDK (deferred).** The [AAR profile](platform/android/sdk-profile.properties)
+  excludes `i686-linux-android`. The current ML-DSA backend rejects 32-bit x86
+  even in portable mode. Restore the ABI when a maintained backend can recover
+  the public key and validate all three RFC 9881 private-key encodings on it.
 
 ## Extensions
 
@@ -152,5 +174,10 @@ build installs BASIC attributes and JWT credentials.
 
 ## Release acceptance
 
-Use the [test guide](tests/README.md) for runtime coverage and the
-[external release criteria](spec/gnunet/external/RELEASE.md) for required evidence.
+- Complete the [reviewed cases and evidence slots](spec/gnunet/external/RELEASE.md#reviewed-obligations)
+  by production workflow. Reuse valid evidence from the
+  [runtime profiles](tests/README.md) and run missing cases and directions.
+- Qualify the [native deployments and distributed SDKs](spec/gnunet/external/RELEASE.md#native-and-sdk-qualification)
+  and measure [representative node workloads](spec/gnunet/external/RELEASE.md#performance-acceptance)
+  on suitable runners. Apply the [release gate](spec/gnunet/external/RELEASE.md)
+  before making a full compatibility claim.

@@ -1,6 +1,6 @@
 //! Current standard communicator IPC, independent of any TCP/UDP session.
 //! Parsing grants no authentication, queue lifetime, callback or source authority.
-use super::{Frame, MessageType, message_type as mt};
+use super::{Frame, HEADER_LEN, MessageHeader, MessageType, message_type as mt};
 use core::time::Duration;
 use gnunet_types::Error;
 
@@ -18,6 +18,51 @@ pub const INCOMING_PREFIX: usize = 88;
 pub const MAX_INCOMING: usize = u16::MAX as usize - INCOMING_PREFIX;
 /// Largest complete inner message fitting actual SEND IPC.
 pub const MAX_SEND: usize = u16::MAX as usize - SEND_PREFIX;
+
+/// Fields before the original message in an INCOMING_MSG from a communicator.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IncomingHeader {
+    /// Whether TRANSPORT owes the original flow-control callback.
+    pub flow_control: bool,
+    /// Opaque original callback id.
+    pub flow_id: [u8; 8],
+    /// Relative address validity in microseconds.
+    pub validity: u64,
+    /// Claimed immediate sender.
+    pub peer: [u8; 32],
+    /// Separate claimed neighbour field.
+    pub neighbour: [u8; 32],
+}
+
+impl IncomingHeader {
+    /// Encode the prefix and return the full wire length for a validated or
+    /// separately constructed message. This function does not inspect the body.
+    ///
+    /// # Errors
+    /// Rejects a message length too short for a header or too large for the envelope.
+    pub fn encode(self, message_bytes: usize) -> Result<([u8; INCOMING_PREFIX], usize), Error> {
+        if message_bytes < HEADER_LEN {
+            return Err(Error::InvalidInput);
+        }
+        let size = INCOMING_PREFIX
+            .checked_add(message_bytes)
+            .ok_or(Error::Overflow)?;
+        let header = MessageHeader::from_total_size(mt::TRANSPORT_INCOMING_MSG, size)?;
+        let mut prefix = [0; INCOMING_PREFIX];
+        header.encode(&mut prefix)?;
+        self.encode_fields(&mut prefix);
+        Ok((prefix, size))
+    }
+
+    fn encode_fields(self, out: &mut [u8]) {
+        out[4..8].copy_from_slice(&u32::from(self.flow_control).to_be_bytes());
+        out[8..16].copy_from_slice(&self.flow_id);
+        out[16..24].copy_from_slice(&self.validity.to_be_bytes());
+        out[24..56].copy_from_slice(&self.peer);
+        out[56..INCOMING_PREFIX].copy_from_slice(&self.neighbour);
+    }
+}
+
 fn arr<const N: usize>(b: &[u8], at: usize) -> Result<[u8; N], Error> {
     b.get(at..at.checked_add(N).ok_or(Error::Overflow)?)
         .ok_or(Error::Truncated)?
@@ -312,12 +357,15 @@ impl<'a> Request<'a> {
                 neighbour,
                 message,
             } => {
-                b[4..8].copy_from_slice(&u32::from(flow_control).to_be_bytes());
-                b[8..16].copy_from_slice(&flow_id);
-                b[16..24].copy_from_slice(&validity.to_be_bytes());
-                b[24..56].copy_from_slice(&peer);
-                b[56..88].copy_from_slice(&neighbour);
-                b[88..].copy_from_slice(message)
+                IncomingHeader {
+                    flow_control,
+                    flow_id,
+                    validity,
+                    peer,
+                    neighbour,
+                }
+                .encode_fields(b);
+                b[INCOMING_PREFIX..].copy_from_slice(message)
             }
             Self::Sent {
                 message_id,

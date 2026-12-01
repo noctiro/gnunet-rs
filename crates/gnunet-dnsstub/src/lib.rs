@@ -11,7 +11,9 @@ extern crate alloc;
 
 use core::net::{IpAddr, SocketAddr};
 use gnunet_types::{Duration, Error, GenerationalId, MonoInstant};
+mod schedule;
 mod storage;
+use schedule::{Ranks, Schedule, Work};
 pub use storage::QueryStorage;
 use storage::Table;
 
@@ -101,7 +103,10 @@ impl SocketId {
 }
 /// One immutable send attempt identity; a stale result cannot finish a later one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub struct AttemptId(u64);
+pub struct AttemptId {
+    slot: u32,
+    serial: u64,
+}
 /// Resolve returns both the new request and the old request's failure, when full.
 /// The evicted token was retired before return and corresponds to C's NULL
 /// callback. It never means a successful response or silent cancellation.
@@ -173,7 +178,7 @@ pub struct Stopped {
 #[derive(Clone, Copy)]
 struct Server {
     address: SocketAddr,
-    next: Option<usize>,
+    next: Option<ServerId>,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SocketState {
@@ -200,42 +205,47 @@ enum Phase {
 }
 #[derive(Clone, Copy)]
 struct Pending {
-    attempt: AttemptId,
-    request: RequestId,
     socket: SocketId,
-    destination: SocketAddr,
+    server: ServerId,
     phase: Phase,
     at: MonoInstant,
 }
-struct Slot<Q> {
-    query: Q,
+
+struct Request {
     len: usize,
-    current: u32,
-    next_generation: u32,
-    retired: bool,
-    active: bool,
-    next_server: Option<usize>,
+    generation: u32,
+    next_server: ServerId,
     retry_at: Option<MonoInstant>,
     order: u64,
     reading: [bool; 2],
-    sockets: [Cache; 2],
     pending: Option<Pending>,
 }
+
+impl Request {
+    const fn id(&self, index: usize) -> RequestId {
+        RequestId(GenerationalId {
+            index: index as u32,
+            generation: self.generation,
+        })
+    }
+}
+
+struct Slot<Q> {
+    query: Q,
+    next_generation: Option<u32>,
+    sockets: [Cache; 2],
+    request: Option<Request>,
+    ranks: Ranks,
+}
+
 impl<Q> Slot<Q> {
     fn new(query: Q) -> Self {
         Self {
             query,
-            len: 0,
-            current: 0,
-            next_generation: 0,
-            retired: false,
-            active: false,
-            next_server: None,
-            retry_at: None,
-            order: 0,
-            reading: [false; 2],
+            next_generation: Some(0),
             sockets: [Cache::EMPTY; 2],
-            pending: None,
+            request: None,
+            ranks: Ranks::default(),
         }
     }
 }
@@ -247,14 +257,16 @@ impl<Q> Slot<Q> {
 pub struct DnsStub<const R: usize, const N: usize, const S: usize, Q: QueryStorage = [u8; N]> {
     slots: Table<Q, Slot<Q>, R>,
     count: usize,
+    active: usize,
+    schedule: Schedule,
     servers: Table<Q, Option<Server>, S>,
-    head: Option<usize>,
+    server_count: usize,
+    head: Option<ServerId>,
     retry: Duration,
     order: u64,
     closed: bool,
 }
-/// Heap-backed request slots, query buffers and server entries. Allocates
-/// request storage for the configured slot count.
+/// Heap-backed request slots and server entries with on-demand query storage.
 #[cfg(feature = "alloc")]
 pub type HeapDnsStub<const R: usize, const N: usize, const S: usize> =
     DnsStub<R, N, S, alloc::boxed::Box<[u8]>>;
@@ -275,7 +287,7 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
 }
 #[cfg(feature = "alloc")]
 impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
-    /// Start the bounded heap-backed profile; allocation failure is explicit.
+    /// Start with bounded heap metadata and no query buffer allocations.
     pub fn start_heap(num_sockets: usize) -> Result<HeapDnsStub<R, N, S>, Error> {
         Self::validate_count(num_sockets)?;
         let mut slots = alloc::vec::Vec::new();
@@ -285,13 +297,7 @@ impl<const R: usize, const N: usize, const S: usize> DnsStub<R, N, S> {
         let mut servers = alloc::vec::Vec::new();
         servers.try_reserve_exact(S).map_err(|_| Error::Capacity)?;
         servers.resize(S, None);
-        for _ in 0..num_sockets {
-            let mut query = alloc::vec::Vec::new();
-            query.try_reserve_exact(N).map_err(|_| Error::Capacity)?;
-            // Fill the original allocation so boxing does not reallocate.
-            query.resize(query.capacity(), 0);
-            slots.push(Slot::new(query.into_boxed_slice()));
-        }
+        slots.resize_with(num_sockets, || Slot::new(Default::default()));
         Ok(HeapDnsStub::with_tables(num_sockets, slots, servers))
     }
 }
@@ -313,7 +319,10 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
         Self {
             slots: Table::new(slots),
             count,
+            active: 0,
+            schedule: Schedule::default(),
             servers: Table::new(servers),
+            server_count: 0,
             head: None,
             retry: DEFAULT_RETRY,
             order: 0,
@@ -338,17 +347,16 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
     /// host results, not fabricated configuration success/failure guesses.
     pub fn add_dns_sa(&mut self, address: SocketAddr) -> Result<ServerId, Error> {
         self.open()?;
-        let index = self
-            .servers
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
-        self.servers[index] = Some(Server {
+        let index = self.server_count;
+        let entry = self.servers.get_mut(index).ok_or(Error::Capacity)?;
+        let id = ServerId(index as u32);
+        *entry = Some(Server {
             address,
             next: self.head,
         });
-        self.head = Some(index);
-        Ok(ServerId(index as u32))
+        self.head = Some(id);
+        self.server_count += 1;
+        Ok(id)
     }
     /// Replace all upstreams in the supplied preference order. An empty list
     /// disables new admission until a server is configured. Success invalidates
@@ -360,15 +368,18 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
             return Err(Error::Capacity);
         }
         self.retire_requests_and_sockets();
-        self.servers.fill(None);
         for (index, (entry, &address)) in self.servers.iter_mut().zip(endpoints).enumerate() {
             let next = index + 1;
             *entry = Some(Server {
                 address,
-                next: (next < endpoints.len()).then_some(next),
+                next: (next < endpoints.len()).then_some(ServerId(next as u32)),
             });
         }
-        self.head = (!endpoints.is_empty()).then_some(0);
+        if endpoints.len() < self.server_count {
+            self.servers[endpoints.len()..self.server_count].fill(None);
+        }
+        self.server_count = endpoints.len();
+        self.head = (!endpoints.is_empty()).then_some(ServerId(0));
         Ok(())
     }
     /// Change subsequent retry periods, including for existing requests. A
@@ -383,25 +394,27 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
     pub const fn retry(&self) -> Duration {
         self.retry
     }
-    fn id(&self, index: usize) -> RequestId {
-        RequestId(GenerationalId {
-            index: index as u32,
-            generation: self.slots[index].current,
-        })
+    fn server(&self, id: ServerId) -> Result<Server, Error> {
+        self.servers[id.0 as usize].ok_or(Error::NotReady)
+    }
+    fn reschedule(&mut self, index: usize) {
+        self.schedule.update(&mut self.slots[..self.count], index);
     }
     fn request_index(&self, id: RequestId) -> Result<usize, Error> {
         let i = id.0.index as usize;
         if !self.closed
             && i < self.count
-            && self.slots[i].active
-            && self.slots[i].current == id.0.generation
+            && self.slots[i]
+                .request
+                .as_ref()
+                .is_some_and(|request| request.generation == id.0.generation)
         {
             Ok(i)
         } else {
             Err(Error::StaleGeneration)
         }
     }
-    /// Copy and admit a request using up to256 caller-generated random indices.
+    /// Copy and admit a request using up to 256 caller-generated random indices.
     /// If all sampled slots are occupied, replace the final choice and return
     /// its failure token. Every fallible preflight precedes business mutation.
     pub fn resolve(
@@ -410,64 +423,130 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
         now: MonoInstant,
         mut random_index: impl FnMut(u32) -> Result<u32, Error>,
     ) -> Result<Admission, Error> {
-        self.open()?;
-        let head = self.head.ok_or(Error::Unavailable)?;
-        if request.len() > N {
-            return Err(Error::Capacity);
-        }
-        let order = self.order.checked_add(1).ok_or(Error::Overflow)?;
+        let (head, order) = self.check_admission(request)?;
         let mut selected = None;
         for _ in 0..SELECTION_ATTEMPTS {
             let i = random_index(self.count as u32)? as usize;
             if i >= self.count {
                 return Err(Error::InvalidInput);
             }
-            if self.slots[i].retired {
+            if self.slots[i].next_generation.is_none() {
                 continue;
             }
             selected = Some(i);
-            if !self.slots[i].active {
+            if self.slots[i].request.is_none() {
                 break;
             }
         }
         let i = selected.ok_or(Error::Capacity)?;
-        let evicted = self.slots[i].active.then(|| self.id(i));
-        let slot = &mut self.slots[i];
-        slot.current = slot.next_generation;
-        if let Some(next) = slot.next_generation.checked_add(1) {
-            slot.next_generation = next;
-        } else {
-            slot.retired = true;
+        let evicted = self.slots[i].request.as_ref().map(|request| request.id(i));
+        let request = self.install(i, request, now, head, order)?;
+        Ok(Admission { request, evicted })
+    }
+
+    /// Copy and admit a request into an empty slot using a caller-selected rank
+    /// among reusable vacancies. Never replaces a live request.
+    ///
+    /// # Errors
+    /// Returns [`Error::WouldBlock`] when a reusable slot must first finish a
+    /// live request, or [`Error::Capacity`] if all generations are exhausted.
+    /// Other admission errors leave existing requests and retries intact.
+    pub fn resolve_vacant(
+        &mut self,
+        request: &[u8],
+        now: MonoInstant,
+        random_index: impl FnOnce(u32) -> Result<u32, Error>,
+    ) -> Result<RequestId, Error> {
+        let (head, order) = self.check_admission(request)?;
+        let vacancies = self.vacant_slots().count();
+        if vacancies == 0 {
+            return Err(if self.vacant_admission_blocked() {
+                Error::WouldBlock
+            } else {
+                Error::Capacity
+            });
         }
-        slot.query.as_mut()[..request.len()].copy_from_slice(request);
-        slot.len = request.len();
-        slot.active = true;
-        slot.next_server = Some(head);
-        slot.retry_at = Some(now);
-        slot.order = order;
-        slot.reading = [false; 2];
-        slot.pending = None;
-        self.order = order;
-        Ok(Admission {
-            request: self.id(i),
-            evicted,
+        let rank = random_index(vacancies as u32)? as usize;
+        let index = self.vacant_slots().nth(rank).ok_or(Error::InvalidInput)?;
+        self.install(index, request, now, head, order)
+    }
+
+    /// Whether admission needs to wait for a live request to release a slot.
+    /// Exhausted generations cause a permanent refusal rather than a wait.
+    #[must_use]
+    pub fn vacant_admission_blocked(&self) -> bool {
+        let mut reusable = self.reusable_slots();
+        reusable.next().is_some_and(|(_, first)| {
+            first.request.is_some() && reusable.all(|(_, slot)| slot.request.is_some())
         })
     }
-    /// Cancel without callback or wire message, retaining copied bytes/sockets
-    /// until that slot is reused or the context stops.
+
+    fn reusable_slots(&self) -> impl Iterator<Item = (usize, &Slot<Q>)> {
+        self.slots[..self.count]
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.next_generation.is_some())
+    }
+
+    fn vacant_slots(&self) -> impl Iterator<Item = usize> {
+        self.reusable_slots()
+            .filter_map(|(index, slot)| slot.request.is_none().then_some(index))
+    }
+
+    fn check_admission(&self, request: &[u8]) -> Result<(ServerId, u64), Error> {
+        self.open()?;
+        let head = self.head.ok_or(Error::Unavailable)?;
+        if request.len() > N {
+            return Err(Error::Capacity);
+        }
+        let order = self.order.checked_add(1).ok_or(Error::Overflow)?;
+        Ok((head, order))
+    }
+
+    fn install(
+        &mut self,
+        i: usize,
+        request: &[u8],
+        now: MonoInstant,
+        head: ServerId,
+        order: u64,
+    ) -> Result<RequestId, Error> {
+        let slot = &mut self.slots[i];
+        let generation = slot.next_generation.ok_or(Error::Capacity)?;
+        slot.query.store(request, N)?;
+        slot.next_generation = generation.checked_add(1);
+        let request = Request {
+            len: request.len(),
+            generation,
+            next_server: head,
+            retry_at: Some(now),
+            order,
+            reading: [false; 2],
+            pending: None,
+        };
+        let id = request.id(i);
+        self.active += usize::from(slot.request.replace(request).is_none());
+        self.order = order;
+        self.reschedule(i);
+        Ok(id)
+    }
+    /// Cancel without callback or wire message. Cached sockets stay available
+    /// for reuse. The heap profile releases large query buffers on cancellation.
     pub fn resolve_cancel(&mut self, id: RequestId) -> Result<(), Error> {
         let i = self.request_index(id)?;
-        let s = &mut self.slots[i];
-        s.active = false;
-        s.retry_at = None;
-        s.pending = None;
-        s.reading = [false; 2];
+        let slot = &mut self.slots[i];
+        slot.request = None;
+        slot.query.release_large();
+        self.active -= 1;
+        self.reschedule(i);
         Ok(())
     }
     /// Borrow the exact owned original bytes, not a rebuilt DNS packet.
     pub fn query(&self, id: RequestId) -> Result<&[u8], Error> {
         let i = self.request_index(id)?;
-        Ok(&self.slots[i].query.as_ref()[..self.slots[i].len])
+        let slot = &self.slots[i];
+        let request = slot.request.as_ref().ok_or(Error::StaleGeneration)?;
+        Ok(&slot.query.as_ref()[..request.len])
     }
     fn socket_index(&self, socket: SocketId) -> Result<(usize, usize), Error> {
         let i = socket.slot as usize;
@@ -494,14 +573,15 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
     /// send awaiting opening, including separately prepared startup sockets.
     pub fn pending_destination(&self, socket: SocketId) -> Result<SocketAddr, Error> {
         let (index, _) = self.socket_index(socket)?;
-        let pending = self.slots[index].pending.ok_or(Error::NotReady)?;
-        if pending.socket != socket
-            || pending.phase != Phase::AwaitSocket
-            || !self.owns_request(pending.request)
-        {
+        let pending = self.slots[index]
+            .request
+            .as_ref()
+            .and_then(|request| request.pending)
+            .ok_or(Error::NotReady)?;
+        if pending.socket != socket || pending.phase != Phase::AwaitSocket {
             return Err(Error::NotReady);
         }
-        Ok(pending.destination)
+        Ok(self.server(pending.server)?.address)
     }
     /// Reserve a cache generation during startup without inventing a query or
     /// datagram send. The host must report its actual bind through socket_opened.
@@ -511,13 +591,10 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
         if slot >= self.count {
             return Err(Error::InvalidInput);
         }
-        if self.slots[slot].retired {
+        if self.slots[slot].next_generation.is_none() {
             return Err(Error::Capacity);
         }
-        if self.slots[..self.count]
-            .iter()
-            .any(|slot| slot.active || slot.pending.is_some())
-        {
+        if self.active != 0 {
             return Err(Error::Conflict);
         }
         let cache = &mut self.slots[slot].sockets[family.index()];
@@ -546,64 +623,66 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
         } else {
             SocketState::Closed
         };
-        if let Some(p) = slot.pending.as_mut()
-            && p.socket == socket
-            && p.phase == Phase::AwaitSocket
+        if let Some(request) = slot.request.as_mut()
+            && let Some(pending) = request.pending.as_mut()
+            && pending.socket == socket
+            && pending.phase == Phase::AwaitSocket
         {
             if success {
-                p.phase = Phase::Ready;
+                pending.phase = Phase::Ready;
             } else {
-                slot.pending = None;
+                request.pending = None;
             }
+            self.reschedule(i);
         }
         Ok(())
     }
-    fn send_action(&self, i: usize, pending: Pending) -> Action {
+    fn send_action(request: &Request, pending: Pending, destination: SocketAddr) -> Action {
+        let index = pending.socket.slot;
         Action::Send {
-            attempt: pending.attempt,
-            request: pending.request,
+            attempt: AttemptId {
+                slot: index,
+                serial: request.order,
+            },
+            request: request.id(index as usize),
             socket: pending.socket,
-            destination: pending.destination,
-            len: self.slots[i].len,
+            destination,
+            len: request.len,
         }
     }
     /// Produce one lazy open/send effect in due-time/insertion order. The next
     /// retry and round-robin cursor advance before I/O, including on bind failure.
     pub fn next_action(&mut self, now: MonoInstant) -> Result<Option<Action>, Error> {
         self.open()?;
-        if let Some((i, mut pending)) = self.slots[..self.count]
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                s.pending
-                    .filter(|p| p.phase == Phase::Ready)
-                    .map(|p| (i, p))
-            })
-            .min_by_key(|(_, p)| p.attempt.0)
-        {
-            pending.phase = Phase::Emitted;
-            self.slots[i].pending = Some(pending);
-            return Ok(Some(self.send_action(i, pending)));
-        }
-        let Some(i) = self.slots[..self.count]
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| {
-                if !s.active || s.pending.is_some() {
-                    return None;
-                }
-                s.retry_at
-                    .filter(|at| at.0 != u64::MAX && *at <= now)
-                    .map(|at| ((at, s.order), i))
-            })
-            .min_by_key(|(key, _)| *key)
-            .map(|(_, i)| i)
-        else {
+        let Some((i, work)) = self.schedule.first(&self.slots) else {
             return Ok(None);
         };
+        match work {
+            Work::Send(_) => {
+                let request = self.slots[i].request.as_ref().ok_or(Error::NotReady)?;
+                let mut pending = request.pending.ok_or(Error::NotReady)?;
+                let destination = self.server(pending.server)?.address;
+                let action = Self::send_action(request, pending, destination);
+                pending.phase = Phase::Emitted;
+                self.slots[i]
+                    .request
+                    .as_mut()
+                    .ok_or(Error::NotReady)?
+                    .pending = Some(pending);
+                self.reschedule(i);
+                return Ok(Some(action));
+            }
+            Work::Retry(at, _) if at > now => return Ok(None),
+            Work::Retry(..) => {}
+        }
         let order = self.order.checked_add(1).ok_or(Error::Overflow)?;
-        let server = self.servers[self.slots[i].next_server.ok_or(Error::NotReady)?]
-            .ok_or(Error::NotReady)?;
+        let server_id = self.slots[i]
+            .request
+            .as_ref()
+            .ok_or(Error::NotReady)?
+            .next_server;
+        let server = self.server(server_id)?;
+        let next_server = server.next.or(self.head).ok_or(Error::NotReady)?;
         let family = Family::of(server.address);
         let fi = family.index();
         let cache = self.slots[i].sockets[fi];
@@ -622,58 +701,78 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
             SocketState::Open => Phase::Emitted,
         };
         let pending = Pending {
-            attempt: AttemptId(order),
-            request: self.id(i),
             socket,
-            destination: server.address,
+            server: server_id,
             phase,
             at: now,
         };
         let retry = now.0.saturating_add(self.retry.0);
         let slot = &mut self.slots[i];
-        slot.next_server = server.next.or(self.head);
-        slot.retry_at = (retry != u64::MAX).then_some(MonoInstant(retry));
-        slot.order = order;
-        slot.pending = Some(pending);
+        let request = slot.request.as_mut().ok_or(Error::NotReady)?;
+        request.next_server = next_server;
+        request.retry_at = (retry != u64::MAX).then_some(MonoInstant(retry));
+        request.order = order;
+        request.pending = Some(pending);
         self.order = order;
-        if cache.state == SocketState::Closed {
-            slot.sockets[fi] = Cache {
-                generation,
-                state: SocketState::Opening,
-            };
-            Ok(Some(Action::OpenSocket { socket }))
-        } else if cache.state == SocketState::Open {
-            Ok(Some(self.send_action(i, pending)))
-        } else {
-            Ok(None)
-        }
+        let action = match cache.state {
+            SocketState::Closed => {
+                slot.sockets[fi] = Cache {
+                    generation,
+                    state: SocketState::Opening,
+                };
+                Some(Action::OpenSocket { socket })
+            }
+            SocketState::Open => Some(Self::send_action(request, pending, server.address)),
+            SocketState::Opening => None,
+        };
+        self.reschedule(i);
+        Ok(action)
     }
     /// Record that a real send syscall was attempted, including its failures.
     /// No send outcome is a response; retry remains scheduled in every case.
-    /// Cached sockets in both families become readable, matching schedule_read.
-    pub fn sent(&mut self, attempt: AttemptId) -> Result<(), Error> {
+    /// Return the cached sockets that gained read interest for this request.
+    /// Sockets that were already readable do not need to be armed again.
+    pub fn sent(&mut self, attempt: AttemptId) -> Result<[Option<SocketId>; 2], Error> {
         self.open()?;
-        let i = self.slots[..self.count]
-            .iter()
-            .position(|s| {
-                s.pending
-                    .is_some_and(|p| p.attempt == attempt && p.phase == Phase::Emitted)
+        let i = attempt.slot as usize;
+        let slot = self.slots[..self.count]
+            .get_mut(i)
+            .ok_or(Error::StaleGeneration)?;
+        let request = slot
+            .request
+            .as_mut()
+            .filter(|request| {
+                request.order == attempt.serial
+                    && request.pending.is_some_and(|p| p.phase == Phase::Emitted)
             })
             .ok_or(Error::StaleGeneration)?;
-        self.slots[i].pending = None;
-        self.slots[i].reading = self.slots[i]
-            .sockets
-            .map(|cache| cache.state == SocketState::Open);
-        Ok(())
+        request.pending = None;
+        let newly_readable = [Family::V4, Family::V6].map(|family| {
+            let index = family.index();
+            let cache = slot.sockets[index];
+            let readable = cache.state == SocketState::Open;
+            let was_readable = core::mem::replace(&mut request.reading[index], readable);
+            (readable && !was_readable).then_some(SocketId {
+                slot: attempt.slot,
+                family,
+                generation: cache.generation,
+            })
+        });
+        self.reschedule(i);
+        Ok(newly_readable)
     }
     /// A receive failure invalidates only that actual socket token; the request
     /// and periodic retry remain live, and a future retry can reopen its family.
     pub fn socket_failed(&mut self, socket: SocketId) -> Result<(), Error> {
         let (i, family) = self.socket_index(socket)?;
-        self.slots[i].sockets[family].state = SocketState::Closed;
-        self.slots[i].reading[family] = false;
-        if self.slots[i].pending.is_some_and(|p| p.socket == socket) {
-            self.slots[i].pending = None;
+        let slot = &mut self.slots[i];
+        slot.sockets[family].state = SocketState::Closed;
+        if let Some(request) = &mut slot.request {
+            request.reading[family] = false;
+            if request.pending.is_some_and(|p| p.socket == socket) {
+                request.pending = None;
+                self.reschedule(i);
+            }
         }
         Ok(())
     }
@@ -692,14 +791,11 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
         if Family::of(source) != socket.family {
             return Err(DropReason::WrongFamily);
         }
-        if !slot.active {
-            return Err(DropReason::Cancelled);
-        }
-        if !slot.reading[fi] || slot.sockets[fi].state != SocketState::Open {
+        let request = slot.request.as_ref().ok_or(DropReason::Cancelled)?;
+        if !request.reading[fi] || slot.sockets[fi].state != SocketState::Open {
             return Err(DropReason::NotReading);
         }
-        if !self
-            .servers
+        if !self.servers[..self.server_count]
             .iter()
             .flatten()
             .any(|server| matches_configured_peer(server.address, source))
@@ -710,7 +806,7 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
             return Err(DropReason::ShortPacket);
         }
         Ok(UnverifiedDatagram {
-            request: self.id(i),
+            request: request.id(i),
             source,
             bytes,
         })
@@ -718,70 +814,39 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
     /// Earliest scheduler work, excluding outstanding host effects and FOREVER.
     #[must_use]
     pub fn next_wakeup(&self) -> Option<MonoInstant> {
-        if self.closed {
-            return None;
-        }
-        self.slots[..self.count]
-            .iter()
-            .filter_map(|s| {
-                if !s.active {
-                    return None;
-                }
-                match s.pending {
-                    Some(p) if p.phase == Phase::Ready => Some(p.at),
-                    Some(_) => None,
-                    None => s.retry_at,
-                }
-            })
-            .min()
+        self.schedule.next_wakeup(&self.slots)
     }
     /// Actual opened sockets with active read interest; no fake bind completion.
     pub fn readable_sockets(&self) -> impl Iterator<Item = SocketId> + '_ {
-        self.slots[..self.count]
-            .iter()
-            .enumerate()
-            .flat_map(move |(i, s)| {
-                [Family::V4, Family::V6]
-                    .into_iter()
-                    .filter_map(move |family| {
-                        let c = s.sockets[family.index()];
-                        (!self.closed
-                            && s.active
-                            && s.reading[family.index()]
-                            && c.state == SocketState::Open)
-                            .then_some(SocketId {
-                                slot: i as u32,
-                                family,
-                                generation: c.generation,
-                            })
-                    })
-            })
+        (0..self.count).flat_map(move |slot| {
+            [Family::V4, Family::V6]
+                .into_iter()
+                .filter_map(move |family| self.readable_socket_at(slot, family))
+        })
     }
     /// Stop logically, invalidate every token and emit no response callbacks.
     /// Host owners must close all cached sockets, including canceled slots.
     pub fn stop(&mut self) -> Stopped {
         let retired = self.retire_requests_and_sockets();
-        self.servers.fill(None);
+        self.servers[..self.server_count].fill(None);
+        self.server_count = 0;
         self.head = None;
         self.closed = true;
         retired
     }
     fn retire_requests_and_sockets(&mut self) -> Stopped {
-        let mut requests = 0;
         let mut socket_tokens = 0;
-        for s in self.slots.iter_mut() {
-            requests += usize::from(s.active);
-            s.active = false;
-            s.pending = None;
-            s.retry_at = None;
-            s.next_server = None;
-            s.reading = [false; 2];
-            s.len = 0;
+        for s in &mut self.slots[..self.count] {
+            s.request = None;
+            s.ranks = Ranks::default();
+            s.query.release_all();
             for c in &mut s.sockets {
                 socket_tokens += usize::from(c.state != SocketState::Closed);
                 c.state = SocketState::Closed;
             }
         }
+        self.schedule = Schedule::default();
+        let requests = core::mem::take(&mut self.active);
         Stopped {
             requests,
             socket_tokens,
@@ -790,7 +855,7 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
     /// Number of active original callbacks, not received datagrams.
     #[must_use]
     pub fn pending_requests(&self) -> usize {
-        self.slots.iter().filter(|s| s.active).count()
+        self.active
     }
     /// Whether an original-owner request token is still live.
     #[must_use]
@@ -811,18 +876,14 @@ impl<const R: usize, const N: usize, const S: usize, Q: QueryStorage> DnsStub<R,
     /// iterator across the host's subsequent socket-result update.
     #[must_use]
     pub fn readable_socket_at(&self, slot: usize, family: Family) -> Option<SocketId> {
-        let state = self.slots.get(slot)?;
+        let state = self.slots[..self.count].get(slot)?;
+        let request = state.request.as_ref()?;
         let cache = state.sockets[family.index()];
-        (!self.closed
-            && slot < self.count
-            && state.active
-            && state.reading[family.index()]
-            && cache.state == SocketState::Open)
-            .then_some(SocketId {
-                slot: slot as u32,
-                family,
-                generation: cache.generation,
-            })
+        (request.reading[family.index()] && cache.state == SocketState::Open).then_some(SocketId {
+            slot: slot as u32,
+            family,
+            generation: cache.generation,
+        })
     }
 }
 

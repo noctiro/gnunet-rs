@@ -6,10 +6,40 @@
 use core::{fmt, num::NonZeroU64, ptr};
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature, Entropy};
 use gnunet_types::{Error, MonoInstant};
-use gnunet_wire::official::cadet_peer::{
-    CONNECTION_CONTROL_LEN, CONNECTION_CREATE_PREFIX, CONNECTION_INITIATOR_PURPOSE,
-    ConnectionInitiatorPurpose, PathPeers, PeerMessage,
+#[cfg(feature = "shared-frame")]
+use gnunet_wire::official::SharedFrame;
+use gnunet_wire::official::{
+    MAX_MESSAGE_SIZE,
+    cadet_peer::{
+        CONNECTION_CREATE_PREFIX, CONNECTION_INITIATOR_PURPOSE, ConnectionInitiatorPurpose,
+        ENCRYPTED_PREFIX, MAC_LEN, PathPeers, PeerMessage,
+    },
 };
+
+mod dispatch;
+mod frames;
+mod lifecycle;
+mod links;
+mod maintenance;
+mod neighbors;
+mod path;
+mod pool;
+mod receive;
+mod routes;
+use crate::statistics::{Gauge, GaugeChange, Metric, OwnedStore, Snapshot};
+use frames::{FrameRecord, FrameState, FrameType, RouteFrames, RouteIndex, Terminal};
+pub use frames::{FrameSlot, Kind, Outcome};
+use lifecycle::{Hop, Retirement, Retry, RouteState};
+use links::FrameIndex;
+use maintenance::OutputBackoff;
+pub use neighbors::NeighborSlot;
+use neighbors::Neighbors;
+use path::RoutePath;
+use pool::{FramePool, ReservedSlot, StageError};
+pub use routes::{RouteStorage, RouteWorkSlot};
+use routes::{Routes, Vacancy};
+
+const UNMEASURED_LATENCY_MICROS: u64 = 1_000_000;
 
 /// Distinct exclusively borrowed identity for one original routing book.
 #[derive(Default)]
@@ -38,9 +68,21 @@ impl fmt::Debug for Brand<'_> {
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct NeighborRef {
+struct NeighborAllocation {
     slot: usize,
-    serial: u64,
+    serial: NonZeroU64,
+}
+impl NeighborAllocation {
+    const fn with_peer(self, peer: [u8; 32]) -> NeighborRef {
+        NeighborRef {
+            allocation: self,
+            peer,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NeighborRef {
+    allocation: NeighborAllocation,
     peer: [u8; 32],
 }
 /// Current actual CORE peer announcement, including its original generation.
@@ -55,6 +97,14 @@ impl Neighbor<'_> {
     pub const fn identity(self) -> [u8; 32] {
         self.reference.peer
     }
+}
+/// Local request capacity shared by all neighbors of one Book.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputCapacity {
+    /// The port has room to try admitting a request.
+    Available,
+    /// The port cannot currently admit any request.
+    Blocked,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RouteRef {
@@ -79,14 +129,14 @@ impl Route<'_> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Frame<'a> {
     brand: Brand<'a>,
-    slot: usize,
+    index: FrameIndex,
     serial: u64,
 }
 /// Original CORE send attempt, retaining its target and optional route epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Attempt<'a> {
     frame: Frame<'a>,
-    serial: u64,
+    serial: NonZeroU64,
     neighbor: Neighbor<'a>,
     route: Option<Route<'a>>,
 }
@@ -295,31 +345,12 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             retry_micros: 250_000,
             maximum_retry_micros: 900_000_000,
             keepalive_micros: 30_000_000,
             native_order: NativeOrder::Little,
         }
-    }
-}
-#[derive(Clone, Copy)]
-struct NeighborRecord {
-    serial: u64,
-    peer: [u8; 32],
-    live: bool,
-    ready: bool,
-}
-/// Fixed caller slot for one actual CORE neighbor generation.
-#[derive(Clone, Copy, Default)]
-pub struct NeighborSlot {
-    record: Option<NeighborRecord>,
-}
-impl NeighborSlot {
-    /// Empty metadata without allocation.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { record: None }
     }
 }
 #[derive(Clone, Copy)]
@@ -367,7 +398,7 @@ pub enum Phase {
     AckPending,
     /// Actual route ACK or authorized reverse payload established it.
     Ready,
-    /// Original route retired; outcomes/notifications still drain.
+    /// Original route retired, retained until its work drains and the caller releases it.
     Retired,
 }
 #[derive(Clone, Copy)]
@@ -378,74 +409,57 @@ struct Material {
     signature: [u8; 64],
 }
 
-struct Create<'message> {
-    message: PeerMessage<'message>,
-    path: PathPeers<'message>,
-    connection: [u8; 32],
-    material: Material,
-}
-
-impl<'message> Create<'message> {
-    fn from_message(message: PeerMessage<'message>) -> Option<Self> {
-        let PeerMessage::ConnectionCreate {
-            options_bytes,
-            has_monotime_bytes,
-            monotime,
-            monotime_signature,
-            connection,
-            path,
-        } = message
-        else {
-            return None;
-        };
-        Some(Self {
-            message,
-            path,
-            connection,
-            material: Material {
-                options: options_bytes,
-                has_monotime: has_monotime_bytes,
-                monotime,
-                signature: monotime_signature,
-            },
-        })
-    }
-}
-
 #[derive(Clone, Copy)]
 struct RouteRecord<const P: usize> {
     serial: u64,
     connection: [u8; 32],
-    path: [[u8; 32]; P],
-    length: usize,
-    position: usize,
+    path: RoutePath<P>,
     role: Role,
-    phase: Phase,
-    prev: Option<NeighborRef>,
-    next: Option<NeighborRef>,
+    state: RouteState,
+    prev: Option<NeighborAllocation>,
+    next: Option<NeighborAllocation>,
     material: Material,
     last_use: MonoInstant,
-    retry_at: MonoInstant,
-    retry_delay: u64,
     opening_deadline: Option<MonoInstant>,
-    create_exposed: bool,
-    notify_prev: bool,
-    notify_next: bool,
-    notice_destroy: bool,
-    edge: ([u8; 32], [u8; 32]),
     latency: Option<u64>,
     samples: u8,
+}
+impl<const P: usize> RouteRecord<P> {
+    // A route's validated path owns the identity bytes for each adjacent hop.
+    fn previous_neighbor(&self) -> Option<NeighborRef> {
+        Some(self.prev?.with_peer(*self.path.previous()?))
+    }
+
+    fn next_neighbor(&self) -> Option<NeighborRef> {
+        Some(self.next?.with_peer(*self.path.next()?))
+    }
+
+    fn outgoing_neighbor(&self) -> Option<NeighborRef> {
+        self.next_neighbor().or_else(|| self.previous_neighbor())
+    }
+
+    fn endpoint_peer(&self) -> Option<&[u8; 32]> {
+        match self.role {
+            Role::Origin => Some(self.path.destination()),
+            Role::Destination => Some(self.path.origin()),
+            Role::Relay => None,
+        }
+    }
 }
 /// Caller-owned route metadata and a fixed maximum whole-path capacity.
 #[derive(Clone, Copy)]
 pub struct RouteSlot<const P: usize = 16> {
     record: Option<RouteRecord<P>>,
+    frames: RouteFrames,
 }
 impl<const P: usize> RouteSlot<P> {
     /// Empty bounded route metadata.
     #[must_use]
     pub const fn new() -> Self {
-        Self { record: None }
+        Self {
+            record: None,
+            frames: RouteFrames::EMPTY,
+        }
     }
 }
 impl<const P: usize> Default for RouteSlot<P> {
@@ -453,71 +467,16 @@ impl<const P: usize> Default for RouteSlot<P> {
         Self::new()
     }
 }
-/// Priority class for the enclosing real CORE port, not an added wire field.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Kind {
-    /// Actual connection control, including CREATE and failure notices.
-    Control,
-    /// Actual KX/KX_AUTH, requiring control-priority CORE handling.
-    KeyExchange,
-    /// Original encrypted tunnel packet.
-    Encrypted,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FrameType {
-    Create,
-    Ack,
-    Notice,
-    Payload(Kind),
-}
-/// Terminal original-frame physical outcome, without remote delivery assertions.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Outcome {
-    /// Whole original frame actually written by its actual CORE owner.
-    Written,
-    /// Original frame physically retired before any exposure.
-    Unsent,
-    /// Original frame retired after exposure without a full-write fact.
-    Unknown,
-}
-#[derive(Clone, Copy)]
-enum FrameState {
-    Queued,
-    Active {
-        serial: u64,
-        exposed: bool,
-    },
-    Complete {
-        attempt: Option<u64>,
-        exposed: bool,
-        outcome: Outcome,
-    },
-}
-#[derive(Clone, Copy)]
-struct FrameRecord {
+// The buffer is encoded but has no public frame identity until linked and
+// committed. The receive path can withdraw a staged ACK if reset storage fails.
+struct StagedFrame {
+    slot: ReservedSlot,
     serial: u64,
     target: NeighborRef,
-    route: Option<RouteRef>,
-    length: usize,
     kind: FrameType,
-    state: FrameState,
 }
-/// Exact encoded frames retained in fixed caller buffers through original outcomes.
-pub struct FrameSlot<'bytes> {
-    bytes: &'bytes mut [u8],
-    record: Option<FrameRecord>,
-}
-impl<'bytes> FrameSlot<'bytes> {
-    /// Wrap empty fixed original-frame storage.
-    #[must_use]
-    pub const fn new(bytes: &'bytes mut [u8]) -> Self {
-        Self {
-            bytes,
-            record: None,
-        }
-    }
-}
-/// Borrowed actual eligible frame, before final native copy/queue allocation.
+
+/// Borrowed eligible frame before admission by the enclosing IO owner.
 pub struct Queued<'id, 'bytes> {
     /// Original immutable retained frame.
     pub frame: Frame<'id>,
@@ -694,23 +653,30 @@ pub fn fresh_connection(entropy: &mut impl Entropy) -> Result<[u8; 32], Error> {
     Ok(connection)
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RouteOutput {
+    Confirmed,
+    Retired,
+}
+
 /// One bounded routing/path book, borrowing all metadata and immutable-frame buffers.
-/// No allocator, resolver, DHT client, native CORE connection or hidden task is used.
+/// Fixed buffers need no allocation; lazy slots allocate only for admitted frames.
+/// The book has no resolver, DHT client, native CORE connection or hidden task.
 pub struct Book<'id, 'slots, 'bytes, const P: usize = 16> {
     brand: Brand<'id>,
     local: [u8; 32],
-    neighbors: &'slots mut [NeighborSlot],
-    routes: &'slots mut [RouteSlot<P>],
+    neighbors: Neighbors<'slots>,
+    routes: Routes<'slots, P>,
     origins: &'slots mut [OriginSlot],
     reset_fenced: bool,
-    frames: &'slots mut [FrameSlot<'bytes>],
+    frames: FramePool<'slots, 'bytes>,
     limits: Limits,
-    next_neighbor: u64,
     next_route: u64,
     next_frame: u64,
     next_attempt: u64,
     last_now: MonoInstant,
-    statistics: crate::statistics::OwnedStore,
+    output_backoff: OutputBackoff,
+    statistics: OwnedStore,
     // Diagnostic causality only: a native consumed input may settle this once.
     frame_capacity_refused: bool,
     refused_input: Option<(NeighborRef, [u8; 32], FrameType)>,
@@ -718,6 +684,8 @@ pub struct Book<'id, 'slots, 'bytes, const P: usize = 16> {
 impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
     /// Bind an actual local identity and empty caller metadata. Persisted OriginSlot
     /// observations may be preloaded; a local identity alone grants no CORE peer.
+    /// [`RouteStorage`] supplies the routing slots and their fixed indexes.
+    /// The frame and neighbor pools can each contain up to `u32::MAX` slots.
     #[expect(
         clippy::too_many_arguments,
         reason = "All actual identity, bounded storage and time resources are supplied explicitly"
@@ -726,32 +694,28 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         instance: &'id mut Instance,
         local: [u8; 32],
         neighbors: &'slots mut [NeighborSlot],
-        routes: &'slots mut [RouteSlot<P>],
+        routes: RouteStorage<'slots, P>,
         origins: &'slots mut [OriginSlot],
         frames: &'slots mut [FrameSlot<'bytes>],
         now: MonoInstant,
         limits: Limits,
     ) -> Result<Self, Error> {
+        let frame_capacity = frames
+            .iter()
+            .map(|slot| slot.bytes.limit())
+            .max()
+            .unwrap_or(0)
+            .min(limits.frame_bytes);
         if P < 2
-            || neighbors.is_empty()
-            || routes.is_empty()
-            || frames.is_empty()
-            || frames
-                .iter()
-                .all(|slot| slot.bytes.len() < CONNECTION_CREATE_PREFIX + 64)
-            || !((CONNECTION_CREATE_PREFIX + 64)..=65535).contains(&limits.frame_bytes)
+            || frame_capacity < CONNECTION_CREATE_PREFIX + 64
+            || !((CONNECTION_CREATE_PREFIX + 64)..=MAX_MESSAGE_SIZE).contains(&limits.frame_bytes)
             || limits.retry_micros == 0
             || limits.maximum_retry_micros < limits.retry_micros
             || limits.keepalive_micros == 0
         {
             return Err(Error::InvalidInput);
         }
-        if neighbors.iter().any(|slot| slot.record.is_some())
-            || routes.iter().any(|slot| slot.record.is_some())
-            || frames.iter().any(|slot| slot.record.is_some())
-        {
-            return Err(Error::Conflict);
-        }
+        let neighbors = Neighbors::new(neighbors)?;
         for (index, slot) in origins.iter().enumerate() {
             if let Some(record) = slot.record
                 && origins[..index]
@@ -765,17 +729,20 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             brand: Brand(instance),
             local,
             neighbors,
-            routes,
+            routes: Routes::new(routes, limits.keepalive_micros.saturating_mul(3)),
             origins,
             reset_fenced: false,
-            frames,
+            frames: FramePool::new(
+                frames,
+                u16::try_from(frame_capacity).map_err(|_| Error::InvalidInput)?,
+            )?,
             limits,
-            next_neighbor: 0,
             next_route: 0,
             next_frame: 0,
             next_attempt: 0,
             last_now: now,
-            statistics: crate::statistics::OwnedStore::new(),
+            output_backoff: OutputBackoff::None,
+            statistics: OwnedStore::new(),
             frame_capacity_refused: false,
             refused_input: None,
         })
@@ -799,27 +766,21 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             reference,
         }
     }
-    fn route_ref(slot: usize, record: RouteRecord<P>) -> RouteRef {
+    fn route_ref(slot: usize, record: &RouteRecord<P>) -> RouteRef {
         RouteRef {
             slot,
             serial: record.serial,
             connection: record.connection,
         }
     }
-    fn neighbor_record(&self, neighbor: Neighbor<'id>) -> Result<&NeighborRecord, Error> {
+    fn neighbor_slot(&self, neighbor: Neighbor<'id>) -> Result<&NeighborSlot, Error> {
         if neighbor.brand != self.brand {
             return Err(Error::StaleGeneration);
         }
         self.neighbor_ref(neighbor.reference)
     }
-    fn neighbor_ref(&self, reference: NeighborRef) -> Result<&NeighborRecord, Error> {
-        self.neighbors
-            .get(reference.slot)
-            .and_then(|slot| slot.record.as_ref())
-            .filter(|record| {
-                record.live && record.serial == reference.serial && record.peer == reference.peer
-            })
-            .ok_or(Error::StaleGeneration)
+    fn neighbor_ref(&self, reference: NeighborRef) -> Result<&NeighborSlot, Error> {
+        self.neighbors.get(reference)
     }
     fn route_record(&self, route: Route<'id>) -> Result<&RouteRecord<P>, Error> {
         if route.brand != self.brand {
@@ -834,79 +795,78 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             })
             .ok_or(Error::StaleGeneration)
     }
+    fn live_route_record_mut(&mut self, route: RouteRef) -> Result<&mut RouteRecord<P>, Error> {
+        let record = self
+            .routes
+            .get_mut(route.slot)
+            .and_then(|slot| slot.record.as_mut())
+            .filter(|record| record.serial == route.serial && record.connection == route.connection)
+            .ok_or(Error::StaleGeneration)?;
+        if record.state.is_retired() {
+            return Err(Error::Closed);
+        }
+        Ok(record)
+    }
     fn frame_record(&self, frame: Frame<'id>) -> Result<&FrameRecord, Error> {
         if frame.brand != self.brand {
             return Err(Error::StaleGeneration);
         }
         self.frames
-            .get(frame.slot)
-            .and_then(|slot| slot.record.as_ref())
+            .record(frame.index)
             .filter(|record| record.serial == frame.serial)
             .ok_or(Error::StaleGeneration)
     }
-    fn find_neighbor(&self, peer: [u8; 32]) -> Option<NeighborRef> {
-        self.neighbors
-            .iter()
-            .enumerate()
-            .find_map(|(slot, neighbor)| {
-                neighbor
+    fn attached_route(&self, frame: &FrameRecord) -> Result<Option<Route<'id>>, Error> {
+        frame
+            .route
+            .map(|index| {
+                let slot = index.slot();
+                let record = self.routes[slot]
                     .record
-                    .filter(|record| record.live && record.peer == peer)
-                    .map(|record| NeighborRef {
-                        slot,
-                        serial: record.serial,
-                        peer,
-                    })
+                    .as_ref()
+                    .ok_or(Error::StaleGeneration)?;
+                Ok(self.route(Self::route_ref(slot, record)))
             })
+            .transpose()
     }
     fn find_route(&self, connection: [u8; 32]) -> Option<Route<'id>> {
-        self.routes.iter().enumerate().find_map(|(slot, route)| {
-            route
-                .record
-                .filter(|record| record.connection == connection)
-                .map(|record| self.route(Self::route_ref(slot, record)))
-        })
+        let slot = self.routes.search(&connection).ok()?;
+        let record = self.routes.get(slot)?.record.as_ref()?;
+        Some(self.route(Self::route_ref(slot, record)))
     }
-    /// Commit only an actual CORE peer-connected announcement. It starts busy;
-    /// neighbor_ready is separately fed by actual current CORE send availability.
+    /// Commit only an actual CORE peer-connected announcement. The neighbor
+    /// cannot send until its own readiness is observed.
     pub fn neighbor_up(&mut self, peer: [u8; 32]) -> Result<Neighbor<'id>, Error> {
-        if peer == self.local || self.find_neighbor(peer).is_some() {
+        if peer == self.local {
             return Err(Error::Conflict);
         }
-        let slot = self
-            .neighbors
-            .iter()
-            .position(|slot| slot.record.is_none_or(|record| !record.live))
-            .ok_or(Error::Capacity)?;
-        let serial = self.next_neighbor.checked_add(1).ok_or(Error::Overflow)?;
-        let reference = NeighborRef { slot, serial, peer };
-        self.neighbors[slot].record = Some(NeighborRecord {
-            serial,
-            peer,
-            live: true,
-            ready: false,
-        });
-        self.next_neighbor = serial;
+        let reference = self.neighbors.connect(peer)?;
         Ok(self.neighbor(reference))
     }
-    /// Current local request-admission observation for this exact live neighbor.
+    /// Current request admission observation for this exact live neighbor,
+    /// including the port's shared capacity.
     /// This validates the original Book brand and neighbor generation; it grants
     /// neither a wire send permit nor peer acknowledgement.
     pub fn neighbor_is_ready(&self, neighbor: Neighbor<'id>) -> Result<bool, Error> {
-        Ok(self.neighbor_record(neighbor)?.ready)
+        Ok(self.neighbor_slot(neighbor)?.output.observed_ready() && self.neighbors.has_capacity())
     }
-    /// Actual original local CORE request-admission availability. The native
-    /// owner observes its exact current Peer generation and bounded capacity;
-    /// this is neither per-operation wire SendReady nor remote acknowledgement.
-    /// start() consumes the observation; actual admission can still refuse.
+    /// Observe whether this generation can accept a request independently
+    /// of shared capacity. An active write still prevents another start.
+    /// [`Self::start`] consumes the observation; actual admission can still refuse.
     pub fn neighbor_ready(&mut self, neighbor: Neighbor<'id>, ready: bool) -> Result<(), Error> {
-        self.neighbor_record(neighbor)?;
-        self.neighbors[neighbor.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .ready = ready;
+        self.neighbor_slot(neighbor)?;
+        self.neighbors.edit_output(
+            neighbor.reference.allocation.slot,
+            &mut self.frames,
+            |output, _| output.observe(ready),
+        );
         Ok(())
+    }
+    /// Observe shared request capacity without changing any peer's readiness or
+    /// its queued frames. Returns true when the port becomes available again.
+    /// A standalone Book starts with shared capacity available.
+    pub fn observe_output_capacity(&mut self, capacity: OutputCapacity) -> bool {
+        self.neighbors.observe_capacity(capacity)
     }
     /// Original local authority to which a tunnel controller binds reset proofs.
     #[must_use]
@@ -922,50 +882,49 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
     /// looking up a raw peer identity after a disconnect/reconnect.
     #[must_use]
     pub fn current_neighbor(&self, peer: [u8; 32]) -> Option<Neighbor<'id>> {
-        self.find_neighbor(peer)
+        self.neighbors
+            .find(peer)
             .map(|reference| self.neighbor(reference))
     }
     /// Original currently retained live neighbor identities for a synchronous
     /// management capture. No lookup, new permission or physical fact is minted.
     pub fn known_neighbors(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
-        self.neighbors
-            .iter()
-            .filter_map(|s| s.record)
-            .filter(|r| r.live)
-            .map(|r| r.peer)
+        self.neighbors.known()
     }
     /// Actual retained route allocations for a synchronous read-only capture.
     /// Inspect phase separately; retired routes still own their original drain.
     pub fn retained_routes(&self) -> impl Iterator<Item = Route<'id>> + '_ {
         self.routes
+            .retained()
             .iter()
             .enumerate()
-            .filter_map(|(slot, s)| s.record.map(|r| self.route(Self::route_ref(slot, r))))
+            .filter_map(|(slot, s)| {
+                s.record
+                    .as_ref()
+                    .map(|r| self.route(Self::route_ref(slot, r)))
+            })
     }
     /// Unallocated route slots. Retired originals continue to occupy their slot
     /// until their actual frames are settled and the route is released.
     #[must_use]
     pub fn available_routes(&self) -> usize {
-        self.routes
-            .iter()
-            .filter(|slot| slot.record.is_none())
-            .count()
+        self.routes.available()
     }
     /// Exact original whole path backing a retained route. Snapshot code may
     /// copy it before this immutable borrow ends; it cannot mutate route state.
     pub fn route_peers(&self, route: Route<'id>) -> Result<&[[u8; 32]], Error> {
         let record = self.route_record(route)?;
-        Ok(&record.path[..record.length])
+        Ok(record.path.as_slice())
     }
     /// Actual route metadata; this never treats its expected peer as authenticated.
     pub fn route_info(&self, route: Route<'id>) -> Result<RouteInfo, Error> {
         let record = self.route_record(route)?;
         Ok(RouteInfo {
             role: record.role,
-            phase: record.phase,
-            expected_peer: Self::endpoint_peer(record),
-            path_length: record.length,
-            position: record.position,
+            phase: record.state.phase(),
+            expected_peer: record.endpoint_peer().copied(),
+            path_length: record.path.len(),
+            position: record.path.position(),
             last_use: record.last_use,
         })
     }
@@ -974,27 +933,19 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
     #[must_use]
     pub fn has_endpoint_path(&self, peer: [u8; 32]) -> bool {
         self.endpoint_paths(peer)
-            .any(|record| record.phase != Phase::Retired)
+            .any(|record| !record.state.is_retired())
     }
     /// Whether an actual endpoint path has been confirmed, independent of
     /// temporary native send credit.
     #[must_use]
     pub fn has_ready_endpoint_path(&self, peer: [u8; 32]) -> bool {
         self.endpoint_paths(peer)
-            .any(|record| record.phase == Phase::Ready)
+            .any(|record| matches!(record.state, RouteState::Ready))
     }
     fn endpoint_paths(&self, peer: [u8; 32]) -> impl Iterator<Item = &RouteRecord<P>> {
         self.routes
-            .iter()
-            .filter_map(|slot| slot.record.as_ref())
-            .filter(move |record| Self::endpoint_peer(record) == Some(peer))
-    }
-    fn endpoint_peer(record: &RouteRecord<P>) -> Option<[u8; 32]> {
-        match record.role {
-            Role::Origin => Some(record.path[record.length - 1]),
-            Role::Destination => Some(record.path[0]),
-            Role::Relay => None,
-        }
+            .endpoints(peer)
+            .filter_map(|(_, slot)| slot.record.as_ref())
     }
     /// Actual persisted/recent high-water value for one original origin.
     #[must_use]
@@ -1005,46 +956,6 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
                 .map(|record| record.monotime)
         })
     }
-    fn path(&self, path: PathPeers<'_>) -> Result<([[u8; 32]; P], usize, usize), Error> {
-        let length = path.len();
-        if length < 2 {
-            return Err(Error::Malformed);
-        }
-        if length > P {
-            return Err(Error::TooLarge);
-        }
-        let mut peers = [[0; 32]; P];
-        let mut position = None;
-        for (index, peer) in path.iter().enumerate() {
-            if peers[..index].contains(&peer) {
-                return Err(Error::Malformed);
-            }
-            peers[index] = peer;
-            if peer == self.local {
-                position = Some(index);
-            }
-        }
-        Ok((peers, length, position.ok_or(Error::Authentication)?))
-    }
-
-    fn incoming_path(
-        &self,
-        source: NeighborRef,
-        path: PathPeers<'_>,
-    ) -> Result<([[u8; 32]; P], usize, usize), Error> {
-        let (peers, length, position) = self.path(path)?;
-        if position == 0 || peers[position - 1] != source.peer {
-            return Err(Error::Authentication);
-        }
-        Ok((peers, length, position))
-    }
-
-    fn free_frame(&self, length: usize) -> Option<usize> {
-        self.frames
-            .iter()
-            .position(|slot| slot.record.is_none() && slot.bytes.len() >= length)
-    }
-
     fn enqueue(
         &mut self,
         target: NeighborRef,
@@ -1052,58 +963,167 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         kind: FrameType,
         message: PeerMessage<'_>,
     ) -> Result<Frame<'id>, Error> {
-        self.neighbor_ref(target)?;
+        if let Some(route) = route {
+            self.route_record(self.route(route))?;
+        }
+        let frame = self.encode_frame(target, kind, message)?;
+        Ok(self.commit_frame(frame, route))
+    }
+
+    fn encode_frame(
+        &mut self,
+        target: NeighborRef,
+        kind: FrameType,
+        message: PeerMessage<'_>,
+    ) -> Result<StagedFrame, Error> {
         let length = message.encoded_len()?;
+        self.stage_frame(target, kind, length, |bytes| {
+            message.encode(bytes).map(|_| ())
+        })
+    }
+
+    fn stage_frame(
+        &mut self,
+        target: NeighborRef,
+        kind: FrameType,
+        length: usize,
+        write: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<StagedFrame, Error> {
+        self.reserve_frame(target, kind, length, |frames| frames.stage(length, write))
+    }
+
+    fn reserve_frame(
+        &mut self,
+        target: NeighborRef,
+        kind: FrameType,
+        length: usize,
+        stage: impl FnOnce(&mut FramePool<'slots, 'bytes>) -> Result<ReservedSlot, StageError>,
+    ) -> Result<StagedFrame, Error> {
+        self.neighbor_ref(target)?;
         if length > self.frame_capacity() {
             return Err(Error::TooLarge);
         }
-        let Some(slot) = self.free_frame(length) else {
-            self.frame_capacity_refused = true;
-            return Err(Error::Capacity);
-        };
         let serial = self.next_frame.checked_add(1).ok_or(Error::Overflow)?;
-        message.encode(self.frames[slot].bytes)?;
-        self.frames[slot].record = Some(FrameRecord {
-            serial,
-            target,
-            route,
-            length,
-            kind,
-            state: FrameState::Queued,
-        });
-        self.next_frame = serial;
-        Ok(Frame {
-            brand: self.brand,
+        let slot = match stage(&mut self.frames) {
+            Ok(slot) => slot,
+            Err(StageError::Storage(error)) => {
+                self.frame_capacity_refused |= error == Error::Capacity;
+                return Err(error);
+            }
+            Err(StageError::Write(error)) => return Err(error),
+        };
+        Ok(StagedFrame {
             slot,
             serial,
+            target,
+            kind,
         })
+    }
+
+    fn commit_frame(&mut self, frame: StagedFrame, route: Option<RouteRef>) -> Frame<'id> {
+        let StagedFrame {
+            slot,
+            serial,
+            target,
+            kind,
+        } = frame;
+        let route = route.map(|route| {
+            debug_assert!(self.route_record(self.route(route)).is_ok());
+            RouteIndex::new(route.slot)
+        });
+        let index = self.frames.publish(
+            slot,
+            FrameRecord {
+                serial,
+                target,
+                route,
+                kind,
+                state: FrameState::Queued,
+            },
+        );
+        if let Some(route) = route {
+            self.routes[route.slot()]
+                .frames
+                .push(self.frames.rows_mut(), index);
+        }
+        self.neighbors
+            .edit_output(target.allocation.slot, &mut self.frames, |output, rows| {
+                output.enqueue(rows, index, kind)
+            });
+        self.queued_frame_changed(route, GaugeChange::Added);
+        self.next_frame = serial;
+        Frame {
+            brand: self.brand,
+            index,
+            serial,
+        }
+    }
+
+    fn queued_frame_changed(&mut self, route: Option<RouteIndex>, change: GaugeChange) {
+        // A retired relay can still own queued teardown notices.
+        if let Some(route) = route
+            && self.routes[route.slot()]
+                .record
+                .as_ref()
+                .is_some_and(|record| record.role == Role::Relay)
+        {
+            self.statistics.change(Gauge::RELAY_FRAMES, change);
+        }
+    }
+
+    fn publish_route(
+        &mut self,
+        vacancy: Vacancy,
+        record: RouteRecord<P>,
+        initial: Option<StagedFrame>,
+    ) -> Route<'id> {
+        let reference = Self::route_ref(vacancy.slot(), &record);
+        if record.role == Role::Relay && !record.state.is_retired() {
+            self.statistics
+                .change(Gauge::RELAY_ROUTES, GaugeChange::Added);
+        }
+        self.routes.insert(vacancy, record);
+        if let Some(frame) = initial {
+            self.commit_frame(frame, Some(reference));
+        }
+        self.routes.refresh_work(reference.slot);
+        self.next_route = reference.serial;
+        self.route(reference)
     }
     /// Borrow the exact original retained wire frame in Queued, Active or
     /// Complete state. Released/stale generations refuse; no mutable view exists.
     pub fn frame_bytes(&self, frame: Frame<'id>) -> Result<&[u8], Error> {
-        let record = self.frame_record(frame)?;
-        Ok(&self.frames[frame.slot].bytes[..record.length])
+        self.frame_record(frame)?;
+        Ok(self.frames.slot(frame.index).bytes.as_slice())
+    }
+    /// Share an original retained heap frame without copying or changing its state.
+    /// Caller-owned fixed storage returns `None`. A returned handle keeps its
+    /// immutable bytes alive after the slot is released or reused.
+    ///
+    /// # Errors
+    /// A stale frame cannot share storage. Allocation failure leaves the original
+    /// allocation in the slot with no change to the frame's admission or outcome.
+    #[cfg(feature = "shared-frame")]
+    pub fn try_share_frame(&mut self, frame: Frame<'id>) -> Result<Option<SharedFrame>, Error> {
+        self.frame_record(frame)?;
+        self.frames.try_share(frame.index)
     }
     /// Actual endpoint routes for this peer still own retained control/frame
     /// state. Includes retired routes until explicit original release.
     #[must_use]
     pub fn peer_has_work(&self, peer: [u8; 32]) -> bool {
-        self.routes.iter().filter_map(|s| s.record).any(|r| {
-            (r.role == Role::Origin && r.path[r.length - 1] == peer)
-                || (r.role == Role::Destination && r.path[0] == peer)
-        })
+        self.routes.endpoints(peer).next().is_some()
     }
     /// Retire every actual endpoint route for this peer, preserving active
     /// original frames and genuine bounded teardown notifications.
     pub fn close_peer(&mut self, peer: [u8; 32]) -> Result<usize, Error> {
         let mut closed = 0;
-        for slot in 0..self.routes.len() {
-            if let Some(r) = self.routes[slot].record
-                && r.phase != Phase::Retired
-                && ((r.role == Role::Origin && r.path[r.length - 1] == peer)
-                    || (r.role == Role::Destination && r.path[0] == peer))
+        for rank in self.routes.endpoint_ranks(&peer) {
+            let slot = self.routes.endpoint_slot(rank);
+            if let Some(record) = self.routes[slot].record.as_ref()
+                && !record.state.is_retired()
             {
-                self.close_route(self.route(Self::route_ref(slot, r)))?;
+                self.close_route(self.route(Self::route_ref(slot, record)))?;
                 closed += 1;
             }
         }
@@ -1111,58 +1131,93 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
     }
     /// Actual original route allocation for this retained frame.
     pub fn frame_route(&self, frame: Frame<'id>) -> Result<Option<Route<'id>>, Error> {
-        Ok(self
-            .frame_record(frame)?
-            .route
-            .map(|route| self.route(route)))
+        self.attached_route(self.frame_record(frame)?)
     }
     /// Fixed elapsed deadline of an original local CREATE, including retries.
     pub fn create_deadline(&self, frame: Frame<'id>) -> Result<Option<MonoInstant>, Error> {
         let record = self.frame_record(frame)?;
-        match record.route.filter(|_| record.kind == FrameType::Create) {
-            Some(route) => Ok(self.route_record(self.route(route))?.opening_deadline),
-            None => Ok(None),
+        if record.kind == FrameType::Create
+            && let Some(route) = self.attached_route(record)?
+        {
+            return Ok(self.route_record(route)?.opening_deadline);
         }
+        Ok(None)
+    }
+    /// Take the earliest pending request to cancel a bounded local CREATE
+    /// because its route retired. The original active attempt still owns the
+    /// frame and must settle through its actual physical result.
+    pub fn take_create_cancellation(&mut self) -> Result<Option<Attempt<'id>>, Error> {
+        let Some(index) = self.frames.first_create_cancellation() else {
+            return Ok(None);
+        };
+        let record = self.frames.record(index).ok_or(Error::StaleGeneration)?;
+        let FrameState::Active {
+            serial,
+            cancel_create: true,
+            ..
+        } = record.state
+        else {
+            return Err(Error::StaleGeneration);
+        };
+        let attempt = Attempt {
+            frame: Frame {
+                brand: self.brand,
+                index,
+                serial: record.serial,
+            },
+            serial,
+            neighbor: self.neighbor(record.target),
+            route: self.attached_route(record)?,
+        };
+        self.frames.clear_create_cancellation(index);
+        Ok(Some(attempt))
     }
     /// Original terminal fact read from this actual Book, not caller labels.
     pub fn frame_completion(&self, frame: Frame<'id>) -> Result<Completion<'id>, Error> {
         self.completion_for(frame)
     }
-    /// Preflight one local encrypted/control frame before irreversible sealing.
-    /// The caller must queue synchronously before mutating any other Book state.
+    /// Check logical slot availability for one local encrypted/control frame.
+    /// Queued and active frames block the route. Terminal frames still occupy
+    /// storage until released, but no longer block another send on the route.
     pub fn payload_capacity(&self, route: Route<'id>, bytes: usize) -> Result<bool, Error> {
         let record = self.route_record(route)?;
-        if record.phase != Phase::Ready || record.role == Role::Relay {
+        if !matches!(record.state, RouteState::Ready) || record.role == Role::Relay {
             return Err(Error::NotReady);
         }
         if bytes > self.frame_capacity() {
             return Err(Error::TooLarge);
         }
-        if self.frames.iter().any(|s| {
-            s.record.is_some_and(|f| {
-                f.route == Some(route.reference)
-                    && matches!(f.state, FrameState::Queued | FrameState::Active { .. })
-            })
-        }) {
+        if self.routes[route.reference.slot].frames.has_pending() {
             return Ok(false);
         }
-        Ok(self.free_frame(bytes).is_some())
+        Ok(self.frames.can_stage(bytes))
+    }
+
+    // Reserve the actual final slot before the tunnel can advance its send key.
+    // Successful sealing commits the original immutable frame infallibly.
+    pub(crate) fn queue_encrypted(
+        &mut self,
+        route: Route<'id>,
+        now: MonoInstant,
+        plaintext_len: usize,
+        seal: impl FnOnce(&mut [u8]) -> Result<(), Error>,
+    ) -> Result<Frame<'id>, Error> {
+        let length = plaintext_len
+            .checked_add(ENCRYPTED_PREFIX + MAC_LEN)
+            .ok_or(Error::Overflow)?;
+        let target = self.payload_target(route, now)?;
+        let frame = self.stage_frame(target, FrameType::Payload(Kind::Encrypted), length, seal)?;
+        Ok(self.commit_frame(frame, Some(route.reference)))
     }
     /// Whether original retained route/frame work still needs explicit drain.
     #[must_use]
     pub fn has_work(&self) -> bool {
-        self.frames.iter().any(|s| s.record.is_some())
-            || self.routes.iter().any(|s| s.record.is_some())
+        !self.routes.retained().is_empty() || !self.frames.is_empty()
     }
-    /// Effective largest original output frame supported by fixed caller storage.
+    /// Effective largest original output frame supported by the slot limits.
     #[must_use]
-    pub fn frame_capacity(&self) -> usize {
-        self.frames
-            .iter()
-            .map(|slot| slot.bytes.len())
-            .max()
-            .unwrap_or(0)
-            .min(self.limits.frame_bytes)
+    pub const fn frame_capacity(&self) -> usize {
+        self.frames.capacity()
     }
     fn create_message<'path>(record: &'path RouteRecord<P>) -> PeerMessage<'path> {
         PeerMessage::ConnectionCreate {
@@ -1171,7 +1226,7 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             monotime: record.material.monotime,
             monotime_signature: record.material.signature,
             connection: record.connection,
-            path: PathPeers::new(&record.path[..record.length]),
+            path: PathPeers::new(record.path.as_slice()),
         }
     }
     /// Begin a real whole-path request from the actual local origin. CID must be
@@ -1199,25 +1254,19 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         if deadline.is_some_and(|deadline| now >= deadline) {
             return Err(Error::Deadline);
         }
-        if self.find_route(connection).is_some() {
-            return Err(Error::Conflict);
-        }
-        let (peers, length, position) = self.path(path)?;
-        if position != 0 {
+        let at = self
+            .routes
+            .search(&connection)
+            .err()
+            .ok_or(Error::Conflict)?;
+        let path = RoutePath::new(path, self.local)?;
+        if !path.at_origin() {
             return Err(Error::Authentication);
         }
-        let next = self.find_neighbor(peers[1]).ok_or(Error::NotReady)?;
-        let slot = self
-            .routes
-            .iter()
-            .position(|slot| slot.record.is_none())
-            .ok_or(Error::Capacity)?;
+        let next_peer = path.next().ok_or(Error::Malformed)?;
+        let next = self.neighbors.find(*next_peer).ok_or(Error::NotReady)?;
+        let vacancy = self.routes.vacancy(at).ok_or(Error::Capacity)?;
         let serial = self.next_route.checked_add(1).ok_or(Error::Overflow)?;
-        let reference = RouteRef {
-            slot,
-            serial,
-            connection,
-        };
         let material = Material {
             options: self.limits.native_order.number(2),
             has_monotime: [0; 4],
@@ -1230,41 +1279,25 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         let record = RouteRecord {
             serial,
             connection,
-            path: peers,
-            length,
-            position,
+            path,
             role: Role::Origin,
-            phase: if matches!(authentication, Authentication::Unsigned) {
-                Phase::Opening
+            state: if matches!(authentication, Authentication::Unsigned) {
+                RouteState::OriginOpening(Retry::new(now, self.limits.retry_micros))
             } else {
-                Phase::Signing
+                RouteState::Signing
             },
             prev: None,
-            next: Some(next),
+            next: Some(next.allocation),
             material,
             last_use: now,
-            retry_at: now,
-            retry_delay: self.limits.retry_micros,
             opening_deadline: deadline,
-            create_exposed: false,
-            notify_prev: false,
-            notify_next: false,
-            notice_destroy: false,
-            edge: ([0; 32], [0; 32]),
             latency: None,
             samples: 0,
         };
-        if matches!(authentication, Authentication::Unsigned) {
-            self.enqueue(
-                next,
-                Some(reference),
-                FrameType::Create,
-                Self::create_message(&record),
-            )?;
-        }
-        self.routes[slot].record = Some(record);
-        self.next_route = serial;
-        let route = self.route(reference);
+        let initial = matches!(authentication, Authentication::Unsigned)
+            .then(|| self.encode_frame(next, FrameType::Create, Self::create_message(&record)))
+            .transpose()?;
+        let route = self.publish_route(vacancy, record, initial);
         Ok(Opened {
             route,
             sign: match authentication {
@@ -1278,7 +1311,9 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
     /// old/closed/reused routes cannot authorize another backend operation.
     pub fn signing_local(&self, request: SignRequest<'id>) -> Result<[u8; 32], Error> {
         let record = self.route_record(request.route)?;
-        if record.phase != Phase::Signing || record.material.monotime != request.monotime {
+        if !matches!(record.state, RouteState::Signing)
+            || record.material.monotime != request.monotime
+        {
             return Err(Error::StaleGeneration);
         }
         Ok(self.local)
@@ -1294,7 +1329,9 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
     ) -> Result<Frame<'id>, Error> {
         self.time(now)?;
         let mut record = *self.route_record(request.route)?;
-        if record.phase != Phase::Signing || record.material.monotime != request.monotime {
+        if !matches!(record.state, RouteState::Signing)
+            || record.material.monotime != request.monotime
+        {
             return Err(Error::StaleGeneration);
         }
         if Self::opening_expired(&record, now) {
@@ -1313,8 +1350,8 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         )?;
         record.material.signature = signature;
         record.material.has_monotime = self.limits.native_order.number(1);
-        record.phase = Phase::Opening;
-        let next = record.next.ok_or(Error::NotReady)?;
+        record.state = RouteState::OriginOpening(Retry::new(now, self.limits.retry_micros));
+        let next = record.next_neighbor().ok_or(Error::NotReady)?;
         let frame = self.enqueue(
             next,
             Some(request.route.reference),
@@ -1322,451 +1359,8 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             Self::create_message(&record),
         )?;
         self.routes[request.route.reference.slot].record = Some(record);
+        self.routes.refresh_work(request.route.reference.slot);
         Ok(frame)
-    }
-    fn reset(
-        &self,
-        origin: [u8; 32],
-        material: Material,
-    ) -> Result<(Reset<'id>, Option<usize>), Error> {
-        if !matches!(material.has_monotime, [1, 0, 0, 0] | [0, 0, 0, 1]) {
-            return Ok((Reset::Absent, None));
-        }
-        let mut purpose = [0; 16];
-        if self.reset_fenced {
-            return Err(Error::OutcomeUnknown);
-        }
-        ConnectionInitiatorPurpose {
-            monotime: material.monotime,
-        }
-        .encode(&mut purpose)?;
-        EddsaPublicKey::from_bytes(origin).verify(
-            CONNECTION_INITIATOR_PURPOSE,
-            &purpose,
-            &EddsaSignature::from_bytes(material.signature),
-        )?;
-        let Some(monotime) = NonZeroU64::new(material.monotime) else {
-            return Ok((Reset::Replayed, None));
-        };
-        let existing = self
-            .origins
-            .iter()
-            .position(|slot| slot.record.is_some_and(|record| record.origin == origin));
-        if existing.is_some_and(|slot| {
-            self.origins[slot]
-                .record
-                .is_some_and(|record| record.monotime >= material.monotime)
-        }) {
-            return Ok((Reset::Replayed, None));
-        }
-        let slot = existing
-            .or_else(|| self.origins.iter().position(|slot| slot.record.is_none()))
-            .ok_or(Error::Capacity)?;
-        Ok((
-            Reset::Fresh(ResetProof {
-                authority: self.reset_authority(),
-                origin,
-                monotime,
-            }),
-            Some(slot),
-        ))
-    }
-    fn observe_reset(
-        &mut self,
-        reset: Reset<'id>,
-        slot: Option<usize>,
-        ack: Frame<'id>,
-        commit: &mut dyn FnMut(ResetObservation) -> Result<(), Error>,
-    ) -> Result<(), Error> {
-        if let (Reset::Fresh(proof), Some(slot)) = (reset, slot) {
-            if let Err(error) = commit(ResetObservation {
-                local: self.local,
-                origin: proof.origin,
-                monotime: proof.monotime,
-            }) {
-                self.reset_fenced = error == Error::OutcomeUnknown;
-                // This ACK and any new route have not been observable by a
-                // caller. Release the exact reserved slot before returning.
-                self.cancel_frame(ack)
-                    .and_then(|()| self.release_frame(ack))
-                    .map_err(|_| Error::OutcomeUnknown)?;
-                return Err(error);
-            }
-            self.origins[slot].record = Some(Observation {
-                origin: proof.origin,
-                monotime: proof.monotime.get(),
-            });
-        }
-        Ok(())
-    }
-    fn broken(
-        &mut self,
-        target: NeighborRef,
-        connection: [u8; 32],
-        failure: [u8; 32],
-    ) -> Result<Frame<'id>, Error> {
-        self.enqueue(
-            target,
-            None,
-            FrameType::Notice,
-            PeerMessage::ConnectionBroken {
-                reserved: 0,
-                connection,
-                peer1: self.local,
-                peer2: failure,
-            },
-        )
-    }
-
-    /// Inspect a first CREATE addressed to this book through the current
-    /// confirmed previous hop. Both unsigned and signed CREATE are legal.
-    /// A signed replay only loses reset authority. No route, frame or reset
-    /// observation is created. Apply the same input through
-    /// [`Self::receive_with_resets`] for authoritative admission.
-    ///
-    /// # Errors
-    /// Refuses non-CREATE input, any existing CID, invalid path or signature,
-    /// unavailable capacity, a stale neighbor or uncertain reset storage.
-    pub fn validate_incoming_create(
-        &self,
-        source: Neighbor<'id>,
-        message: PeerMessage<'_>,
-    ) -> Result<IncomingCreate, Error> {
-        let create = Create::from_message(message).ok_or(Error::InvalidInput)?;
-        self.neighbor_record(source)?;
-        let (peers, length, position) = self.incoming_path(source.reference, create.path)?;
-        if position != length - 1 {
-            return Err(Error::Authentication);
-        }
-        if self.find_route(create.connection).is_some() {
-            return Err(Error::Conflict);
-        }
-        if CONNECTION_CONTROL_LEN > self.frame_capacity() {
-            return Err(Error::TooLarge);
-        }
-        if self.routes.iter().all(|slot| slot.record.is_some())
-            || self.free_frame(CONNECTION_CONTROL_LEN).is_none()
-        {
-            return Err(Error::Capacity);
-        }
-        self.next_route.checked_add(1).ok_or(Error::Overflow)?;
-        let origin = peers[0];
-        let reset = match self.reset(origin, create.material)?.0 {
-            Reset::Absent => IncomingReset::Absent,
-            Reset::Fresh(proof) => IncomingReset::Fresh(proof.monotime),
-            Reset::Replayed => IncomingReset::Replayed,
-        };
-        Ok(IncomingCreate {
-            origin,
-            connection: create.connection,
-            reset,
-        })
-    }
-
-    /// Feed an actual structurally decoded outer frame from exactly this current
-    /// CORE neighbor. Endpoint events still need their original tunnel crypto.
-    pub fn receive<'message>(
-        &mut self,
-        source: Neighbor<'id>,
-        message: PeerMessage<'message>,
-        now: MonoInstant,
-    ) -> Result<Event<'id, 'message>, Error> {
-        self.receive_with_resets(source, message, now, |_| Ok(()))
-    }
-
-    /// Feed one original frame and publish any fresh verified signed reset.
-    /// The store runs only after the book has retained room for its exact ACK.
-    /// Failure withdraws that reservation and publishes no reset proof or new
-    /// route. Attach recovered origin slots before using this entry point.
-    pub fn receive_with_resets<'message>(
-        &mut self,
-        source: Neighbor<'id>,
-        message: PeerMessage<'message>,
-        now: MonoInstant,
-        mut commit_reset: impl FnMut(ResetObservation) -> Result<(), Error>,
-    ) -> Result<Event<'id, 'message>, Error> {
-        self.frame_capacity_refused = false;
-        self.refused_input = None;
-        let result = self.receive_inner(source, message, now, &mut commit_reset);
-        if self.frame_capacity_refused && matches!(&result, Err(Error::Capacity)) {
-            self.refused_input = Some((
-                source.reference,
-                connection_id(message),
-                frame_type(message),
-            ));
-        }
-        self.frame_capacity_refused = false;
-        result
-    }
-    fn receive_inner<'message>(
-        &mut self,
-        source: Neighbor<'id>,
-        message: PeerMessage<'message>,
-        now: MonoInstant,
-        commit_reset: &mut dyn FnMut(ResetObservation) -> Result<(), Error>,
-    ) -> Result<Event<'id, 'message>, Error> {
-        self.neighbor_record(source)?;
-        self.time(now)?;
-        if let Some(create) = Create::from_message(message) {
-            return self.create(source, create, now, commit_reset);
-        }
-        let connection = connection_id(message);
-        let Some(route) = self.find_route(connection) else {
-            return match message {
-                PeerMessage::ConnectionDestroy { .. } | PeerMessage::ConnectionBroken { .. } => {
-                    Ok(Event::Ignored)
-                }
-                _ => Ok(Event::Rejected {
-                    reply: self.broken(source.reference, connection, [0; 32])?,
-                }),
-            };
-        };
-        let record = *self.route_record(route)?;
-        let from_prev = record.prev == Some(source.reference);
-        let from_next = record.next == Some(source.reference);
-        if !from_prev && !from_next {
-            return Err(Error::Authentication);
-        }
-        if record.phase == Phase::Retired {
-            return Ok(Event::Ignored);
-        }
-        if Self::opening_expired(&record, now) {
-            self.close_route(route)?;
-            return Ok(Event::Retired(route));
-        }
-        if matches!(message, PeerMessage::ConnectionCreateAck { .. })
-            && ((record.role == Role::Relay && !from_next) || record.role == Role::Destination)
-        {
-            return Err(Error::Authentication);
-        }
-        if record.role == Role::Origin
-            && (!record.create_exposed || record.phase == Phase::Signing)
-            && matches!(
-                message,
-                PeerMessage::ConnectionCreateAck { .. }
-                    | PeerMessage::KeyExchange { .. }
-                    | PeerMessage::KeyExchangeAuth { .. }
-                    | PeerMessage::Encrypted { .. }
-            )
-        {
-            return Ok(Event::Ignored);
-        }
-        if let PeerMessage::ConnectionBroken { peer1, peer2, .. } = message
-            && !valid_broken(
-                &record.path[..record.length],
-                record.position,
-                from_prev,
-                peer1,
-                peer2,
-            )
-        {
-            return Err(Error::Authentication);
-        }
-        if record.role == Role::Relay {
-            let target =
-                if from_prev { record.next } else { record.prev }.ok_or(Error::NotReady)?;
-            let kind = frame_type(message);
-            let frame = self.enqueue(target, Some(route.reference), kind, message)?;
-            self.routes[route.reference.slot]
-                .record
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .last_use = now;
-            if matches!(
-                message,
-                PeerMessage::ConnectionBroken { .. } | PeerMessage::ConnectionDestroy { .. }
-            ) {
-                self.retire_route(route.reference, false, false, false, ([0; 32], [0; 32]));
-            } else if matches!(
-                message,
-                PeerMessage::ConnectionCreateAck { .. }
-                    | PeerMessage::KeyExchange { .. }
-                    | PeerMessage::KeyExchangeAuth { .. }
-                    | PeerMessage::Encrypted { .. }
-            ) {
-                self.confirm_route(route.reference, now);
-            }
-            return Ok(Event::Forwarded { route, frame });
-        }
-        match message {
-            PeerMessage::ConnectionCreateAck { .. } => {
-                if record.phase == Phase::Ready {
-                    return Ok(Event::Ignored);
-                }
-                self.confirm_route(route.reference, now);
-                Ok(Event::Ready(route))
-            }
-            PeerMessage::ConnectionBroken { .. } | PeerMessage::ConnectionDestroy { .. } => {
-                self.retire_route(route.reference, false, false, false, ([0; 32], [0; 32]));
-                Ok(Event::Retired(route))
-            }
-            PeerMessage::KeyExchange { .. }
-            | PeerMessage::KeyExchangeAuth { .. }
-            | PeerMessage::Encrypted { .. } => {
-                let implicit_ready = record.phase != Phase::Ready;
-                self.confirm_route(route.reference, now);
-                let expected_peer = if record.role == Role::Origin {
-                    record.path[record.length - 1]
-                } else {
-                    record.path[0]
-                };
-                Ok(Event::Endpoint(Endpoint {
-                    authority: self.reset_authority(),
-                    route,
-                    source,
-                    expected_peer,
-                    message,
-                    implicit_ready,
-                }))
-            }
-            PeerMessage::ConnectionCreate { .. } => Err(Error::Malformed),
-        }
-    }
-    fn create<'message>(
-        &mut self,
-        source: Neighbor<'id>,
-        create: Create<'message>,
-        now: MonoInstant,
-        commit_reset: &mut dyn FnMut(ResetObservation) -> Result<(), Error>,
-    ) -> Result<Event<'id, 'message>, Error> {
-        let Create {
-            message,
-            path,
-            connection,
-            material,
-        } = create;
-        let (peers, length, position) = self.incoming_path(source.reference, path)?;
-        let destination = position == length - 1;
-        let (reset, observation) = if destination {
-            match self.reset(peers[0], material) {
-                Ok(observation) => observation,
-                Err(Error::Capacity) => {
-                    return Ok(Event::Rejected {
-                        reply: self.broken(source.reference, connection, [0; 32])?,
-                    });
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            (Reset::Absent, None)
-        };
-        if let Some(route) = self.find_route(connection) {
-            let record = *self.route_record(route)?;
-            if record.phase == Phase::Retired {
-                return Ok(Event::Ignored);
-            }
-            if record.length != length
-                || record.path[..length] != peers[..length]
-                || record.prev != Some(source.reference)
-            {
-                return Err(Error::Conflict);
-            }
-            if destination {
-                let ack = self.enqueue(
-                    source.reference,
-                    Some(route.reference),
-                    FrameType::Ack,
-                    PeerMessage::ConnectionCreateAck {
-                        reserved: 0,
-                        connection,
-                    },
-                )?;
-                self.observe_reset(reset, observation, ack, commit_reset)?;
-            } else {
-                self.enqueue(
-                    record.next.ok_or(Error::NotReady)?,
-                    Some(route.reference),
-                    FrameType::Create,
-                    message,
-                )?;
-            }
-            self.routes[route.reference.slot]
-                .record
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .last_use = now;
-            return Ok(Event::Duplicate { route, reset });
-        }
-        let next = if destination {
-            None
-        } else {
-            match self.find_neighbor(peers[position + 1]) {
-                Some(next) => Some(next),
-                None => {
-                    return Ok(Event::Rejected {
-                        reply: self.broken(source.reference, connection, peers[position + 1])?,
-                    });
-                }
-            }
-        };
-        let Some(slot) = self.routes.iter().position(|slot| slot.record.is_none()) else {
-            return Ok(Event::Rejected {
-                reply: self.broken(source.reference, connection, source.reference.peer)?,
-            });
-        };
-        let serial = self.next_route.checked_add(1).ok_or(Error::Overflow)?;
-        let reference = RouteRef {
-            slot,
-            serial,
-            connection,
-        };
-        let role = if destination {
-            Role::Destination
-        } else {
-            Role::Relay
-        };
-        let record = RouteRecord {
-            serial,
-            connection,
-            path: peers,
-            length,
-            position,
-            role,
-            phase: if destination {
-                Phase::AckPending
-            } else {
-                Phase::Opening
-            },
-            prev: Some(source.reference),
-            next,
-            material,
-            last_use: now,
-            retry_at: now,
-            retry_delay: self.limits.retry_micros,
-            opening_deadline: None,
-            create_exposed: false,
-            notify_prev: false,
-            notify_next: false,
-            notice_destroy: false,
-            edge: ([0; 32], [0; 32]),
-            latency: None,
-            samples: 0,
-        };
-        if destination {
-            let ack = self.enqueue(
-                source.reference,
-                Some(reference),
-                FrameType::Ack,
-                PeerMessage::ConnectionCreateAck {
-                    reserved: 0,
-                    connection,
-                },
-            )?;
-            self.observe_reset(reset, observation, ack, commit_reset)?;
-        } else {
-            self.enqueue(
-                next.ok_or(Error::NotReady)?,
-                Some(reference),
-                FrameType::Create,
-                message,
-            )?;
-        }
-        self.routes[slot].record = Some(record);
-        self.next_route = serial;
-        Ok(Event::Created {
-            route: self.route(reference),
-            reset,
-        })
     }
     /// Queue an actual locally generated KX/KX_AUTH/encrypted packet only on an
     /// established endpoint route and its real current adjacent CORE neighbor.
@@ -1776,12 +1370,7 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         message: PeerMessage<'_>,
         now: MonoInstant,
     ) -> Result<Frame<'id>, Error> {
-        self.time(now)?;
-        let record = *self.route_record(route)?;
-        if record.phase != Phase::Ready || record.role == Role::Relay {
-            return Err(Error::NotReady);
-        }
-        if connection_id(message) != record.connection {
+        if connection_id(message) != route.connection() {
             return Err(Error::Authentication);
         }
         let kind = match message {
@@ -1791,105 +1380,94 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             PeerMessage::Encrypted { .. } => Kind::Encrypted,
             _ => return Err(Error::InvalidInput),
         };
-        if self.frames.iter().any(|slot| {
-            slot.record.is_some_and(|frame| {
-                frame.route == Some(route.reference)
-                    && matches!(frame.state, FrameState::Queued | FrameState::Active { .. })
-            })
-        }) {
-            return Err(Error::WouldBlock);
-        }
+        let target = self.payload_target(route, now)?;
         self.enqueue(
-            record.next.or(record.prev).ok_or(Error::NotReady)?,
+            target,
             Some(route.reference),
             FrameType::Payload(kind),
             message,
         )
     }
-    fn active_neighbor(&self, target: NeighborRef) -> bool {
-        self.frames.iter().any(|slot| {
-            slot.record.is_some_and(|frame| {
-                frame.target == target && matches!(frame.state, FrameState::Active { .. })
-            })
-        })
+    fn payload_target(
+        &mut self,
+        route: Route<'id>,
+        now: MonoInstant,
+    ) -> Result<NeighborRef, Error> {
+        self.time(now)?;
+        let record = self.route_record(route)?;
+        if !matches!(record.state, RouteState::Ready) || record.role == Role::Relay {
+            return Err(Error::NotReady);
+        }
+        if self.routes[route.reference.slot].frames.has_pending() {
+            return Err(Error::WouldBlock);
+        }
+        record.outgoing_neighbor().ok_or(Error::NotReady)
     }
-    /// Preview one immutable eligible frame before fallible final native copying.
+    /// Preview one immutable eligible frame before fallible native admission.
     /// Both actual neighbor generation and actual CORE availability are required.
+    /// Control and key exchange precede encrypted frames. Each class is FIFO
+    /// across the neighbors currently able to send.
     #[must_use]
     pub fn next_frame(&self) -> Option<Queued<'id, '_>> {
-        self.frames
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, buffer)| {
-                let frame = buffer.record?;
-                if !matches!(frame.state, FrameState::Queued)
-                    || !self
-                        .neighbor_ref(frame.target)
-                        .is_ok_and(|neighbor| neighbor.ready)
-                    || self.active_neighbor(frame.target)
-                {
-                    return None;
-                }
-                Some((slot, frame))
-            })
-            .min_by_key(|(_, frame)| {
-                (
-                    matches!(frame.kind, FrameType::Payload(Kind::Encrypted)),
-                    frame.serial,
-                )
-            })
-            .map(|(slot, frame)| Queued {
-                frame: Frame {
-                    brand: self.brand,
-                    slot,
-                    serial: frame.serial,
-                },
-                route: frame.route.map(|route| self.route(route)),
-                neighbor: self.neighbor(frame.target),
-                bytes: &self.frames[slot].bytes[..frame.length],
-                kind: match frame.kind {
-                    FrameType::Payload(kind) => kind,
-                    _ => Kind::Control,
-                },
-            })
+        let index = self.neighbors.first_eligible()?;
+        let frame = self.frames.record(index)?;
+        Some(Queued {
+            frame: Frame {
+                brand: self.brand,
+                index,
+                serial: frame.serial,
+            },
+            route: self.attached_route(frame).ok()?,
+            neighbor: self.neighbor(frame.target),
+            bytes: self.frames.slot(index).bytes.as_slice(),
+            kind: match frame.kind {
+                FrameType::Payload(kind) => kind,
+                _ => Kind::Control,
+            },
+        })
     }
-    /// Commit only after final immutable copy/reservation succeeded on the actual
+    /// Commit only after immutable frame admission succeeded on the actual
     /// original CORE port. This consumes availability, not physical exposure.
     pub fn start(&mut self, frame: Frame<'id>) -> Result<Attempt<'id>, Error> {
         let record = *self.frame_record(frame)?;
         if !matches!(record.state, FrameState::Queued)
-            || !self.neighbor_ref(record.target)?.ready
-            || self.active_neighbor(record.target)
+            || !self.neighbors.can_start(record.target)?
         {
             return Err(Error::WouldBlock);
         }
-        let serial = self.next_attempt.checked_add(1).ok_or(Error::Overflow)?;
-        self.frames[frame.slot]
-            .record
-            .as_mut()
+        let route = self.attached_route(&record)?;
+        let serial = self
+            .next_attempt
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Overflow)?;
+        self.frames
+            .record_mut(frame.index)
             .ok_or(Error::StaleGeneration)?
             .state = FrameState::Active {
             serial,
             exposed: false,
+            cancel_create: false,
         };
-        self.neighbors[record.target.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .ready = false;
-        self.next_attempt = serial;
+        self.neighbors.edit_output(
+            record.target.allocation.slot,
+            &mut self.frames,
+            |output, rows| output.start(rows, frame.index, record.kind),
+        );
+        self.queued_frame_changed(record.route, GaugeChange::Removed);
+        self.next_attempt = serial.get();
         Ok(Attempt {
             frame,
             serial,
             neighbor: self.neighbor(record.target),
-            route: record.route.map(|route| self.route(route)),
+            route,
         })
     }
     fn attempt_record(&self, attempt: Attempt<'id>) -> Result<&FrameRecord, Error> {
         let record = self.frame_record(attempt.frame)?;
         if record.target != attempt.neighbor.reference
             || attempt.neighbor.brand != self.brand
-            || record.route.map(|route| self.route(route)) != attempt.route
+            || self.attached_route(record)? != attempt.route
             || !matches!(record.state, FrameState::Active { serial, .. } if serial == attempt.serial)
         {
             return Err(Error::StaleGeneration);
@@ -1900,22 +1478,16 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
     /// INIT/CORE_SEND_REQUEST bytes, wire SendReady and queue admission do not
     /// establish this exposure; native per-send receipts retain the original ID.
     pub fn exposed(&mut self, attempt: Attempt<'id>) -> Result<(), Error> {
-        let original = *self.attempt_record(attempt)?;
-        if original.kind == FrameType::Create
-            && let Some(route) = original.route
-            && let Some(record) = self
-                .routes
-                .get_mut(route.slot)
-                .and_then(|slot| slot.record.as_mut())
-                .filter(|record| {
-                    record.serial == route.serial && record.connection == route.connection
-                })
+        if self.attempt_record(attempt)?.kind == FrameType::Create
+            && let Some(route) = attempt.route
+            && let Some(record) = self.routes[route.reference.slot].record.as_mut()
+            && let RouteState::OriginOpening(retry) = &mut record.state
         {
-            record.create_exposed = true;
+            retry.expose();
         }
-        let record = self.frames[attempt.frame.slot]
-            .record
-            .as_mut()
+        let record = self
+            .frames
+            .record_mut(attempt.frame.index)
             .ok_or(Error::StaleGeneration)?;
         if let FrameState::Active { exposed, .. } = &mut record.state {
             *exposed = true;
@@ -1937,6 +1509,10 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         if fully_written && !exposed {
             return Err(Error::NotReady);
         }
+        let index = attempt.frame.index;
+        if self.neighbor_ref(frame.target)?.output.active() != Some(index) {
+            return Err(Error::StaleGeneration);
+        }
         let outcome = if fully_written {
             Outcome::Written
         } else if exposed {
@@ -1945,180 +1521,209 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             Outcome::Unsent
         };
         self.time(now)?;
-        self.frames[attempt.frame.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .state = FrameState::Complete {
-            attempt: Some(attempt.serial),
-            exposed,
-            outcome,
-        };
-        if let Some(route) = frame.route
-            && let Some(record) = self
-                .routes
-                .get_mut(route.slot)
-                .and_then(|slot| slot.record.as_mut())
-                .filter(|record| {
-                    record.serial == route.serial
-                        && record.connection == route.connection
-                        && record.phase != Phase::Retired
-                })
+        self.finish_frame(
+            index,
+            Terminal {
+                attempt: Some(attempt.serial),
+                outcome,
+            },
+        )?;
+        if let Some(route) = attempt.route
+            && let Some(record) = self.routes[route.reference.slot].record.as_mut()
+            && !record.state.is_retired()
         {
             if fully_written {
                 record.last_use = now;
                 if frame.kind == FrameType::Ack && record.role == Role::Destination {
-                    record.phase = Phase::Ready;
+                    record.state = RouteState::Ready;
                 }
             }
-            if frame.kind == FrameType::Create {
-                record.retry_at = MonoInstant(now.0.saturating_add(record.retry_delay));
-                record.retry_delay = record
-                    .retry_delay
-                    .saturating_mul(2)
-                    .min(self.limits.maximum_retry_micros);
+            let retry_changed = if frame.kind == FrameType::Create
+                && let RouteState::OriginOpening(retry) = &mut record.state
+            {
+                retry.defer(now, self.limits.maximum_retry_micros);
+                true
+            } else {
+                false
+            };
+            if retry_changed || (fully_written && record.role == Role::Relay) {
+                self.routes.refresh_work(route.reference.slot);
             }
         }
         self.completion_for(attempt.frame)
     }
+    fn finish_frame(&mut self, index: FrameIndex, terminal: Terminal) -> Result<(), Error> {
+        let frame = self.frames.record(index).ok_or(Error::StaleGeneration)?;
+        let slot = frame.target.allocation.slot;
+        let (kind, state, route) = (frame.kind, frame.state, frame.route);
+        if matches!(state, FrameState::Complete(_)) {
+            return Err(Error::StaleGeneration);
+        }
+        if matches!(
+            state,
+            FrameState::Active {
+                cancel_create: true,
+                ..
+            }
+        ) {
+            self.frames.clear_create_cancellation(index);
+        }
+        self.frames
+            .record_mut(index)
+            .ok_or(Error::StaleGeneration)?
+            .finish(&mut self.routes, terminal);
+        let queued = matches!(state, FrameState::Queued);
+        self.neighbors
+            .edit_output(slot, &mut self.frames, |output, rows| {
+                if queued {
+                    output.dequeue(rows, index, kind);
+                } else {
+                    output.finish(index);
+                }
+            });
+        if queued {
+            self.queued_frame_changed(route, GaugeChange::Removed);
+        }
+        self.frames.complete(index);
+        Ok(())
+    }
     fn completion_for(&self, frame: Frame<'id>) -> Result<Completion<'id>, Error> {
-        let record = *self.frame_record(frame)?;
-        let FrameState::Complete {
-            attempt,
-            exposed,
-            outcome,
-        } = record.state
-        else {
+        self.terminal_completion(frame, self.frame_record(frame)?)
+    }
+    fn terminal_completion(
+        &self,
+        frame: Frame<'id>,
+        record: &FrameRecord,
+    ) -> Result<Completion<'id>, Error> {
+        let FrameState::Complete(terminal) = record.state else {
             return Err(Error::NotReady);
         };
         let neighbor = self.neighbor(record.target);
-        let route = record.route.map(|route| self.route(route));
+        let route = self.attached_route(record)?;
         Ok(Completion {
             frame,
             neighbor,
             route,
-            attempt: attempt.map(|serial| Attempt {
+            attempt: terminal.attempt.map(|serial| Attempt {
                 frame,
                 serial,
                 neighbor,
                 route,
             }),
-            outcome,
-            exposed,
+            outcome: terminal.outcome,
+            exposed: terminal.exposed(),
         })
     }
-    /// One exact retained terminal frame; original bytes remain until release_frame.
+    /// Oldest terminal transition still retained; original bytes remain until release_frame.
     #[must_use]
     pub fn completion(&self) -> Option<Completion<'id>> {
-        self.frames.iter().enumerate().find_map(|(slot, buffer)| {
-            buffer
-                .record
-                .filter(|record| matches!(record.state, FrameState::Complete { .. }))
-                .and_then(|record| {
-                    self.completion_for(Frame {
-                        brand: self.brand,
-                        slot,
-                        serial: record.serial,
-                    })
-                    .ok()
-                })
-        })
+        let index = self.frames.first_completed()?;
+        let record = self.frames.record(index)?;
+        self.terminal_completion(
+            Frame {
+                brand: self.brand,
+                index,
+                serial: record.serial,
+            },
+            record,
+        )
+        .ok()
     }
     /// Cancel only an original frame that has never started on a CORE owner.
     /// This suppresses that immutable frame, not its route's retry policy; close
     /// the route explicitly when canceling logical connection establishment.
     pub fn cancel_frame(&mut self, frame: Frame<'id>) -> Result<(), Error> {
-        let record = *self.frame_record(frame)?;
+        let record = self.frame_record(frame)?;
         if !matches!(record.state, FrameState::Queued) {
             return Err(Error::WouldBlock);
         }
-        self.frames[frame.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .state = FrameState::Complete {
-            attempt: None,
-            exposed: false,
-            outcome: Outcome::Unsent,
-        };
+        let retry = record.route.filter(|_| record.kind == FrameType::Create);
+        self.finish_frame(frame.index, Terminal::UNSENT)?;
+        if let Some(route) = retry {
+            self.routes.refresh_work(route.slot());
+        }
         Ok(())
     }
-    /// Explicitly release the exact observed terminal frame and wipe its bytes.
+    /// Release the exact terminal frame and its storage. Shared bytes are
+    /// wiped when their last owner drops; fixed buffers are wiped here.
     pub fn release_frame(&mut self, frame: Frame<'id>) -> Result<(), Error> {
         let record = *self.frame_record(frame)?;
-        if !matches!(record.state, FrameState::Complete { .. }) {
+        if !matches!(record.state, FrameState::Complete(_)) {
             return Err(Error::WouldBlock);
         }
-        self.frames[frame.slot].bytes[..record.length].fill(0);
-        self.frames[frame.slot].record = None;
+        if let Some(route) = record.route {
+            self.routes[route.slot()]
+                .frames
+                .unlink(self.frames.rows_mut(), frame.index);
+        }
+        self.frames.release(frame.index);
+        self.output_backoff = OutputBackoff::None;
+        if let Some(route) = record.route {
+            self.routes.mark_releasable(route)?;
+        }
         Ok(())
     }
-    fn confirm_route(&mut self, route: RouteRef, now: MonoInstant) {
-        if let Some(record) = self
-            .routes
-            .get_mut(route.slot)
-            .and_then(|slot| slot.record.as_mut())
-            .filter(|record| record.serial == route.serial && record.connection == route.connection)
-        {
-            record.phase = Phase::Ready;
-            record.last_use = now;
+    fn confirm_route(&mut self, route: RouteRef, now: MonoInstant) -> Result<(), Error> {
+        let record = self.live_route_record_mut(route)?;
+        let timed = record.role == Role::Relay || !matches!(record.state, RouteState::Ready);
+        record.state = RouteState::Ready;
+        record.last_use = now;
+        self.update_route_output(route.slot, RouteOutput::Confirmed)?;
+        if timed {
+            self.routes.refresh_work(route.slot);
         }
-        for slot in self.frames.iter_mut() {
-            if let Some(frame) = slot.record.as_mut()
-                && frame.route == Some(route)
-                && frame.kind == FrameType::Create
-                && matches!(frame.state, FrameState::Queued)
-            {
-                frame.state = FrameState::Complete {
-                    attempt: None,
-                    exposed: false,
-                    outcome: Outcome::Unsent,
-                };
-            }
-        }
+        Ok(())
     }
-    fn retire_route(
-        &mut self,
-        route: RouteRef,
-        prev: bool,
-        next: bool,
-        destroy: bool,
-        edge: ([u8; 32], [u8; 32]),
-    ) {
-        if let Some(record) = self
-            .routes
-            .get_mut(route.slot)
-            .and_then(|slot| slot.record.as_mut())
-            .filter(|record| record.serial == route.serial && record.connection == route.connection)
-        {
-            record.phase = Phase::Retired;
-            record.notify_prev |= prev && record.prev.is_some();
-            record.notify_next |= next && record.next.is_some();
-            record.notice_destroy = destroy;
-            record.edge = edge;
+    fn retire_route(&mut self, route: RouteRef, reason: Retirement) -> Result<(), Error> {
+        let record = self.live_route_record_mut(route)?;
+        record.state = RouteState::Retiring(reason.notices(record));
+        let relay = record.role == Role::Relay;
+        if relay {
+            self.statistics
+                .change(Gauge::RELAY_ROUTES, GaugeChange::Removed);
         }
-        for slot in self.frames.iter_mut() {
-            if let Some(frame) = slot.record.as_mut()
-                && frame.route == Some(route)
-                && matches!(frame.state, FrameState::Queued)
-                && frame.kind != FrameType::Notice
-            {
-                if self
-                    .routes
-                    .get(route.slot)
-                    .and_then(|s| s.record)
-                    .is_some_and(|r| r.serial == route.serial && r.role == Role::Relay)
-                {
-                    self.statistics
-                        .add(crate::statistics::Metric::RouteDestroyed, 1);
+        let canceled = self.update_route_output(route.slot, RouteOutput::Retired)?;
+        if relay && canceled != 0 {
+            self.statistics.add(Metric::RouteDestroyed, canceled);
+        }
+        self.routes.mark_releasable(RouteIndex::new(route.slot))?;
+        self.routes.refresh_work(route.slot);
+        Ok(())
+    }
+
+    fn update_route_output(&mut self, route: usize, change: RouteOutput) -> Result<u64, Error> {
+        let bounded = change == RouteOutput::Retired
+            && self.routes[route]
+                .record
+                .as_ref()
+                .is_some_and(|record| record.opening_deadline.is_some());
+        let mut canceled = 0;
+        let mut next = self.routes[route].frames.first();
+        while let Some(index) = next {
+            let entry = self.frames.slot(index);
+            next = entry.next_on_route();
+            if let Some(frame) = entry.record.as_ref() {
+                match (frame.state, frame.kind, change) {
+                    (FrameState::Queued, FrameType::Create, RouteOutput::Confirmed) => {
+                        self.finish_frame(index, Terminal::UNSENT)?;
+                        canceled += 1;
+                    }
+                    (FrameState::Queued, kind, RouteOutput::Retired)
+                        if kind != FrameType::Notice =>
+                    {
+                        self.finish_frame(index, Terminal::UNSENT)?;
+                        canceled += 1;
+                    }
+                    (FrameState::Active { .. }, FrameType::Create, RouteOutput::Retired)
+                        if bounded =>
+                    {
+                        self.frames.request_create_cancellation(index);
+                    }
+                    _ => {}
                 }
-                frame.state = FrameState::Complete {
-                    attempt: None,
-                    exposed: false,
-                    outcome: Outcome::Unsent,
-                };
             }
         }
+        Ok(canceled)
     }
     /// Actual original CORE neighbor loss. Call only after its original native
     /// sends/cursors stopped. Active attempts on other peers still settle there.
@@ -2127,327 +1732,201 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
         neighbor: Neighbor<'id>,
         now: MonoInstant,
     ) -> Result<usize, Error> {
-        self.neighbor_record(neighbor)?;
+        self.neighbor_slot(neighbor)?;
         self.time(now)?;
-        self.neighbors[neighbor.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .live = false;
+        let allocation = neighbor.reference.allocation;
+        let lost = allocation.slot;
+        self.neighbors
+            .edit_output(lost, &mut self.frames, |output, _| output.observe(false));
         let mut retired = 0;
-        for slot in 0..self.routes.len() {
-            if let Some(record) = self.routes[slot].record
-                && record.phase != Phase::Retired
-                && (record.prev == Some(neighbor.reference)
-                    || record.next == Some(neighbor.reference))
-            {
-                let route = Self::route_ref(slot, record);
-                self.retire_route(
-                    route,
-                    record.next == Some(neighbor.reference),
-                    record.prev == Some(neighbor.reference),
-                    false,
-                    (self.local, neighbor.reference.peer),
-                );
-                retired += 1;
+        for slot in self.routes.indices() {
+            let Some(record) = self.routes[slot].record.as_ref() else {
+                continue;
+            };
+            let hop = if record.prev == Some(allocation) {
+                Hop::Previous
+            } else if record.next == Some(allocation) {
+                Hop::Next
+            } else {
+                continue;
+            };
+            if let RouteState::Retiring(notices) = record.state {
+                if notices.for_hop(hop).is_some() {
+                    self.routes.notice_done(RouteIndex::new(slot), hop)?;
+                }
+                continue;
             }
-        }
-        for slot in self.frames.iter_mut() {
-            if let Some(record) = slot.record.as_mut()
-                && record.target == neighbor.reference
-            {
-                record.state = match record.state {
-                    FrameState::Queued => FrameState::Complete {
-                        attempt: None,
-                        exposed: false,
-                        outcome: Outcome::Unsent,
-                    },
-                    FrameState::Active { serial, exposed } => FrameState::Complete {
-                        attempt: Some(serial),
-                        exposed,
-                        outcome: if exposed {
-                            Outcome::Unknown
-                        } else {
-                            Outcome::Unsent
-                        },
-                    },
-                    complete @ FrameState::Complete { .. } => complete,
-                };
+            if record.state.is_retired() {
+                continue;
             }
+            let route = Self::route_ref(slot, record);
+            self.retire_route(route, Retirement::NeighborLost(hop))?;
+            retired += 1;
         }
+        // Route retirement also cancels superseded frames bound to surviving
+        // neighbors. Drain the lost owner's remaining notices and active frame.
+        while let Some(index) = self.neighbors.output(lost).first_queued() {
+            self.finish_frame(index, Terminal::UNSENT)?;
+        }
+        if let Some(index) = self.neighbors.output(lost).active() {
+            let terminal = self
+                .frames
+                .record(index)
+                .and_then(|record| record.state.interrupted_attempt())
+                .ok_or(Error::StaleGeneration)?;
+            self.finish_frame(index, terminal)?;
+        }
+        self.neighbors.remove(lost);
         Ok(retired)
     }
     /// Queue authenticated local route teardown intent, preserving original active
     /// physical attempts and retaining notifications until bounded storage frees.
     pub fn close_route(&mut self, route: Route<'id>) -> Result<(), Error> {
-        let record = *self.route_record(route)?;
-        if record.phase == Phase::Retired {
-            return Err(Error::Closed);
-        }
-        self.retire_route(route.reference, true, true, true, ([0; 32], [0; 32]));
-        Ok(())
+        self.route_record(route)?;
+        self.retire_route(route.reference, Retirement::LocalClose)
     }
     /// Explicitly free only a retired route after its original frames/notifications
     /// drained, so stale local callbacks cannot mutate a reused route slot.
     pub fn release_route(&mut self, route: Route<'id>) -> Result<(), Error> {
-        let record = *self.route_record(route)?;
-        if !self.route_drained(route.reference, &record) {
+        let record = self.route_record(route)?;
+        if !matches!(record.state, RouteState::Releasable(_)) {
             return Err(Error::WouldBlock);
         }
-        self.routes[route.reference.slot].record = None;
-        Ok(())
-    }
-
-    fn route_drained(&self, route: RouteRef, record: &RouteRecord<P>) -> bool {
-        record.phase == Phase::Retired
-            && !record.notify_prev
-            && !record.notify_next
-            && !self
-                .frames
-                .iter()
-                .any(|slot| slot.record.is_some_and(|frame| frame.route == Some(route)))
+        self.routes.remove(route.reference.slot)
     }
 
     fn opening_expired(record: &RouteRecord<P>, now: MonoInstant) -> bool {
-        matches!(record.phase, Phase::Signing | Phase::Opening)
-            && record
-                .opening_deadline
-                .is_some_and(|deadline| now >= deadline)
+        matches!(
+            record.state,
+            RouteState::Signing | RouteState::OriginOpening(_)
+        ) && record
+            .opening_deadline
+            .is_some_and(|deadline| now >= deadline)
     }
 
-    fn create_retry(&self, slot: usize, record: &RouteRecord<P>) -> bool {
-        record.role == Role::Origin
-            && record.phase == Phase::Opening
-            && !self.frames.iter().any(|slot_buffer| {
-                slot_buffer.record.is_some_and(|frame| {
-                    frame.route == Some(Self::route_ref(slot, *record))
-                        && frame.kind == FrameType::Create
-                        && matches!(frame.state, FrameState::Queued | FrameState::Active { .. })
-                })
-            })
-    }
-    /// Advance bounded CREATE retry, failure notifications and route liveness.
-    /// Capacity refusal retains all original intents; no fake callback is emitted.
-    pub fn tick(&mut self, now: MonoInstant) -> Result<usize, Error> {
-        self.time(now)?;
-        let mut expired = 0;
-        for slot in 0..self.routes.len() {
-            let Some(mut record) = self.routes[slot].record else {
-                continue;
-            };
-            let route = Self::route_ref(slot, record);
-            if Self::opening_expired(&record, now) {
-                self.close_route(self.route(route))?;
-                record = self.routes[slot].record.ok_or(Error::StaleGeneration)?;
-                expired += 1;
-            } else if record.role == Role::Relay
-                && record.phase != Phase::Retired
-                && now.0.saturating_sub(record.last_use.0)
-                    >= self.limits.keepalive_micros.saturating_mul(3)
-            {
-                self.retire_route(route, true, true, false, ([0; 32], [0; 32]));
-                record = self.routes[slot].record.ok_or(Error::StaleGeneration)?;
-                expired += 1;
-            }
-            if record.phase == Phase::Retired {
-                for previous in [true, false] {
-                    let notify = if previous {
-                        record.notify_prev
-                    } else {
-                        record.notify_next
-                    };
-                    if !notify {
-                        continue;
-                    }
-                    let target = if previous { record.prev } else { record.next };
-                    if let Some(target) = target
-                        && self.neighbor_ref(target).is_ok()
-                    {
-                        let message = if record.notice_destroy {
-                            PeerMessage::ConnectionDestroy {
-                                reserved: 0,
-                                connection: record.connection,
-                            }
-                        } else {
-                            PeerMessage::ConnectionBroken {
-                                reserved: 0,
-                                connection: record.connection,
-                                peer1: record.edge.0,
-                                peer2: record.edge.1,
-                            }
-                        };
-                        self.enqueue(target, Some(route), FrameType::Notice, message)?;
-                    }
-                    if previous {
-                        self.routes[slot]
-                            .record
-                            .as_mut()
-                            .ok_or(Error::StaleGeneration)?
-                            .notify_prev = false;
-                    } else {
-                        self.routes[slot]
-                            .record
-                            .as_mut()
-                            .ok_or(Error::StaleGeneration)?
-                            .notify_next = false;
-                    }
-                }
-            } else if now >= record.retry_at && self.create_retry(slot, &record) {
-                self.enqueue(
-                    record.next.ok_or(Error::NotReady)?,
-                    Some(route),
-                    FrameType::Create,
-                    Self::create_message(&record),
-                )?;
-            }
-        }
-        Ok(expired)
-    }
     /// One actual established endpoint needing a genuine encrypted channel
     /// KEEPALIVE from its separate tunnel session. No plaintext keepalive is sent.
     #[must_use]
     pub fn keepalive_due(&self, now: MonoInstant) -> Option<Route<'id>> {
-        self.first_due_keepalive(None, now)
+        if !self.neighbors.has_capacity() {
+            return None;
+        }
+        self.routes
+            .retained()
+            .iter()
+            .enumerate()
+            .find_map(|(slot, route)| self.due_keepalive(slot, route, now))
     }
     /// An eligible keepalive for one original end-to-end peer.
     #[must_use]
     pub fn keepalive_due_for(&self, peer: [u8; 32], now: MonoInstant) -> Option<Route<'id>> {
-        self.first_due_keepalive(Some(peer), now)
+        if !self.neighbors.has_capacity() {
+            return None;
+        }
+        self.routes
+            .endpoints(peer)
+            .find_map(|(slot, route)| self.due_keepalive(slot, route, now))
+    }
+
+    /// Earliest keepalive deadline on a peer's currently eligible endpoint
+    /// routes. CORE readiness or frame settlement can make another route eligible.
+    #[must_use]
+    pub fn next_keepalive_for(&self, peer: [u8; 32]) -> Option<MonoInstant> {
+        if !self.neighbors.has_capacity() {
+            return None;
+        }
+        self.routes
+            .endpoints(peer)
+            .filter_map(|(_, slot)| {
+                let record = slot.record.as_ref()?;
+                if !self.endpoint_output_ready(record, &slot.frames) {
+                    return None;
+                }
+                record
+                    .last_use
+                    .0
+                    .checked_add(self.limits.keepalive_micros)
+                    .map(MonoInstant)
+            })
+            .min()
     }
 
     /// Check eligibility on the same original route without selecting another.
     #[must_use]
     pub fn keepalive_ready(&self, route: Route<'id>, now: MonoInstant) -> bool {
-        self.route_record(route)
-            .is_ok_and(|record| self.keepalive_allowed(route.reference, record, now))
-    }
-    fn first_due_keepalive(&self, peer: Option<[u8; 32]>, now: MonoInstant) -> Option<Route<'id>> {
-        self.routes.iter().enumerate().find_map(|(slot, route)| {
-            let record = route.record.as_ref()?;
-            if peer.is_some_and(|peer| Self::endpoint_peer(record) != Some(peer)) {
-                return None;
-            }
-            let reference = Self::route_ref(slot, *record);
-            self.keepalive_allowed(reference, record, now)
-                .then(|| self.route(reference))
+        self.route_record(route).is_ok_and(|record| {
+            self.keepalive_allowed(record, &self.routes[route.reference.slot].frames, now)
         })
+    }
+    fn due_keepalive(
+        &self,
+        slot: usize,
+        route: &RouteSlot<P>,
+        now: MonoInstant,
+    ) -> Option<Route<'id>> {
+        let record = route.record.as_ref()?;
+        self.keepalive_allowed(record, &route.frames, now)
+            .then(|| self.route(Self::route_ref(slot, record)))
     }
     fn keepalive_allowed(
         &self,
-        route: RouteRef,
         record: &RouteRecord<P>,
+        frames: &RouteFrames,
         now: MonoInstant,
     ) -> bool {
         now.0.saturating_sub(record.last_use.0) >= self.limits.keepalive_micros
-            && self.endpoint_output_ready(route, record)
+            && self.endpoint_output_ready(record, frames)
     }
-    fn endpoint_output_ready(&self, route: RouteRef, record: &RouteRecord<P>) -> bool {
-        if record.phase != Phase::Ready || record.role == Role::Relay {
+    fn endpoint_output_ready(&self, record: &RouteRecord<P>, frames: &RouteFrames) -> bool {
+        if !matches!(record.state, RouteState::Ready)
+            || record.role == Role::Relay
+            || frames.has_pending()
+        {
             return false;
         }
-        let Some(target) = record.next.or(record.prev) else {
+        let Some(target) = record.outgoing_neighbor() else {
             return false;
         };
-        self.neighbor_ref(target)
-            .is_ok_and(|neighbor| neighbor.ready)
-            && !self.active_neighbor(target)
-            && !self.frames.iter().any(|slot| {
-                slot.record.is_some_and(|frame| {
-                    frame.route == Some(route)
-                        && matches!(frame.state, FrameState::Queued | FrameState::Active { .. })
-                })
-            })
+        self.neighbors.can_start(target).unwrap_or(false)
     }
-    /// One actual retired route whose original notifications/outcomes still need
-    /// draining. Repeated observation is harmless; release_route removes it.
+    /// The next retired route whose notices and retained frames have drained.
+    /// Repeated observation returns the same route until it is released.
     #[must_use]
-    pub fn retired_route(&self) -> Option<Route<'id>> {
-        self.routes.iter().enumerate().find_map(|(slot, route)| {
-            route
-                .record
-                .filter(|record| record.phase == Phase::Retired)
-                .map(|record| self.route(Self::route_ref(slot, record)))
-        })
+    pub fn releasable_route(&self) -> Option<Route<'id>> {
+        self.routes
+            .releasable()
+            .map(|(slot, record)| self.route(Self::route_ref(slot, record)))
     }
     /// Select a real established endpoint path only when its original adjacent
     /// CORE peer is live, has observed local request-admission capacity, and owns
     /// no pending retained route frame. This grants no wire SendReady or ACK.
     #[must_use]
     pub fn select(&self, expected_peer: [u8; 32]) -> Option<Route<'id>> {
-        self.routes
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, route)| {
-                let record = route.record?;
-                let reference = Self::route_ref(slot, record);
-                (Self::endpoint_peer(&record) == Some(expected_peer)
-                    && self.endpoint_output_ready(reference, &record))
-                .then_some((reference, record))
-            })
-            .min_by_key(|(_, record)| {
-                (
-                    record.latency.unwrap_or(1_000_000),
-                    record.last_use,
-                    record.serial,
-                )
-            })
-            .map(|(route, _)| self.route(route))
+        if !self.neighbors.has_capacity() {
+            return None;
+        }
+        let mut best = None;
+        for (slot, route) in self.routes.endpoints(expected_peer) {
+            let Some(record) = route.record.as_ref() else {
+                continue;
+            };
+            let rank = (
+                record.latency.unwrap_or(UNMEASURED_LATENCY_MICROS),
+                record.last_use,
+                record.serial,
+            );
+            if best.is_none_or(|(current, _, _)| rank < current)
+                && self.endpoint_output_ready(record, &route.frames)
+            {
+                best = Some((rank, slot, record));
+            }
+        }
+        best.map(|(_, slot, record)| self.route(Self::route_ref(slot, record)))
     }
     /// Actual relay-only current queues/routes and original cumulative observations.
     #[must_use]
-    pub fn statistics(&self) -> crate::statistics::Snapshot {
-        let mut snapshot = self.statistics.snapshot();
-        snapshot.set(
-            crate::statistics::Metric::Routes,
-            self.routes
-                .iter()
-                .filter(|r| {
-                    r.record
-                        .is_some_and(|r| r.role == Role::Relay && r.phase != Phase::Retired)
-                })
-                .count(),
-        );
-        snapshot.set(
-            crate::statistics::Metric::BufferUse,
-            self.frames
-                .iter()
-                .filter(|f| {
-                    f.record.is_some_and(|f| {
-                        matches!(f.state, FrameState::Queued)
-                            && f.route
-                                .and_then(|r| {
-                                    self.routes
-                                        .get(r.slot)
-                                        .and_then(|s| s.record)
-                                        .filter(|v| v.serial == r.serial)
-                                })
-                                .is_some_and(|r| r.role == Role::Relay)
-                    })
-                })
-                .count(),
-        );
-        snapshot
-    }
-    /// Record only the same original native input actually discarded after
-    /// enqueue refused a full retained frame pool. The private refusal label is
-    /// consumed once; coincidentally full pools, other Capacity errors and local
-    /// output retries never become dropped-input observations. No ACK is implied.
-    pub fn discarded_full_buffer(&mut self, source: Neighbor<'id>, message: PeerMessage<'_>) {
-        // Refusal metadata is diagnostic, but foreign domains still cannot
-        // consume this original source's observation.
-        if self.neighbor_record(source).is_err() {
-            return;
-        }
-        if self.refused_input.take()
-            == Some((
-                source.reference,
-                connection_id(message),
-                frame_type(message),
-            ))
-        {
-            self.statistics
-                .add(crate::statistics::Metric::FullBuffer, 1);
-        }
+    pub fn statistics(&self) -> Snapshot {
+        self.statistics.snapshot()
     }
     /// Actual unambiguous end-to-end latency observation supplied by the channel
     /// ACK owner, scoped to this original route epoch rather than a raw reused CID.
@@ -2457,7 +1936,7 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             .record
             .as_mut()
             .ok_or(Error::StaleGeneration)?;
-        if record.phase != Phase::Ready {
+        if !matches!(record.state, RouteState::Ready) {
             return Err(Error::NotReady);
         }
         let weight = u128::from(record.samples.min(7));
@@ -2466,7 +1945,7 @@ impl<'id, 'slots, 'bytes, const P: usize> Book<'id, 'slots, 'bytes, P> {
             None => micros,
         });
         record.samples = record.samples.saturating_add(1).min(7);
-        self.statistics.add(crate::statistics::Metric::Latencies, 1);
+        self.statistics.add(Metric::Latencies, 1);
         Ok(())
     }
 }
@@ -2481,47 +1960,6 @@ fn connection_id(message: PeerMessage<'_>) -> [u8; 32] {
         | PeerMessage::Encrypted { connection, .. } => connection,
     }
 }
-fn frame_type(message: PeerMessage<'_>) -> FrameType {
-    match message {
-        PeerMessage::ConnectionCreate { .. } => FrameType::Create,
-        PeerMessage::ConnectionCreateAck { .. } => FrameType::Ack,
-        PeerMessage::ConnectionBroken { .. } | PeerMessage::ConnectionDestroy { .. } => {
-            FrameType::Notice
-        }
-        PeerMessage::KeyExchange { .. } | PeerMessage::KeyExchangeAuth { .. } => {
-            FrameType::Payload(Kind::KeyExchange)
-        }
-        PeerMessage::Encrypted { .. } => FrameType::Payload(Kind::Encrypted),
-    }
-}
-fn valid_broken(
-    path: &[[u8; 32]],
-    position: usize,
-    from_prev: bool,
-    peer1: [u8; 32],
-    peer2: [u8; 32],
-) -> bool {
-    if peer2 == [0; 32] {
-        return peer1 == [0; 32]
-            || path.iter().enumerate().any(|(index, peer)| {
-                *peer == peer1
-                    && if from_prev {
-                        index < position
-                    } else {
-                        index > position
-                    }
-            });
-    }
-    path.windows(2).enumerate().any(|(index, peers)| {
-        ((peers[0] == peer1 && peers[1] == peer2) || (peers[0] == peer2 && peers[1] == peer1))
-            && if from_prev {
-                index < position
-            } else {
-                index >= position
-            }
-    })
-}
-
 #[cfg(test)]
 #[path = "connection_tests.rs"]
 mod tests;

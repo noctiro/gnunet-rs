@@ -1,9 +1,13 @@
 //! Bounded flat original-message reassembly, independent of communicator tokens.
-use crate::{PeerId, Times, p2p::Fragment};
+use crate::{
+    Times,
+    fragment_coverage::{Span, bitmap_len},
+    p2p::Fragment,
+    receive_body::ReceiveBody,
+};
 use alloc::vec::Vec;
 use gnunet_types::Error;
-use gnunet_wire::official::AbsoluteTime;
-use zeroize::Zeroizing;
+use gnunet_wire::official::{AbsoluteTime, HEADER_LEN};
 
 pub(crate) const EXPIRY: u64 = crate::direct_fragment::REASSEMBLY_LIFETIME.0;
 
@@ -37,78 +41,50 @@ impl Expiry {
 }
 
 pub(crate) struct Assembly {
-    pub(crate) source: Option<crate::dv_bridge::Source>,
-    pub(crate) peer: PeerId,
-    pub(crate) id: [u8; 8],
-    pub(crate) expires: u64,
-    pub(crate) native_expiry: Option<Expiry>,
-    body: Zeroizing<Vec<u8>>,
+    body: ReceiveBody,
     seen: Vec<u8>,
     missing: usize,
 }
 impl Assembly {
-    pub(crate) fn new(peer: PeerId, id: [u8; 8], total: u16, now: u64) -> Result<Self, Error> {
-        if total < 4 {
+    pub(crate) fn new(total: u16) -> Result<Self, Error> {
+        let length = usize::from(total);
+        if length < HEADER_LEN {
             return Err(Error::Malformed);
         }
-        let length = usize::from(total);
-        let mut body = Vec::new();
-        body.try_reserve_exact(length)
-            .map_err(|_| Error::Capacity)?;
-        body.resize(length, 0);
+        let coverage = bitmap_len(length);
+        let body = ReceiveBody::zeroed(length)?;
         let mut seen = Vec::new();
-        seen.try_reserve_exact(length.div_ceil(8))
+        seen.try_reserve_exact(coverage)
             .map_err(|_| Error::Capacity)?;
-        seen.resize(length.div_ceil(8), 0);
+        seen.resize(coverage, 0);
         Ok(Self {
-            source: None,
-            peer,
-            id,
-            expires: now.saturating_add(EXPIRY),
-            native_expiry: None,
-            body: Zeroizing::new(body),
+            body,
             seen,
             missing: length,
         })
     }
-    pub(crate) fn bind_source(mut self, source: Option<crate::dv_bridge::Source>) -> Self {
-        self.source = source;
-        self
-    }
     pub(crate) fn charge(&self) -> usize {
         self.body.len() + self.seen.len()
     }
-    pub(crate) fn insert(&mut self, fragment: Fragment<'_>) -> Result<bool, Error> {
-        let offset = usize::from(fragment.offset);
-        if fragment.message_id != self.id
-            || usize::from(fragment.total) != self.body.len()
-            || fragment.body.is_empty()
-            || offset
-                .checked_add(fragment.body.len())
-                .ok_or(Error::Overflow)?
-                > self.body.len()
-        {
+    pub(crate) fn charge_for(total: u16) -> Result<usize, Error> {
+        let length = usize::from(total);
+        if length < HEADER_LEN {
             return Err(Error::Malformed);
         }
-        // Validate all overlaps before changing any byte or coverage count.
-        for (i, value) in fragment.body.iter().enumerate() {
-            let index = offset + i;
-            if self.seen[index / 8] & (1 << (index % 8)) != 0 && self.body[index] != *value {
-                return Err(Error::Malformed);
-            }
+        length
+            .checked_add(bitmap_len(length))
+            .ok_or(Error::Overflow)
+    }
+    pub(crate) fn insert(&mut self, fragment: Fragment<'_>) -> Result<bool, Error> {
+        let body = self.body.bytes_mut();
+        if usize::from(fragment.total) != body.len() {
+            return Err(Error::Malformed);
         }
-        for (i, value) in fragment.body.iter().enumerate() {
-            let index = offset + i;
-            let mask = 1 << (index % 8);
-            if self.seen[index / 8] & mask == 0 {
-                self.seen[index / 8] |= mask;
-                self.body[index] = *value;
-                self.missing -= 1;
-            }
-        }
+        let span = Span::new(usize::from(fragment.offset), body.len(), fragment.body)?;
+        self.missing -= span.insert(body, &mut self.seen)?;
         Ok(self.missing == 0)
     }
-    pub(crate) fn into_body(self) -> Zeroizing<Vec<u8>> {
+    pub(crate) fn into_body(self) -> ReceiveBody {
         self.body
     }
 }

@@ -1,84 +1,75 @@
 //! Actual original source cursors, addressed responses, and public verification.
-use super::{Client, Origin};
-use crate::{
-    AbsoluteTime, Block, Epoch, Error, Kind, LocalReason, LossCause, Outcome, Progress, ipc,
-};
+use super::{Client, requests::Purpose};
+use crate::{AbsoluteTime, Block, Epoch, Error, LocalReason, LossCause, Outcome, Progress, ipc};
 use gnunet_client_host::channel::ConnectionStep;
 use gnunet_service_runtime::{
     clock::Deadline,
-    framing::{Class, ReadStep},
+    framing::{ReadStep, ReceiveLayout, ReceiveStorage},
 };
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::message_type;
 use std::{
     future::{Future, poll_fn},
     task::{Context, Poll},
 };
 use tokio::time::Instant;
+
+const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
+    message_type: message_type::NAMECACHE_LOOKUP_BLOCK_RESPONSE,
+    headroom: 0,
+}]);
+
 impl<'id> Client<'id> {
     fn dispatch(&mut self, epoch: Epoch<'id>) -> Result<Progress<'id>, Error> {
-        let input = self
-            .channel
-            .framing()
-            .and_then(|f| f.frame())
-            .ok_or(Fault::NotReady)?;
-        let response = ipc::Response::decode(input)?;
+        let capacity = self.limits.frame_bytes;
+        let framed = self.channel.framing_mut().ok_or(Fault::NotReady)?;
+        let response = ipc::Response::decode(framed.frame().ok_or(Fault::NotReady)?)?;
         let request_id = response.request_id();
-        let row = self.slots.iter().position(|slot| {
-            slot.as_ref()
-                .is_some_and(|state| state.rid == request_id && state.outcome.is_none())
-        });
-        let Some(row) = row else {
-            self.channel
-                .framing_mut()
-                .ok_or(Fault::NotReady)?
-                .release_frame();
+        let Some(row) = self.requests.response_target(request_id) else {
+            framed.release_frame();
             return Ok(Progress::Ignored { epoch, request_id });
         };
-        let state = self.slots[row].as_ref().ok_or(Fault::StaleGeneration)?;
-        if !state.queued || !state.written || state.epoch != Some(epoch) {
+        let state = self.requests.get(row)?;
+        if !state.expects_reply(epoch) {
             return Err(Fault::Malformed.into());
         }
-        let outcome = match response {
-            ipc::Response::Lookup {
-                expiration, block, ..
-            } if state.kind == Kind::Lookup => {
-                if expiration != AbsoluteTime::UNIX_EPOCH && block.len() > self.limits.block_bytes {
+        let outcome = match (state.purpose(), response) {
+            (Purpose::Lookup(_), ipc::Response::Lookup { expiration, .. })
+                if expiration == AbsoluteTime::UNIX_EPOCH =>
+            {
+                Outcome::Lookup(None)
+            }
+            (
+                Purpose::Lookup(query),
+                ipc::Response::Lookup {
+                    expiration, block, ..
+                },
+            ) => {
+                if block.len() > self.limits.block_bytes {
                     return Err(Fault::TooLarge.into());
                 }
-                let query = state.query.as_ref().ok_or(Fault::Conflict)?;
-                let verified = gnunet_namecache::verify_lookup(query, expiration, block)?;
-                let owned = if verified.is_some() {
-                    let mut bytes = Vec::new();
-                    bytes
-                        .try_reserve_exact(block.len())
-                        .map_err(|_| Fault::Capacity)?;
-                    bytes.extend_from_slice(block);
-                    Some(Block {
-                        bytes,
-                        query: *query,
-                        expiration,
+                let signed = framed
+                    .with_frame_input(|mut input| {
+                        input.skip_prefix(ipc::BLOCK_PREFIX)?;
+                        gnunet_namecache::verify_lookup_input(
+                            query, expiration, &mut input, capacity,
+                        )
                     })
-                } else {
-                    None
-                };
-                Outcome::Lookup(owned)
+                    .ok_or(Fault::NotReady)??;
+                Outcome::Lookup(signed.map(|signed| Block {
+                    signed,
+                    query: *query,
+                }))
             }
-            ipc::Response::Cache { result, .. } if state.kind == Kind::Cache => {
-                Outcome::Cache(result)
-            }
-            ipc::Response::Delete { result, .. } if state.kind == Kind::Delete => {
-                Outcome::Delete(result)
-            }
+            (Purpose::Cache, ipc::Response::Cache { result, .. }) => Outcome::Cache(result),
+            (Purpose::Delete, ipc::Response::Delete { result, .. }) => Outcome::Delete(result),
             _ => return Err(Fault::Malformed.into()),
         };
-        self.channel
-            .framing_mut()
-            .ok_or(Fault::NotReady)?
-            .release_frame();
-        self.slots[row]
-            .as_mut()
-            .ok_or(Fault::StaleGeneration)?
-            .outcome = Some(outcome);
+        framed.release_frame();
+        self.requests.change(row, |state| {
+            state.finish(outcome);
+            Ok(())
+        })?;
         Ok(Progress::Completed(self.complete().ok_or(Fault::Conflict)?))
     }
     fn prepare(&mut self, epoch: Epoch<'id>) -> Result<Option<Progress<'id>>, Error> {
@@ -86,46 +77,16 @@ impl<'id> Client<'id> {
         if framed.queued_frames() != 0 {
             return Ok(None);
         }
-        let row = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(row, slot)| {
-                slot.as_ref()
-                    .filter(|state| {
-                        !state.queued && state.reason.is_none() && state.outcome.is_none()
-                    })
-                    .map(|state| (row, state.operation.serial))
-            })
-            .min_by_key(|(_, serial)| *serial)
-            .map(|(row, _)| row);
-        let Some(row) = row else {
+        let Some(row) = self.requests.next_submit() else {
             return Ok(None);
         };
-        let state = self.slots[row].as_mut().ok_or(Fault::StaleGeneration)?;
-        match framed.reserve(state.len, Class::Ordinary) {
-            Ok(()) => {}
-            Err(Fault::WouldBlock) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        }
-        let frame = state.source.take().ok_or(Fault::Conflict)?;
-        let operation = state.operation;
-        let request_id = state.rid;
-        let origin = Origin {
+        let origin = self
+            .requests
+            .change(row, |state| state.queue(framed, epoch))?;
+        Ok(origin.map(|origin| Progress::Queued {
             epoch,
-            operation,
-            rid: request_id,
-        };
-        if let Err(rejected) = framed.enqueue_owned(frame, origin, Class::Ordinary) {
-            state.source = Some(rejected.value.0);
-            return Err(rejected.reason.into());
-        }
-        state.queued = true;
-        state.epoch = Some(epoch);
-        Ok(Some(Progress::Queued {
-            epoch,
-            operation,
-            request_id,
+            operation: origin.operation,
+            request_id: origin.rid,
         }))
     }
     fn write(
@@ -147,33 +108,11 @@ impl<'id> Client<'id> {
         if origin.epoch != epoch {
             return Poll::Ready(Err(Fault::StaleGeneration.into()));
         }
-        let row = self.index(origin.operation)?;
-        let state = self.slots[row].as_mut().ok_or(Fault::StaleGeneration)?;
-        if state.rid != origin.rid
-            || state.epoch != Some(epoch)
-            || !state.queued
-            || state.written
-            || state.outcome.is_some()
-        {
-            return Poll::Ready(Err(Fault::StaleGeneration.into()));
-        }
-        state.sent = state
-            .sent
-            .checked_add(progress.bytes)
-            .ok_or(Fault::Overflow)?;
-        if state.sent > state.len {
-            return Poll::Ready(Err(Fault::Conflict.into()));
-        }
+        let row = self.requests.locate(origin.operation)?;
+        self.requests
+            .change(row, |state| Ok(state.written(progress)?))?;
         self.read_first = true;
         if progress.complete {
-            if state.sent != state.len {
-                return Poll::Ready(Err(Fault::Conflict.into()));
-            }
-            state.written = true;
-            self.bytes = self.bytes.checked_sub(state.len).ok_or(Fault::Conflict)?;
-            if let Some(reason) = state.reason {
-                Self::local(state, reason);
-            }
             return Poll::Ready(Ok(Progress::Written {
                 epoch,
                 operation: origin.operation,
@@ -215,27 +154,27 @@ impl<'id> Client<'id> {
     // None checks only original native bounds. Canonical source time is used
     // only after the actual shared clock is ready and sampled successfully.
     fn expire(&mut self, now: Option<u64>) -> Result<Option<Progress<'id>>, Error> {
+        if self.requests.is_empty() {
+            return Ok(None);
+        }
         let native = Instant::now();
-        if self.slots.iter().flatten().any(|state| {
-            state.outcome.is_none() && state.retirement.is_some_and(|until| native >= until)
-        }) {
+        if self
+            .requests
+            .next_drain()
+            .is_some_and(|until| native >= until)
+        {
             return Ok(Some(self.lost(LossCause::RetirementDeadline)));
         }
-        for row in 0..self.slots.len() {
-            if self.slots[row].as_ref().is_some_and(|state| {
-                state.outcome.is_none()
-                    && state.reason.is_none()
-                    && (now.is_some_and(|now| now >= state.expires) || native >= state.hard)
-            }) {
-                self.retire_request(row, LocalReason::Deadline)?;
-            }
+        while let Some(row) = self.requests.next_expired(now, native) {
+            self.retire_request(row, LocalReason::Deadline)?;
         }
         // Newly created retirement may already be due after a late first poll;
         // it cannot authorize one more native I/O turn.
-        let retirement_now = Instant::now();
-        if self.slots.iter().flatten().any(|s| {
-            s.outcome.is_none() && s.retirement.is_some_and(|until| retirement_now >= until)
-        }) {
+        if self
+            .requests
+            .next_drain()
+            .is_some_and(|until| Instant::now() >= until)
+        {
             return Ok(Some(self.lost(LossCause::RetirementDeadline)));
         }
         Ok(self.complete().map(Progress::Completed))
@@ -244,12 +183,7 @@ impl<'id> Client<'id> {
     /// retries or cancellation; native-time bounds independently prevent drift.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
-        self.slots
-            .iter()
-            .flatten()
-            .filter(|state| state.outcome.is_none() && state.reason.is_none())
-            .map(|state| state.expires)
-            .min()
+        self.requests.next_logical().map(|(deadline, _)| deadline)
     }
     // Register the existing native target before any canonical-clock wait.
     // This sleep is only a wake source: it never changes hard/retirement bounds.
@@ -259,11 +193,11 @@ impl<'id> Client<'id> {
         until: Option<Instant>,
     ) -> Result<(), Fault> {
         let native = self
-            .slots
-            .iter()
-            .flatten()
-            .filter(|state| state.outcome.is_none())
-            .map(|state| state.retirement.unwrap_or(state.hard))
+            .requests
+            .next_hard()
+            .map(|(at, _)| at)
+            .into_iter()
+            .chain(self.requests.next_drain())
             .chain(until)
             .min();
         if let Some(target) = native {
@@ -435,7 +369,10 @@ impl<'id> Client<'id> {
             self.retry = false;
         }
         if self.channel.framing().is_none() {
-            return match self.channel.poll_connect(cx) {
+            return match self
+                .channel
+                .poll_connect_with_receive_storage(cx, RECEIVE_STORAGE)
+            {
                 Poll::Pending => self
                     .channel
                     .poll_wait(cx, until)
@@ -514,10 +451,122 @@ impl<'id> Client<'id> {
 }
 
 #[cfg(test)]
-mod late_poll_tests {
+mod tests {
     use super::*;
     use crate::{Instance, Limits};
     use gnunet_client_host::EndpointSource;
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Assert outbound capacity is charged and returned without opening a socket"
+    )]
+    fn shared_cache_keeps_only_backing_allocations_that_fit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use gnunet_wire::official::{FrameBuffer, SharedFrame};
+
+        const BLOCK: &[u8] = include_bytes!(
+            "../../../../crates/gnunet-gnscrypto/tests/fixtures/edkey_ascii-block.bin"
+        );
+        let source_bytes = ipc::BLOCK_PREFIX + BLOCK.len() + ipc::QUERY_MESSAGE_LEN;
+        let source = EndpointSource::unix("/unused-public-model-socket".into());
+        let until = source.clock().sample()?.now.as_micros() + 60_000_000;
+        let instance = Instance::new();
+        let limits = Limits {
+            source_bytes,
+            ..Limits::default()
+        };
+        let mut client = Client::new(&instance, source, limits)?;
+
+        let shared = |extra| {
+            SharedFrame::try_new(FrameBuffer::copy_from(BLOCK, extra)?.freeze())
+                .map_err(|rejected| rejected.reason)
+        };
+        let store = client.cache_shared(&shared(16)?, until)?;
+        assert!(matches!(
+            client.lookup(&[1; ipc::QUERY_LEN], until),
+            Err(Error::Protocol(Fault::Capacity))
+        ));
+        assert_eq!(client.cancel(store)?, crate::Cancellation::Unsent);
+
+        // The oversized backing allocation cannot fit even on an empty queue.
+        // Its compact form leaves exactly one query's worth of capacity.
+        client.cache_shared(&shared(2 * ipc::QUERY_MESSAGE_LEN)?, until)?;
+        client.lookup(&[2; ipc::QUERY_LEN], until)?;
+        assert!(matches!(
+            client.lookup(&[3; ipc::QUERY_LEN], until),
+            Err(Error::Protocol(Fault::Capacity))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Check original deadlines, exposure and RID after operation slot reuse"
+    )]
+    fn earlier_deadlines_and_stale_rids_survive_slot_reuse()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::{Cancellation, Submission};
+        let source = EndpointSource::unix("/unused-public-model-socket".into());
+        let base = source.clock().sample()?.now.as_micros();
+        let instance = Instance::new();
+        let mut client = Client::new(
+            &instance,
+            source,
+            Limits {
+                operations: 2,
+                source_bytes: 2 * ipc::QUERY_MESSAGE_LEN,
+                ..Limits::default()
+            },
+        )?;
+        let later = base + 60_000_000;
+        let early = base + 20_000_000;
+        let first = client.lookup(&[1; 64], later)?;
+        let old = client.lookup(&[2; 64], early)?;
+        let rid = client.request_id(old)?;
+        assert_eq!(client.next_deadline(), Some(early));
+        assert_eq!(client.cancel(old)?, Cancellation::Unsent);
+        assert_eq!(client.cancel(old)?, Cancellation::Completed);
+        assert!(matches!(
+            client.lookup(&[3; 64], early),
+            Err(Error::Protocol(Fault::Capacity))
+        ));
+        let done = client.complete().ok_or(Fault::NotReady)?;
+        assert_eq!(done.operation, old);
+        assert!(matches!(
+            done.outcome,
+            Outcome::Local {
+                reason: LocalReason::Cancelled,
+                submission: Submission::Unsent
+            }
+        ));
+
+        let next = client.lookup(&[3; 64], early)?;
+        assert_eq!(next.slot, old.slot);
+        assert_ne!(client.request_id(next)?, rid);
+        assert!(client.requests.response_target(rid).is_none());
+        assert!(matches!(
+            client.cancel(old),
+            Err(Error::Protocol(Fault::StaleGeneration))
+        ));
+        let Some(Progress::Completed(expired)) = client.expire(Some(early))? else {
+            return Err(Fault::NotReady.into());
+        };
+        assert_eq!(expired.operation, next);
+        assert!(matches!(
+            expired.outcome,
+            Outcome::Local {
+                reason: LocalReason::Deadline,
+                submission: Submission::Unsent
+            }
+        ));
+        assert_eq!(client.pending(), 1);
+        assert_eq!(client.next_deadline(), Some(later));
+        assert_eq!(client.request_id(first)?, 0);
+        Ok(())
+    }
+
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
@@ -535,20 +584,16 @@ mod late_poll_tests {
                 ..Limits::default()
             },
         )?;
-        client.lookup(&[0; 64], now + 1_000_000)?;
+        let operation = client.lookup(&[0; 64], now + 1_000_000)?;
         // This pure cursor fixture creates no transport or write receipt.
-        let state = client
-            .slots
-            .iter_mut()
-            .flatten()
-            .next()
-            .ok_or(Fault::NotReady)?;
-        state.source = None;
-        state.queued = true;
-        state.sent = 1;
-        state.hard = Instant::now()
+        let hard = Instant::now()
             .checked_sub(std::time::Duration::from_secs(2))
             .ok_or(Fault::Overflow)?;
+        let epoch = client.scope.epoch()?;
+        client.requests.change(operation.slot, |state| {
+            state.model_partial(epoch, hard);
+            Ok(())
+        })?;
         assert!(matches!(
             client.expire(None)?,
             Some(Progress::Lost {
@@ -615,17 +660,14 @@ mod late_poll_tests {
                 ..Limits::default()
             },
         )?;
-        client.lookup(&[0; 64], 2_000_000)?;
+        let operation = client.lookup(&[0; 64], 2_000_000)?;
         let hard = Instant::now()
             .checked_add(std::time::Duration::from_secs(60))
             .ok_or(Fault::Overflow)?;
-        client
-            .slots
-            .iter_mut()
-            .flatten()
-            .next()
-            .ok_or(Fault::NotReady)?
-            .hard = hard;
+        client.requests.change(operation.slot, |state| {
+            state.set_hard(hard);
+            Ok(())
+        })?;
         let mut cx = Context::from_waker(std::task::Waker::noop());
         // poll_clock repeatedly observes a revision race. Its Pending branch
         // must already have registered the original native timer; no connect
@@ -635,20 +677,16 @@ mod late_poll_tests {
         assert_eq!(client.native_at, Some(hard));
         assert!(client.native_alarm.is_some());
         let before = revisions.load(std::sync::atomic::Ordering::SeqCst);
-        let state = client
-            .slots
-            .iter_mut()
-            .flatten()
-            .next()
-            .ok_or(Fault::NotReady)?;
-        // Public fabricated partial-cursor state, not an actual write receipt.
+        // Model the partial cursor without an actual write receipt.
         // Its original hard+grace is already past at the first later poll.
-        state.source = None;
-        state.queued = true;
-        state.sent = 1;
-        state.hard = Instant::now()
+        let past = Instant::now()
             .checked_sub(std::time::Duration::from_secs(2))
             .ok_or(Fault::Overflow)?;
+        let epoch = client.scope.epoch()?;
+        client.requests.change(operation.slot, |state| {
+            state.model_partial(epoch, past);
+            Ok(())
+        })?;
         assert!(matches!(
             client.poll_step(&mut cx, None),
             Poll::Ready(Ok(Progress::Lost {

@@ -219,13 +219,15 @@ fn captured_group_is_only_available_as_a_multicast_request() -> io::Result<()> {
         input::{Destinations, Reservation},
     };
 
-    let target = host(c"239.1.2.3")?;
-    let endpoints = NSArray::from_slice(&[target.object()]);
-    let message = NSData::with_bytes(b"original");
-    let messages = NSArray::from_slice(&[&*message]);
+    let group = host(c"239.1.2.3")?;
+    let peer = host(c"127.0.0.1")?;
+    let endpoints = NSArray::from_slice(&[group.object(), peer.object()]);
+    let group_message = NSData::with_bytes(b"group");
+    let unicast_message = NSData::with_bytes(b"unicast");
+    let messages = NSArray::from_slice(&[&*group_message, &*unicast_message]);
     let id = FlowId::next()?;
     let limits = ReadLimits {
-        datagrams: 1,
+        datagrams: 2,
         datagram_bytes: 32,
         batch_bytes: 32,
     };
@@ -242,7 +244,10 @@ fn captured_group_is_only_available_as_a_multicast_request() -> io::Result<()> {
         return Err(io::Error::other("native group batch unexpectedly ended"));
     };
     let (data, refused, reason) = denied.into_parts();
-    assert!(data.is_empty());
+    assert!(matches!(
+        data.as_slice(),
+        [ReadDatagram::Unicast(datagram)] if datagram.flow_id() == id && datagram.bytes() == b"unicast"
+    ));
     assert_eq!(refused, 1);
     assert!(reason.is_some());
 
@@ -252,9 +257,17 @@ fn captured_group_is_only_available_as_a_multicast_request() -> io::Result<()> {
     let (data, refused, reason) = accepted.into_parts();
     assert_eq!(refused, 0);
     assert!(reason.is_none());
-    assert!(matches!(
-        data.as_slice(),
-        [ReadDatagram::Multicast(request)] if request.flow_id() == id && request.bytes() == b"original"
-    ));
+    let [
+        ReadDatagram::Multicast(request),
+        ReadDatagram::Unicast(datagram),
+    ] = data.as_slice()
+    else {
+        return Err(io::Error::other("native mixed batch lost its reply paths"));
+    };
+    assert_eq!(request.flow_id(), id);
+    assert_eq!(request.bytes(), b"group");
+    assert_eq!(datagram.flow_id(), id);
+    assert_eq!(datagram.bytes(), b"unicast");
+    assert_eq!(request.received_at(), datagram.received_at());
     Ok(())
 }

@@ -1,12 +1,11 @@
 //! Bounded handoff between the VPN coordinator and an application's native queue.
 
 use super::provider::{
-    CloseOutcome, PacketCompletion, PacketOutcome, PacketRequest, Provider, RequestId,
-    RouteCompletion, RouteOutcome, RouteRequest,
+    CloseOutcome, PacketCompletion, PacketOutcome, PacketRequest, Provider, ReadBuffer, ReadPacket,
+    RequestId, RouteCompletion, RouteOutcome, RouteRequest, packet_bytes,
 };
 use gnunet_vpn::RouteAction;
 use std::{
-    collections::VecDeque,
     io,
     num::NonZeroU16,
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -16,6 +15,7 @@ use std::{
 #[cfg(unix)]
 /// Route mailbox with a native datagram descriptor instead of an app packet queue.
 pub mod descriptor;
+mod receive;
 
 /// One exclusive command from the original VPN service.
 pub enum Command {
@@ -58,21 +58,24 @@ pub fn channel(
     maximum_packet: NonZeroU16,
     queued_packets: NonZeroU16,
 ) -> io::Result<(Controller, Mailbox)> {
+    pair(maximum_packet, Some(queued_packets))
+}
+
+fn pair(
+    maximum_packet: NonZeroU16,
+    queued_packets: Option<NonZeroU16>,
+) -> io::Result<(Controller, Mailbox)> {
     let packet = usize::from(maximum_packet.get());
-    let slots = usize::from(queued_packets.get());
+    let slots = queued_packets.map_or(0, |count| usize::from(count.get()));
     if packet < 20 || packet * slots > 16 * 1024 * 1024 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "application VPN packet budget exceeds its bounds",
         ));
     }
-    let mut incoming = VecDeque::new();
-    incoming
-        .try_reserve_exact(slots)
-        .map_err(io::Error::other)?;
+    let incoming = receive::Queue::new(slots)?;
     let shared = Arc::new(Shared {
         packet,
-        slots,
         state: Mutex::new(State {
             incoming,
             routes: Routes::Absent,
@@ -92,7 +95,6 @@ pub fn channel(
 
 struct Shared {
     packet: usize,
-    slots: usize,
     state: Mutex<State>,
     commands: Condvar,
 }
@@ -113,7 +115,7 @@ enum Routes {
 }
 
 struct State {
-    incoming: VecDeque<Vec<u8>>,
+    incoming: receive::Queue,
     routes: Routes,
     installed: Option<RequestId>,
     revocation: Option<RouteCompletion>,
@@ -160,15 +162,15 @@ impl State {
         Poll::Pending
     }
 
-    fn forwarding(&self) -> io::Result<()> {
+    fn forwarding(&self) -> io::Result<RequestId> {
         self.live()?;
         if self.packets_fenced {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if self.routes != Routes::Installed || self.installed.is_none() || self.route.is_some() {
+        if self.routes != Routes::Installed || self.route.is_some() {
             return Err(io::ErrorKind::NotConnected.into());
         }
-        Ok(())
+        self.installed.ok_or(io::ErrorKind::NotConnected.into())
     }
 
     fn has_command(&self) -> bool {
@@ -244,14 +246,6 @@ fn copy(bytes: &[u8]) -> io::Result<Vec<u8>> {
     Ok(owned)
 }
 
-fn packet_bytes(bytes: &[u8], maximum: usize) -> io::Result<()> {
-    if bytes.len() > maximum {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    gnunet_tun_host::version(bytes).map_err(io::Error::other)?;
-    Ok(())
-}
-
 impl Controller {
     /// Claim one exact command on an application worker. This may block for
     /// the supplied duration. Use zero for a nonblocking observation.
@@ -310,10 +304,7 @@ impl Controller {
         packet_bytes(packet, self.0.packet)?;
         let mut state = self.0.lock();
         state.forwarding()?;
-        if state.incoming.len() == self.0.slots {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
-        state.incoming.push_back(copy(packet)?);
+        state.incoming.enqueue(packet)?;
         let waker = state.waker.take();
         drop(state);
         wake(waker);
@@ -616,11 +607,11 @@ impl Provider for Mailbox {
         }
     }
 
-    fn poll_read(
+    fn poll_read<'packet>(
         &mut self,
         cx: &mut Context<'_>,
-        max_bytes: usize,
-    ) -> Poll<io::Result<Option<Vec<u8>>>> {
+        buffer: ReadBuffer<'packet>,
+    ) -> Poll<io::Result<Option<ReadPacket<'packet>>>> {
         let mut state = self.0.lock();
         if state.live().is_err() {
             return Poll::Ready(Ok(None));
@@ -628,12 +619,8 @@ impl Provider for Mailbox {
         if state.packets_fenced {
             return state.wait(cx);
         }
-        if let Some(packet) = state.incoming.pop_front() {
-            return if packet.len() <= max_bytes {
-                Poll::Ready(Ok(Some(packet)))
-            } else {
-                Poll::Ready(Err(io::ErrorKind::InvalidData.into()))
-            };
+        if let Some(result) = state.incoming.deliver(buffer.limit(self.0.packet)) {
+            return Poll::Ready(result.map(Some));
         }
         state.wait(cx)
     }

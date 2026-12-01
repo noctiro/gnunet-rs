@@ -1,7 +1,7 @@
 //! Concrete one-source raw QUIC communicator owner. Drivers are polled here;
 //! neither Quinn nor the application is permitted a detached task or DNS pool.
 use crate::{
-    application::{self, Application},
+    application::{self, Link, Links},
     credentials::Tls,
     drivers::Id,
     endpoint::{self, Endpoint},
@@ -11,6 +11,7 @@ use crate::{
 };
 use gnunet_client_host::EndpointSource;
 use gnunet_nat_client_host as nat;
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     clock::{ClockSubscription, RuntimeClock},
     network_change::NetworkChanges,
@@ -32,12 +33,15 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 
+mod alarm;
 mod identity;
 mod recovery;
 mod retirement;
+mod rows;
 mod send;
+use rows::{Row, Rows};
 use send::{AdmissionCredit, Sending, Submission};
 #[cfg(all(test, feature = "fresh-tls"))]
 #[path = "runtime/identity/native_tests.rs"]
@@ -74,37 +78,6 @@ impl From<ipc::Failure> for Fault {
         }
     }
 }
-struct Incoming<'id> {
-    id: [u8; 8],
-    frame: application::FrameId<'id>,
-    peer: [u8; 32],
-    written: bool,
-    hard: Instant,
-}
-struct Row<'id, 'slots, 'buf> {
-    id: u32,
-    mtu: u32,
-    network: u32,
-    driver: Id,
-    connecting: Option<quinn::Connecting>,
-    link: Option<Application<'id, 'slots, 'buf>>,
-    remote: SocketAddr,
-    role: Role,
-    local: [u8; 32],
-    peer: Option<[u8; 32]>,
-    advertised: bool,
-    queue_written: bool,
-    admission: AdmissionCredit,
-    down: bool,
-    down_written: bool,
-    closing: bool,
-    retire_hard: Option<Instant>,
-    hard: Instant,
-    idle: Instant,
-    input: Option<Instant>,
-    send: Option<Sending>,
-    incoming: Option<Incoming<'id>>,
-}
 struct Advert<'id> {
     id: nat::AddressId<'id>,
     socket: Option<SocketAddr>,
@@ -125,8 +98,8 @@ pub struct Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
     advertisements: Vec<Advert<'id>>,
     advert_cap: usize,
     advert_cursor: usize,
-    rows: Vec<Option<Row<'id, 'slots, 'buf>>>,
-    loans: Buffers<'pool, 'id, 'slots, 'buf>,
+    rows: Rows<'id>,
+    links: Links<'id, 'pool, 'slots, 'buf>,
     clock: Arc<dyn RuntimeClock>,
     subscription: Option<Box<dyn ClockSubscription>>,
     revision: u64,
@@ -146,17 +119,13 @@ pub struct Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
     ready: bool,
     ever_ready: bool,
     restored: bool,
-    profile: AddressProfile,
     local_advertised: bool,
     local_address_wire: u32,
     local_address_written: bool,
     bound_event: bool,
-    next_queue: u32,
-    next_flow: u64,
     next_send: u64,
     next_address: u32,
-    round: usize,
-    alarm: Option<Pin<Box<Sleep>>>,
+    alarm: alarm::Alarm,
     retry: Option<Instant>,
     closing: bool,
     closing_hard: Option<Instant>,
@@ -173,9 +142,9 @@ pub(crate) struct EndpointSetup {
     pub socket_policy: gnunet_service_runtime::network::SocketPolicy,
 }
 impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
-    /// Reserve metadata and fixed selector snapshots before actual bind. Frame loans
-    /// remain in their caller slots on every failed application-profile admission.
-    /// TLS and the caller pool must select the same actual application profile.
+    /// Validate limits and snapshot selectors before binding. TLS and the caller
+    /// pool must select the same application profile. Connection rows reserve
+    /// space on admission, before starting their original backend driver.
     pub fn new(
         instance: &'id Instance,
         pils_instance: &'pils mut gnunet_pils::client::Instance,
@@ -216,38 +185,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         let native_epoch = Instant::now();
         tokio::runtime::Handle::try_current().map_err(|_| Protocol::NotReady)?;
         limits.validate()?;
-        if loans.len() != limits.backend.connections {
-            return Err(Protocol::InvalidInput.into());
-        }
-        let profile = match (&loans, tls.profile()) {
-            (Buffers::Raw(loans), crate::tls::Profile::Raw) => {
-                if loans
-                    .iter()
-                    .any(|l| l.as_ref().is_none_or(|b| b.len() < limits.raw_body))
-                {
-                    return Err(Protocol::InvalidInput.into());
-                }
-                AddressProfile::Raw
-            }
-            #[cfg(feature = "h3-profile")]
-            (Buffers::Http3(loans), crate::tls::Profile::Http3) => {
-                if limits.backend.bidi < (limits.h3_polls + 2) as u32 {
-                    return Err(Protocol::InvalidInput.into());
-                }
-                if loans
-                    .iter()
-                    .any(|l| l.as_ref().is_none_or(|s| s.len() < limits.h3_polls + 2))
-                {
-                    return Err(Protocol::InvalidInput.into());
-                }
-                AddressProfile::Http3
-            }
-            #[cfg(not(feature = "h3-profile"))]
-            (Buffers::Http3(_), crate::tls::Profile::Http3) => {
-                return Err(Protocol::Unsupported.into());
-            }
-            _ => return Err(Protocol::InvalidInput.into()),
-        };
+        let links = Links::new(loans, tls.profile(), limits)?;
         let hard = native_epoch
             .checked_add(limits.lifetime)
             .ok_or(Protocol::Overflow)?;
@@ -284,10 +222,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             .get()
             .checked_add(1)
             .ok_or(Protocol::Overflow)?;
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(limits.backend.connections)
-            .map_err(|_| Protocol::Capacity)?;
-        rows.resize_with(limits.backend.connections, || None);
+        let rows = Rows::new(limits.backend.connections, hard)?;
         let advert_cap = sources.nat.as_ref().map_or(0, |n| n.addresses);
         if advert_cap > 65535 {
             return Err(Protocol::Capacity.into());
@@ -320,7 +255,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 maximum_addresses: 256,
             },
         )?;
-        // All fallible heap reservations precede the first actual socket bind.
+        // Reserve startup metadata before the first actual socket bind.
         let endpoint =
             Endpoint::bind_with_socket_policy(bind, tls, limits.backend, hard, &socket_policy)?;
         let local = endpoint.local_addr();
@@ -389,7 +324,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             advert_cap,
             advert_cursor: 0,
             rows,
-            loans,
+            links,
             clock,
             subscription: Some(subscription),
             revision: sample.revision,
@@ -409,17 +344,13 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             ready: false,
             ever_ready: false,
             restored: false,
-            profile,
             local_advertised: false,
             local_address_wire: 0,
             local_address_written: false,
             bound_event: false,
-            next_queue: 0,
-            next_flow: 0,
             next_send: 0,
             next_address: 0,
-            round: 0,
-            alarm: None,
+            alarm: alarm::Alarm::default(),
             retry: None,
             closing: false,
             closing_hard: None,
@@ -460,7 +391,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
     /// connection/FC/driver retirement is still pending. No authentication claim.
     #[must_use]
     pub fn metrics(&self) -> crate::metrics::Metrics {
-        crate::metrics::Metrics::owned(self.rows.iter().flatten().count())
+        crate::metrics::Metrics::owned(self.rows.len())
     }
     /// Actual aggregate native socket byte observations, never per-message delivery.
     pub fn statistics(&self) -> crate::socket::Statistics {
@@ -478,11 +409,6 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             .map(|i| i.min(self.hard))
             .ok_or_else(|| Protocol::Overflow.into())
     }
-    fn index(&self, q: u32) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|r| r.as_ref().is_some_and(|r| r.id == q))
-    }
     fn earliest(&self) -> Instant {
         let mut hard = if self.ever_ready {
             self.hard
@@ -499,32 +425,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         if let Some(t) = self.retry {
             hard = hard.min(t)
         }
-        for r in self.rows.iter().flatten() {
-            if !r.closing {
-                hard = hard.min(r.hard).min(r.idle);
-                if let Some(t) = r.input {
-                    hard = hard.min(t)
-                }
-            }
-            if let Some(t) = r.retire_hard {
-                hard = hard.min(t)
-            }
-            if let Some(s) = &r.send {
-                hard = hard.min(s.hard);
-            }
-            if let Some(i) = &r.incoming {
-                hard = hard.min(i.hard);
-            }
-        }
-        hard
-    }
-    fn poll_alarm(&mut self, cx: &mut Context<'_>, target: Instant) {
-        if self.alarm.as_ref().is_none_or(|s| s.deadline() != target) {
-            self.alarm = Some(Box::pin(tokio::time::sleep_until(target)))
-        }
-        if let Some(s) = &mut self.alarm {
-            let _ready = s.as_mut().poll(cx);
-        }
+        hard.min(self.rows.deadline())
     }
     fn sample(&mut self, cx: &mut Context<'_>) -> Result<u64, Fault> {
         match self
@@ -553,9 +454,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         use gnunet_pils_host::client::Progress as P;
         // A lost source cannot reconnect before old drivers and frame loans
         // actually retire. Native probes remain tied to the original bound.
-        if self.identity.source_lost()
-            && (self.rows.iter().any(Option::is_some) || !self.loans.available())
-        {
+        if self.identity.source_lost() && (!self.rows.is_empty() || !self.links.available()) {
             return Ok(false);
         }
         let mut refused = None;
@@ -759,55 +658,6 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         Ok(true)
     }
 
-    fn allocate_row(
-        &mut self,
-        connecting: endpoint::Connecting,
-        role: Role,
-        original: Option<Instant>,
-    ) -> Result<usize, Fault> {
-        let index = self
-            .rows
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Protocol::Capacity)?;
-        let id = self.next_queue.checked_add(1).ok_or(Protocol::Overflow)?;
-        let hard = self
-            .deadline(self.limits.operation)?
-            .min(original.unwrap_or(self.hard));
-        let idle = self.deadline(self.limits.idle)?;
-        self.rows[index] = Some(Row {
-            id,
-            mtu: match self.profile {
-                AddressProfile::Raw => gnunet_transport_quic::raw::ADVERTISED_MTU as u32,
-                AddressProfile::Http3 => gnunet_transport_quic::h3::ADVERTISED_MTU as u32,
-            },
-            network: self.scanner.classify(connecting.remote),
-            driver: connecting.driver,
-            connecting: Some(connecting.connecting),
-            link: None,
-            remote: connecting.remote,
-            role,
-            local: self.identity.selected().ok_or(Protocol::NotReady)?,
-            peer: match role {
-                Role::Initiator { expected } => Some(expected),
-                Role::Acceptor => None,
-            },
-            advertised: false,
-            queue_written: false,
-            admission: AdmissionCredit::Available,
-            down: false,
-            down_written: true,
-            closing: false,
-            retire_hard: None,
-            hard,
-            idle,
-            input: None,
-            send: None,
-            incoming: None,
-        });
-        self.next_queue = id;
-        Ok(index)
-    }
     fn command(&mut self, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Fault> {
         let Some(response) = self.ipc.frame()? else {
             return Ok(false);
@@ -818,7 +668,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 if !self.ipc.room(1, 8) {
                     return Ok(false);
                 }
-                if self.rows.iter().all(Option::is_some) {
+                if self.rows.is_full() {
                     self.ipc.enqueue(
                         Request::Created(request, false),
                         ipc::Role::Control,
@@ -828,14 +678,14 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                     return Ok(true);
                 }
                 let address = Address::decode(uri).and_then(|address| {
-                    (address.profile() == self.profile)
+                    (address.profile() == self.links.profile())
                         .then_some(address.socket())
                         .ok_or(Protocol::Unsupported)
                 });
                 let endpoint = self.endpoint.as_mut().ok_or(Protocol::Closed)?;
                 let connecting = address
                     .map_err(endpoint::Failure::from)
-                    .and_then(|remote| endpoint.dial(remote));
+                    .and_then(|remote| endpoint.dial(remote, || self.rows.reserve_slot()));
                 let connecting = match connecting {
                     Ok(c) => c,
                     Err(e) => {
@@ -852,7 +702,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                         return Ok(true);
                     }
                 };
-                self.allocate_row(
+                self.insert_connection(
                     connecting,
                     Role::Initiator { expected: peer },
                     Some(response_hard),
@@ -866,16 +716,10 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 self.ipc.release()?;
             }
             Response::Send(queue, mid, peer, _) => {
-                let index = self
-                    .rows
-                    .iter()
-                    .position(|r| r.as_ref().is_some_and(|r| r.id == queue));
-                let valid = index.is_some_and(|i| {
-                    self.rows[i]
-                        .as_ref()
-                        .is_some_and(|r| !r.closing && r.queue_written && r.peer == Some(peer))
-                });
-                if !valid {
+                let Some(change) = self.rows.queue_mut(queue).filter(|change| {
+                    let row = &change.row;
+                    !row.is_closing() && row.queue_written && row.peer() == Some(peer)
+                }) else {
                     let result = Request::Sent {
                         message_id: mid,
                         queue,
@@ -889,9 +733,8 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                         .enqueue(result, ipc::Role::Control, response_hard)?;
                     self.ipc.release()?;
                     return Ok(true);
-                }
-                let i = index.ok_or(Protocol::Stale)?;
-                let row = self.rows[i].as_mut().ok_or(Protocol::Stale)?;
+                };
+                let row = &mut *change.row;
                 if row.send.is_some() {
                     return Err(Protocol::Conflict.into());
                 }
@@ -903,25 +746,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 self.next_send = id.0;
             }
             Response::Received(flow, peer) => {
-                let i = self
-                    .rows
-                    .iter()
-                    .position(|r| {
-                        r.as_ref()
-                            .is_some_and(|r| r.incoming.as_ref().is_some_and(|d| d.id == flow))
-                    })
-                    .ok_or(Protocol::Stale)?;
-                let row = self.rows[i].as_mut().ok_or(Protocol::Stale)?;
-                let incoming = row.incoming.as_ref().ok_or(Protocol::Stale)?;
-                if incoming.peer != peer || !incoming.written {
-                    return Err(Protocol::Conflict.into());
-                }
-                row.link
-                    .as_mut()
-                    .ok_or(Protocol::Stale)?
-                    .release_frame(incoming.frame)?;
-                row.incoming = None;
-                row.input = None;
+                self.acknowledge_incoming(flow, peer)?;
                 self.ipc.release()?;
                 observe(Event::Received {
                     epoch: self.epoch,
@@ -949,11 +774,9 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             complete,
         });
         if let ipc::Role::Sent(q, mid) = role {
-            let i = self.index(q).ok_or(Protocol::Stale)?;
-            let send = self.rows[i]
-                .as_mut()
-                .and_then(|r| r.send.as_mut())
-                .ok_or(Protocol::Stale)?;
+            let change = self.rows.queue_mut(q).ok_or(Protocol::Stale)?;
+            let row = &mut *change.row;
+            let send = row.send.as_mut().ok_or(Protocol::Stale)?;
             if send.mid != mid {
                 return Err(Protocol::Stale.into());
             }
@@ -968,6 +791,33 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 bytes,
                 complete,
             });
+            if complete {
+                send.result_written = true;
+                if send.status == 1 {
+                    let id = send.id;
+                    self.links
+                        .get_mut(row.link().ok_or(Protocol::Stale)?)
+                        .ok_or(Protocol::Stale)?
+                        .take_accepted(id)?
+                }
+                if row.is_closing() {
+                    let send = row.send.take().ok_or(Protocol::Stale)?;
+                    self.sends_retired += 1;
+                    observe(Event::SendRetired {
+                        epoch: self.epoch,
+                        queue: q,
+                        message_id: send.mid,
+                        accepted: send.accepted,
+                        total: send.total,
+                        result_written: true,
+                        result_bytes: send.result_bytes,
+                        unknown: send.unknown,
+                    })
+                } else {
+                    row.request_application();
+                }
+            }
+            return Ok(());
         }
         if !complete {
             return Ok(());
@@ -990,58 +840,26 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 // ADD completes; its FIFO DELETE remains the current authority.
             }
             ipc::Role::Queue(q) => {
-                let i = self.index(q).ok_or(Protocol::Stale)?;
-                self.rows[i].as_mut().ok_or(Protocol::Stale)?.queue_written = true;
+                self.rows
+                    .queue_mut(q)
+                    .ok_or(Protocol::Stale)?
+                    .row
+                    .queue_written = true;
                 observe(Event::QueueWritten {
                     epoch: self.epoch,
                     queue: q,
                 });
             }
             ipc::Role::Incoming(flow) => {
-                let row = self
-                    .rows
-                    .iter_mut()
-                    .flatten()
-                    .find(|r| r.incoming.as_ref().is_some_and(|d| d.id == flow))
-                    .ok_or(Protocol::Stale)?;
-                row.incoming.as_mut().ok_or(Protocol::Stale)?.written = true;
+                self.rows.mark_incoming_written(flow)?;
                 observe(Event::IncomingWritten {
                     epoch: self.epoch,
                     flow_id: flow,
                 });
             }
-            ipc::Role::Sent(q, mid) => {
-                let i = self.index(q).ok_or(Protocol::Stale)?;
-                let row = self.rows[i].as_mut().ok_or(Protocol::Stale)?;
-                let send = row.send.as_mut().ok_or(Protocol::Stale)?;
-                if send.mid != mid {
-                    return Err(Protocol::Stale.into());
-                }
-                send.result_written = true;
-                if send.status == 1 {
-                    row.link
-                        .as_mut()
-                        .ok_or(Protocol::Stale)?
-                        .take_accepted(send.id)?
-                }
-                if row.closing {
-                    let send = row.send.take().ok_or(Protocol::Stale)?;
-                    self.sends_retired += 1;
-                    observe(Event::SendRetired {
-                        epoch: self.epoch,
-                        queue: q,
-                        message_id: send.mid,
-                        accepted: send.accepted,
-                        total: send.total,
-                        result_written: true,
-                        result_bytes: send.result_bytes,
-                        unknown: send.unknown,
-                    })
-                }
-            }
             ipc::Role::Credit(q) => {
-                let i = self.index(q).ok_or(Protocol::Stale)?;
-                let row = self.rows[i].as_mut().ok_or(Protocol::Stale)?;
+                let change = self.rows.queue_mut(q).ok_or(Protocol::Stale)?;
+                let row = &mut *change.row;
                 let send = row.send.as_ref().ok_or(Protocol::Stale)?;
                 if !send.result_written || !send.credit_queued {
                     return Err(Protocol::Conflict.into());
@@ -1049,243 +867,19 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 row.send = None;
             }
             ipc::Role::Available(q) => {
-                self.index(q).ok_or(Protocol::Stale)?;
+                self.rows.queue_mut(q).ok_or(Protocol::Stale)?;
             }
             ipc::Role::Down(q) => {
-                let i = self.index(q).ok_or(Protocol::Stale)?;
-                self.rows[i].as_mut().ok_or(Protocol::Stale)?.down_written = true
+                self.rows
+                    .queue_mut(q)
+                    .ok_or(Protocol::Stale)?
+                    .row
+                    .down_written = true
             }
             _ => {}
         }
         Ok(())
     }
-    fn poll_connections(
-        &mut self,
-        cx: &mut Context<'_>,
-        now: MonoInstant,
-        observe: &mut impl FnMut(Event<'id>),
-    ) -> Result<bool, Fault> {
-        let mut progress = false;
-        for _ in 0..self.rows.len() {
-            let i = self.round % self.rows.len();
-            self.round = (self.round + 1) % self.rows.len();
-            let Some(row) = self.rows[i].as_mut() else {
-                continue;
-            };
-            if row.closing {
-                continue;
-            }
-            let mut row_progress = false;
-            if let Some(connecting) = &mut row.connecting {
-                match Pin::new(connecting).poll(cx) {
-                    Poll::Pending => continue,
-                    Poll::Ready(Err(e)) => {
-                        observe(Event::Rejected(Fault::Connection(e)));
-                        self.retire_row(i, observe)?;
-                        progress = true;
-                        continue;
-                    }
-                    Poll::Ready(Ok(connection)) => {
-                        row.connecting = None;
-                        let options = application::Options {
-                            local: row.local,
-                            role: row.role,
-                            until: MonoInstant(micros(
-                                self.hard.saturating_duration_since(self.native_epoch),
-                            )?),
-                            hard: self.hard,
-                            limits: self.limits,
-                        };
-                        match Application::adopt(
-                            &connection,
-                            &self.epoch.owner.profile,
-                            now,
-                            &mut self.loans,
-                            i,
-                            options,
-                        ) {
-                            Ok(link) => {
-                                row.link = Some(link);
-                                row_progress = true
-                            }
-                            Err(error) => {
-                                connection.close(quinn::VarInt::from_u32(0), b"profile rejected");
-                                observe(Event::Rejected(error));
-                                self.retire_row(i, observe)?;
-                                progress = true;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-            let step = match row.link.as_mut().ok_or(Protocol::NotReady)?.poll(cx, now) {
-                Ok(s) => s,
-                Err(e) => {
-                    #[cfg(feature = "h3-profile")]
-                    if let Fault::Http3(error) = &e
-                        && let Some((id, known, total)) = error.send_unknown()
-                    {
-                        let send = row.send.as_mut().ok_or(Protocol::Stale)?;
-                        if send.id != id
-                            || send.total != total
-                            || known < send.accepted
-                            || known > total
-                        {
-                            return Err(Protocol::Conflict.into());
-                        }
-                        send.accepted = known;
-                        send.unknown = true;
-                    }
-                    observe(Event::Rejected(e));
-                    self.retire_row(i, observe)?;
-                    progress = true;
-                    continue;
-                }
-            };
-            match step {
-                raw::Step::Pending => {}
-                raw::Step::Frame => {
-                    // First observation only: repeated held availability must not
-                    // extend the original input/callback or inactivity budget.
-                    if row.input.is_none() && row.incoming.is_none() {
-                        row.input = Some(
-                            Instant::now()
-                                .checked_add(self.limits.operation)
-                                .ok_or(Protocol::Overflow)?
-                                .min(self.hard),
-                        );
-                        row_progress = true;
-                    }
-                }
-                raw::Step::Fin => {
-                    self.retire_row(i, observe)?;
-                    progress = true;
-                    continue;
-                }
-                raw::Step::Claim(peer) => {
-                    row.peer = Some(peer);
-                    row.input = None;
-                    row_progress = true
-                }
-                raw::Step::ProviderAccepted {
-                    id,
-                    bytes,
-                    complete,
-                } => {
-                    let send = row.send.as_mut().ok_or(Protocol::Stale)?;
-                    if send.id != id {
-                        return Err(Protocol::Stale.into());
-                    }
-                    send.accepted = send.accepted.checked_add(bytes).ok_or(Protocol::Overflow)?;
-                    if send.accepted > send.total || complete != (send.accepted == send.total) {
-                        return Err(Protocol::Conflict.into());
-                    }
-                    observe(Event::ProviderAccepted {
-                        epoch: self.epoch,
-                        queue: send.queue,
-                        message_id: send.mid,
-                        bytes,
-                        complete,
-                    });
-                    row_progress = true;
-                }
-                raw::Step::Activity { read } => {
-                    if read > 0 && row.input.is_none() {
-                        row.input = Some(
-                            Instant::now()
-                                .checked_add(self.limits.operation)
-                                .ok_or(Protocol::Overflow)?
-                                .min(self.hard),
-                        )
-                    }
-                    row_progress = true
-                }
-                raw::Step::StreamsReady => row_progress = true,
-                raw::Step::IdentityAccepted(bytes) => row_progress = bytes > 0,
-            }
-            progress |= row_progress;
-            if row_progress {
-                row.idle = Instant::now()
-                    .checked_add(self.limits.idle)
-                    .ok_or(Protocol::Overflow)?
-                    .min(self.hard)
-            }
-            if self.ready
-                && !row.advertised
-                && row.peer.is_some()
-                && row.link.as_ref().ok_or(Protocol::NotReady)?.may_send(now)?
-            {
-                let canonical = Address::new(self.profile, row.remote)?.canonical()?;
-                if self.ipc.room(1, 65 + canonical.as_bytes().len()) {
-                    let available = row.send.is_none();
-                    self.ipc.enqueue(
-                        Request::QueueSetup(
-                            queue(row, u64::from(available))?,
-                            canonical.as_bytes(),
-                        ),
-                        ipc::Role::Queue(row.id),
-                        row.hard,
-                    )?;
-                    row.advertised = true;
-                    row.admission = if available {
-                        AdmissionCredit::Available
-                    } else {
-                        AdmissionCredit::Withheld
-                    };
-                    row.hard = self.hard;
-                    observe(Event::Queue {
-                        epoch: self.epoch,
-                        queue: row.id,
-                        peer: row.peer.ok_or(Protocol::Stale)?,
-                        inbound: matches!(row.role, Role::Acceptor),
-                    });
-                    progress = true;
-                }
-            }
-            if self.ready
-                && row.advertised
-                && row.incoming.is_none()
-                && let Some(frame) = row.link.as_ref().ok_or(Protocol::NotReady)?.frame(now)?
-                && self.ipc.room(1, 88 + frame.bytes.len())
-            {
-                let next = self.next_flow.checked_add(1).ok_or(Protocol::Overflow)?;
-                let flow = next.to_be_bytes();
-                let peer = row.peer.ok_or(Protocol::Stale)?;
-                let hard = row
-                    .input
-                    .unwrap_or(
-                        Instant::now()
-                            .checked_add(self.limits.operation)
-                            .ok_or(Protocol::Overflow)?,
-                    )
-                    .min(self.hard);
-                self.ipc.enqueue(
-                    Request::Incoming {
-                        flow_control: true,
-                        flow_id: flow,
-                        validity: micros(self.limits.idle)?,
-                        peer,
-                        neighbour: peer,
-                        message: frame.bytes,
-                    },
-                    ipc::Role::Incoming(flow),
-                    hard,
-                )?;
-                row.incoming = Some(Incoming {
-                    id: flow,
-                    frame: frame.id,
-                    peer,
-                    written: false,
-                    hard,
-                });
-                self.next_flow = next;
-                progress = true;
-            }
-        }
-        Ok(progress)
-    }
-
     fn poll_inner(
         &mut self,
         cx: &mut Context<'_>,
@@ -1297,8 +891,10 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         }
         // Register immutable native alarms BEFORE any canonical clock/subscription IO.
         self.identity.guard_native()?;
-        let original = self.earliest();
-        self.poll_alarm(cx, original);
+        // Native bounds only change inside a normal turn. Its final minimum
+        // is still current when a later turn starts.
+        let original = self.alarm.native().unwrap_or_else(|| self.earliest());
+        self.alarm.poll_before_clock(cx, original);
         if Instant::now() >= self.hard
             || (!self.ever_ready && Instant::now() >= self.startup)
             || self.pils_input.is_some_and(|t| Instant::now() >= t)
@@ -1330,8 +926,8 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 progress = true
             }
         }
-        if !self.identity.retiring() {
-            progress |= self.maintenance(mono, observe)?;
+        if !self.identity.retiring() && !self.rows.is_empty() {
+            progress |= self.maintenance(Instant::now(), mono, observe)?;
         }
         progress |= self
             .endpoint
@@ -1386,7 +982,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 Request::Register {
                     characteristics: Characteristics::Reliable,
                     can_burst: false,
-                    prefix: match self.profile {
+                    prefix: match self.links.profile() {
                         AddressProfile::Raw => b"quic",
                         AddressProfile::Http3 => b"http3",
                     },
@@ -1404,6 +1000,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         if !self.ready && self.register_written && self.identity.selected().is_some() {
             self.ready = true;
             self.ever_ready = true;
+            self.rows.resume_publication();
             observe(Event::Ready {
                 epoch: self.epoch,
                 peer: self.identity.selected().ok_or(Protocol::NotReady)?,
@@ -1413,16 +1010,16 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         progress |= self.poll_nat(cx, observe)?;
         progress |= self.advertise_current(utc)?;
         if self.identity.selected().is_some() {
-            if self.rows.iter().any(Option::is_none) {
+            if !self.rows.is_full() {
                 match self
                     .endpoint
                     .as_mut()
                     .ok_or(Protocol::Closed)?
-                    .poll_accept(cx)
+                    .poll_accept(cx, || self.rows.reserve_slot())
                 {
                     Poll::Pending => {}
                     Poll::Ready(Ok(c)) => {
-                        self.allocate_row(c, Role::Acceptor, None)?;
+                        self.insert_connection(c, Role::Acceptor, None)?;
                         progress = true
                     }
                     Poll::Ready(Err(endpoint::Failure::Protocol(Protocol::Capacity))) => {
@@ -1445,9 +1042,8 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             && self.addresses_restored()?
             && self
                 .rows
-                .iter()
-                .flatten()
-                .filter(|row| !row.closing && row.peer.is_some() && row.link.is_some())
+                .values()
+                .filter(|row| !row.is_closing() && row.peer().is_some() && row.link().is_some())
                 .all(|row| row.queue_written)
         {
             self.restored = true;
@@ -1468,17 +1064,12 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 });
             }
         }
-        // A new earlier first-input/send/callback target is armed in this SAME poll.
-        let mut target = self.earliest();
+        let mut native = self.earliest();
         let remaining = Duration::from_micros(self.until.saturating_sub(utc));
-        target = target.min(
-            Instant::now()
-                .checked_add(remaining)
-                .ok_or(Protocol::Overflow)?,
-        );
-        if let Some(wait) = wait {
-            target = target.min(wait)
-        }
+        let canonical = Instant::now()
+            .checked_add(remaining)
+            .ok_or(Protocol::Overflow)?;
+        let requested = wait.map_or(canonical, |wait| canonical.min(wait));
         // Bounded allocation retry is needed only for retained RX with no provider
         // change waiter. Real queue-capacity changes also wake via original MQ IO.
         if !progress && self.ipc.frame()?.is_some() {
@@ -1487,9 +1078,9 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 .ok_or(Protocol::Overflow)?
                 .min(self.hard);
             self.retry = Some(self.retry.map_or(retry, |t| t.min(retry)));
-            target = target.min(retry)
+            native = native.min(retry)
         }
-        self.poll_alarm(cx, target);
+        self.alarm.finish_turn(cx, native, requested);
         if progress {
             return Poll::Ready(Ok(Progress::Activity));
         }
@@ -1519,14 +1110,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
     fn abort(&mut self, observe: &mut impl FnMut(Event<'id>)) {
         self.begin_close(observe);
         if let Some(endpoint) = self.endpoint.take() {
-            match endpoint.close() {
-                Ok(report) => self.backend_closed = Some(report),
-                Err(e) => {
-                    if self.cleanup_error.is_none() {
-                        self.cleanup_error = Some(e.into())
-                    }
-                }
-            }
+            self.backend_closed = Some(endpoint.close());
         }
         let mut cleanup = None;
         self.restore_loans(&mut cleanup);
@@ -1557,6 +1141,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 .min(self.hard),
         );
         self.ready = false;
+        self.rows.stop_application();
         self.ipc.close();
         let _old = self.pils.close();
         if let Some(nat) = &mut self.nat
@@ -1564,19 +1149,22 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         {
             observe(Event::NatEnded(end))
         }
-        for row in self.rows.iter_mut().flatten() {
-            row.closing = true;
-            drop(row.connecting.take());
-            if let Err(error) = capture_send(row)
+        let mut position = 0;
+        while let Some(mut edit) = self.rows.edit(position) {
+            position += 1;
+            if edit.take_incoming().is_some() {
+                self.incoming_lost += 1;
+            }
+            let row = &mut *edit.row;
+            row.begin_close(None);
+            let link = row.link().and_then(|slot| self.links.get_mut(slot));
+            if let Err(error) = capture_send(row, link.as_deref())
                 && self.cleanup_error.is_none()
             {
                 self.cleanup_error = Some(error)
             }
-            if let Some(link) = &mut row.link {
+            if let Some(link) = link {
                 link.close()
-            }
-            if row.incoming.take().is_some() {
-                self.incoming_lost += 1
             }
             if let Some(send) = row.send.take()
                 && !send.orphaned
@@ -1626,28 +1214,18 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             if endpoint.quiescent() {
                 return Poll::Ready(());
             }
-            self.poll_alarm(cx, grace);
+            self.alarm.poll_at(cx, grace);
             Poll::Pending
         })
         .await;
         let mut cleanup = self.cleanup_error.take();
-        let backend = match self.endpoint.take().map(Endpoint::close) {
-            None => self.backend_closed,
-            Some(Ok(r)) => {
-                self.backend_closed = Some(r);
-                Some(r)
-            }
-            Some(Err(e)) => {
-                if cleanup.is_none() {
-                    cleanup = Some(e.into())
-                }
-                None
-            }
-        };
+        if let Some(endpoint) = self.endpoint.take() {
+            self.backend_closed = Some(endpoint.close());
+        }
         self.restore_loans(&mut cleanup);
         self.closed = true;
         Closed {
-            backend,
+            backend: self.backend_closed,
             cleanup,
             incoming_lost: self.incoming_lost,
             sends_retired: self.sends_retired,
@@ -1659,32 +1237,21 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
     fn restore_loans(&mut self, cleanup: &mut Option<Fault>) {
         // Actual backend futures have completed/dropped BEFORE original application
         // handles and slabs can return to caller pools. No authenticated fact escapes.
-        for i in 0..self.rows.len() {
-            if let Some(row) = self.rows[i].take()
-                && let Some(link) = row.link
-            {
-                match link.recycle(&mut self.loans, i) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        if cleanup.is_none() {
-                            *cleanup = Some(e)
-                        }
-                    }
-                }
-            }
+        self.rows.clear();
+        if let Err(error) = self.links.recycle_all()
+            && cleanup.is_none()
+        {
+            *cleanup = Some(error);
         }
     }
 }
 impl Drop for Runtime<'_, '_, '_, '_, '_> {
     fn drop(&mut self) {
         self.begin_close(|_| {});
-        let mut cleanup = None;
-        if let Some(endpoint) = self.endpoint.take()
-            && let Err(e) = endpoint.close()
-        {
-            cleanup = Some(e.into())
+        if let Some(endpoint) = self.endpoint.take() {
+            let _backend = endpoint.close();
         }
-        self.restore_loans(&mut cleanup);
+        self.restore_loans(&mut None);
     }
 }
 fn micros(d: Duration) -> Result<u64, Protocol> {
@@ -1721,22 +1288,29 @@ fn socket_address(address: natwire::Address<'_>) -> Option<SocketAddr> {
         _ => None,
     }
 }
-fn queue(row: &Row<'_, '_, '_>, length: u64) -> Result<Queue, Protocol> {
+fn queue(row: &Row<'_>, length: u64) -> Result<Queue, Protocol> {
     Ok(Queue {
-        id: row.id,
-        peer: row.peer.ok_or(Protocol::NotReady)?,
+        id: row.id(),
+        peer: row.peer().ok_or(Protocol::NotReady)?,
         network: row.network,
         mtu: row.mtu,
         length,
         priority: 0,
-        status: u32::from(matches!(row.role, Role::Acceptor)),
+        status: u32::from(row.inbound()),
     })
 }
 
 // Actual leaf metadata is read before cancellation/drop. This observes old
 // provider facts only: it never manufactures a callback, write or new attempt.
-fn capture_send(row: &mut Row<'_, '_, '_>) -> Result<(), Fault> {
-    if let Some((id, known, total)) = row.link.as_ref().and_then(Application::pending_send) {
+fn capture_send<'id>(row: &mut Row<'id>, link: Option<&dyn Link<'id>>) -> Result<(), Fault> {
+    let Some(link) = link else {
+        return if row.link().is_none() {
+            Ok(())
+        } else {
+            Err(Protocol::Stale.into())
+        };
+    };
+    if let Some((id, known, total)) = link.pending_send() {
         let send = row.send.as_mut().ok_or(Protocol::Stale)?;
         if !matches!(send.submission, Submission::Native)
             || send.id != id
@@ -1748,11 +1322,7 @@ fn capture_send(row: &mut Row<'_, '_, '_>) -> Result<(), Fault> {
         }
         send.accepted = known;
     }
-    if let Some(id) = row
-        .link
-        .as_ref()
-        .and_then(Application::pending_send_unknown)
-    {
+    if let Some(id) = link.pending_send_unknown() {
         let send = row.send.as_mut().ok_or(Protocol::Stale)?;
         if send.id != id {
             return Err(Protocol::Stale.into());

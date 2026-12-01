@@ -4,10 +4,9 @@ use std::{
     future::poll_fn,
     io,
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
-    task::Poll,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, ReadBuf},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     runtime::Builder,
     time::Instant,
@@ -49,6 +48,7 @@ fn endpoint_matching_keeps_the_original_zone_and_ignores_flow_labels() {
     reason = "Ordinary private TCP loopback verifies exact bytes and independent half-close, without constructing any native flow"
 )]
 fn socket_upstream_keeps_bytes_after_write_half_close_and_canceled_read_wait() -> io::Result<()> {
+    const MAXIMUM: usize = 3;
     Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -69,11 +69,8 @@ fn socket_upstream_keeps_bytes_after_write_half_close_and_canceled_read_wait() -
             peer.read_to_end(&mut accepted).await?;
             assert_eq!(accepted, query);
 
-            let mut storage = [0; 3];
-            let mut read_wait = Box::pin(poll_fn(|cx| {
-                let mut buffer = ReadBuf::new(&mut storage);
-                upstream.poll_read(cx, &mut buffer)
-            }));
+            let mut read_wait =
+                Box::pin(poll_fn(|cx| upstream.poll_chunk(cx, MAXIMUM, |_| Ok(()))));
             assert!(
                 std::future::Future::poll(
                     read_wait.as_mut(),
@@ -87,18 +84,17 @@ fn socket_upstream_keeps_bytes_after_write_half_close_and_canceled_read_wait() -
             peer.shutdown().await?;
             let mut received = Vec::new();
             loop {
-                let count = poll_fn(|cx| {
-                    let mut buffer = ReadBuf::new(&mut storage);
-                    match upstream.poll_read(cx, &mut buffer) {
-                        Poll::Ready(result) => Poll::Ready(result.map(|()| buffer.filled().len())),
-                        Poll::Pending => Poll::Pending,
-                    }
+                let has_data = poll_fn(|cx| {
+                    upstream.poll_chunk(cx, MAXIMUM, |chunk| {
+                        assert!(chunk.len() <= MAXIMUM, "received an oversized TCP chunk");
+                        received.extend_from_slice(chunk);
+                        Ok(!chunk.is_empty())
+                    })
                 })
                 .await?;
-                if count == 0 {
+                if !has_data {
                     break;
                 }
-                received.extend_from_slice(&storage[..count]);
             }
             assert_eq!(received, response);
             upstream.close();

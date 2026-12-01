@@ -2,7 +2,7 @@
 //! connection. No background task, self-borrowing future, protocol retry or
 //! authenticated peer constructor is hidden in this owner.
 use crate::raw::{SendId, Step};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use gnunet_transport_quic::{Instance, Role, Stream, h3 as profile};
 use gnunet_types::{Error as Protocol, MonoInstant};
 use std::{
@@ -17,6 +17,17 @@ use std::{
 use tokio::time::{Instant, Sleep};
 use zeroize::Zeroizing;
 
+mod deadline;
+mod headers;
+mod receive;
+mod requests;
+#[cfg(all(test, feature = "fresh-tls"))]
+mod tests;
+use deadline::{Bounds, Deadline};
+use headers::{Target, check_trailers, response, with_request_headers, with_response_headers};
+use receive::Receive;
+use requests::Requests;
+
 type Backend = h3_quinn::Connection;
 type Sender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 type ClientDriver = h3::client::Connection<Backend, Bytes>;
@@ -30,6 +41,7 @@ type ServerReceive = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
 type ServerSend = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type Task<T> = Pin<Box<dyn Future<Output = Result<T, Failure>> + 'static>>;
 type AcceptTask = Pin<Box<dyn Future<Output = Accepted> + 'static>>;
+type CloseTask = Pin<Box<dyn Future<Output = quinn::ConnectionError> + 'static>>;
 // Keep our original immutable payload allocation erased even when h3/Quinn
 // retain Bytes slices/clones after a local future completes or is cancelled.
 // This does not make claims about independent copies in the mature backend.
@@ -184,30 +196,35 @@ struct Accepted {
     server: ServerDriver,
     request: Result<Option<Resolver>, h3::error::ConnectionError>,
 }
+struct Client {
+    driver: ClientDriver,
+    sender: Sender,
+    target: Target,
+}
 enum Built {
-    Client(ClientDriver, Sender),
+    Client(Client),
     Server(ServerDriver),
+}
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Keep the idle driver inline; the pending accept future takes ownership of it while waiting"
+)]
+enum Server {
+    Accepting(AcceptTask),
+    Waiting {
+        driver: ServerDriver,
+        closed: Option<CloseTask>,
+    },
 }
 enum Mode {
     Build(Task<Built>),
-    Client {
-        driver: ClientDriver,
-        sender: Sender,
-    },
-    Server {
-        idle: Option<ServerDriver>,
-        accepting: Option<AcceptTask>,
-    },
+    Client(Client),
+    Server(Server),
 }
-enum Receive {
-    Opening(Task<ClientRequest>),
-    Resolving(Task<(http::Request<()>, ServerRequest)>),
-    Response(Task<(http::Response<()>, ClientReceive)>),
-    Client(ClientReceive),
-    Server(ServerReceive),
-    ClientTrailers(Task<(Option<http::HeaderMap>, ClientReceive)>),
-    ServerTrailers(Task<(Option<http::HeaderMap>, ServerReceive)>),
-    Done,
+enum ModeStep {
+    Waiting,
+    Built,
+    Advanced,
 }
 #[expect(
     clippy::large_enum_variant,
@@ -222,66 +239,55 @@ enum Send {
 struct Row<'id> {
     token: Option<Stream<'id>>,
     kind: Option<profile::Kind>,
-    until: MonoInstant,
-    hard: Instant,
-    ordinary_hard: Instant,
-    terminal_hard: Instant,
+    bounds: Bounds,
     response_body: usize,
-    alarm: Pin<Box<Sleep>>,
-    alarm_at: Instant,
     receive: Receive,
     send: Send,
     outgoing: Option<Bytes>,
     marks: Option<Rc<Acceptance>>,
-    body_done: bool,
-    consumed: bool,
 }
 impl Row<'_> {
-    fn expired(&mut self, cx: &mut Context<'_>, now: MonoInstant, role: Role) -> bool {
-        let server_request_get = role == Role::Acceptor && self.kind == Some(profile::Kind::Get);
-        let server_get = server_request_get && self.body_done && self.consumed;
+    fn hard(&self) -> Instant {
+        match self.kind {
+            Some(profile::Kind::Get) => self.bounds.terminal,
+            _ => self.bounds.ordinary,
+        }
+    }
+
+    fn deadline(&self, role: Role) -> Deadline {
+        if role != Role::Acceptor || self.kind != Some(profile::Kind::Get) {
+            return Deadline::Work(self.hard());
+        }
         let body_accepted = self.response_body == 0
             || self
                 .marks
                 .as_ref()
                 .is_some_and(|marks| marks.known.get() == self.response_body);
-        let waiting = server_get && matches!(self.send, Send::Server(_));
-        let wait_phase = server_request_get && (!self.body_done || waiting || !body_accepted);
-        // Both targets were captured once at original request admission. An
-        // idle empty GET needs its wait wake before its later 204 terminal hard;
-        // otherwise no network event need arrive in time to actually write204.
-        let target = if wait_phase {
-            self.ordinary_hard
+        if !self.receive.body_done() || !body_accepted {
+            Deadline::Work(self.bounds.ordinary)
+        } else if matches!(self.receive, Receive::Ready) {
+            Deadline::Work(self.bounds.terminal)
+        } else if matches!(self.send, Send::Server(_)) {
+            Deadline::EmptyResponse {
+                wait: self.bounds.ordinary,
+                hard: self.bounds.terminal,
+            }
         } else {
-            self.hard
-        };
-        if self.alarm_at != target {
-            self.alarm.as_mut().reset(target);
-            self.alarm_at = target;
+            Deadline::FinishingResponse(self.bounds.terminal)
         }
-        let native_wait_expired = wait_phase && Instant::now() >= self.ordinary_hard;
-        // If native wait elapsed while caller logical time has not reached its
-        // original waitUntil, do not invent a later sample to authorize204.
-        let expired = (now.0 >= self.until.0 && !(server_get && body_accepted))
-            || (native_wait_expired && (!waiting || now.0 < self.until.0))
-            || Instant::now() >= self.hard;
-        let _actual_alarm = self.alarm.as_mut().poll(cx);
-        expired
     }
 }
-/// One actual h3 connection and a fixed number of caller body slots. There is
+/// One actual h3 connection with a bounded receive loan. There is
 /// one original application SEND debt; completed body acceptance does not erase
 /// it until the parent actually records its original MQ Sent acknowledgement.
 pub(crate) struct Link<'id, 'slots, 'buf> {
     connection: quinn::Connection,
     profile: Option<profile::Session<'id, 'slots, 'buf>>,
     options: Options,
-    authority: String,
     mode: Option<Mode>,
-    rows: Vec<Option<Row<'id>>>,
+    requests: Requests<Row<'id>>,
     cursor: usize,
-    requests: u64,
-    source_alarm: Pin<Box<Sleep>>,
+    alarm: Pin<Box<Sleep>>,
     tx: Option<Sending>,
     identity: Rc<Acceptance>,
     identity_opened: bool,
@@ -296,7 +302,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         connection: &quinn::Connection,
         instance: &'id Instance,
         now: MonoInstant,
-        loan: &mut Option<&'slots mut [profile::Slot<'id, 'buf>]>,
+        loan: &mut Option<profile::SlotLoan<'id, 'slots, 'buf>>,
         options: Options,
     ) -> Result<Self, Failure> {
         if tokio::runtime::Handle::try_current().is_err() {
@@ -330,7 +336,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         if Instant::now().checked_add(doubled).is_none() {
             return Err(Protocol::Overflow.into());
         }
-        let capacity = loan.as_ref().ok_or(Protocol::InvalidInput)?.len();
+        let capacity = loan.as_ref().ok_or(Protocol::InvalidInput)?.capacity();
         if capacity
             < options
                 .profile
@@ -354,28 +360,31 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         if options.max_requests < minimum {
             return Err(Protocol::InvalidInput.into());
         }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(capacity)
-            .map_err(|_| Protocol::Capacity)?;
-        rows.resize_with(capacity, || None);
+        let requests = Requests::new(capacity, options.max_requests)?;
         let handshake = connection.handshake_data().ok_or(Protocol::NotReady)?;
         let handshake = handshake
             .downcast::<crate::quic_tls::HandshakeData>()
             .map_err(|_| Protocol::Unsupported)?;
         let alpn = handshake.protocol.as_deref().ok_or(Protocol::Unsupported)?;
-        let authority = connection.remote_address().to_string();
         // Validate all configuration/caller storage before taking the slot loan.
         let conn = h3_quinn::Connection::new(connection.clone());
         let header_bytes = options.profile.limits.header_bytes as u64;
         let mode = match options.profile.role {
-            Role::Initiator { .. } => Mode::Build(Box::pin(async move {
-                let mut builder = h3::client::builder();
-                builder
-                    .max_field_section_size(header_bytes)
-                    .send_grease(false);
-                let (driver, sender) = builder.build::<_, _, Bytes>(conn).await?;
-                Ok(Built::Client(driver, sender))
-            })),
+            Role::Initiator { .. } => {
+                let target = Target::new(connection.remote_address())?;
+                Mode::Build(Box::pin(async move {
+                    let mut builder = h3::client::builder();
+                    builder
+                        .max_field_section_size(header_bytes)
+                        .send_grease(false);
+                    let (driver, sender) = builder.build::<_, _, Bytes>(conn).await?;
+                    Ok(Built::Client(Client {
+                        driver,
+                        sender,
+                        target,
+                    }))
+                }))
+            }
             Role::Acceptor => Mode::Build(Box::pin(async move {
                 let mut builder = h3::server::builder();
                 builder
@@ -384,19 +393,17 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                 Ok(Built::Server(builder.build::<_, Bytes>(conn).await?))
             })),
         };
-        let source_alarm = Box::pin(tokio::time::sleep_until(options.hard));
+        let alarm = Box::pin(tokio::time::sleep_until(options.hard));
         let identity = Rc::new(Acceptance::default());
         let session = profile::Session::new_in(instance, now, alpn, loan, options.profile)?;
         Ok(Self {
             connection: connection.clone(),
             profile: Some(session),
             options,
-            authority,
             mode: Some(mode),
-            rows,
+            requests,
             cursor: 0,
-            requests: 0,
-            source_alarm,
+            alarm,
             tx: None,
             identity,
             identity_opened: false,
@@ -430,14 +437,14 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
     pub(crate) fn send_capacity(&self, now: MonoInstant) -> Result<bool, Failure> {
         Ok(self.may_send(now)?
             && self.tx.is_none()
-            && (matches!(self.options.profile.role, Role::Acceptor) || self.free().is_some()))
+            && (matches!(self.options.profile.role, Role::Acceptor) || self.requests.has_slot()))
     }
     fn bounds(
         &self,
         now: MonoInstant,
         hard: Option<Instant>,
         long: bool,
-    ) -> Result<(MonoInstant, Instant, Instant), Failure> {
+    ) -> Result<Bounds, Failure> {
         let first = Instant::now();
         let duration = self.options.request_timeout;
         let total = duration.checked_mul(2).ok_or(Protocol::Overflow)?;
@@ -466,18 +473,11 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         if now.0 >= until.0 || Instant::now() >= ordinary {
             return Err(Protocol::Deadline.into());
         }
-        Ok((until, ordinary, terminal))
-    }
-    fn admit_number(&mut self) -> Result<(), Failure> {
-        let next = self.requests.checked_add(1).ok_or(Protocol::Overflow)?;
-        if next > self.options.max_requests {
-            return Err(Protocol::Capacity.into());
-        }
-        self.requests = next;
-        Ok(())
-    }
-    fn free(&self) -> Option<usize> {
-        self.rows.iter().position(Option::is_none)
+        Ok(Bounds {
+            until,
+            ordinary,
+            terminal,
+        })
     }
     pub(crate) fn queue(
         &mut self,
@@ -502,18 +502,16 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
             return Err(Protocol::TooLarge.into());
         }
         let client = matches!(self.options.profile.role, Role::Initiator { .. });
-        let vacant = if client {
-            Some(self.free().ok_or(Protocol::Capacity)?)
-        } else {
-            None
-        };
-        let (until, hard, terminal_hard) = self.bounds(now, Some(hard), false)?;
-        let request = if client {
-            Some(request(
-                profile::Kind::MessagePost,
-                &self.authority,
-                bytes.len(),
-            )?)
+        if client && !self.requests.has_slot() {
+            return Err(Protocol::Capacity.into());
+        }
+        let bounds = self.bounds(now, Some(hard), false)?;
+        let outbound = if client {
+            let Some(Mode::Client(Client { sender, target, .. })) = &self.mode else {
+                return Err(Protocol::NotReady.into());
+            };
+            let request = target.request(profile::Kind::MessagePost, bytes.len())?;
+            Some((sender.clone(), request))
         } else {
             None
         };
@@ -522,37 +520,24 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         let total = bytes.len();
         let owned = Bytes::from_owner(Erased(bytes));
         let marks = Rc::new(Acceptance::default());
-        if let (Some(index), Some(request)) = (vacant, request) {
-            let sender = match self.mode.as_ref() {
-                Some(Mode::Client { sender, .. }) => sender.clone(),
-                _ => return Err(Protocol::NotReady.into()),
-            };
-            self.admit_number()?;
-            let mut sender = sender;
-            self.rows[index] = Some(Row {
+        if let Some((mut sender, request)) = outbound {
+            self.requests.reserve()?.insert(Row {
                 token: None,
                 kind: Some(profile::Kind::MessagePost),
-                until,
-                hard,
-                ordinary_hard: hard,
-                terminal_hard,
+                bounds,
                 response_body: 0,
-                alarm: Box::pin(tokio::time::sleep_until(hard)),
-                alarm_at: hard,
                 receive: Receive::Opening(Box::pin(async move {
                     Ok(sender.send_request(request).await?)
                 })),
                 send: Send::None,
                 outgoing: Some(owned),
                 marks: Some(marks.clone()),
-                body_done: false,
-                consumed: false,
             });
             self.tx = Some(Sending {
                 id,
                 body: None,
                 total,
-                hard,
+                hard: bounds.ordinary,
                 marks,
                 reported: false,
             });
@@ -561,7 +546,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                 id,
                 body: Some(owned),
                 total,
-                hard,
+                hard: bounds.ordinary,
                 marks,
                 reported: false,
             });
@@ -602,9 +587,8 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         }
         let session = self.profile.as_ref().ok_or(Protocol::Closed)?;
         session.check_live(now)?;
-        for row in self.rows.iter().flatten() {
-            if row.body_done
-                && !row.consumed
+        for row in self.requests.values() {
+            if matches!(row.receive, Receive::Ready)
                 && let Some(token) = row.token
             {
                 match session.delivery(token, now) {
@@ -625,12 +609,11 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
     /// cleanup works without clock, including after physical close was requested.
     pub(crate) fn release_frame(&mut self, id: FrameId<'id>) -> Result<usize, Failure> {
         let row = self
-            .rows
-            .iter_mut()
-            .flatten()
+            .requests
+            .values_mut()
             .find(|row| row.token == Some(id.0))
             .ok_or(Protocol::Stale)?;
-        if !row.body_done || row.consumed {
+        if !matches!(row.receive, Receive::Ready) {
             return Err(Protocol::NotReady.into());
         }
         let n = if self.closed {
@@ -641,7 +624,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                 .ok_or(Protocol::Closed)?
                 .consume(id.0)?
         };
-        row.consumed = true;
+        row.receive = Receive::Consumed;
         Ok(n)
     }
     fn unknown(&self, cause: Failure) -> Failure {
@@ -702,6 +685,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                 }
             }
             Ok(step) => {
+                self.arm_alarm(cx);
                 if let Some(actual) = self.acceptance() {
                     return Ok(actual);
                 }
@@ -712,11 +696,31 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
             }
         }
     }
+    fn arm_alarm(&mut self, cx: &mut Context<'_>) {
+        let mut next = self.options.hard;
+        if let Some(sending) = &self.tx
+            && sending.marks.known.get() < sending.total
+        {
+            next = next.min(sending.hard);
+        }
+        let role = self.options.profile.role;
+        next = self
+            .requests
+            .values()
+            .fold(next, |next, row| next.min(row.deadline(role).wake_at()));
+        if next != self.alarm.deadline() {
+            self.alarm.as_mut().reset(next);
+            // The new target can elapse in the turn that first observed it.
+            if self.alarm.as_mut().poll(cx).is_ready() {
+                cx.waker().wake_by_ref();
+            }
+        }
+    }
     fn poll_inner(&mut self, cx: &mut Context<'_>, now: MonoInstant) -> Result<Step, Failure> {
         if Instant::now() >= self.options.hard {
             return Err(self.unknown(Protocol::Deadline.into()));
         }
-        let _source = self.source_alarm.as_mut().poll(cx);
+        let _wake = self.alarm.as_mut().poll(cx);
         if let Some(error) = self.connection.close_reason() {
             return Err(self.unknown(Failure::Connection(error)));
         }
@@ -736,131 +740,149 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         {
             return Ok(Step::Claim(peer));
         }
-        if self.poll_mode(cx, now)? {
-            return Ok(Step::StreamsReady);
-        }
+        let advanced = match self.poll_mode(cx, now)? {
+            ModeStep::Waiting => false,
+            ModeStep::Built => return Ok(Step::StreamsReady),
+            ModeStep::Advanced => true,
+        };
         let scheduled = self.start_client(now)? || self.start_server_response(now)?;
-        for _ in 0..self.rows.len() {
-            let index = self.cursor % self.rows.len();
+        let mut frame = false;
+        let extent = self.requests.extent();
+        for _ in 0..extent {
+            let index = self.cursor % extent;
             self.cursor = self.cursor.wrapping_add(1);
-            if self.rows[index].is_some()
+            if self.requests.get(index).is_some()
                 && let Some(step) = self.poll_row(index, cx, now)?
             {
-                return Ok(step);
+                // A body held for TRANSPORT does not prevent other HTTP
+                // streams from registering readiness on this connection.
+                if matches!(step, Step::Frame) {
+                    frame = true;
+                } else {
+                    return Ok(step);
+                }
             }
         }
-        if scheduled {
+        if self.fin && self.requests.is_empty() {
+            return Ok(Step::Fin);
+        }
+        if scheduled || advanced {
             return Ok(Step::Activity { read: 0 });
         }
-        if self.fin && self.rows.iter().all(Option::is_none) {
-            return Ok(Step::Fin);
+        if frame {
+            return Ok(Step::Frame);
         }
         Ok(Step::Pending)
     }
-    fn poll_mode(&mut self, cx: &mut Context<'_>, now: MonoInstant) -> Result<bool, Failure> {
+    fn poll_mode(&mut self, cx: &mut Context<'_>, now: MonoInstant) -> Result<ModeStep, Failure> {
         if Instant::now() >= self.options.hard {
             return Err(Protocol::Deadline.into());
         }
         let mut built = None;
         if let Some(Mode::Build(future)) = &mut self.mode {
             match future.as_mut().poll(cx) {
-                Poll::Pending => return Ok(false),
+                Poll::Pending => return Ok(ModeStep::Waiting),
                 Poll::Ready(result) => built = Some(result?),
             }
         }
         if let Some(built) = built {
             self.mode = Some(match built {
-                Built::Client(driver, sender) => Mode::Client { driver, sender },
-                Built::Server(server) => Mode::Server {
-                    idle: Some(server),
-                    accepting: None,
-                },
+                Built::Client(client) => Mode::Client(client),
+                Built::Server(driver) => Mode::Server(Server::Waiting {
+                    driver,
+                    closed: None,
+                }),
             });
-            return Ok(true);
+            return Ok(ModeStep::Built);
         }
-        let vacant = self.free();
-        let mut accepted = None;
-        match self.mode.as_mut().ok_or(Protocol::NotReady)? {
-            Mode::Client { driver, .. } => {
+        if !self.fin
+            && self.requests.has_slot()
+            && matches!(self.mode, Some(Mode::Server(Server::Waiting { .. })))
+        {
+            let Some(Mode::Server(Server::Waiting { mut driver, .. })) = self.mode.take() else {
+                return Err(Protocol::Conflict.into());
+            };
+            self.mode = Some(Mode::Server(Server::Accepting(Box::pin(async move {
+                let request = driver.accept().await;
+                Accepted {
+                    server: driver,
+                    request,
+                }
+            }))));
+        }
+        let accepted = match self.mode.as_mut().ok_or(Protocol::NotReady)? {
+            Mode::Client(Client { driver, .. }) => {
                 if let Poll::Ready(error) = driver.poll_close(cx) {
                     return Err(Failure::Http3Connection(error));
                 }
+                None
             }
-            Mode::Server { idle, accepting } => {
-                if accepting.is_none()
-                    && vacant.is_some()
-                    && let Some(mut server) = idle.take()
-                {
-                    *accepting = Some(Box::pin(async move {
-                        let request = server.accept().await;
-                        Accepted { server, request }
-                    }));
+            Mode::Server(Server::Accepting(future)) => match future.as_mut().poll(cx) {
+                Poll::Pending => None,
+                Poll::Ready(value) => Some(value),
+            },
+            Mode::Server(Server::Waiting { closed, .. }) => {
+                // With every request slot occupied there is no accept waiter.
+                // Finished bodies waiting for FC may have no stream waiter either.
+                let closed = closed.get_or_insert_with(|| {
+                    let connection = self.connection.clone();
+                    Box::pin(async move { connection.closed().await })
+                });
+                if let Poll::Ready(error) = closed.as_mut().poll(cx) {
+                    return Err(self.unknown(Failure::Connection(error)));
                 }
-                if let Some(future) = accepting {
-                    match future.as_mut().poll(cx) {
-                        Poll::Pending => {}
-                        Poll::Ready(value) => accepted = Some(value),
-                    }
-                }
+                None
             }
-            Mode::Build(_) => {}
-        }
+            Mode::Build(_) => None,
+        };
         if let Some(Accepted { server, request }) = accepted {
             let request = request.map_err(|error| {
                 close_failure(&self.connection, Failure::Http3Connection(error))
             })?;
-            if let Some(Mode::Server { idle, accepting }) = &mut self.mode {
-                *accepting = None;
-                *idle = Some(server);
-            }
+            self.mode = Some(Mode::Server(Server::Waiting {
+                driver: server,
+                closed: None,
+            }));
             let Some(resolver) = request else {
                 self.fin = true;
-                return Ok(false);
+                return Ok(ModeStep::Advanced);
             };
-            let index =
-                vacant.ok_or_else(|| close_failure(&self.connection, Protocol::Capacity.into()))?;
-            let (until, hard, terminal_hard) = self
+            let bounds = self
                 .bounds(now, None, true)
                 .map_err(|error| close_failure(&self.connection, error))?;
-            self.admit_number()
-                .map_err(|error| close_failure(&self.connection, error))?;
-            self.rows[index] = Some(Row {
+            let admission = self
+                .requests
+                .reserve()
+                .map_err(|error| close_failure(&self.connection, error.into()))?;
+            admission.insert(Row {
                 token: None,
                 kind: None,
-                until,
-                hard,
-                ordinary_hard: hard,
-                terminal_hard,
+                bounds,
                 response_body: 0,
-                alarm: Box::pin(tokio::time::sleep_until(hard)),
-                alarm_at: hard,
                 receive: Receive::Resolving(Box::pin(async move {
                     Ok(resolver.resolve_request().await?)
                 })),
                 send: Send::None,
                 outgoing: None,
                 marks: None,
-                body_done: false,
-                consumed: false,
             });
+            // The accept future completed, so the next turn must register a
+            // new accept even if resolving this request is already blocked.
+            return Ok(ModeStep::Advanced);
         }
-        Ok(false)
+        Ok(ModeStep::Waiting)
     }
     fn start_client(&mut self, now: MonoInstant) -> Result<bool, Failure> {
-        if self.fin {
+        if self.fin || !self.requests.has_slot() {
             return Ok(false);
         }
-        let Some(index) = self.free() else {
-            return Ok(false);
-        };
-        let Some(Mode::Client { sender, .. }) = &self.mode else {
+        let Some(Mode::Client(Client { sender, target, .. })) = &self.mode else {
             return Ok(false);
         };
         let kind = if !self.identity_opened {
             if self
-                .rows
-                .iter()
-                .flatten()
+                .requests
+                .values()
                 .any(|row| row.kind == Some(profile::Kind::IdentityPost))
             {
                 return Ok(false);
@@ -871,9 +893,8 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                 return Ok(false);
             }
             let polls = self
-                .rows
-                .iter()
-                .flatten()
+                .requests
+                .values()
                 .filter(|row| row.kind == Some(profile::Kind::Get))
                 .count();
             if polls >= self.options.profile.limits.polls {
@@ -887,35 +908,21 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         } else {
             None
         };
-        let request = request(kind, &self.authority, body.as_ref().map_or(0, Bytes::len))?;
-        let (until, ordinary_hard, terminal_hard) =
-            self.bounds(now, None, kind == profile::Kind::Get)?;
-        let hard = if kind == profile::Kind::Get {
-            terminal_hard
-        } else {
-            ordinary_hard
-        };
-        self.admit_number()?;
+        let request = target.request(kind, body.as_ref().map_or(0, Bytes::len))?;
+        let bounds = self.bounds(now, None, kind == profile::Kind::Get)?;
         // Never open GETs until the actual identity POST has returned stream0;
         // a merely polled send_request future is not a stream-id assignment.
-        self.rows[index] = Some(Row {
+        self.requests.reserve()?.insert(Row {
             token: None,
             kind: Some(kind),
-            until,
-            hard,
-            ordinary_hard,
-            terminal_hard,
+            bounds,
             response_body: 0,
-            alarm: Box::pin(tokio::time::sleep_until(hard)),
-            alarm_at: hard,
             receive: Receive::Opening(Box::pin(
                 async move { Ok(sender.send_request(request).await?) },
             )),
             send: Send::None,
             outgoing: body,
             marks: (kind == profile::Kind::IdentityPost).then(|| self.identity.clone()),
-            body_done: false,
-            consumed: false,
         });
         Ok(true)
     }
@@ -933,26 +940,22 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         } else {
             None
         };
-        let index = if let Some(token) = poll {
-            self.rows
-                .iter()
-                .position(|row| row.as_ref().is_some_and(|row| row.token == Some(token)))
+        let row = if let Some(token) = poll {
+            self.requests
+                .values_mut()
+                .find(|row| row.token == Some(token))
         } else {
-            self.rows.iter().position(|row| {
-                row.as_ref().is_some_and(|row| {
-                    row.body_done
-                        && row.consumed
-                        && matches!(row.send, Send::Server(_))
-                        && (row.kind != Some(profile::Kind::Get) || now.0 >= row.until.0)
-                })
+            self.requests.values_mut().find(|row| {
+                matches!(row.receive, Receive::Consumed)
+                    && matches!(row.send, Send::Server(_))
+                    && (row.kind != Some(profile::Kind::Get) || now >= row.bounds.until)
             })
         };
-        let Some(index) = index else {
+        let Some(row) = row else {
             return Ok(false);
         };
-        let row = self.rows[index].as_mut().ok_or(Protocol::Stale)?;
         let token = row.token.ok_or(Protocol::Stale)?;
-        let attach = has_tx && now.0 < row.until.0;
+        let attach = has_tx && now < row.bounds.until;
         let body = if attach {
             self.tx
                 .as_ref()
@@ -979,10 +982,11 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         };
         row.response_body = body.as_ref().map_or(0, Bytes::len);
         row.marks = marks.clone();
+        let hard = row.hard();
         let body_hard = if row.kind == Some(profile::Kind::Get) && row.response_body > 0 {
-            row.ordinary_hard
+            row.bounds.ordinary
         } else {
-            row.hard
+            hard
         };
         row.send = Send::Writing(write_server(
             send,
@@ -990,7 +994,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
             body,
             marks,
             body_hard,
-            row.hard,
+            hard,
             self.connection.clone(),
         ));
         Ok(true)
@@ -1001,8 +1005,11 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         cx: &mut Context<'_>,
         now: MonoInstant,
     ) -> Result<Option<Step>, Failure> {
-        let row = self.rows[index].as_mut().ok_or(Protocol::Stale)?;
-        if row.expired(cx, now, self.options.profile.role) {
+        let row = self.requests.get_mut(index).ok_or(Protocol::Stale)?;
+        if row
+            .deadline(self.options.profile.role)
+            .expired(Instant::now(), now, row.bounds.until)
+        {
             return Err(send_error(
                 Protocol::Deadline.into(),
                 self.tx.as_ref(),
@@ -1041,11 +1048,11 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
             Client(ClientRequest),
             Server(http::Request<()>, ServerRequest),
             Response(http::Response<()>, ClientReceive),
-            ClientTrailers(Option<http::HeaderMap>, ClientReceive),
-            ServerTrailers(Option<http::HeaderMap>, ServerReceive),
+            Trailers(Option<http::HeaderMap>),
         }
-        let row = self.rows[index].as_mut().ok_or(Protocol::Stale)?;
-        if Instant::now() >= self.options.hard || Instant::now() >= row.hard {
+        let row = self.requests.get_mut(index).ok_or(Protocol::Stale)?;
+        let hard = row.hard();
+        if Instant::now() >= self.options.hard || Instant::now() >= hard {
             return Err(Protocol::Deadline.into());
         }
         let head = match &mut row.receive {
@@ -1074,18 +1081,12 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                 }
                 Poll::Pending => None,
             },
-            Receive::ClientTrailers(future) => match future.as_mut().poll(cx) {
-                Poll::Ready(result) => {
-                    let (head, stream) = result?;
-                    Some(Head::ClientTrailers(head, stream))
-                }
+            Receive::ClientTrailers(stream) => match stream.poll_recv_trailers(cx)? {
+                Poll::Ready(trailers) => Some(Head::Trailers(trailers)),
                 Poll::Pending => None,
             },
-            Receive::ServerTrailers(future) => match future.as_mut().poll(cx) {
-                Poll::Ready(result) => {
-                    let (head, stream) = result?;
-                    Some(Head::ServerTrailers(head, stream))
-                }
+            Receive::ServerTrailers(stream) => match stream.poll_recv_trailers(cx)? {
+                Poll::Ready(trailers) => Some(Head::Trailers(trailers)),
                 Poll::Pending => None,
             },
             _ => None,
@@ -1094,7 +1095,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         if let Some(head) = head {
             // Resolve/header completion cannot extend the original phase's
             // native budget. Close before this local owned handle may drop.
-            if Instant::now() >= row.hard || Instant::now() >= self.options.hard {
+            if Instant::now() >= hard || Instant::now() >= self.options.hard {
                 self.connection.close(quinn::VarInt::from_u32(0), b"");
                 return Err(send_error(
                     Protocol::Deadline.into(),
@@ -1106,7 +1107,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                 Head::Client(stream) => {
                     let kind = row.kind.ok_or(Protocol::Stale)?;
                     let token = session
-                        .open_request(stream.id().into_inner(), kind, row.until, now)
+                        .open_request(stream.id().into_inner(), kind, row.bounds.until, now)
                         .map_err(|error| close_failure(&self.connection, error.into()))?;
                     if kind == profile::Kind::IdentityPost {
                         self.identity_opened = true;
@@ -1117,7 +1118,7 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                         send,
                         row.outgoing.take(),
                         row.marks.clone(),
-                        row.hard,
+                        hard,
                         self.connection.clone(),
                     ));
                     row.receive = Receive::Response(Box::pin(async move {
@@ -1127,7 +1128,12 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                 }
                 Head::Server(head, stream) => {
                     let token = with_request_headers(&head, |fields| {
-                        session.accept_request(stream.id().into_inner(), fields, row.until, now)
+                        session.accept_request(
+                            stream.id().into_inner(),
+                            fields,
+                            row.bounds.until,
+                            now,
+                        )
                     })
                     .map_err(|error| close_failure(&self.connection, error))?;
                     row.kind = Some(if head.method() == http::Method::GET {
@@ -1137,20 +1143,13 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                     } else {
                         profile::Kind::MessagePost
                     });
-                    row.hard = if row.kind == Some(profile::Kind::Get) {
-                        row.terminal_hard
-                    } else {
-                        row.ordinary_hard
-                    };
-                    row.alarm.as_mut().reset(row.hard);
-                    row.alarm_at = row.hard;
-                    if Instant::now() >= row.hard {
+                    if Instant::now() >= row.hard() {
                         return Err(close_failure(&self.connection, Protocol::Deadline.into()));
                     }
                     row.token = Some(token);
                     let (send, recv) = stream.split();
                     row.send = Send::Server(send);
-                    row.receive = Receive::Server(recv);
+                    row.receive = Receive::ServerData(recv);
                 }
                 Head::Response(head, recv) => {
                     let token = row.token.ok_or(Protocol::Stale)?;
@@ -1158,119 +1157,45 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
                         session.accept_response(token, fields, now)
                     })
                     .map_err(|error| close_failure(&self.connection, error))?;
-                    row.receive = Receive::Client(recv);
+                    row.receive = Receive::ClientData(recv);
                 }
-                Head::ClientTrailers(trailers, _recv) => {
+                Head::Trailers(trailers) => {
                     check_trailers(trailers.as_ref(), self.options.profile.limits.header_bytes)?;
-                    session.finish_body(row.token.ok_or(Protocol::Stale)?, now)?;
-                    row.receive = Receive::Done;
-                    row.body_done = true;
                     let token = row.token.ok_or(Protocol::Stale)?;
+                    session.finish_body(token, now)?;
                     if matches!(session.delivery(token, now), Ok(None)) {
                         session.consume(token)?;
-                        row.consumed = true;
-                    }
-                }
-                Head::ServerTrailers(trailers, _recv) => {
-                    check_trailers(trailers.as_ref(), self.options.profile.limits.header_bytes)?;
-                    session.finish_body(row.token.ok_or(Protocol::Stale)?, now)?;
-                    row.receive = Receive::Done;
-                    row.body_done = true;
-                    let token = row.token.ok_or(Protocol::Stale)?;
-                    if matches!(session.delivery(token, now), Ok(None)) {
-                        session.consume(token)?;
-                        row.consumed = true;
+                        row.receive = Receive::Consumed;
+                    } else {
+                        row.receive = Receive::Ready;
                     }
                 }
             }
             return Ok(Some(Step::Activity { read: 0 }));
         }
-        let row = self.rows[index].as_mut().ok_or(Protocol::Stale)?;
         let token = row.token;
-        if Instant::now() >= self.options.hard || Instant::now() >= row.hard {
+        if Instant::now() >= self.options.hard || Instant::now() >= hard {
             return Err(Protocol::Deadline.into());
         }
-        let mut end = false;
-        let mut read = 0_usize;
-        match &mut row.receive {
-            Receive::Client(stream) => match stream.poll_recv_data(cx) {
-                Poll::Pending => {}
-                Poll::Ready(Err(error)) => return Err(error.into()),
-                Poll::Ready(Ok(None)) => end = true,
-                Poll::Ready(Ok(Some(mut bytes))) => {
-                    while bytes.has_remaining() {
-                        let chunk = bytes.chunk();
-                        if chunk.is_empty() {
-                            return Err(Protocol::Conflict.into());
-                        }
-                        read = read
-                            .checked_add(session.push_body(
-                                token.ok_or(Protocol::Stale)?,
-                                chunk,
-                                now,
-                            )?)
-                            .ok_or(Protocol::Overflow)?;
-                        let n = chunk.len();
-                        bytes.advance(n);
-                    }
-                }
-            },
-            Receive::Server(stream) => match stream.poll_recv_data(cx) {
-                Poll::Pending => {}
-                Poll::Ready(Err(error)) => return Err(error.into()),
-                Poll::Ready(Ok(None)) => end = true,
-                Poll::Ready(Ok(Some(mut bytes))) => {
-                    while bytes.has_remaining() {
-                        let chunk = bytes.chunk();
-                        if chunk.is_empty() {
-                            return Err(Protocol::Conflict.into());
-                        }
-                        read = read
-                            .checked_add(session.push_body(
-                                token.ok_or(Protocol::Stale)?,
-                                chunk,
-                                now,
-                            )?)
-                            .ok_or(Protocol::Overflow)?;
-                        let n = chunk.len();
-                        bytes.advance(n);
-                    }
-                }
-            },
-            _ => {}
-        }
-        if end {
-            row.receive = match std::mem::replace(&mut row.receive, Receive::Done) {
-                Receive::Client(mut recv) => Receive::ClientTrailers(Box::pin(async move {
-                    let trailers = recv.recv_trailers().await?;
-                    Ok((trailers, recv))
-                })),
-                Receive::Server(mut recv) => Receive::ServerTrailers(Box::pin(async move {
-                    let trailers = recv.recv_trailers().await?;
-                    Ok((trailers, recv))
-                })),
-                _ => return Err(Protocol::Conflict.into()),
-            };
-            return Ok(Some(Step::Activity { read: 0 }));
-        }
-        if read > 0 {
+        let push = |chunk: &[u8]| session.push_body(token.ok_or(Protocol::Stale)?, chunk, now);
+        if let Some(read) = row.receive.poll_data(cx, push)? {
             return Ok(Some(Step::Activity { read }));
         }
-        if row.body_done && !row.consumed {
+        if matches!(row.receive, Receive::Ready) {
             let token = row.token.ok_or(Protocol::Stale)?;
             match session.delivery(token, now) {
                 Ok(Some(_)) => return Ok(Some(Step::Frame)),
                 Ok(None) => {
                     session.consume(token)?;
-                    row.consumed = true;
+                    row.receive = Receive::Consumed;
                 }
                 Err(Protocol::NotReady) => {}
                 Err(error) => return Err(error.into()),
             }
         }
-        if row.body_done && row.consumed && matches!(row.send, Send::Done) {
+        if matches!(row.receive, Receive::Consumed) && matches!(row.send, Send::Done) {
             session.release(row.token.ok_or(Protocol::Stale)?)?;
-            self.rows[index] = None;
+            self.requests.remove(index)?;
             return Ok(Some(Step::Activity { read: 0 }));
         }
         Ok(None)
@@ -1287,11 +1212,11 @@ impl<'id, 'slots, 'buf> Link<'id, 'slots, 'buf> {
         }
     }
     /// Caller first retires original driver/connection/Incoming/FC/MQ debts.
-    /// Returning erased caller slabs is not a physical drain/completion receipt.
-    pub(crate) fn recycle(mut self) -> Result<&'slots mut [profile::Slot<'id, 'buf>], Failure> {
+    /// Returning the receive loan is not a physical drain/completion receipt.
+    pub(crate) fn recycle(mut self) -> Result<profile::SlotLoan<'id, 'slots, 'buf>, Failure> {
         self.close();
         self.mode = None;
-        self.rows.clear();
+        self.requests.clear();
         self.tx = None;
         self.profile
             .take()
@@ -1367,139 +1292,6 @@ fn native_guard(connection: &quinn::Connection, hard: Instant) -> Result<(), Fai
         Ok(())
     }
 }
-fn request(kind: profile::Kind, authority: &str, len: usize) -> Result<http::Request<()>, Failure> {
-    let mut digits = [0u8; 20];
-    let fields = profile::request_headers(kind, authority.as_bytes(), len, &mut digits)?;
-    let method = if kind == profile::Kind::Get {
-        http::Method::GET
-    } else {
-        http::Method::POST
-    };
-    let mut request = http::Request::builder()
-        .method(method)
-        .uri(format!("https://{authority}/"))
-        .body(())?;
-    ordinary_headers(request.headers_mut(), fields.as_slice())?;
-    Ok(request)
-}
-fn response(status: u16, len: usize) -> Result<http::Response<()>, Failure> {
-    let mut digits = [0u8; 20];
-    let fields = profile::response_headers(status, Some(len), &mut digits)?;
-    let mut response = http::Response::builder().status(status).body(())?;
-    ordinary_headers(response.headers_mut(), fields.as_slice())?;
-    Ok(response)
-}
-fn ordinary_headers(
-    output: &mut http::HeaderMap,
-    fields: &[profile::Header<'_>],
-) -> Result<(), Failure> {
-    for field in fields {
-        if field.name.first() == Some(&b':') {
-            continue;
-        }
-        let name = http::header::HeaderName::from_bytes(field.name).map_err(Failure::HeaderName)?;
-        let value =
-            http::header::HeaderValue::from_bytes(field.value).map_err(Failure::HeaderValue)?;
-        output.append(name, value);
-    }
-    Ok(())
-}
-fn with_request_headers<T>(
-    request: &http::Request<()>,
-    apply: impl FnOnce(&[profile::Header<'_>]) -> Result<T, Protocol>,
-) -> Result<T, Failure> {
-    let empty = profile::Header {
-        name: b"",
-        value: b"",
-    };
-    let mut fields = [empty; profile::MAX_HEADERS];
-    fields[0] = profile::Header {
-        name: b":method",
-        value: request.method().as_str().as_bytes(),
-    };
-    fields[1] = profile::Header {
-        name: b":scheme",
-        value: request
-            .uri()
-            .scheme_str()
-            .ok_or(Protocol::Malformed)?
-            .as_bytes(),
-    };
-    fields[2] = profile::Header {
-        name: b":authority",
-        value: request
-            .uri()
-            .authority()
-            .ok_or(Protocol::Malformed)?
-            .as_str()
-            .as_bytes(),
-    };
-    fields[3] = profile::Header {
-        name: b":path",
-        value: request
-            .uri()
-            .path_and_query()
-            .ok_or(Protocol::Malformed)?
-            .as_str()
-            .as_bytes(),
-    };
-    let n = decoded_headers(&mut fields, 4, request.headers())?;
-    Ok(apply(&fields[..n])?)
-}
-fn with_response_headers<T>(
-    response: &http::Response<()>,
-    apply: impl FnOnce(&[profile::Header<'_>]) -> Result<T, Protocol>,
-) -> Result<T, Failure> {
-    let empty = profile::Header {
-        name: b"",
-        value: b"",
-    };
-    let mut fields = [empty; profile::MAX_HEADERS];
-    let status = response.status();
-    fields[0] = profile::Header {
-        name: b":status",
-        value: status.as_str().as_bytes(),
-    };
-    let n = decoded_headers(&mut fields, 1, response.headers())?;
-    Ok(apply(&fields[..n])?)
-}
-fn decoded_headers<'a>(
-    output: &mut [profile::Header<'a>],
-    mut n: usize,
-    headers: &'a http::HeaderMap,
-) -> Result<usize, Failure> {
-    for (name, value) in headers {
-        let next = output.get_mut(n).ok_or(Protocol::TooLarge)?;
-        *next = profile::Header {
-            name: name.as_str().as_bytes(),
-            value: value.as_bytes(),
-        };
-        n = n.checked_add(1).ok_or(Protocol::Overflow)?;
-    }
-    Ok(n)
-}
-fn check_trailers(headers: Option<&http::HeaderMap>, budget: usize) -> Result<(), Failure> {
-    let Some(headers) = headers else {
-        return Ok(());
-    };
-    let mut bytes = 0usize;
-    let mut count = 0usize;
-    for (name, value) in headers {
-        count = count.checked_add(1).ok_or(Protocol::Overflow)?;
-        bytes = bytes
-            .checked_add(name.as_str().len())
-            .and_then(|n| n.checked_add(value.len()))
-            .ok_or(Protocol::Overflow)?;
-        if count > profile::MAX_HEADERS || bytes > budget {
-            return Err(Protocol::TooLarge.into());
-        }
-        if matches!(name.as_str(), "content-length" | "content-type") {
-            return Err(Protocol::Malformed.into());
-        }
-    }
-    Ok(())
-}
-
 fn close_failure(connection: &quinn::Connection, error: Failure) -> Failure {
     connection.close(quinn::VarInt::from_u32(0), b"");
     error

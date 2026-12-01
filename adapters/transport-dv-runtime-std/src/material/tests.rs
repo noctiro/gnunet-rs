@@ -112,20 +112,20 @@ fn cached_send_keeps_fixed_epoch_and_later_packets_keep_their_own_budget() -> Re
         check(retained.until == fixed.until && retained.hard == fixed.hard)?;
     }
     let original = later_packet.budget();
-    let mut scratch = [0; dv::PAYLOAD_PREFIX + 4];
-    let mut bytes = [0; dv::BOX_PREFIX + dv::PAYLOAD_PREFIX + 4];
+    const INNER: [u8; 4] = [0, 4, 0, 0];
+    let prefix = dv::box_overhead(0)?;
+    let mut bytes = [0; dv::BOX_PREFIX + dv::PAYLOAD_PREFIX + INNER.len()];
+    bytes[prefix..].copy_from_slice(&INNER);
     cache
         .seal(
             id,
             source.task(7, 49, later_packet.until)?,
             49,
-            cache::Packet {
+            cache::StagedBox {
                 route: &[],
                 without_fc: false,
-                message: &[0, 4, 0, 0],
+                bytes: &mut bytes,
             },
-            &mut scratch,
-            &mut bytes,
         )?
         .ok_or(Protocol::NotReady)?;
     // The material-use lease ends, but immutable output remains owned by the
@@ -140,13 +140,11 @@ fn cached_send_keeps_fixed_epoch_and_later_packets_keep_their_own_budget() -> Re
                 id,
                 source.task(7, 50, later_packet.until)?,
                 50,
-                cache::Packet {
+                cache::StagedBox {
                     route: &[],
                     without_fc: false,
-                    message: &[0, 4, 0, 0],
+                    bytes: &mut untouched,
                 },
-                &mut scratch,
-                &mut untouched,
             )?
             .is_none(),
     )?;
@@ -199,33 +197,10 @@ fn stale_receive_hit_preserves_replacement_and_original_packet() -> Result<(), P
     check(!cache.live(old, 3)?)?;
     check(cache.live(replacement, 3)?)?;
     check(cache.find(&source, &[3; 32], 3)? == Some(replacement))?;
-    // Last-use preflight recycles the whole loan on a stale hit without AEAD
-    // or revocation of the new slot. This structurally valid packet is not an
-    // authentication fixture.
-    let mut bytes = [0; dv::BOX_PREFIX + dv::PAYLOAD_PREFIX + 4];
-    dv::BoxHeader {
-        without_fc: false,
-        encapsulation: [1; 32],
-        nonce: [0; 24],
-        mac: [0; 16],
-    }
-    .encode(&[], &[0; dv::PAYLOAD_PREFIX + 4], &mut bytes)?;
-    let request = source
-        .task(0, 3, packet.until)?
-        .prepare_open(dv::BoxPacket::decode(&bytes)?, 3)?;
-    let mut scratch = [42; dv::PAYLOAD_PREFIX + 4];
-    let mut loan = [42; 32];
-    let buffer = match cache.open(old, request, 3, &mut scratch, &mut loan) {
-        ReceiveUse::Miss(buffer) => buffer,
-        ReceiveUse::Opened(opened) => {
-            drop(opened);
-            return Err(Protocol::Conflict);
-        }
-        ReceiveUse::Failed { .. } => return Err(Protocol::Conflict),
-    };
-    check(buffer.len() == 32 && buffer.iter().all(|byte| *byte == 0))?;
-    check(scratch.iter().all(|byte| *byte == 0))?;
-    check(cache.live(replacement, 3)?)?;
+    // The cache cannot supply an opener for the stale generation. The call
+    // does not receive the input allocation or revoke the replacement.
+    check(cache.active(old, 3)?.is_none())?;
+    check(cache.active(replacement, 3)?.is_some())?;
     cache.close();
     check(cache.leases.iter().all(Option::is_none) && cache.find(&source, &[3; 32], 3)?.is_none())?;
     packet.check(3)?;

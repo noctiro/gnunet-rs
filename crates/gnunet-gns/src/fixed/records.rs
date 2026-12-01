@@ -116,7 +116,7 @@ pub(super) fn process<const C: usize, const A: usize>(
         return Ok(Err(Failure::NotFound));
     }
     let remaining = frame.remaining.as_str()?;
-    let apex = frame.label.as_str()? == "@";
+    let apex = frame.label()?.as_str() == "@";
     if let Some(delegation) = observed.delegation {
         if apex {
             return Ok(Err(Failure::Apex));
@@ -139,7 +139,7 @@ pub(super) fn process<const C: usize, const A: usize>(
         }
         if !remaining.is_empty() || desired != RecordType::REDIRECT {
             let name = Name::joined(remaining, target)?;
-            return follow(frame.zone, name.as_str()?, dns);
+            return follow(frame.zone(), name.as_str()?, dns);
         }
     } else if observed.dns_namespace.is_some() {
         if observed.conflicting_dns || observed.other_than_dns_security {
@@ -165,7 +165,7 @@ pub(super) fn process<const C: usize, const A: usize>(
         let mut dotted = [0; 255];
         let n = target.write_dotted(&mut dotted)?;
         let text = core::str::from_utf8(&dotted[..n]).map_err(|_| Error::Malformed)?;
-        return follow(frame.zone, text, dns);
+        return follow(frame.zone(), text, dns);
     } else if !remaining.is_empty() {
         let Some(prefix) = boxed::Prefix::new(remaining) else {
             return Ok(Err(Failure::NotFound));
@@ -179,9 +179,9 @@ pub(super) fn process<const C: usize, const A: usize>(
                 .and_then(|record| prefix.select(selector, record))
                 .transpose()
         });
-        return answer(frame.zone, desired, matching, output);
+        return answer(frame.zone(), desired, matching, output);
     }
-    answer(frame.zone, desired, records.iter(), output)
+    answer(frame.zone(), desired, records.iter(), output)
 }
 
 fn validate_target(target: &str) -> Result<(), Error> {

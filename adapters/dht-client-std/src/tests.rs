@@ -1,4 +1,4 @@
-//! Retry ownership without opening a socket or advancing a native clock.
+//! Native DHT owner regressions.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "Fallible retry regressions assert original timer and logical-owner custody"
@@ -6,6 +6,9 @@
 use super::*;
 use gnunet_client_host::resolution::{AddressLookup, ResolutionContext};
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(unix)]
+mod receive;
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 

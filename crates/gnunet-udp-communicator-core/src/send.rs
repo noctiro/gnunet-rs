@@ -1,13 +1,16 @@
 //! Bounded outgoing secret/sequence owner; native transmission is a separate effect.
+mod acknowledgement;
+pub use acknowledgement::PreparedAck;
+
 use crate::{
     Identity, PeerId, handshake,
+    master::Master,
     wire::{self, Ack, Rekey},
 };
 use alloc::{collections::VecDeque, vec::Vec};
 use core::num::NonZeroUsize;
 use gnunet_crypto::Entropy;
 use gnunet_session_crypto::{
-    Prk,
     exchange::{self, EcdhePublic},
     session,
     udp::DatagramKey,
@@ -86,7 +89,7 @@ impl Datagram {
     }
 }
 struct Secret {
-    master: Prk,
+    master: Master,
     cmac: [u8; 64],
     used: u32,
     allowed: u32,
@@ -127,37 +130,37 @@ fn storage(n: usize) -> Result<Zeroizing<Vec<u8>>, Error> {
     b.resize(n, 0);
     Ok(Zeroizing::new(b))
 }
-fn padded(
+fn pad_into(
     message: &[u8],
     rekey: Option<Rekey>,
-    size: usize,
+    body: &mut [u8],
     entropy: &mut impl Entropy,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
+) -> Result<(), Error> {
     let extra = usize::from(rekey.is_some()) * 36;
     let needed = message.len().checked_add(extra).ok_or(Error::Overflow)?;
+    let size = body.len();
     if needed > size {
         return Err(Error::TooLarge);
     }
-    let mut b = storage(size)?;
     let at = if let Some(rekey) = rekey {
-        rekey.encode(&mut b)?
+        rekey.encode(body)?
     } else {
         0
     };
-    b[at..needed].copy_from_slice(message);
-    entropy.fill(&mut b[needed..])?;
+    body[at..needed].copy_from_slice(message);
+    entropy.fill(&mut body[needed..])?;
     if size - needed > 4 {
-        b[needed..needed + 2].copy_from_slice(
+        body[needed..needed + 2].copy_from_slice(
             &u16::try_from(size - needed)
                 .map_err(|_| Error::TooLarge)?
                 .to_be_bytes(),
         );
-        b[needed + 2..needed + 4].copy_from_slice(&wire::PAD.to_be_bytes());
+        body[needed + 2..needed + 4].copy_from_slice(&wire::PAD.to_be_bytes());
     }
-    Ok(b)
+    Ok(())
 }
 impl Sender {
-    /// Reserve all secret-table metadata; constructor has no key/queue effects.
+    /// Configure the secret table. Storage is reserved when a master is staged.
     pub fn new(local: PeerId, peer: PeerId, policy: Policy, now: u64) -> Result<Self, Error> {
         if policy.secrets < 2
             || !(156..=65471).contains(&policy.datagram_bytes)
@@ -172,21 +175,25 @@ impl Sender {
             .and_then(|count| count.checked_mul(u64::from(u32::MAX)))
             .ok_or(Error::Capacity)?;
         EcdhePublic::from_edwards(&peer)?;
-        let mut secrets = VecDeque::new();
-        secrets
-            .try_reserve_exact(policy.secrets)
-            .map_err(|_| Error::Capacity)?;
         Ok(Self {
             local,
             peer,
             policy,
-            secrets,
+            secrets: VecDeque::new(),
             last_clock: now,
             last_ack: now,
             last_initial: None,
             operation: 0,
             closed: false,
         })
+    }
+    fn reserve_master(&mut self) -> Result<(), Error> {
+        if self.secrets.len() < self.policy.secrets {
+            self.secrets
+                .try_reserve_exact(1)
+                .map_err(|_| Error::Capacity)?;
+        }
+        Ok(())
     }
     fn check(&self, identity: &Identity, now: u64) -> Result<(), Error> {
         if self.closed {
@@ -238,30 +245,7 @@ impl Sender {
     /// Offer an actual peer-bound ACK. Only an increased original secret limit
     /// supplies a finite q_len delta; duplicates refresh liveness but add none.
     pub fn acknowledge(&mut self, peer: PeerId, ack: Ack, now: u64) -> Result<Grant, Error> {
-        if self.closed {
-            return Err(Error::Stale);
-        }
-        if now < self.last_clock {
-            return Err(Error::TimeUncertain);
-        }
-        if peer != self.peer {
-            return Err(Error::Authentication);
-        }
-        let Some(index) = self.secrets.iter().position(|s| s.cmac == ack.cmac) else {
-            self.last_clock = now;
-            return Ok(Grant::Unknown);
-        };
-        self.last_ack = now;
-        self.last_clock = now;
-        if ack.allowed <= self.secrets[index].allowed {
-            return Ok(Grant::Unchanged);
-        }
-        let delta = ack.allowed - self.secrets[index].allowed;
-        self.secrets[index].allowed = ack.allowed;
-        Ok(Grant::Increased {
-            delta,
-            available: self.available(),
-        })
+        Ok(self.prepare_acknowledgement(peer, ack, now)?.commit())
     }
     /// Prepare a fresh immutable initial packet. Native admission/completion is
     /// not inferred. Monotonic input must come from the native durable issuer;
@@ -283,8 +267,10 @@ impl Sender {
             return Err(Error::Replay);
         }
         let operation = self.operation.checked_add(1).ok_or(Error::Overflow)?;
+        self.reserve_master()?;
         let mut bytes = storage(self.policy.datagram_bytes)?;
-        let plain = padded(message, None, self.initial_mtu(), entropy)?;
+        let mut plain = storage(self.initial_mtu())?;
+        pad_into(message, None, &mut plain, entropy)?;
         let (_, secret) = handshake::seal(
             identity,
             self.peer,
@@ -299,7 +285,7 @@ impl Sender {
         }
         let cmac = secret.cmac;
         let s = Secret {
-            master: secret.into_master(),
+            master: Master::new(secret.into_master())?,
             cmac,
             used: 0,
             allowed: 0,
@@ -354,8 +340,11 @@ impl Sender {
         }) else {
             return Err(Error::NotReady);
         };
+        let rekey = needs_rekey(&self.secrets[index]);
+        if rekey {
+            self.reserve_master()?;
+        }
         let old = &self.secrets[index];
-        let rekey = needs_rekey(old);
         let size = self.policy.datagram_bytes + usize::from(rekey) * 36;
         let next_bytes = old.bytes.checked_add(size as u64).ok_or(Error::Overflow)?;
         let sequence = old.used.checked_add(1).ok_or(Error::Overflow)?;
@@ -369,7 +358,7 @@ impl Sender {
                 return Err(Error::Entropy);
             }
             next = Some(Secret {
-                master,
+                master: Master::new(master)?,
                 cmac,
                 used: 0,
                 allowed: 0,
@@ -381,9 +370,9 @@ impl Sender {
         } else {
             None
         };
-        let plain = padded(message, header, size - wire::PREFIX, entropy)?;
         let mut bytes = storage(size)?;
-        DatagramKey::derive(&old.master, sequence)?.seal_box(&plain, &mut bytes)?;
+        pad_into(message, header, &mut bytes[wire::PREFIX..], entropy)?;
+        DatagramKey::derive(old.master.key(), sequence)?.seal_box_in_place(&mut bytes)?;
         self.secrets[index].used = sequence;
         self.secrets[index].bytes = next_bytes;
         self.secrets[index].rekeyed |= rekey;
@@ -407,6 +396,6 @@ impl Sender {
     /// explicitly; old ACKs cannot reactivate this closed owner.
     pub fn close(&mut self) {
         self.closed = true;
-        self.secrets.clear();
+        self.secrets = VecDeque::new();
     }
 }

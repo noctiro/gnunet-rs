@@ -1,5 +1,7 @@
 //! Sealed snapshot replacement, retained read leases and independent naming barriers.
 use super::{Error, IMAGE, MAX_IMAGE, NEXT, io as failure};
+#[cfg(target_os = "freebsd")]
+use gnunet_crypto::Hash256State;
 use gnunet_native::{
     DirectorySync,
     filesystem::{
@@ -24,6 +26,53 @@ pub(super) struct Image {
 struct Original {
     file: File,
     snapshot: PrivateFileSnapshot,
+}
+
+struct ReadExtent<'a> {
+    source: io::Take<&'a File>,
+    failure: Option<io::Error>,
+    #[cfg(target_os = "freebsd")]
+    digest: Hash256State,
+}
+
+impl Read for ReadExtent<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if let Some(error) = &self.failure {
+            return Err(error.kind().into());
+        }
+        match self.source.read(bytes) {
+            Err(error) if error.kind() != io::ErrorKind::Interrupted => {
+                let kind = error.kind();
+                self.failure = Some(error);
+                Err(kind.into())
+            }
+            Ok(n) => {
+                #[cfg(target_os = "freebsd")]
+                self.digest.update(&bytes[..n]);
+                Ok(n)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+struct DigestWriter<'a> {
+    file: &'a mut File,
+    digest: &'a mut Hash256State,
+}
+
+#[cfg(target_os = "freebsd")]
+impl Write for DigestWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.digest.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
 }
 #[derive(Debug)]
 struct FenceError {
@@ -113,7 +162,10 @@ impl Image {
             naming_sync: None,
         })
     }
-    pub(super) fn read(&mut self) -> Result<Option<Vec<u8>>, Error> {
+    pub(super) fn read<T>(
+        &mut self,
+        decode: impl FnOnce(&mut dyn Read, usize) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
         let file = match self.directory.open_file(OsStr::new(IMAGE)) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -124,36 +176,56 @@ impl Image {
         if info.bytes > MAX_IMAGE as u64 {
             return Err(Error::Binding("catalog image exceeds bound"));
         }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(info.bytes as usize + 1)
-            .map_err(|_| Error::Binding("catalog allocation"))?;
-        (&file).take(info.bytes + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 != info.bytes {
+        let extent = info.bytes + 1;
+        let mut input = ReadExtent {
+            source: (&file).take(extent),
+            failure: None,
+            #[cfg(target_os = "freebsd")]
+            digest: Hash256State::new(),
+        };
+        let decoded = decode(&mut input, info.bytes as usize);
+        let drained = io::copy(&mut input, &mut io::sink());
+        if let Some(error) = input.failure {
+            return Err(error.into());
+        }
+        drained?;
+        let read_bytes = extent - input.source.limit();
+        if read_bytes != info.bytes {
             return Err(refusal(
                 "read",
                 FenceCause::Extent {
                     before: info,
-                    read_bytes: bytes.len(),
+                    read_bytes: read_bytes as usize,
                 },
             ));
         }
-        let after = observe("read file policy", private_data_file_info(&file))?;
-        if after != info {
-            return Err(refusal(
-                "read",
-                FenceCause::Metadata {
-                    before: info,
-                    after,
-                },
-            ));
-        }
-        self.selected_name("read name", &file, info)?;
-        self.original = Some(Original {
-            file,
-            snapshot: PrivateFileSnapshot::new(info, &bytes),
-        });
-        Ok(Some(bytes))
+        #[cfg(target_os = "freebsd")]
+        let snapshot = observe(
+            "read snapshot",
+            PrivateFileSnapshot::with_sha256(info, input.digest.finish()).confirm_read(
+                &self.directory,
+                OsStr::new(IMAGE),
+                &file,
+            ),
+        )?;
+        #[cfg(not(target_os = "freebsd"))]
+        let snapshot = {
+            let after = observe("read file policy", private_data_file_info(&file))?;
+            if after != info {
+                return Err(refusal(
+                    "read",
+                    FenceCause::Metadata {
+                        before: info,
+                        after,
+                    },
+                ));
+            }
+            self.selected_name("read name", &file, info)?;
+            PrivateFileSnapshot::new(info, &[])
+        };
+        let decoded = decoded?;
+        self.original = Some(Original { file, snapshot });
+        Ok(Some(decoded))
     }
     pub(super) fn selected(&self) -> Result<(), Error> {
         match &self.original {
@@ -196,6 +268,7 @@ impl Image {
         }
         Ok(())
     }
+    #[cfg(not(target_os = "freebsd"))]
     fn selected_name(&self, stage: &'static str, file: &File, held: FileInfo) -> Result<(), Error> {
         if !observe(stage, self.directory.same_file(OsStr::new(IMAGE), file))? {
             // This later observation explains a rejected name; it cannot
@@ -223,21 +296,28 @@ impl Image {
         self.naming_sync = Some(self.directory.sync()?);
         Ok(())
     }
-    pub(super) fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
+    pub(super) fn write(
+        &mut self,
+        bytes: usize,
+        encode: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> Result<(), Error> {
         self.selected()?;
         let mut file = self.directory.create_private_file(OsStr::new(NEXT))?;
         self.naming_sync = None;
+        #[cfg(target_os = "freebsd")]
+        let mut digest = Hash256State::new();
         let prepare = (|| -> io::Result<()> {
             private_data_file_info(&file)?;
-            let mut offset = 0;
-            while offset < bytes.len() {
-                let count = file.write(&bytes[offset..])?;
-                if count == 0 {
-                    return Err(io::ErrorKind::WriteZero.into());
-                }
-                offset += count;
-            }
-            Ok(())
+            #[cfg(target_os = "freebsd")]
+            let mut writer = DigestWriter {
+                file: &mut file,
+                digest: &mut digest,
+            };
+            #[cfg(not(target_os = "freebsd"))]
+            let writer = &mut file;
+            #[cfg(target_os = "freebsd")]
+            let writer = &mut writer;
+            encode(writer)
         })();
         if let Err(cause) = prepare {
             let cleanup = match self.directory.remove_file(OsStr::new(NEXT), &file) {
@@ -252,7 +332,7 @@ impl Image {
                 cleanup,
             }));
         }
-        let sealed = publication::seal(&self.directory, OsStr::new(NEXT), file, bytes.len() as u64)
+        let sealed = publication::seal(&self.directory, OsStr::new(NEXT), file, bytes as u64)
             .map_err(publication_failure)?;
         if let Err(original) = self.selected() {
             return Err(match sealed.discard() {
@@ -278,10 +358,11 @@ impl Image {
             private_data_file_info(&file)
         })()
         .map_err(|error| failure("atomic catalog commit", true, error, None))?;
-        self.original = Some(Original {
-            file,
-            snapshot: PrivateFileSnapshot::new(info, bytes),
-        });
+        #[cfg(target_os = "freebsd")]
+        let snapshot = PrivateFileSnapshot::with_sha256(info, digest.finish());
+        #[cfg(not(target_os = "freebsd"))]
+        let snapshot = PrivateFileSnapshot::new(info, &[]);
+        self.original = Some(Original { file, snapshot });
         Ok(())
     }
     pub(super) fn create_version(&mut self, name: &OsStr) -> Result<(), Error> {

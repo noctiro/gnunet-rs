@@ -73,13 +73,13 @@ fn nonrecent_signed_epoch_history_cannot_change_the_live_cursor_or_sync_roots() 
     drain(&mut core, address.0)?;
     let row = core.rooms.get(address.0.slot)?;
     assert_eq!((row.last_message, row.current_epoch), (live, live));
-    assert_eq!(row.queues.frontier.as_slice(), &[live]);
+    assert_eq!(row.history.frontier(), &[live]);
     let mut members = core.epoch_members(address.0, &historical)?;
     assert_eq!(members.len(), 2);
     let first = members.next().ok_or(Fault::NotFound)?;
     let last = members.next_back().ok_or(Fault::NotFound)?;
-    assert_eq!(core.contact_public(first)?, &local.public_key()?);
-    assert_eq!(core.contact_public(last)?, &public);
+    assert_eq!(core.contact_public(core.resolve_contact(first)?.ok_or(Fault::NotFound)?)?, &local.public_key()?);
+    assert_eq!(core.contact_public(core.resolve_contact(last)?.ok_or(Fault::NotFound)?)?, &public);
     assert!(!core.frontier_sync_required(address.0)?);
     Ok(())
 }
@@ -113,7 +113,7 @@ fn authenticated_recent_duplicate_promotes_once_even_when_it_matches_a_get() -> 
     drain(&mut core, address.0)?;
     let row = core.rooms.get(address.0.slot)?;
     let node = row
-        .nodes
+        .history
         .get(row.find_node(&hash).ok_or(Fault::NotFound)?)?;
     assert!(node.requested && node.frontier_recent && node.frontier_applied);
     assert_eq!(node.meta.flags, 0);

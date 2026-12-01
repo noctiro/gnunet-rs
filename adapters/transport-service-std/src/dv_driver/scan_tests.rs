@@ -40,7 +40,7 @@ fn temporary_completion_and_delivery_refusals_preserve_other_candidates() -> Res
     ];
     let mut cursor = 0;
     let mut attempted = Vec::new();
-    let progressed = scan_inputs(&mut cursor, states.len(), |index| {
+    let progressed = scan_inputs(&mut cursor, states.len(), |index| -> Result<_, Error> {
         match states.get(index).ok_or(Error::Stale)? {
             actor::InputProgress::Finished | actor::InputProgress::DeliveryReady => {
                 attempted.push(index);

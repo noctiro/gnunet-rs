@@ -7,11 +7,11 @@ use gnunet_client::resolver::{Request, WireId};
 use gnunet_dns::{AbsoluteTime, Idna, Packet};
 use gnunet_dnsstub::{Admission, RequestId as StubId};
 use gnunet_resolver_service_core::{
-    cache::{BucketMeta, CacheBuffers, RecordEntry, RecordMeta},
+    cache::{BucketSlot, CacheBuffers, HostSlot, RecordSlot},
     lookup::Name,
     owner as real,
-    pool::BlobSlot,
-    storage::{Limits, TextScratch},
+    pool::{BlobSlot, BlobStorage, ByteStorage},
+    storage::{BoundedStorage, Limits, TextScratch},
 };
 use gnunet_types::{Error, MonoInstant};
 pub use real::{ClientId, Disposition, LookupId};
@@ -25,10 +25,12 @@ fn vector<T>(n: usize, mut value: impl FnMut() -> T) -> Result<Vec<T>, Error> {
 pub struct Store {
     clients: Vec<real::ClientSlot>,
     lookups: Vec<real::LookupSlot>,
-    hosts: Vec<Option<RecordMeta>>,
-    buckets: Vec<Option<BucketMeta>>,
-    records: Vec<Option<RecordEntry>>,
+    hosts: Vec<HostSlot>,
+    buckets: Vec<BucketSlot>,
+    records: Vec<RecordSlot>,
     effects: Vec<real::EffectSlot>,
+    question_slots: Vec<BlobSlot>,
+    question_bytes: Vec<u8>,
     cleanups: Vec<Option<real::QueryCancellation>>,
     blobs: Vec<BlobSlot>,
     bytes: Vec<u8>,
@@ -36,6 +38,10 @@ pub struct Store {
 impl Store {
     pub fn new(g: [usize; 6], byte_count: usize) -> Result<Self, Error> {
         let [c, l, h, k, m, e] = g;
+        let question_slots = real::QuestionBuffers::slots_for(l, e);
+        let question_bytes = question_slots
+            .checked_mul(real::QUERY_BYTES)
+            .ok_or(Error::Overflow)?;
         let objects = m
             .checked_mul(3)
             .and_then(|n| n.checked_add(h * 3 + k + l * 2 + e + 64))
@@ -43,37 +49,45 @@ impl Store {
         Ok(Self {
             clients: vector(c, || real::ClientSlot::EMPTY)?,
             lookups: vector(l, || real::LookupSlot::EMPTY)?,
-            hosts: vector(h, || None)?,
-            buckets: vector(k, || None)?,
-            records: vector(m, || None)?,
+            hosts: vector(h, || HostSlot::EMPTY)?,
+            buckets: vector(k, || BucketSlot::EMPTY)?,
+            records: vector(m, || RecordSlot::EMPTY)?,
             effects: vector(e, || real::EffectSlot::EMPTY)?,
+            question_slots: vector(question_slots, || BlobSlot::EMPTY)?,
+            question_bytes: vector(question_bytes, || 0)?,
             cleanups: vector(l, || None)?,
             blobs: vector(objects, || BlobSlot::EMPTY)?,
             bytes: vector(byte_count, || 0)?,
         })
     }
+    pub fn limit_question_slots(&mut self, slots: usize) {
+        self.question_slots.truncate(slots);
+    }
+
     pub fn buffers(&mut self) -> real::Buffers<'_> {
         real::Buffers {
             clients: &mut self.clients,
-            lookups: &mut self.lookups,
-            cache: CacheBuffers {
-                hosts: &mut self.hosts,
-                buckets: &mut self.buckets,
-                records: &mut self.records,
-            },
-            effects: &mut self.effects,
+            lookups: BoundedStorage::fixed(&mut self.lookups),
+            cache: CacheBuffers::fixed(&mut self.hosts, &mut self.buckets, &mut self.records),
+            effects: BoundedStorage::fixed(&mut self.effects),
+            questions: Some(real::QuestionBuffers::fixed(
+                &mut self.question_slots,
+                &mut self.question_bytes,
+            )),
             cleanups: &mut self.cleanups,
-            blobs: &mut self.blobs,
-            bytes: &mut self.bytes,
+            blobs: BlobStorage::fixed(&mut self.blobs),
+            bytes: ByteStorage::fixed(&mut self.bytes),
         }
     }
     pub fn allocated_bytes(&self) -> usize {
         self.clients.capacity() * core::mem::size_of::<real::ClientSlot>()
             + self.lookups.capacity() * core::mem::size_of::<real::LookupSlot>()
-            + self.hosts.capacity() * core::mem::size_of::<Option<RecordMeta>>()
-            + self.buckets.capacity() * core::mem::size_of::<Option<BucketMeta>>()
-            + self.records.capacity() * core::mem::size_of::<Option<RecordEntry>>()
+            + self.hosts.capacity() * core::mem::size_of::<HostSlot>()
+            + self.buckets.capacity() * core::mem::size_of::<BucketSlot>()
+            + self.records.capacity() * core::mem::size_of::<RecordSlot>()
             + self.effects.capacity() * core::mem::size_of::<real::EffectSlot>()
+            + self.question_slots.capacity() * core::mem::size_of::<BlobSlot>()
+            + self.question_bytes.capacity()
             + self.cleanups.capacity() * core::mem::size_of::<Option<real::QueryCancellation>>()
             + self.blobs.capacity() * core::mem::size_of::<BlobSlot>()
             + self.bytes.capacity()
@@ -313,7 +327,6 @@ impl<'a, const N: usize, const B: usize> Core<'a, N, B> {
         mut random: impl FnMut(u32) -> Result<u32, Error>,
         idna: &impl Idna,
     ) -> Result<Option<LookupId>, Error> {
-        let mut native = vector(N.max(1), || 0)?;
         let mut work = vector(N.max(1), || 0)?;
         let mut wire = [0; 255];
         let mut p = real::Evaluation {
@@ -322,20 +335,14 @@ impl<'a, const N: usize, const B: usize> Core<'a, N, B> {
             idna,
             random: &mut random,
             text: TextScratch {
-                native: &mut native,
                 work: &mut work,
                 wire_name: &mut wire,
             },
         };
         self.inner.request(&mut s.inner, c, r, &mut p)
     }
-    pub fn query_admitted(
-        &mut self,
-        s: &mut Stage<'a>,
-        id: LookupId,
-        a: Admission,
-    ) -> Result<(), Error> {
-        self.inner.query_admitted(&mut s.inner, id, a)?;
+    pub fn query_admitted(&mut self, id: LookupId, a: Admission) -> Result<(), Error> {
+        self.inner.query_admitted(id, a)?;
         if let Some(t) = self.inner.current_effect()
             && matches!(self.inner.effect(t)?,real::Effect::StartQuery(q)if q.lookup==id)
         {
@@ -343,8 +350,8 @@ impl<'a, const N: usize, const B: usize> Core<'a, N, B> {
         }
         Ok(())
     }
-    pub fn query_unavailable(&mut self, s: &mut Stage<'a>, id: LookupId) -> Result<(), Error> {
-        self.inner.query_unavailable(&mut s.inner, id)?;
+    pub fn query_unavailable(&mut self, id: LookupId) -> Result<(), Error> {
+        self.inner.query_unavailable(id)?;
         if let Some(t) = self.inner.current_effect()
             && matches!(self.inner.effect(t)?,real::Effect::StartQuery(q)if q.lookup==id)
         {
@@ -370,7 +377,6 @@ impl<'a, const N: usize, const B: usize> Core<'a, N, B> {
         mut random: impl FnMut(u32) -> Result<u32, Error>,
         idna: &impl Idna,
     ) -> Result<Disposition, Error> {
-        let mut native = vector(N.max(1), || 0)?;
         let mut work = vector(N.max(1), || 0)?;
         let mut wire = [0; 255];
         let mut p = real::Evaluation {
@@ -379,7 +385,6 @@ impl<'a, const N: usize, const B: usize> Core<'a, N, B> {
             idna,
             random: &mut random,
             text: TextScratch {
-                native: &mut native,
                 work: &mut work,
                 wire_name: &mut wire,
             },
@@ -390,14 +395,14 @@ impl<'a, const N: usize, const B: usize> Core<'a, N, B> {
     pub fn tick(&mut self, s: &mut Stage<'a>, now: MonoInstant) -> Result<usize, Error> {
         self.inner.tick(&mut s.inner, now)
     }
-    pub fn disconnect(&mut self, s: &mut Stage<'a>, id: ClientId) -> Result<(), Error> {
-        self.inner.disconnect(&mut s.inner, id)
+    pub fn disconnect(&mut self, id: ClientId) -> Result<(), Error> {
+        self.inner.disconnect(id)
     }
-    pub fn begin_soft_shutdown(&mut self, s: &mut Stage<'a>) -> Result<(), Error> {
-        self.inner.begin_soft_shutdown(&mut s.inner)
+    pub fn begin_soft_shutdown(&mut self) -> Result<(), Error> {
+        self.inner.begin_soft_shutdown()
     }
-    pub fn shutdown(&mut self, s: &mut Stage<'a>) -> Result<(), Error> {
-        self.inner.shutdown(&mut s.inner)
+    pub fn shutdown(&mut self) {
+        self.inner.shutdown();
     }
 }
 
@@ -482,11 +487,11 @@ impl<const H: usize, const K: usize, const M: usize, const N: usize, const B: us
             1,
         )?;
         let inner = gnunet_resolver_service_core::cache::Cache::new(
-            CacheBuffers {
-                hosts: &mut self.store.hosts,
-                buckets: &mut self.store.buckets,
-                records: &mut self.store.records,
-            },
+            CacheBuffers::fixed(
+                &mut self.store.hosts,
+                &mut self.store.buckets,
+                &mut self.store.records,
+            ),
             pool,
             Limits {
                 max_name_bytes: N,

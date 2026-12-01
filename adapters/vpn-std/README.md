@@ -10,10 +10,10 @@ TUN. It restricts the endpoint to its owner; Windows uses native ACLs, while
 Unix additionally checks the peer UID. No private protocol, private-key access
 or GNUnet C FFI is used.
 
-The foreground/coordinator constructs `gnunet_vpn::Engine` with its external
-Instance, ClientSlot/RequestSlot/LeaseSlot/FlowSlot/PacketSlot pools, then moves
-that engine into `server::Server::new(core, clock, limits, options, unix)` on its
-existing Tokio runtime. `clock` must be the same canonical RuntimeClock used by
+The foreground or coordinator constructs `gnunet_vpn::Engine` with its external
+instance, client, lease, flow and packet slots, and bounded `RequestStorage`.
+It passes the engine to `server::Server::new(core, clock, limits, options, unix)`
+on its existing Tokio runtime. `clock` must be the same RuntimeClock used by
 all other coordinator ports. The server accepts only an untouched pure engine,
 reserves exactly one independent clock subscription, and fixes one native activity
 anchor. Prior sampling or drained historical work cannot acquire a replacement
@@ -62,15 +62,14 @@ settings receipt and a live CADET source.
 
 ## Original input, response and source ownership
 
-Each admitted MQ owns one `Framed<Effect>`, a bounded request count, at most one
-immutable held response and at most one admitted original response. The pure
-engine allows only one Prepared/Queued/Exposed response per original client, so
-native held and queued states do not coexist during normal operation. Frames are
-copied fallibly once from `prepare_client`; copying and queue admission never
-regenerate a response from a mutable lease. Official opaque RID bytes remain
-unchanged. `Effect::request()` preserves original instance/row/generation and
-`Engine::request_client()` proves original MQ ownership even after physical loss. Original request metadata remains in the bounded caller pool, not a duplicated
-per-client growing Vec.
+Each admitted MQ owns one `Framed<Effect>`. When requests are outstanding, one
+reply state tracks their count, the first request's send deadline and whether
+the current response is unprepared, held or queued. Frames are copied fallibly
+once from `prepare_client`; queue admission never regenerates a response from a
+mutable lease. Official opaque RID bytes remain unchanged. `Effect::request()`
+preserves the original instance, row and generation. `Engine::request_client()`
+identifies the original MQ even after physical loss. The host grows the bounded
+request pool on admission. Each MQ indexes its own requests in admission order.
 
 A complete RX frame is released only after successful `redirect` admission
 (or an explicitly tolerant unknown type). The pure API guarantees Capacity,
@@ -98,10 +97,10 @@ exposed output retains its immutable original suffix and drains on that same MQ.
 request and deadline. No frame suffix is moved to another MQ or replayed after
 loss. A fresh accept always receives a new original Client generation.
 
-`stop` physically retires the original Framed connection before `client_lost` and
-before retiring that MQ's remaining original request debts. Whole writes already
-settled remain whole writes; still outstanding originals become truthful Lost
-with their queued/exposed facts. Native/protocol cause remains in Closed,
+`stop` physically retires the original Framed connection before calling
+`client_lost`, then retires that MQ's remaining requests through its `ClientLoss`
+receipt. Whole writes already settled stay written. Outstanding replies become
+Lost with their queued and exposed flags. Native/protocol cause remains in Closed,
 and core cleanup failures are reported independently. No fake service ACK or
 unsent settlement is substituted for an exposed response.
 
@@ -163,17 +162,16 @@ valid. This adapter never defaults to `route_applied`, select_exit, connected or
 successful native configuration. With no ready TUN/route, the pure engine
 returns the official AF_UNSPEC allocation-failure response.
 
-Defaults:32 MQs,32 retained original requests per MQ (also constrained by the pure
-shared request pool),128-byte RX frame capacity, one32-byte maximum queued
-response, at most one32-byte held response,65535-byte native syscall slice,5s
-input/send/shutdown bounds and100ms maintenance wake. Frame capacity is explicit
-128..65535 and native syscall size is nonzero. All native slot storage is reserved
-fallibly during construction. Original framing allocation and queue reservation
-use the existing shared checked/fallible runtime. Per-MQ request rows are never
-copied into an unbounded host collection. Scanning original debts is bounded by
-the supplied pure request pool. Each scheduling step performs at most one accept,
-read or write syscall, plus bounded pure/metadata cleanup. A complete shutdown may
-close all bounded independent sources in one synchronous call.
+Defaults: 32 MQs, 32 retained requests per MQ subject to the shared request
+pool, 128-byte input frames, one held or queued response of up to 32 bytes,
+65,535-byte native syscall slices, 5-second input, send and shutdown bounds,
+and a 100-millisecond maintenance wake. The input frame limit is configurable
+from 128 to 65,535 bytes. Connection metadata grows as clients arrive. Reply
+selection and cleanup visit only their own connection's requests. VPN packet bodies
+allocate on demand; storage larger than the configured small slot size is freed
+when the original packet is released. Each scheduling step performs at most
+one accept, read or write syscall plus bounded cleanup. A synchronous shutdown
+can close all local connections.
 
 ## Checks
 

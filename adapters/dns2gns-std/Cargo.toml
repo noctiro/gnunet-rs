@@ -11,7 +11,7 @@ default = []
 [dependencies]
 gnunet-client-host.workspace = true
 gnunet-config.workspace = true
-gnunet-dns.workspace = true
+gnunet-dns = { workspace = true, features = ["alloc"] }
 gnunet-dnsstub-host.workspace = true
 gnunet-gns-host.workspace = true
 gnunet-gns-client-host.workspace = true
@@ -22,6 +22,7 @@ gnunet-gnsrecord.workspace = true
 gnunet-idna.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-native.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-types.workspace = true
 socket2.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "io-util"] }

@@ -1,9 +1,16 @@
 //! Pure business state. The native owner supplies original-MQ FIFO ordering,
 //! subscription cursors, bounded outputs, physical close, and actual persistence.
-use crate::{ChangeKind, Code, MAX_NAME_BYTES, Mutation, SecretKey, names};
+mod snapshot;
+
+use crate::{ChangeKind, Code, MAX_NAME_BYTES, Mutation, names};
 use alloc::{rc::Rc, vec::Vec};
-use core::{cell::Cell, fmt, mem};
+use core::{
+    fmt,
+    task::{Context, Poll},
+};
 use gnunet_types::Error;
+use snapshot::Edit;
+pub use snapshot::{Ego, Snapshot};
 
 /// Explicit process limits. Held historical snapshots share one aggregate budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -12,7 +19,7 @@ pub struct Limits {
     pub egos: usize,
     /// Maximum normalized name bytes, at most MAX_NAME_BYTES.
     pub name_bytes: usize,
-    /// Aggregate accounted storage of all retained immutable snapshots.
+    /// Aggregate bytes of retained snapshot indexes and distinct ego rows.
     pub snapshot_bytes: usize,
 }
 impl Default for Limits {
@@ -23,109 +30,6 @@ impl Default for Limits {
             snapshot_bytes: 4 * 1024 * 1024,
         }
     }
-}
-/// One stored ego. Its private bytes are zeroized by their owner on drop.
-#[derive(Debug)]
-pub struct Ego {
-    name: Vec<u8>,
-    key: SecretKey,
-}
-impl Ego {
-    /// Construct an ego with a raw UTF-8 name. Core::new additionally requires
-    /// the name already be canonical lowercase NFD, and rejects duplicates.
-    pub fn new(name: Vec<u8>, key: SecretKey) -> Result<Self, Error> {
-        if name.len() > MAX_NAME_BYTES || name.contains(&0) || core::str::from_utf8(&name).is_err()
-        {
-            return Err(Error::InvalidInput);
-        }
-        Ok(Self { name, key })
-    }
-    /// Current UTF-8 name, excluding NUL.
-    pub fn name(&self) -> &[u8] {
-        &self.name
-    }
-    /// Opaque private-key owner; exposure is explicit on that owner.
-    pub const fn key(&self) -> &SecretKey {
-        &self.key
-    }
-}
-struct Budget {
-    used: Cell<usize>,
-    limit: usize,
-}
-struct SnapshotData {
-    rows: Vec<Ego>,
-    revision: u64,
-    cost: usize,
-    budget: Rc<Budget>,
-}
-impl Drop for SnapshotData {
-    fn drop(&mut self) {
-        self.budget
-            .used
-            .set(self.budget.used.get().saturating_sub(self.cost));
-    }
-}
-/// Immutable inventory. Clone retains a reference; it never copies private keys.
-#[derive(Clone)]
-pub struct Snapshot(Rc<SnapshotData>);
-impl fmt::Debug for Snapshot {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Snapshot")
-            .field("revision", &self.revision())
-            .field("egos", &self.egos().len())
-            .finish()
-    }
-}
-impl Snapshot {
-    /// Borrow rows in the official enumeration order (newest creations first).
-    pub fn egos(&self) -> &[Ego] {
-        &self.0.rows
-    }
-    /// Process-local committed inventory revision, independent of disk generation.
-    pub fn revision(&self) -> u64 {
-        self.0.revision
-    }
-}
-fn snapshot(rows: Vec<Ego>, revision: u64, budget: &Rc<Budget>) -> Result<Snapshot, Error> {
-    let mut cost = mem::size_of::<SnapshotData>()
-        .checked_add(2 * mem::size_of::<usize>())
-        .and_then(|n| {
-            rows.capacity()
-                .checked_mul(mem::size_of::<Ego>())
-                .and_then(|r| n.checked_add(r))
-        })
-        .ok_or(Error::Overflow)?;
-    for row in &rows {
-        cost = cost
-            .checked_add(row.name.capacity())
-            .ok_or(Error::Overflow)?;
-    }
-    let used = budget.used.get().checked_add(cost).ok_or(Error::Overflow)?;
-    if used > budget.limit {
-        return Err(Error::Capacity);
-    }
-    let value = Snapshot(Rc::new(SnapshotData {
-        rows,
-        revision,
-        cost,
-        budget: Rc::clone(budget),
-    }));
-    budget.used.set(used);
-    Ok(value)
-}
-fn copy_name(name: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(name.len())
-        .map_err(|_| Error::Capacity)?;
-    out.extend_from_slice(name);
-    Ok(out)
-}
-fn copy_ego(ego: &Ego, name: Option<&[u8]>) -> Result<Ego, Error> {
-    Ok(Ego {
-        name: copy_name(name.unwrap_or(ego.name()))?,
-        key: ego.key.try_clone_secret(),
-    })
 }
 /// Immutable process-domain transaction token. It is never a wire request ID or
 /// a secret-derived identifier and cannot be forged outside this module.
@@ -155,6 +59,10 @@ pub enum Decision {
     /// Fully prepared immutable after-image and its original transaction token.
     Prepared(Transaction),
 }
+enum Plan<'a> {
+    Edit(Edit<'a>),
+    Rejected(Code),
+}
 struct Staged {
     transaction: Transaction,
     before: Snapshot,
@@ -164,8 +72,8 @@ struct Staged {
     after_index: Option<usize>,
     queued: bool,
 }
-/// Borrowed staged after-image and exact affected rows. The backend receives a
-/// zeroizing serialization, never this Rc inventory or another secret cache.
+/// Borrowed staged after-image and exact affected rows. A persistence worker
+/// can retain the immutable snapshot while writing the proposed inventory.
 pub struct StageView<'a> {
     /// Original transaction token.
     pub transaction: &'a Transaction,
@@ -214,7 +122,7 @@ impl Core {
             return Err(Error::InvalidInput);
         }
         for row in &egos {
-            if names::normalize(row.name(), limits.name_bytes)?.as_slice() != row.name() {
+            if names::normalize(row.name(), limits.name_bytes)?.as_ref() != row.name() {
                 return Err(Error::InvalidInput);
             }
         }
@@ -228,11 +136,7 @@ impl Core {
             return Err(Error::Conflict);
         }
         drop(names);
-        let budget = Rc::new(Budget {
-            used: Cell::new(0),
-            limit: limits.snapshot_bytes,
-        });
-        let current = snapshot(egos, 0, &budget)?;
+        let current = Snapshot::initial(egos, limits.snapshot_bytes)?;
         Ok(Self {
             limits,
             current,
@@ -248,6 +152,32 @@ impl Core {
     pub fn snapshot(&self) -> Snapshot {
         self.current.clone()
     }
+
+    /// Bytes held by live snapshot indexes and distinct ego rows, including
+    /// revisions retained by callers. Sample before attempting a mutation.
+    pub fn retained_snapshot_bytes(&self) -> usize {
+        self.current.retained_bytes()
+    }
+
+    /// Wait until fewer bytes are retained than at a failed mutation attempt.
+    /// A pending poll installs the sole owner's waker. A release on another
+    /// thread is either reflected in this result or wakes that owner. Callers
+    /// retry the mutation to determine whether the released space is enough.
+    pub fn poll_snapshot_release(&mut self, cx: &Context<'_>, retained: usize) -> Poll<()> {
+        self.current.set_release_waker(Some(cx.waker()));
+        if self.retained_snapshot_bytes() < retained {
+            self.clear_snapshot_release_waker();
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// Cancel the sole snapshot release watch when no mutation is waiting.
+    pub fn clear_snapshot_release_waker(&mut self) {
+        self.current.set_release_waker(None);
+    }
+
     /// Inspect the sole prepared mutation without copying any secret or name.
     pub fn staged(&self) -> Option<StageView<'_>> {
         self.pending.as_ref().map(|s| StageView {
@@ -288,94 +218,22 @@ impl Core {
         if self.pending.is_some() {
             return Err(Error::WouldBlock);
         }
-        let normalize = |name: &[u8]| names::normalize(name, self.limits.name_bytes);
-        let operation = (|| -> Result<_, Error> {
-            match mutation {
-                Mutation::Create { name, key } => {
-                    Ok((ChangeKind::Create, normalize(name)?, None, Some(key)))
-                }
-                Mutation::Rename { old, new } => Ok((
-                    ChangeKind::Rename,
-                    normalize(new)?,
-                    Some(normalize(old)?),
-                    None,
-                )),
-                Mutation::Delete { name } => Ok((ChangeKind::Delete, normalize(name)?, None, None)),
-            }
-        })();
-        let (kind, name, old, key) = match operation {
-            Ok(v) => v,
+        let edit = match self.plan_edit(mutation) {
+            Ok(Plan::Edit(edit)) => edit,
+            Ok(Plan::Rejected(code)) => return Ok(Decision::Immediate(code)),
             Err(Error::InvalidInput | Error::TooLarge) => {
                 return Ok(Decision::Immediate(Code::INVALID));
             }
             Err(e) => return Err(e),
         };
-        let existing = self
-            .current
-            .egos()
-            .iter()
-            .position(|e| e.name() == name.as_slice());
-        if kind != ChangeKind::Delete && existing.is_some() {
-            return Ok(Decision::Immediate(Code::NAME_CONFLICT));
-        }
-        let index = match kind {
-            ChangeKind::Create => None,
-            ChangeKind::Rename => self
-                .current
-                .egos()
-                .iter()
-                .position(|e| Some(e.name()) == old.as_deref()),
-            ChangeKind::Delete => existing,
-        };
-        if kind != ChangeKind::Create && index.is_none() {
-            return Ok(Decision::Immediate(Code::NOT_FOUND));
-        }
-        let size = match kind {
-            ChangeKind::Create => self
-                .current
-                .egos()
-                .len()
-                .checked_add(1)
-                .ok_or(Error::Overflow)?,
-            ChangeKind::Rename => self.current.egos().len(),
-            ChangeKind::Delete => self
-                .current
-                .egos()
-                .len()
-                .checked_sub(1)
-                .ok_or(Error::Stale)?,
-        };
-        if size > self.limits.egos {
-            return Err(Error::Capacity);
-        }
         let revision = self
             .current
             .revision()
             .checked_add(1)
             .ok_or(Error::Overflow)?;
         let next = self.next.checked_add(1).ok_or(Error::Overflow)?;
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
-        if let Some(key) = key {
-            rows.push(Ego {
-                name: copy_name(&name)?,
-                key: SecretKey::from_serialized(key.expose_serialized())?,
-            });
-        }
-        for (i, row) in self.current.egos().iter().enumerate() {
-            if kind == ChangeKind::Delete && index == Some(i) {
-                continue;
-            }
-            rows.push(copy_ego(
-                row,
-                if kind == ChangeKind::Rename && index == Some(i) {
-                    Some(&name)
-                } else {
-                    None
-                },
-            )?);
-        }
-        let after = snapshot(rows, revision, &self.current.0.budget)?;
+        let affected = edit.affected();
+        let after = self.current.revised(revision, edit, self.limits.egos)?;
         let transaction = Transaction {
             domain: Rc::clone(&self.domain),
             serial: self.next,
@@ -384,19 +242,50 @@ impl Core {
             transaction: transaction.clone(),
             before: self.current.clone(),
             after,
-            kind,
-            before_index: index,
-            after_index: if kind == ChangeKind::Create {
-                Some(0)
-            } else if kind == ChangeKind::Rename {
-                index
-            } else {
-                None
-            },
+            kind: affected.kind,
+            before_index: affected.before,
+            after_index: affected.after,
             queued: false,
         });
         self.next = next;
         Ok(Decision::Prepared(transaction))
+    }
+    fn plan_edit<'a>(&self, mutation: Mutation<'a>) -> Result<Plan<'a>, Error> {
+        let maximum = self.limits.name_bytes;
+        let find = |name: &[u8]| {
+            self.current
+                .egos()
+                .iter()
+                .position(|ego| ego.name() == name)
+        };
+        let edit = match mutation {
+            Mutation::Create { name, key } => {
+                let name = names::normalize(name, maximum)?;
+                if find(&name).is_some() {
+                    return Ok(Plan::Rejected(Code::NAME_CONFLICT));
+                }
+                Edit::Create { name, key }
+            }
+            Mutation::Rename { old, new } => {
+                let name = names::normalize(new, maximum)?;
+                let old = names::normalize(old, maximum)?;
+                if find(&name).is_some() {
+                    return Ok(Plan::Rejected(Code::NAME_CONFLICT));
+                }
+                let Some(index) = find(&old) else {
+                    return Ok(Plan::Rejected(Code::NOT_FOUND));
+                };
+                Edit::Rename { index, name }
+            }
+            Mutation::Delete { name } => {
+                let name = names::normalize(name, maximum)?;
+                let Some(index) = find(&name) else {
+                    return Ok(Plan::Rejected(Code::NOT_FOUND));
+                };
+                Edit::Delete { index }
+            }
+        };
+        Ok(Plan::Edit(edit))
     }
     /// Record actual worker admission. Calling this is not a persistence receipt.
     pub fn queued(&mut self, transaction: &Transaction) -> Result<(), Error> {
@@ -444,5 +333,11 @@ impl Core {
         self.unknown = true;
         self.pending.take().ok_or(Error::Stale)?;
         Ok(())
+    }
+}
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        self.clear_snapshot_release_waker();
     }
 }

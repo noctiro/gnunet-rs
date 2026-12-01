@@ -47,7 +47,7 @@ Activation retains original listeners and leaves their filesystem nodes with the
 creator. Standalone `-d` uses shared native re-exec. Supervised `-d` detaches
 before provider import, runtime and signal registration.
 
-Startup loads the official concatenated SET database into a fresh unpublished core with the selected resource limits. Invalid, truncated or capacity-exceeding files fail without replacing them with empty state. With no DATABASE, state is explicitly memory-only. Actual host metadata, bound listeners, database load and the saving buffer's retained-byte admission precede Ready, stdout flush and the original daemon-parent ready byte. A dropped parent control pipe is detached; only interrupt/terminate requests initiate shutdown. The daemon parent never continues service initialization.
+Startup loads the official concatenated SET database into a fresh unpublished core with the selected resource limits. Invalid, truncated or capacity-exceeding files fail without replacing them with empty state. With no DATABASE, the service keeps values in memory and has no saving buffer. With a database, it reserves one saving buffer sized to `MAX_FRAME_BYTES` before readiness. A dropped parent control pipe is detached; only interrupt/terminate requests initiate shutdown. The daemon parent never continues service initialization.
 
 ## Shutdown
 

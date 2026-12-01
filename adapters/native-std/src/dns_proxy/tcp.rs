@@ -3,6 +3,7 @@ use super::{
     callback::{Callback, thread_safe},
     input::FlowId,
     lifetime::{self, Pending},
+    provider::ProviderLease,
     sdk::Endpoint,
 };
 use block2::RcBlock;
@@ -63,7 +64,7 @@ pub struct TcpFlow {
     read_ended: bool,
     failed_operations: usize,
     _thread: PhantomData<Rc<()>>,
-    provider: Option<super::provider::ProviderLease>,
+    provider: Option<ProviderLease>,
 }
 impl fmt::Debug for TcpFlow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -111,15 +112,19 @@ impl TcpFlow {
             _thread: PhantomData,
         })
     }
-    pub(super) fn attach_provider(&mut self, lifetime: super::provider::ProviderLease) {
-        self.provider = Some(lifetime);
+    pub(super) fn attach_provider(&mut self, lease: ProviderLease) {
+        self.provider = Some(lease);
     }
-    /// A closed original flow cannot authorize another upstream connection.
-    pub(super) fn upstream_endpoint(&self) -> io::Result<&Endpoint> {
+    pub(super) fn reserve_upstream(&self) -> io::Result<(&Endpoint, Option<ProviderLease>)> {
         if self.phase == Phase::Closing {
             return Err(state_error("TCP flow is closed to upstream connections"));
         }
-        Ok(&self.remote)
+        let lease = self
+            .provider
+            .as_ref()
+            .map(ProviderLease::reserve_child)
+            .transpose()?;
+        Ok((&self.remote, lease))
     }
     /// The private constructor lends its original unsubmitted nw_parameters_t.
     #[expect(

@@ -40,16 +40,19 @@ precede new allocation, channel or query work.
 ## DNS translation
 
 POST scans answer, authority and additional sections. Each selected A/AAAA record
-requires an original same-family VPN allocation. Admission reserves both input
-and full reply capacity before exposing allocation work; refusal creates no job.
-Results fill reserved replacement slots. Final transformation runs once and
-validates all compression aliases before exposing an immutable answer. A failed
-allocation or invalid transformation drops the original callback.
+requires an original same-family VPN allocation. A packet with no selected
+records keeps only its callback and returns `Forward`. For a rewrite, admission
+reserves input, output and replacement slots before exposing allocation work.
+Final transformation runs once and validates all compression aliases before
+exposing an immutable answer. A failed allocation or invalid transformation
+drops the original callback.
 
 Rewritten native replies use zero TTLs, clear AD and preserve unrelated bytes.
 The pure `packet::rewrite` API instead clamps TTLs to the remaining VPN lease.
 Original input is immutable. Existing RRSIG bytes cannot authenticate changed
-RRsets. Queued output retains its memory until the original write or source loss.
+RRsets. Parsing borrows unchanged wire fields and uses bounded scratch for name
+expansion. After reply queue admission the caller owns the output. The core keeps
+the callback and its budget charge until the original write or source loss.
 
 ## DNS exit discovery
 
@@ -58,11 +61,12 @@ Discovery uses SHA512("dns"), DHT block type 10, replication 1, options 1 and an
 empty extended query. CADET uses SHA512("exit-dns"). Each channel has unique DNS
 IDs, bounded attempts, response correlation and explicit send/receive credit.
 
-PRE admission reserves the original query plus one buffer large enough for both
-the encoded query and the configured maximum DNS reply. Query transmission,
-channel replacement and reply acceptance reuse this reservation. A valid reply
-needs no allocation or extra payload budget. The reservation is released only by
-the original reply write or DNS-source retirement; cancellation alone retains it.
+PRE admission reserves one buffer large enough for the encoded query and the
+attached source's maximum permitted DNS reply and saves the original transaction
+ID separately. Channel replacement reuses the query buffer with a fresh wire ID.
+A valid reply replaces the query in that buffer and restores the original ID.
+Queueing or canceling may release the buffer, but only the original reply write
+or DNS-source retirement releases its budget charge.
 
 The host owns actual lookups, connections, native hard deadlines and cleanup.
 VPN/EXIT own address leases, forwarding, devices and routes. Protocol compatibility

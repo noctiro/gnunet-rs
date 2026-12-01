@@ -257,7 +257,7 @@ pub use gnunet_nse as nse;
 /// Optional caller-driven NSE host with actual CORE/PILS and fenced raw8 persistence.
 #[cfg(all(feature = "official-nse", any(unix, windows)))]
 pub use gnunet_nse_host as nse_host;
-/// Allocation-free PEERSTORE service with explicit storage and original MQ ownership.
+/// Bounded PEERSTORE service with explicit storage and per-client output ownership.
 pub use gnunet_peerstore as peerstore;
 /// Optional durable PEERSTORE service and explicit bounded storage worker.
 #[cfg(all(feature = "official-peerstore-server", any(unix, windows)))]

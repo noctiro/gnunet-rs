@@ -14,21 +14,24 @@ mod storage;
 pub use fixed::FixedService;
 /// Explicit public HELLO parsing and canonical-address resource limits.
 pub use gnunet_hello::Limits as HelloLimits;
+pub use storage::EncodedStorage;
 
 use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
-use gnunet_hello::{AddAddress, Hello, HelloBuilder, Limits, SignatureProfile};
+use gnunet_hello::{Hello, HelloBuilder, Limits, SignatureProfile};
 use gnunet_session_crypto::{
     exchange::{EcdhePublic, EcdheSecret, kem_decapsulate},
     hkdf_extract,
 };
 use gnunet_types::Error;
+#[cfg(feature = "shared-frame")]
+use gnunet_wire::official::SharedFrame;
 use gnunet_wire::official::{
     AbsoluteTime, MessageHeader, SignaturePurpose, message_type,
     pils::{self, PeerUpdate, Request, Response},
 };
 #[cfg(feature = "alloc")]
 use storage::HeapBytes;
-use storage::{ByteStorage, InlineBytes};
+use storage::InlineBytes;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Reference HELLO validity: two days in microseconds.
@@ -189,20 +192,22 @@ pub enum Action {
 }
 
 /// PILS service owner with inline announcement storage by default. `H` bounds
-/// the retained public announcement for either storage profile.
-/// The host owns clients, immutable queued frame copies and secret-buffer erasure.
-pub struct Service<const H: usize = 4096, A: ByteStorage = InlineBytes<H>> {
+/// the retained public announcement. The host owns client queues and
+/// secret-buffer erasure.
+pub struct Service<const H: usize = 4096, A: EncodedStorage = InlineBytes<H>> {
     master: MasterKey,
     profile: Profile,
     identity: ActiveIdentity,
     hash: [u8; 64],
     announcement: A,
-    announcement_len: usize,
     limits: Limits,
 }
 /// PILS service owner with exact-length heap storage for each announcement.
 #[cfg(feature = "alloc")]
 pub type HeapService<const H: usize = 4096> = Service<H, HeapBytes>;
+/// PILS service owner whose announcement can be queued without copying.
+#[cfg(feature = "shared-frame")]
+pub type SharedService<const H: usize = 4096> = Service<H, SharedFrame>;
 
 impl<const H: usize> Service<H> {
     /// Start with the source's real empty-address identity and signed HELLO
@@ -229,28 +234,46 @@ impl<const H: usize> HeapService<H> {
         Self::build(master, profile, now, limits)
     }
 }
-impl<const H: usize, A: ByteStorage> Service<H, A> {
+#[cfg(feature = "shared-frame")]
+impl<const H: usize> SharedService<H> {
+    /// Initialize the original signed HELLO in immutable shareable storage.
+    /// Allocation failure returns `Error::Capacity`.
+    pub fn new_shared(
+        master: MasterKey,
+        profile: Profile,
+        now: u64,
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        Self::build(master, profile, now, limits)
+    }
+
+    /// Borrow the current announcement's original allocation. A queued clone
+    /// remains valid through later FEEDs and identity changes.
+    #[must_use]
+    pub const fn shared_announcement(&self) -> &SharedFrame {
+        &self.announcement
+    }
+}
+impl<const H: usize, A: EncodedStorage> Service<H, A> {
     fn build(master: MasterKey, profile: Profile, now: u64, limits: Limits) -> Result<Self, Error> {
         let mut empty = [];
         let builder = HelloBuilder::new(&mut empty, limits);
         let hash = builder.address_hash(profile.hello());
         let identity = master.derive(&hash, profile)?;
-        let (announcement, announcement_len) =
-            announcement_for::<H, A>(&builder, &identity, hash, profile, now)?;
+        let announcement = announcement_for::<H, A>(&builder, &identity, hash, profile, now)?;
         Ok(Self {
             master,
             profile,
             identity,
             hash,
             announcement,
-            announcement_len,
             limits,
         })
     }
     /// Current public update sent immediately to a newly connected client.
     #[must_use]
     pub fn announcement(&self) -> &[u8] {
-        &self.announcement[..self.announcement_len]
+        self.announcement.bytes()
     }
     /// Current key authority. Rotation requires old borrowers to be released first.
     #[must_use]
@@ -279,10 +302,12 @@ impl<const H: usize, A: ByteStorage> Service<H, A> {
     ) -> Result<Hello<'a>, Error> {
         let update = PeerUpdate::decode(bytes)?;
         let hello = Hello::parse_block(update.block, scratch, self.limits)?;
-        hello.verify_at(self.profile.hello(), AbsoluteTime::from_micros(now))?;
-        if hello.address_hash(self.profile.hello()) != update.hash
-            || self.master.derive(&update.hash, self.profile)?.public_key() != hello.peer()
-        {
+        hello.verify_at_matching_address_hash(
+            self.profile.hello(),
+            AbsoluteTime::from_micros(now),
+            &update.hash,
+        )?;
+        if self.master.derive(&update.hash, self.profile)?.public_key() != hello.peer() {
             return Err(Error::Authentication);
         }
         Ok(hello)
@@ -300,18 +325,17 @@ impl<const H: usize, A: ByteStorage> Service<H, A> {
         let Request::Feed { block } = request else {
             return self.identity.reply(request, out);
         };
-        let builder = fed_addresses(block, scratch, self.limits)?;
+        let (builder, _) = HelloBuilder::from_block(block, scratch, self.limits)?;
         let hash = builder.address_hash(self.profile.hello());
         if self.profile == Profile::ReferenceDeterministic && hash == self.hash {
             return Ok(Action::Unchanged);
         }
         let identity = self.master.derive(&hash, self.profile)?;
-        let (next, n) = announcement_for::<H, A>(&builder, &identity, hash, self.profile, now)?;
+        let next = announcement_for::<H, A>(&builder, &identity, hash, self.profile, now)?;
         let identity_changed = identity.public_key() != self.identity.public_key();
         self.identity = identity;
         self.hash = hash;
         self.announcement = next;
-        self.announcement_len = n;
         Ok(Action::Broadcast { identity_changed })
     }
 }
@@ -365,46 +389,19 @@ impl ActiveIdentity {
     }
 }
 
-fn fed_addresses<'a>(
-    block: &[u8],
-    scratch: &'a mut [u8],
-    limits: Limits,
-) -> Result<HelloBuilder<'a>, Error> {
-    if block.len() > limits.maximum_input_bytes {
-        return Err(Error::Capacity);
-    }
-    let mut addresses = block
-        .get(gnunet_hello::BLOCK_HEADER_LEN..)
-        .ok_or(Error::Truncated)?;
-    let mut builder = HelloBuilder::new(scratch, limits);
-    while !addresses.is_empty() {
-        let end = addresses
-            .iter()
-            .position(|byte| *byte == 0)
-            .ok_or(Error::Truncated)?;
-        if builder.add_address(&addresses[..end])? == AddAddress::AlreadyPresent {
-            return Err(Error::Malformed);
-        }
-        addresses = &addresses[end + 1..];
-    }
-    Ok(builder)
-}
-
-fn announcement_for<const H: usize, A: ByteStorage>(
+fn announcement_for<const H: usize, A: EncodedStorage>(
     builder: &HelloBuilder<'_>,
     identity: &ActiveIdentity,
     hash: [u8; 64],
     profile: Profile,
     now: u64,
-) -> Result<(A, usize), Error> {
+) -> Result<A, Error> {
     let update = Announcement::new(builder, identity, hash, profile, now)?;
     let length = update.header.size();
     if H < length {
         return Err(Error::Capacity);
     }
-    let mut out = A::zeroed(length)?;
-    update.encode(&mut out)?;
-    Ok((out, length))
+    A::encode(length, |out| update.encode(out))
 }
 
 struct Announcement<'a> {

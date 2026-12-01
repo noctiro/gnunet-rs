@@ -11,6 +11,7 @@ embedded-config = ["dep:gnunet-config"]
 gnunet-unix-communicator.workspace = true
 gnunet-wire.workspace = true
 gnunet-types.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-client-host.workspace = true
 gnunet-config = { workspace = true, optional = true }
 gnunet-service-runtime.workspace = true

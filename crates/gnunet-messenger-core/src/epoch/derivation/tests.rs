@@ -13,29 +13,27 @@ const CHILD: Hash = [13; 64];
 const ANNOUNCEMENT: ShortHash = [0; 32];
 const GROUP: ShortHash = [1; 32];
 
-fn stage(core: &mut Core<'_>) -> Result<(Slot, Slot, Slot, Slot), Error> {
-    let contact = core
-        .contacts
-        .insert(ContactRow {
+fn stage(core: &mut Core<'_>) -> Result<(Slot, Slot, Slot, ContactKey), Error> {
+    let contact = crate::model::insert_contact_fixture(
+        core,
+        ContactRow {
             key: [3; 36],
             name: None,
             anonymous_context: None,
             local: false,
             canonical: true,
-            rooms: 1,
-        })
-        .map_err(|(error, _)| error)?;
-    let leaving = core
-        .contacts
-        .insert(ContactRow {
+        },
+    )?;
+    let leaving = crate::model::insert_contact_fixture(
+        core,
+        ContactRow {
             key: [4; 36],
             name: None,
             anonymous_context: None,
             local: false,
             canonical: true,
-            rooms: 1,
-        })
-        .map_err(|(error, _)| error)?;
+        },
+    )?;
     let room = core.room([1; 64], None)?;
     let mut predecessor = node(core.instance, 14, 0, 1, 1, 1)?;
     predecessor.epoch = FIRST;
@@ -54,8 +52,9 @@ fn stage(core: &mut Core<'_>) -> Result<(Slot, Slot, Slot, Slot), Error> {
                 [[0; 64]; 2]
             },
             mutation: EpochMutation::Merge,
-            members: crate::epoch::members::Snapshot::from_contacts([contact, leaving]),
-            complete: true,
+            members: Some(crate::epoch::members::Snapshot::from_contacts([
+                contact, leaving,
+            ])),
             groups: Slots::new(4)?,
             historical_groups: 0,
             nonces: Vec::with_capacity(4),
@@ -103,8 +102,8 @@ fn stage(core: &mut Core<'_>) -> Result<(Slot, Slot, Slot, Slot), Error> {
             .rooms
             .get_mut(room.slot)?
             .epochs
-            .insert(epoch)
-            .map_err(|(error, _)| error)?;
+            .prepare_admission(usize::MAX)?
+            .insert(epoch);
     }
     Ok((room.slot, result[0], result[2], leaving))
 }
@@ -150,7 +149,11 @@ fn leave_refuses_announcement_inheritance_but_preserves_a_compatible_subgroup() 
     let (room, _, child, contact) = stage(&mut core)?;
     let epoch = core.rooms.get_mut(room)?.epochs.get_mut(child)?;
     epoch.mutation = EpochMutation::Leave(contact);
-    epoch.members.remove_contact(contact);
+    epoch
+        .members
+        .as_mut()
+        .ok_or(Fault::NotReady)?
+        .remove_contact(contact);
     assert!(
         core.inherited_group_key(room, child, &ANNOUNCEMENT, Endian::Little)?
             .is_none()

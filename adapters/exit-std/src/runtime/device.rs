@@ -70,7 +70,7 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
                 error: Fault::Stale.into(),
             });
         }
-        let core = match self.engine.tun_attached() {
+        let core = match self.engine.tun_attached(source.write_headroom()) {
             Ok(core) => core,
             Err(error) => {
                 return Err(TunReplacementFailure {
@@ -135,41 +135,32 @@ impl<'cfg, 'id, 'slots, E: Entropy> Driver<'cfg, 'id, 'slots, E> {
         let Some(held) = &self.tun_held else {
             return Ok(false);
         };
-        let write = held.write.clone();
-        let flow = held.flow.clone();
-        let until = held.until;
-        let out = self.engine.tun_output().ok_or(Fault::Stale)?;
-        if out.write != write || out.flow != flow {
-            return Err(Fault::Stale.into());
-        }
-        match self
-            .tun
-            .as_mut()
-            .ok_or(Fault::Stale)?
-            .queue(out.bytes, until)
-        {
+        let tun = self.core_tun.as_ref().ok_or(Fault::Stale)?;
+        let io = self.tun.as_mut().ok_or(Fault::Stale)?;
+        match self.engine.submit_tun(tun, &held.write, |input| {
+            io.queue(input, held.until).map_err(Error::from)
+        }) {
             Ok(native) => {
-                self.tun_held = None;
+                let held = self.tun_held.take().ok_or(Fault::Stale)?;
                 self.tun_pending = Some(TunPending {
                     native,
-                    write,
-                    flow,
+                    write: held.write,
+                    flow: held.flow,
                 });
                 Ok(true)
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
-            Err(e) => {
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::WouldBlock => Ok(false),
+            Err(Error::Io(e)) => {
                 let cause = if e.kind() == io::ErrorKind::TimedOut {
                     Fault::Deadline
                 } else {
                     Fault::Io
                 };
-                self.tun_held = None;
-                if let Some(tun) = &self.core_tun {
-                    self.engine.tun_unsent(tun, &write, cause)?;
-                }
+                let held = self.tun_held.take().ok_or(Fault::Stale)?;
+                self.engine.tun_unsent(tun, &held.write, cause)?;
                 Err(e.into())
             }
+            Err(e) => Err(e),
         }
     }
     pub(super) fn tun_loss(

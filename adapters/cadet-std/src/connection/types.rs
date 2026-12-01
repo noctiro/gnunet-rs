@@ -26,7 +26,6 @@ pub const MAX_PEER_FRAME: usize = REMOTE_REQUEST_LIMIT - 1;
 /// Original actual CORE source, never reconstructed from raw PID/CID bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Source<'core, 'book> {
-    pub(super) epoch: ConnectionEpoch<'core>,
     pub(super) peer: Peer<'core>,
     pub(super) neighbor: Neighbor<'book>,
 }
@@ -34,7 +33,7 @@ impl<'core, 'book> Source<'core, 'book> {
     /// Original service MQ generation.
     #[must_use]
     pub const fn epoch(self) -> ConnectionEpoch<'core> {
-        self.epoch
+        self.peer.epoch()
     }
     /// Original announced CORE peer generation.
     #[must_use]
@@ -50,7 +49,7 @@ impl<'core, 'book> Source<'core, 'book> {
 /// One successful actual native admission followed by the original Book start.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding<'core, 'book> {
-    pub(super) source: Source<'core, 'book>,
+    pub(super) peer: Peer<'core>,
     pub(super) send: SendId<'core>,
     pub(super) attempt: Attempt<'book>,
 }
@@ -58,7 +57,10 @@ impl<'core, 'book> Binding<'core, 'book> {
     /// Original physical source domain.
     #[must_use]
     pub const fn source(self) -> Source<'core, 'book> {
-        self.source
+        Source {
+            peer: self.peer,
+            neighbor: self.attempt.neighbor(),
+        }
     }
     /// Actual original native operation; no finite wire echo is substituted.
     #[must_use]
@@ -138,74 +140,6 @@ pub trait Observer<'core, 'book, const P: usize> {
         now: MonoInstant,
     );
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum Phase {
-    Waiting,
-    Live,
-    Disconnected,
-    MqLost,
-}
-#[derive(Clone, Copy)]
-pub(super) struct PeerRecord<'core, 'book> {
-    pub(super) epoch: ConnectionEpoch<'core>,
-    pub(super) peer: Peer<'core>,
-    pub(super) neighbor: Option<Neighbor<'book>>,
-    pub(super) phase: Phase,
-}
-/// Caller-owned bounded original-peer metadata, including retiring generations.
-#[derive(Clone, Copy)]
-pub struct PeerSlot<'core, 'book> {
-    pub(super) record: Option<PeerRecord<'core, 'book>>,
-}
-impl PeerSlot<'_, '_> {
-    /// Empty original-peer storage; no peer/Neighbor is authorized.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { record: None }
-    }
-}
-impl Default for PeerSlot<'_, '_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-#[derive(Clone, Copy)]
-pub(super) struct SendRecord<'core, 'book> {
-    pub(super) source: Source<'core, 'book>,
-    pub(super) send: SendId<'core>,
-    pub(super) frame: Frame<'book>,
-    pub(super) attempt: Option<Attempt<'book>>,
-    pub(super) written: usize,
-    pub(super) total: usize,
-    pub(super) aborting: Option<ProtocolError>,
-    pub(super) budget: Option<BudgetState>,
-}
-impl<'core, 'book> SendRecord<'core, 'book> {
-    pub(super) fn binding(self) -> Option<Binding<'core, 'book>> {
-        self.attempt.map(|attempt| Binding {
-            source: self.source,
-            send: self.send,
-            attempt,
-        })
-    }
-}
-/// Caller-owned bounded original SendId/Frame/Attempt correlation storage.
-#[derive(Clone, Copy)]
-pub struct SendSlot<'core, 'book> {
-    pub(super) record: Option<SendRecord<'core, 'book>>,
-}
-impl SendSlot<'_, '_> {
-    /// Empty original-send metadata; no operation is admitted.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { record: None }
-    }
-}
-impl Default for SendSlot<'_, '_> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 /// Optional finite lifetime for each separately admitted original native send.
 /// Neither progress, cancellation nor a replacement peer refreshes its targets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -229,9 +163,22 @@ pub(super) struct BudgetState {
     /// Fixed native elapsed targets in the original Timebase epoch.
     pub(super) expires: MonoInstant,
     pub(super) hard_stop: MonoInstant,
-    /// Separate absolute deadline actually submitted to the CORE service.
-    pub(super) wire_deadline: u64,
-    pub(super) expired: bool,
+    pub(super) phase: BudgetPhase,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum BudgetPhase {
+    Active,
+    Draining,
+}
+
+impl BudgetState {
+    pub(super) fn next_deadline(self) -> MonoInstant {
+        match self.phase {
+            BudgetPhase::Active => self.expires,
+            BudgetPhase::Draining => self.hard_stop,
+        }
+    }
 }
 /// Actual result of canceling one exact native SendId at its original expiry.
 /// It never supplies a synthesized private PayloadState or remote acknowledgement.
@@ -328,11 +275,11 @@ pub enum Step<'core, 'book> {
     },
     /// Actual remote announcement mapped to an original Neighbor.
     Neighbor(Source<'core, 'book>),
-    /// Actual announcement retained pending bounded Book capacity/old generation.
+    /// The peer is waiting for a Book neighbor or an original send to retire.
     Waiting {
         /// Original epoch.
         epoch: ConnectionEpoch<'core>,
-        /// Actual new peer generation.
+        /// Original announced peer generation.
         peer: Peer<'core>,
         /// Actual refusal, when resource-based.
         reason: Option<ProtocolError>,
@@ -390,8 +337,9 @@ pub enum Step<'core, 'book> {
         /// remains retained for native terminal drain, with no Book exposure.
         cancellation_error: Option<Error>,
     },
-    /// One original finite send expired. Actual synchronous cancellation has
-    /// already produced its Book callback; partial output remains original work.
+    /// One finite send reached expiry or its bounded CREATE's route retired.
+    /// Synchronous cancellation has already produced its Book callback; partial
+    /// output remains original work.
     SendExpired {
         /// Exact original bound attempt, if its Book start succeeded.
         binding: Option<Binding<'core, 'book>>,

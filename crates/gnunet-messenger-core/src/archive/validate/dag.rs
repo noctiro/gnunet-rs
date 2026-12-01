@@ -112,16 +112,13 @@ impl EdgeIndex {
 
 pub(in crate::archive) struct DagWorkspace<'graph> {
     cells: Backing<ArchiveGraphCell, &'graph mut [ArchiveGraphCell]>,
-    #[cfg(feature = "alloc")]
-    width: usize,
 }
 
 #[cfg(feature = "alloc")]
 impl DagWorkspace<'static> {
-    pub(in crate::archive) fn owned(limits: Limits) -> Self {
+    pub(in crate::archive) fn owned() -> Self {
         Self {
             cells: Backing::Owned(Vec::new()),
-            width: ArchiveGraphCell::required_cells(limits),
         }
     }
 }
@@ -137,8 +134,6 @@ impl<'graph> DagWorkspace<'graph> {
         }
         Ok(Self {
             cells: Backing::fixed(cells),
-            #[cfg(feature = "alloc")]
-            width,
         })
     }
 
@@ -151,23 +146,21 @@ impl<'graph> DagWorkspace<'graph> {
         if rows.peek().is_none() {
             return Ok(());
         }
-        let cells = self
-            .ensure_cells()?
-            .get_mut(..limit)
-            .ok_or(Fault::Capacity)?;
+        let cells = self.cells(limit)?;
         cells.fill(ArchiveGraphCell::empty());
         check_dag(cells, rows)
     }
 
     pub(super) fn check_unique_sequences(
         &mut self,
+        limit: usize,
         sequences: impl Iterator<Item = Result<u64, Error>>,
     ) -> Result<(), Error> {
         let mut sequences = sequences.peekable();
         if sequences.peek().is_none() {
             return Ok(());
         }
-        let cells = self.ensure_cells()?;
+        let cells = self.cells(limit)?;
         let count = sequences.try_fold(0, |index, sequence| {
             *cells.get_mut(index).ok_or(Fault::Capacity)? =
                 ArchiveGraphCell(Cell::Sequence(sequence?));
@@ -184,17 +177,20 @@ impl<'graph> DagWorkspace<'graph> {
         Ok(())
     }
 
-    fn ensure_cells(&mut self) -> Result<&mut [ArchiveGraphCell], Error> {
+    fn cells(&mut self, limit: usize) -> Result<&mut [ArchiveGraphCell], Error> {
         #[cfg(feature = "alloc")]
         if let Backing::Owned(cells) = &mut self.cells
-            && cells.is_empty()
+            && cells.len() < limit
         {
             cells
-                .try_reserve_exact(self.width)
+                .try_reserve_exact(limit - cells.len())
                 .map_err(|_| Fault::Capacity)?;
-            cells.resize(self.width, ArchiveGraphCell::empty());
+            cells.resize(limit, ArchiveGraphCell::empty());
         }
-        Ok(self.cells.as_mut())
+        self.cells
+            .as_mut()
+            .get_mut(..limit)
+            .ok_or_else(|| Fault::Capacity.into())
     }
 }
 
@@ -274,9 +270,9 @@ mod tests {
         let mut cells = [ArchiveGraphCell::empty(); 3];
         let mut workspace = DagWorkspace::with_cells(&mut cells, limits)?;
         let high = (1 << 32) | 1;
-        workspace.check_unique_sequences([high, 1, u64::MAX].into_iter().map(Ok))?;
+        workspace.check_unique_sequences(3, [high, 1, u64::MAX].into_iter().map(Ok))?;
         assert!(matches!(
-            workspace.check_unique_sequences([high, 1, high].into_iter().map(Ok)),
+            workspace.check_unique_sequences(3, [high, 1, high].into_iter().map(Ok)),
             Err(Error::Protocol(Fault::Conflict))
         ));
         workspace.check(

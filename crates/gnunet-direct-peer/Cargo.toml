@@ -11,6 +11,7 @@ gnunet-crypto.workspace = true
 gnunet-tcp-communicator-core.workspace = true
 gnunet-transport.workspace = true
 gnunet-types.workspace = true
+gnunet-wire.workspace = true
 zeroize.workspace = true
 
 [lints]

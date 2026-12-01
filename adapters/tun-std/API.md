@@ -100,8 +100,8 @@ lifecycle qualification remains in [open work](../../IMPLEMENTATION_STATUS.md).
 
 Move the owner into `AsyncTun::new` on the caller's existing Tokio runtime. The
 adapter registers the original source, creates no runtime, and retains one immutable
-queued output packet and one bounded read scratch buffer. Each poll performs at
-most one native packet read/write attempt. The scratch capacity is maximum raw IP plus
+queued output packet and one reusable receive slot. Each poll performs at
+most one native packet read/write attempt. The receive capacity is maximum raw IP plus
 native prefix plus one extra byte, so oversized input cannot masquerade as a
 complete admitted packet.
 
@@ -122,9 +122,23 @@ must enable I/O and time. Neither constructor creates a runtime or worker.
   IPv6 jumbograms are unsupported. IP/transport checksums and peer authenticity
   are not inferred; the pure VPN packet engine performs its own validation.
 
-`queue(raw, original_until)` fallibly reserves exactly one immutable packet and
-returns an original WriteId containing its exact Epoch. Queue pressure returns
-WouldBlock before admitting any new packet. `write(wait_until)` / `poll_write`
+`poll_read` and `read(wait_until)` lend the receive slot in `Received`. A held
+loan pauses further packet reads from that source. Dropping it returns the slot
+and wakes a reader waiting for credit. Writes and close can proceed while the
+loan is held; after retirement its bytes remain readable until drop, which
+frees the storage. A replacement source has its own slot.
+
+Use `poll_read_owned` when a packet must outlive its receive credit. It copies
+only the exact native frame into an `OwnedPacket` and releases the slot before
+returning. A failed allocation after a read retires the source.
+`Received::try_into_owned` makes the same compact copy of a held loan and
+returns an allocation error directly to its caller.
+
+`queue(raw, original_until)` copies one complete packet into a reusable buffer
+owned by this source. `queue_input` can wrap and take a compact allocation with
+the prefix space returned by `write_headroom`.
+Both return a `WriteId` bound to the original `Epoch`. Refusals leave input
+ownership unchanged. `write(wait_until)` / `poll_write`
 settle that original packet. Written means a complete device write or Wintun
 send-ring submission, without downstream IP processing or remote receipt evidence. Actual WouldBlock retains it and admits no native bytes. EINTR also retains it. A positive short write (or zero write) closes the original FD before reporting
 Loss; its suffix is never sent as a new packet or replayed on another device. The ShortWrite cause preserves actual/expected native byte counts and original
@@ -439,8 +453,13 @@ observers with that original epoch; these grant no administrative authority. Onl
 can be selected in the default no-MTU-override profile. The explicit
 GNUNET_VPN_HELPER_MTU override belongs only to the Rust helper.
 
-There is one pre-reserved immutable output frame and one bounded input frame. Every stdout partial frame has a first-byte native deadline; every stdin output
-retains its original queue deadline and accepted prefix. Positive partial
+The link retains one immutable output and one reusable receive slot. `queue_input`
+can transfer a compact packet with room for the official helper and Linux PI
+headers. Input that needs copying uses a lazily allocated, reusable buffer.
+Every stdout partial frame has a deadline set by its first byte. A complete
+`Received` loans the slot, and its native view starts after the helper envelope.
+No later frame is read until that loan is released. Every stdin output retains
+its original queue deadline and accepted prefix. Positive partial
 stream writes are continued on the same frame and are never requeued with a new
 identity. Zero-exposure expiry is Unsent; loss after exposure retains both the
 original IO cause and the exact WriteId helper-prefix observation. A whole frame

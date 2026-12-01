@@ -122,7 +122,7 @@
   "messenger_transient_archive": {
     "actual_SERVICE_archive_path": true,
     "ordinary_historical_graph_and_membership_preserved": true,
-    "private_format": "GMSHIS05; v4 refused without migration/reset",
+    "private_format": "GMSHIS08 checkpoint and GMSPAG05 pages; earlier formats are refused",
     "remaining": [
       "Actual committed worker/crash/restart and official mixed-peer behavior, required platform/resource/performance qualification"
     ],

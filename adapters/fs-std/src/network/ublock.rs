@@ -299,7 +299,7 @@ impl Buffers {
     /// metadata plan are explicit; no keyword extraction or normalization runs.
     pub async fn store_keyword<'id>(
         &mut self,
-        store: Client<'id, '_, '_>,
+        store: Client<'id, '_>,
         label: &[u8],
         uri: Uri<'_>,
         metadata: Option<&metadata::Plan<'_>>,
@@ -321,7 +321,7 @@ impl Buffers {
     /// Repeated labels intentionally add backend priority/replication again.
     pub async fn store_keywords<'id>(
         &mut self,
-        store: Client<'id, '_, '_>,
+        store: Client<'id, '_>,
         keywords: Keywords<'_>,
         uri: Uri<'_>,
         metadata: Option<&metadata::Plan<'_>>,
@@ -347,7 +347,7 @@ impl Buffers {
     )]
     pub async fn store_namespace<'id>(
         &mut self,
-        store: Client<'id, '_, '_>,
+        store: Client<'id, '_>,
         secret: &EdkeySecret,
         label: &[u8],
         update: &[u8],
@@ -373,7 +373,7 @@ impl Buffers {
 
     async fn store_ublocks<'id>(
         &mut self,
-        mut store: Client<'id, '_, '_>,
+        mut store: Client<'id, '_>,
         labels: Labels<'_>,
         uri: Uri<'_>,
         metadata: Option<&metadata::Plan<'_>>,

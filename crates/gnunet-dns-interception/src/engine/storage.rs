@@ -9,27 +9,27 @@ use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
 pub(super) enum Directory<T, const N: usize> {
-    Fixed([Option<T>; N]),
+    Fixed([T; N]),
     #[cfg(feature = "alloc")]
-    Shared(Vec<Option<T>>),
+    Shared(Vec<T>),
 }
 
-impl<T, const N: usize> Directory<T, N> {
-    pub(super) const fn inline() -> Self {
-        Self::Fixed([const { None }; N])
+impl<T: Default, const N: usize> Directory<T, N> {
+    pub(super) fn inline() -> Self {
+        Self::Fixed(core::array::from_fn(|_| T::default()))
     }
 
     #[cfg(feature = "alloc")]
     pub(super) fn shared(len: usize) -> Result<Self, Error> {
         let mut rows = Vec::new();
         rows.try_reserve_exact(len).map_err(|_| Error::Capacity)?;
-        rows.resize_with(len, || None);
+        rows.resize_with(len, T::default);
         Ok(Self::Shared(rows))
     }
 }
 
 impl<T, const N: usize> Deref for Directory<T, N> {
-    type Target = [Option<T>];
+    type Target = [T];
 
     fn deref(&self) -> &Self::Target {
         match self {
@@ -133,9 +133,14 @@ impl Payloads<'_> {
             }
             #[cfg(feature = "alloc")]
             (Self::Shared, Payload::Shared(buffer)) if bytes.len() <= buffer.capacity() => {
-                buffer[..].zeroize();
-                buffer.resize(bytes.len(), 0);
-                buffer.copy_from_slice(bytes);
+                let overlap = buffer.len().min(bytes.len());
+                let (old, retired) = buffer.split_at_mut(overlap);
+                let (new, additional) = bytes.split_at(overlap);
+                // Overwrite the live prefix and erase only the bytes leaving it.
+                old.copy_from_slice(new);
+                retired.zeroize();
+                buffer.truncate(overlap);
+                buffer.extend_from_slice(additional);
             }
             #[cfg(feature = "alloc")]
             (Self::Shared, current @ Payload::Shared(_)) => *current = shared(bytes, free)?,

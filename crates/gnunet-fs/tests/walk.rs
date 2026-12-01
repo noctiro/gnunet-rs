@@ -36,13 +36,13 @@ fn directory(uris: &[Uri<'_>]) -> TestResult<(Content, Vec<u8>)> {
     )?;
     let mut metadata_bytes = [0; 12];
     let root = dir::PreparedMetadata::materialize(&metadata_plan, &mut metadata_bytes)?;
-    let mut arenas: Vec<Vec<u8>> = uris
+    let mut prefixes: Vec<_> = uris
         .iter()
-        .map(|uri| Ok(vec![0; uri.encoded_len()? + 17]))
-        .collect::<Result<_, gnunet_types::Error>>()?;
+        .map(|uri| Ok(vec![0; dir::PreparedEntry::prefix_bytes(*uri)?]))
+        .collect::<Result<_, dir::Error>>()?;
     let mut records = Vec::new();
-    for (uri, arena) in uris.iter().zip(&mut arenas) {
-        records.push(dir::PreparedEntry::prepare(*uri, root, arena)?);
+    for (uri, prefix) in uris.iter().zip(&mut prefixes) {
+        records.push(dir::PreparedEntry::prepare(*uri, root, prefix)?);
     }
     let mut placements = vec![dir::Placement::default(); records.len()];
     let plan = dir::plan(

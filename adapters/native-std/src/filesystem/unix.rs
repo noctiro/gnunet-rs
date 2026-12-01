@@ -1,5 +1,5 @@
 //! POSIX directory descriptors; no reconstructed child paths or symlink fallback.
-use super::CreateDirectoryError;
+use super::{CreateDirectoryError, FileIdentity};
 use crate::DirectorySync;
 use nix::{
     errno::Errno,
@@ -44,13 +44,21 @@ pub fn validate_private_file(file: &File) -> io::Result<()> {
 }
 pub(super) fn private_metadata(file: &File) -> io::Result<std::fs::Metadata> {
     let meta = file.metadata()?;
-    if !meta.is_file() || meta.uid() != geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+    require_private_file(meta.is_file(), meta.uid(), meta.mode())?;
+    Ok(meta)
+}
+fn require_private_file(
+    ordinary: bool,
+    owner: libc::uid_t,
+    mode: impl Into<u64>,
+) -> io::Result<()> {
+    if !ordinary || owner != geteuid().as_raw() || mode.into() & 0o077 != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "private effective-user file required",
         ));
     }
-    Ok(meta)
+    Ok(())
 }
 impl Directory {
     /// Select a no-follow source directory. POSIX descriptor admission remains
@@ -127,6 +135,9 @@ impl Directory {
     /// Require an effective-user-owned directory without group/other writes.
     /// Read/traverse permission is allowed; this protects names, not file data.
     pub fn validate_namespace(&self) -> io::Result<()> {
+        self.namespace_identity().map(|_| ())
+    }
+    pub(super) fn namespace_identity(&self) -> io::Result<FileIdentity> {
         let meta = self.0.metadata()?;
         if meta.uid() != geteuid().as_raw() || meta.mode() & 0o022 != 0 {
             return Err(io::Error::new(
@@ -134,7 +145,7 @@ impl Directory {
                 "effective-user-owned namespace without foreign writes required",
             ));
         }
-        Ok(())
+        Ok(FileIdentity::from_metadata(&meta))
     }
     /// Open one existing ordinary child directory without following a symlink.
     pub fn open_directory(&self, name: &OsStr) -> io::Result<Self> {
@@ -242,6 +253,24 @@ impl Directory {
             && held.st_ino == named.st_ino
             && super::stat_file_kind(&held) == libc::S_IFREG
             && super::stat_file_kind(&named) == libc::S_IFREG)
+    }
+    // `expected` is pinned by the original lock in `WriterNamespace`.
+    pub(super) fn verify_private_child(
+        &self,
+        name: &OsStr,
+        expected: FileIdentity,
+    ) -> io::Result<()> {
+        leaf(name)?;
+        let named = fstatat(&self.0, name, AtFlags::AT_SYMLINK_NOFOLLOW)?;
+        if FileIdentity::from_stat(&named) != expected {
+            return Err(io::Error::other("original writer lock changed"));
+        }
+        require_private_file(
+            super::stat_file_kind(&named) == libc::S_IFREG,
+            named.st_uid,
+            named.st_mode,
+        )?;
+        super::require_single_link(named.st_nlink)
     }
     /// Atomically replace a child name with the original single-link source.
     /// Callers exclude namespace replacement around POSIX lookup and renameat.

@@ -1,8 +1,10 @@
 # CORE peer protocol
 
-This crate implements a pure, allocation-free GNUnet v0.29.1 CAKE peer owner. It uses the existing Rust DHKEM/KDF/AEAD primitives. Time, entropy, identity and
-caller buffers are explicit; no socket, runtime, database or libgnunet backend
-is part of the production dependency graph.
+This crate implements the GNUnet v0.29.1 CAKE peer protocol using Rust
+cryptographic primitives. Time, entropy, identity and output buffers come from
+the caller. `session::Session` uses fixed retransmission storage without heap
+allocation. The `alloc` feature adds `session::HeapSession`, which keeps only the
+active flight on the heap and releases it when retired.
 
 The peer owner implements InitiatorHello, ResponderHello, InitiatorDone and
 explicit encrypted confirmation; ordered transcript hashing; retained identical
@@ -11,6 +13,11 @@ windows; authenticated activity, heartbeat probes and loss. It keeps an old
 confirmed association usable while a new responder handshake is unconfirmed. Abandoning an unconfirmed exchange also retires its keys, so a late old ACK cannot
 confirm a newer flight. Speculative receive ratchets are committed only after
 authentication; invalid future-epoch input cannot reset an existing replay window.
+Each direction reuses the record keys for its active epoch. The receive ring
+keeps the other retained secrets for reordered records without preparing them
+on every receive. Record sealing writes ciphertext directly into the wire
+output. An immutable receive frame is authenticated before CORE decrypts it
+directly into caller scratch.
 
 `record::Sender` and `Receiver` are directional mechanisms. A caller constructing
 them directly owns key authorization. `session::Session` performs the handshake
@@ -37,6 +44,11 @@ Finished checkpoints follow the pinned implementation. Do not add private tags,
 headers or negotiation fields to repair a draft/source discrepancy. The actual
 host must also respect the outer TRANSPORT IPC envelope's smaller payload budget
 before generating a record or reserving service credit.
+
+Use `Session::receive_in_place` when the caller owns a mutable wire frame. It
+opens variable-length ciphertext in that frame and borrows validated application
+messages from it. The caller erases or reuses the consumed frame after processing.
+`Session::receive_classified` accepts immutable wire input and caller scratch.
 
 ## Acceptance boundary
 

@@ -1,5 +1,6 @@
 //! Original process launch, signal and consuming-reap settlements.
 use super::*;
+use gnunet_resources::try_reserve_bounded;
 
 impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
     Driver<'view, 'scope, 'spec, 'slots, 'bytes, C>
@@ -19,34 +20,29 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
             }
         }
     }
-    pub(super) fn spawn_service(
+    fn spawn_service(
         &mut self,
-        service: ServiceId<'scope>,
+        index: usize,
         mode: process::ControlMode,
         #[cfg(windows)] profile: Option<gnunet_native::process::AccountProfile>,
     ) -> Result<SpawnResult, Error> {
-        let index = self
-            .state
-            .services
-            .iter()
-            .position(|id| *id == service)
-            .ok_or(Error::Mapping)?;
-        let entry = self.registry.services().get(index).ok_or(Error::Mapping)?;
-        if self.state.children.len() == self.state.limits.services {
-            return Err(Error::Capacity);
-        }
+        let services = self.registry.services();
+        let entry = services.get(index).ok_or(Error::Mapping)?;
+        // This must succeed before the native registry can admit a child.
+        try_reserve_bounded(&mut self.state.children, services.len(), 1)
+            .map_err(|_| Error::AdmissionCapacity)?;
         let mut listeners = Vec::new();
-        listeners
-            .try_reserve_exact(self.managed.len())
-            .map_err(|_| Error::Capacity)?;
         for i in 0..self.managed.len() {
             if self.managed.service_index(i) == Some(index) {
                 let id = self.managed.id(i).ok_or(Error::Mapping)?;
                 #[cfg(unix)]
                 let listener = self.managed.descriptor(id);
                 #[cfg(windows)]
-                let listener = self.managed.launch_source(id);
-                listeners.push(listener.ok_or(Error::Mapping)?);
+                let listener = self.managed.launch_listener(id);
+                let listener = listener.ok_or(Error::Mapping)?;
+                try_reserve_bounded(&mut listeners, self.managed.len(), 1)
+                    .map_err(|_| Error::AdmissionCapacity)?;
+                listeners.push(listener);
             }
         }
         #[cfg(windows)]
@@ -81,15 +77,9 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
     #[cfg(windows)]
     fn prepare_account(
         &mut self,
-        service: ServiceId<'scope>,
+        index: usize,
         cx: &mut Context<'_>,
     ) -> Result<Poll<io::Result<Option<gnunet_native::process::AccountProfile>>>, Error> {
-        let index = self
-            .state
-            .services
-            .iter()
-            .position(|id| *id == service)
-            .ok_or(Error::Mapping)?;
         let entry = self.registry.services().get(index).ok_or(Error::Mapping)?;
         let crate::registry::WindowsAccount::Dedicated { sid, credential } = &entry.account else {
             return Ok(Poll::Ready(Ok(None)));
@@ -149,20 +139,21 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
                     return Err(Error::Mapping);
                 }
                 if self.state.spawn_outcome.is_none() {
+                    let index = self.owner.service_index(service).ok_or(Error::Mapping)?;
                     let mode = if pipe {
                         process::ControlMode::Pipe
                     } else {
                         process::ControlMode::Native
                     };
                     #[cfg(unix)]
-                    let launched = self.spawn_service(service, mode);
+                    let launched = self.spawn_service(index, mode);
                     #[cfg(windows)]
-                    let launched = match self.prepare_account(service, cx)? {
+                    let launched = match self.prepare_account(index, cx)? {
                         Poll::Pending => {
                             self.state.native_waiting = true;
                             return Ok(false);
                         }
-                        Poll::Ready(Ok(profile)) => self.spawn_service(service, mode, profile),
+                        Poll::Ready(Ok(profile)) => self.spawn_service(index, mode, profile),
                         Poll::Ready(Err(error)) => Ok(SpawnResult::Refused { error: Some(error) }),
                     };
                     match launched {
@@ -171,12 +162,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
                                 core: child,
                                 original: receipt.child,
                                 control: receipt.control,
-                                service: self
-                                    .state
-                                    .services
-                                    .iter()
-                                    .position(|id| *id == service)
-                                    .ok_or(Error::Mapping)?,
+                                service: index,
                             });
                             if let Some(error) = receipt.diagnostic {
                                 self.state.diagnostic(Diagnostic::Startup(error));
@@ -260,17 +246,8 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
             return Ok(false);
         }
         if self.state.pending_reap.is_none() {
-            // This is a dedicated daemon registry. A visible unrelated original
-            // must not be consumed by a different source service owner.
-            if self.children.children().any(|original| {
-                !self
-                    .state
-                    .children
-                    .iter()
-                    .any(|owned| owned.original == *original)
-            }) {
-                return Err(Error::Mapping);
-            }
+            // Driver construction checked all live originals. This exclusive
+            // borrow keeps the registry matched throughout consuming waits.
             process::reap_completed(self.children)?;
             if let Some((event, usage)) = self.children.take_completed_with_usage() {
                 self.state.pending_reap = Some(event);
@@ -321,6 +298,9 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         }
         if self.state.next_child >= self.state.children.len() {
             self.state.next_child = 0;
+        }
+        if self.state.children.is_empty() && self.state.children.capacity() > RETAINED_IDLE_ROWS {
+            self.state.children = Vec::new();
         }
         self.state.pending_reap = None;
         self.state.counters.reaped = self.state.counters.reaped.saturating_add(1);

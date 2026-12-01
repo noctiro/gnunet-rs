@@ -1,7 +1,7 @@
 //! Official record framing and the reference implementation's padding rule.
 use crate::{RecordFlags, RecordType};
 use core::borrow::Borrow;
-use gnunet_types::Error;
+use gnunet_types::{Error, Rejected};
 
 /// Bytes in one `NetworkRecord`: expiration64, data size16, flags16, type32.
 pub const RECORD_HEADER_LEN: usize = 16;
@@ -87,8 +87,7 @@ impl<'a> RecordData<'a> {
     pub fn encode(&self, output: &mut [u8]) -> Result<usize, Error> {
         let len = self.encoded_len()?;
         let output = output.get_mut(..len).ok_or(Error::Capacity)?;
-        self.encode_header(output)?;
-        output[RECORD_HEADER_LEN..].copy_from_slice(self.data);
+        self.write(output);
         Ok(len)
     }
 
@@ -98,11 +97,66 @@ impl<'a> RecordData<'a> {
     pub fn encode_header(&self, output: &mut [u8]) -> Result<(), Error> {
         let size = u16::try_from(self.data.len()).map_err(|_| Error::TooLarge)?;
         let output = output.get_mut(..RECORD_HEADER_LEN).ok_or(Error::Capacity)?;
+        self.write_header(size, output);
+        Ok(())
+    }
+
+    fn write_header(&self, size: u16, output: &mut [u8]) {
         output[..8].copy_from_slice(&self.expiration_time.to_be_bytes());
         output[8..10].copy_from_slice(&size.to_be_bytes());
         output[10..12].copy_from_slice(&self.flags.bits().to_be_bytes());
         output[12..16].copy_from_slice(&self.record_type.value().to_be_bytes());
-        Ok(())
+    }
+
+    fn write(&self, output: &mut [u8]) {
+        self.write_header(self.data.len() as u16, output);
+        output[RECORD_HEADER_LEN..].copy_from_slice(self.data);
+    }
+}
+
+/// Checked canonical encoding of borrowed record values, with no payload copy.
+/// A caller can reserve the final frame before writing the records into it.
+#[derive(Clone, Copy)]
+pub struct RecordEncoding<'a> {
+    records: &'a [RecordData<'a>],
+    bytes: usize,
+}
+
+impl<'a> RecordEncoding<'a> {
+    /// Check lengths and calculate the authoritative padded size for this set.
+    pub fn new(records: &'a [RecordData<'a>]) -> Result<Self, Error> {
+        Ok(Self {
+            records,
+            bytes: serialized_len(records)?,
+        })
+    }
+
+    /// Exact byte count including canonical padding.
+    #[must_use]
+    pub const fn encoded_len(self) -> usize {
+        self.bytes
+    }
+
+    /// Number of records in the original input.
+    #[must_use]
+    pub const fn count(self) -> usize {
+        self.records.len()
+    }
+
+    /// Write the checked set, preserving unused output and refusing a short buffer.
+    pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
+        let output = output.get_mut(..self.bytes).ok_or(Error::Capacity)?;
+        write_records(self.records, output);
+        Ok(self.bytes)
+    }
+}
+
+impl core::fmt::Debug for RecordEncoding<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("RecordEncoding")
+            .field("count", &self.count())
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
     }
 }
 
@@ -150,11 +204,7 @@ where
 /// Write the reference implementation's canonical padded size, returning bytes
 /// written and preserving the unused output suffix. Refusal changes no output.
 pub fn serialize(records: &[RecordData<'_>], output: &mut [u8]) -> Result<usize, Error> {
-    let length = serialized_len(records)?;
-    if output.len() < length {
-        return Err(Error::Capacity);
-    }
-    serialize_to_size(records, &mut output[..length])
+    RecordEncoding::new(records)?.encode(output)
 }
 
 /// Match `records_serialize` with an explicit destination size: encode all
@@ -167,13 +217,19 @@ pub fn serialize_to_size(records: &[RecordData<'_>], output: &mut [u8]) -> Resul
     if output.len() < required {
         return Err(Error::Capacity);
     }
-    let mut offset = 0_usize;
-    for record in records {
-        let written = record.encode(&mut output[offset..])?;
-        offset = offset.checked_add(written).ok_or(Error::Overflow)?;
-    }
-    output[offset..].fill(0);
+    write_records(records, output);
     Ok(output.len())
+}
+
+fn write_records(records: &[RecordData<'_>], mut output: &mut [u8]) {
+    // Both callers check every record length and the complete output extent.
+    for record in records {
+        let len = RECORD_HEADER_LEN + record.data.len();
+        let (record_out, tail) = output.split_at_mut(len);
+        record.write(record_out);
+        output = tail;
+    }
+    output.fill(0);
 }
 
 /// A completely validated borrowed serialized set with an explicit count.
@@ -221,6 +277,42 @@ impl<'a> RecordSet<'a> {
     /// returns zero on failure. The entire padding suffix must be zero. This
     /// cannot discover an all-zero record; use [`Self::parse`] when count is known.
     pub fn parse_padded(input: &'a [u8], maximum_records: usize) -> Result<Self, Error> {
+        let (record_bytes, count) = Self::padded_bounds(input, maximum_records)?;
+        Ok(Self {
+            wire: input,
+            record_bytes,
+            count,
+        })
+    }
+
+    /// Validate a padded buffer and return it exclusively on failure.
+    ///
+    /// This lets a decryption owner erase rejected plaintext without parsing the
+    /// buffer twice or exposing any bytes from an invalid record set.
+    ///
+    /// # Errors
+    /// Returns the framing error and the unchanged input buffer.
+    pub fn parse_padded_mut(
+        input: &'a mut [u8],
+        maximum_records: usize,
+    ) -> Result<Self, Rejected<&'a mut [u8]>> {
+        let (record_bytes, count) = match Self::padded_bounds(input, maximum_records) {
+            Ok(bounds) => bounds,
+            Err(reason) => {
+                return Err(Rejected {
+                    reason,
+                    value: input,
+                });
+            }
+        };
+        Ok(Self {
+            wire: input,
+            record_bytes,
+            count,
+        })
+    }
+
+    fn padded_bounds(input: &[u8], maximum_records: usize) -> Result<(usize, usize), Error> {
         let mut tail = input;
         let mut count = 0_usize;
         while !tail.is_empty() {
@@ -243,11 +335,7 @@ impl<'a> RecordSet<'a> {
             tail = remaining;
             count = count.checked_add(1).ok_or(Error::Overflow)?;
         }
-        Ok(Self {
-            wire: input,
-            record_bytes: input.len() - tail.len(),
-            count,
-        })
+        Ok((input.len() - tail.len(), count))
     }
 
     /// Validated number of records.

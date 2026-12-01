@@ -156,9 +156,16 @@ pub struct ReceivedPath<'a> {
     pub get: Path<'a>,
     /// Number of original recorded elements removed; zero means unchanged.
     pub removed: usize,
+    payload_hash: [u8; 64],
 }
 
 impl<'a> ReceivedPath<'a> {
+    /// SHA-512 of the exact payload bound by the verified sender signature.
+    #[must_use]
+    pub const fn payload_hash(&self) -> &[u8; 64] {
+        &self.payload_hash
+    }
+
     /// Retain up to `maximum` newest recorded elements and their actual boundary.
     /// The separate sender signature is outside this limit. Retained signatures
     /// and the PUT/GET partition continue to refer to the original bytes.
@@ -177,6 +184,7 @@ impl<'a> ReceivedPath<'a> {
             put: suffix.put,
             get: suffix.get,
             removed: self.removed.checked_add(removed).ok_or(Error::Overflow)?,
+            ..self
         })
     }
 }
@@ -217,6 +225,7 @@ pub fn receive_incoming<'a>(
                 put,
                 get,
                 removed: 0,
+                payload_hash: hash,
             });
         }
         Err(failure) => failure,
@@ -249,6 +258,7 @@ pub fn receive_incoming<'a>(
         put: selected.put,
         get: selected.get,
         removed: failure.index.checked_add(1).ok_or(Error::Overflow)?,
+        payload_hash: hash,
     })
 }
 /// Validated suffix metadata following the last invalid recorded entry. Calling

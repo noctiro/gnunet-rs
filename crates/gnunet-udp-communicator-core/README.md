@@ -28,13 +28,32 @@ remote sender and monotonic time in its own namespace, persist atomically with
 an exclusive writer fence, and keep ambiguous outcomes quiescent until resolved. Neither the unit store nor the normal C packet helper proves that requirement. The fixed C verifier authenticates purpose33 but does not itself implement the
 persistent monotonic-time gate required by LSD0007.
 
-`Receiver::prepare_boxed` authenticates and reserves payload, rekey and refill
-effects before returning a `PreparedBox` that exclusively borrows that receiver.
-External endpoint preparation may then refuse by dropping the guard: no KID,
-window, byte counter or ACK credit changes. Scratch is erased before the guard is
-returned. Its consuming `commit` is infallible and releases the prepared effects;
-`Receiver::boxed` combines preparation and commit for callers with no external
-admission gate. Neither path refunds the sender's already burned sequence.
+`Receiver::prepare_boxed` authenticates a BOX and reserves any rekey and refill
+effects. `Receiver::prepare_initial_opened` stages a verified exchange for
+durable replay admission. Both guards borrow the receiver and the used scratch.
+They expose output sizes and selector changes without releasing the message or
+ACK values. The dispatcher can drop the guard to refuse admission without
+consuming a KID or committing a replay stamp.
+
+`commit_into` checks spare output capacity, commits the receive state, then
+appends the exact message to the caller's reserved buffer. It erases the used
+scratch on return. Dropping either guard also erases that scratch. Callers that
+need a separate owned message can use `Receiver::boxed` or `Receiver::initial`.
+
+Sender and receiver master tables allocate as masters are admitted. The tables
+move handles without relocating the stored keys, which are erased on retirement.
+The sender pads and seals each BOX in its final owned packet buffer.
+`Sender::prepare_acknowledgement` reports a positive credit delta before the
+sender changes its credit or clock, so the adapter can reserve an effect first. The
+receiver counts unconsumed selectors per window. Receive plans borrow the exact
+public selectors to add or remove, so a dispatcher can reserve its index changes
+before commit. Used selectors stay in the cache until the original window prunes
+or retires them, so ordinary receipt still detects replay.
+
+Within a window, cached selectors stay in sequence order. An index on the first
+byte narrows the lookup before the receiver compares the entire KID. New
+windows allocate for the initial grant; the first refill reserves the growth it
+needs before consuming a KID or exposing more credit.
 
 ## Component observers
 

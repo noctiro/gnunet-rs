@@ -16,7 +16,7 @@ use gnunet_session_crypto::exchange::{EcdhePublic, EcdheSecret, kem_encapsulate}
 use gnunet_types::Error;
 use gnunet_wire::official::{
     AbsoluteTime, SignaturePurpose,
-    pils::{Request, Response},
+    pils::{PeerUpdate, Request, Response},
 };
 type Owner<'a> = Client<'a, 8, 1024, 2048>;
 fn limits() -> HelloLimits {
@@ -107,6 +107,7 @@ fn initial_announcement_binds_profile_hash_identity_and_matching_local_key() -> 
     let mut instance = Instance::new();
     let mut c = owner(&mut instance, Profile::Reference029)?;
     let s = service(Profile::Reference029)?;
+    assert!(c.announcement().is_none());
     assert_eq!(
         c.enable_local_key(MasterKey::from_seed([17; 32]))?,
         LocalKeyStatus::Waiting
@@ -122,8 +123,15 @@ fn initial_announcement_binds_profile_hash_identity_and_matching_local_key() -> 
         identity.peer()
     );
     assert_eq!(c.last_announcement(), s.announcement());
+    let observed = c.announcement().ok_or(Error::NotReady)?;
+    let update = PeerUpdate::decode(s.announcement())?;
+    assert_eq!(*observed.identity(), identity);
+    assert_eq!(observed.signature_profile(), Profile::Reference029.hello());
+    assert_eq!(observed.block(), update.block);
+    assert!(core::ptr::eq(observed.frame(), c.last_announcement()));
     c.connection_lost(e, AbsoluteTime::from_micros(0))?;
     assert!(c.identity().is_none() && c.local_key().is_none());
+    assert!(c.announcement().is_none());
     assert_eq!(c.local_key_status(), LocalKeyStatus::Waiting);
     assert_eq!(c.last_announcement(), s.announcement());
     Ok(())
@@ -149,9 +157,14 @@ fn invalid_expired_and_capacity_refused_announcements_do_not_replace_original_au
         );
         assert!(bytes.iter().all(|b| *b == 0));
         assert_eq!(c.identity(), Some(identity));
-        assert_eq!(c.last_announcement(), s.announcement());
+        let observed = c.announcement().ok_or(Error::NotReady)?;
+        assert_eq!(
+            (*observed.identity(), observed.frame()),
+            (identity, s.announcement())
+        );
     }
     let mut bytes = s.announcement().to_vec();
+    bytes[4] ^= 1; // An expired HELLO is refused before considering the announced hash.
     assert!(matches!(
         c.receive(
             e,
@@ -471,7 +484,7 @@ fn feed_and_sign_hello_use_official_blocks_without_inventing_a_feed_ack() -> Res
     let mut storage = [0; 1024];
     let mut builder = HelloBuilder::new(&mut storage, limits());
     builder.add_address(b"tcp://127.0.0.1:7")?;
-    let feed = c.feed_addresses(e, &builder, AbsoluteTime::from_micros(200), &mut [0; 1200])?;
+    let feed = c.feed_addresses(e, builder.address_set(), AbsoluteTime::from_micros(200))?;
     let (out, bytes) = written(&mut c, e)?;
     assert_eq!(out.operation, feed);
     assert_eq!(out.kind, OperationKind::Feed);
@@ -514,8 +527,8 @@ fn loss_reports_original_feed_submission_boundaries_without_replay() -> Result<(
     let (e, _) = connect(&mut c, &s)?;
     let mut store = [];
     let builder = HelloBuilder::new(&mut store, limits());
-    let first = c.feed_addresses(e, &builder, AbsoluteTime::from_micros(100), &mut [0; 104])?;
-    let second = c.feed_addresses(e, &builder, AbsoluteTime::from_micros(100), &mut [0; 104])?;
+    let first = c.feed_addresses(e, builder.address_set(), AbsoluteTime::from_micros(100))?;
+    let second = c.feed_addresses(e, builder.address_set(), AbsoluteTime::from_micros(100))?;
     let crypto = c.ecdh([7; 32], KeyTarget::ServiceCurrent)?;
     let (out, _) = take(&mut c, e)?;
     assert_eq!(out.operation, first);

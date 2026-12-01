@@ -4,7 +4,7 @@
 //! timeout or quota fields. It is not the CORE CAKE protocol or a TRANSPORT
 //! service implementation. Codecs authenticate neither peers nor application data.
 use gnunet_types::Error;
-use gnunet_wire::official::{Frame, MessageHeader, MessageType, message_type as mt};
+use gnunet_wire::official::{Frame, HEADER_LEN, MessageHeader, MessageType, message_type as mt};
 
 mod owner;
 pub use owner::{
@@ -119,42 +119,50 @@ impl<'a> Request<'a> {
     }
     /// Encode atomically: invalid input or short output leaves every byte intact.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
-        let (kind, size) = match self {
-            Self::Start(start) => {
-                start.validate()?;
-                (mt::TRANSPORT_START, FIXED_LEN)
-            }
-            Self::Send { message, .. } => {
-                Frame::decode(message)?;
-                if message.len() > MAX_SEND_MESSAGE_LEN {
-                    return Err(Error::TooLarge);
-                }
-                (mt::TRANSPORT_SEND, SEND_PREFIX_LEN + message.len())
-            }
-            Self::ReceiveContinue { increase: 0, .. } => return Err(Error::InvalidInput),
-            Self::ReceiveContinue { .. } => (mt::TRANSPORT_RECV_OK, FIXED_LEN),
-        };
-        let bytes = prepare(kind, size, output)?;
         match self {
             Self::Start(start) => {
+                start.validate()?;
+                let bytes = prepare(mt::TRANSPORT_START, FIXED_LEN, output)?;
                 bytes[4..8].copy_from_slice(&start.options.to_be_bytes());
                 bytes[8..40].copy_from_slice(&start.identity.0);
+                Ok(FIXED_LEN)
             }
             Self::Send {
                 peer,
                 priority,
                 message,
             } => {
-                bytes[4..8].copy_from_slice(&priority.to_be_bytes());
-                bytes[8..40].copy_from_slice(&peer.0);
-                bytes[40..].copy_from_slice(message);
+                let size = send_size(message)?;
+                let bytes = output.get_mut(..size).ok_or(Error::Capacity)?;
+                let (prefix, payload) = bytes.split_at_mut(SEND_PREFIX_LEN);
+                write_send_prefix(peer, priority, size, prefix)?;
+                payload.copy_from_slice(message);
+                Ok(size)
             }
             Self::ReceiveContinue { peer, increase } => {
+                if increase == 0 {
+                    return Err(Error::InvalidInput);
+                }
+                let bytes = prepare(mt::TRANSPORT_RECV_OK, FIXED_LEN, output)?;
                 bytes[4..8].copy_from_slice(&increase.to_be_bytes());
                 bytes[8..40].copy_from_slice(&peer.0);
+                Ok(FIXED_LEN)
             }
         }
-        Ok(size)
+    }
+
+    /// Finish an exact-size SEND frame whose inner message is already encoded
+    /// at [`SEND_PREFIX_LEN`]. Invalid input leaves both regions intact.
+    pub fn encode_send_in_place(
+        peer: PeerId,
+        priority: u32,
+        output: &mut [u8],
+    ) -> Result<(), Error> {
+        let (prefix, message) = output
+            .split_at_mut_checked(SEND_PREFIX_LEN)
+            .ok_or(Error::Capacity)?;
+        let size = send_size(message)?;
+        write_send_prefix(peer, priority, size, prefix)
     }
 }
 
@@ -202,24 +210,33 @@ impl<'a> Response<'a> {
     }
     /// Encode a service-side test/host response with unchanged official bytes.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
-        let (kind, id, size) = match self {
-            Self::Connected(id) => (mt::TRANSPORT_CONNECT, id, FIXED_LEN),
-            Self::Disconnected(id) => (mt::TRANSPORT_DISCONNECT, id, FIXED_LEN),
-            Self::SendCredit(id) => (mt::TRANSPORT_SEND_OK, id, FIXED_LEN),
+        let (kind, id) = match self {
+            Self::Connected(id) => (mt::TRANSPORT_CONNECT, id),
+            Self::Disconnected(id) => (mt::TRANSPORT_DISCONNECT, id),
+            Self::SendCredit(id) => (mt::TRANSPORT_SEND_OK, id),
             Self::Received { peer, message } => {
-                Frame::decode(message)?;
-                (mt::TRANSPORT_RECV, peer, RECEIVE_PREFIX_LEN + message.len())
+                let prefix = Self::receive_prefix(peer, message)?;
+                let size = prefix.len() + message.len();
+                let bytes = output.get_mut(..size).ok_or(Error::Capacity)?;
+                bytes[..prefix.len()].copy_from_slice(&prefix);
+                bytes[prefix.len()..].copy_from_slice(message);
+                return Ok(size);
             }
         };
-        let bytes = prepare(kind, size, output)?;
-        match self {
-            Self::Received { message, .. } => {
-                bytes[4..36].copy_from_slice(&id.0);
-                bytes[36..].copy_from_slice(message);
-            }
-            _ => bytes[8..40].copy_from_slice(&id.0),
-        }
-        Ok(size)
+        let bytes = prepare(kind, FIXED_LEN, output)?;
+        bytes[8..40].copy_from_slice(&id.0);
+        Ok(FIXED_LEN)
+    }
+
+    /// Encode the RECV prefix for a complete inner message without copying it.
+    /// Append that same message directly after the returned prefix.
+    pub fn receive_prefix(peer: PeerId, message: &[u8]) -> Result<[u8; RECEIVE_PREFIX_LEN], Error> {
+        Frame::decode(message)?;
+        let mut prefix = [0; RECEIVE_PREFIX_LEN];
+        MessageHeader::from_total_size(mt::TRANSPORT_RECV, RECEIVE_PREFIX_LEN + message.len())?
+            .encode(&mut prefix)?;
+        prefix[HEADER_LEN..].copy_from_slice(&peer.0);
+        Ok(prefix)
     }
 }
 
@@ -234,6 +251,24 @@ fn nested(bytes: &[u8], prefix: usize) -> Result<&[u8], Error> {
     let message = bytes.get(prefix..).ok_or(Error::Truncated)?;
     Frame::decode(message)?;
     Ok(message)
+}
+fn send_size(message: &[u8]) -> Result<usize, Error> {
+    Frame::decode(message)?;
+    if message.len() > MAX_SEND_MESSAGE_LEN {
+        return Err(Error::TooLarge);
+    }
+    Ok(SEND_PREFIX_LEN + message.len())
+}
+fn write_send_prefix(
+    peer: PeerId,
+    priority: u32,
+    size: usize,
+    prefix: &mut [u8],
+) -> Result<(), Error> {
+    MessageHeader::from_total_size(mt::TRANSPORT_SEND, size)?.encode(prefix)?;
+    prefix[4..8].copy_from_slice(&priority.to_be_bytes());
+    prefix[8..SEND_PREFIX_LEN].copy_from_slice(&peer.0);
+    Ok(())
 }
 fn number(bytes: &[u8], offset: usize) -> Result<u32, Error> {
     Ok(u32::from_be_bytes(

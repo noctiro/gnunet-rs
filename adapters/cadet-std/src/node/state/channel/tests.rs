@@ -14,6 +14,9 @@ fn remote_destroy_revokes_queued_output_before_core_and_keeps_started_debt()
         let mut instance = connection::Instance::new();
         let mut neighbors = [connection::NeighborSlot::new(); 1];
         let mut routes = [connection::RouteSlot::<2>::new(); 2];
+        let mut cid_order = [0; 2];
+        let mut endpoint_order = [0; 2];
+        let mut route_work = [Default::default(); 2];
         let mut origins = [connection::OriginSlot::new(); 1];
         let mut bytes = [[0; 512]; 4];
         let mut frames = bytes
@@ -23,7 +26,12 @@ fn remote_destroy_revokes_queued_output_before_core_and_keeps_started_debt()
             &mut instance,
             [2; 32],
             &mut neighbors,
-            &mut routes,
+            connection::RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
             &mut origins,
             &mut frames,
             MonoInstant(0),
@@ -187,14 +195,10 @@ fn remote_destroy_revokes_queued_output_before_core_and_keeps_started_debt()
             owner: Some(owner),
             observations: None,
             free: None,
-            tunnel: 0,
-            crypto_generation: None,
-            open: None,
-            open_hard: None,
-            binding: None,
+            number: None,
+            crypto_epoch: None,
+            endpoint: None,
             admitted: [None; 4],
-            delivery: None,
-            close: None,
             closing: false,
             lost: false,
         };

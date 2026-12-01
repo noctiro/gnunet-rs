@@ -1,8 +1,8 @@
 //! Camera metadata in Kodak shooting and MakerNote directories.
 
 use super::{
-    ByteOrder, DirectoryTail, EXPOSURE_PROGRAM, FLASH, ISO_SPEED, Kind, MAKE, METERING_MODE, MODEL,
-    Row, Selection, Tiff, WHITE_BALANCE,
+    ByteOrder, CaptureFields, DirectoryTail, EXPOSURE_PROGRAM, FLASH, ISO_SPEED, Kind, MAKE,
+    METERING_MODE, MODEL, Row, Selection, Tiff, WHITE_BALANCE,
 };
 use crate::extraction::formats::camera::{APERTURE, EXPOSURE, FOCAL_LENGTH, Rational};
 use crate::extraction::formats::tiff::{primary, raw::Compression};
@@ -52,25 +52,6 @@ pub(super) fn bare_order(header: &[u8]) -> Option<ByteOrder> {
         [0, 1..=127] => Some(ByteOrder::Big),
         [1..=127, 0] => Some(ByteOrder::Little),
         _ => None,
-    }
-}
-
-/// Standard EXIF values which take precedence over CameraInfo fallbacks.
-#[derive(Clone, Copy, Default)]
-pub(in crate::extraction::formats::tiff) struct CaptureFields {
-    aperture: bool,
-    exposure: bool,
-    iso: bool,
-}
-
-impl CaptureFields {
-    pub(in crate::extraction::formats::tiff) fn observe(&mut self, kind: u32) {
-        match kind {
-            APERTURE => self.aperture = true,
-            EXPOSURE => self.exposure = true,
-            ISO_SPEED => self.iso = true,
-            _ => {}
-        }
     }
 }
 

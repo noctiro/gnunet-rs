@@ -29,7 +29,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 return None;
             }
             let event = group.proposal?;
-            let proposal = room.nodes.get(room.find_node(&event)?).ok()?;
+            let proposal = room.history.get(room.find_node(&event)?).ok()?;
             if !proposal.complete
                 || !proposal.semantic_applied
                 || proposal.epoch != epoch.hash
@@ -56,7 +56,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             let owner = proposal.auth?.owner?.contact;
             let ours = owner == contact && proposal.local_sent;
             let own_event = if ours { initiator } else { partner };
-            let original = room.nodes.get(room.find_node(own_event)?).ok()?;
+            let original = room.history.get(room.find_node(own_event)?).ok()?;
             if !original.local_sent
                 || !original.complete
                 || !original.semantic_applied
@@ -83,7 +83,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 return None;
             }
             let sent = |kind| {
-                room.nodes.iter().any(|(_, reply)| {
+                room.history.iter().any(|(_, reply)| {
                     reply.local_sent
                         && reply.kind == kind
                         && reply.epoch == epoch.hash
@@ -91,7 +91,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 })
             };
             if ours && !sent(Kind::ACCESS) {
-                let remote = room.nodes.get(room.find_node(partner)?).ok()?;
+                let remote = room.history.get(room.find_node(partner)?).ok()?;
                 if !remote.semantic_applied
                     || remote.epoch != epoch.hash
                     || matches!(remote.phase, MessagePhase::Deleted | MessagePhase::Rejected)

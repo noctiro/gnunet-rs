@@ -112,7 +112,7 @@ fn start(path: &Path, plan: Plan, target: Option<GraphTarget>) -> TestResult<(St
         graph: target,
     };
     let mut store = Store::create(path, store::Limits::default())?;
-    let (kind, bytes) = codec::encode_event(&Event::Manifest(Box::new(manifest)))?;
+    let (kind, bytes) = codec::encode_manifest(&codec::CheckedManifest::new(manifest)?)?;
     store.append(kind, &bytes)?;
     let mut state = TaskState::load(&mut store)?;
     phase(&mut store, &mut state, Phase::Running)?;

@@ -113,10 +113,10 @@ fn write(
     publisher: &Publisher<'_>,
     update: &[u8],
     target: Uri<'_>,
-    metadata: Option<&md::Plan<'_>>,
+    metadata: Option<md::Encoding<'_>>,
     wire: &mut [u8],
 ) -> Result<Put, Error> {
-    let sealed = publisher.seal(update, target, metadata, wire)?;
+    let sealed = publisher.seal_encoded(update, target, metadata, wire)?;
     let key = *sealed.query();
     let bytes = sealed.bytes().len();
     let (hash, _) = repo.insert_payload(sealed.bytes())?;
@@ -133,7 +133,7 @@ pub fn prepare_keywords(
     repo: &mut Repository,
     keywords: Keywords<'_>,
     target: Uri<'_>,
-    metadata: Option<&md::Plan<'_>>,
+    metadata: Option<md::Encoding<'_>>,
     limits: Limits,
 ) -> Result<Plan, Error> {
     if keywords.is_empty()
@@ -189,7 +189,7 @@ pub fn prepare_namespace(
     identifier: &[u8],
     update: &[u8],
     target: Uri<'_>,
-    metadata: Option<&md::Plan<'_>>,
+    metadata: Option<md::Encoding<'_>>,
     limits: Limits,
 ) -> Result<Plan, Error> {
     if identifier.contains(&0) {

@@ -272,11 +272,6 @@ impl Settings {
             0
         }
     }
-    pub fn result_bytes(self) -> Result<usize, ProtocolError> {
-        self.enabled_len(self.routes)
-            .checked_mul(self.frame_bytes)
-            .ok_or(ProtocolError::Capacity)
-    }
 }
 pub(super) fn class_order() -> ClassOrder {
     if cfg!(target_endian = "little") {

@@ -168,7 +168,7 @@ impl<'id> Device<'id> {
         Poll::Pending
     }
     fn read(&mut self, cx: &mut Context<'_>) -> Poll<SourceEvent<'id>> {
-        match self.tun.poll_read(cx) {
+        match self.tun.poll_read_owned(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(ReadEvent::Packet(packet)) => {
                 Poll::Ready(SourceEvent::Input(raw::device(packet)))

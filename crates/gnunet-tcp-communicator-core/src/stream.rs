@@ -378,7 +378,10 @@ impl<'scope, 'scratch, S: Stream> Pump<'scope, 'scratch, S> {
 mod tests {
     use super::*;
     use crate::{
-        session::{Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, Policy, Scope},
+        session::{
+            Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, Policy, REPLAY_CAPACITY,
+            ReplaySlot, Scope,
+        },
         wire,
     };
     use core::cell::{Cell, RefCell};
@@ -450,8 +453,8 @@ mod tests {
     struct BuffersOwner {
         receive: Vec<u8>,
         transmit: Vec<u8>,
-        plaintext: Vec<u8>,
         completions: [CompletionSlot; 1],
+        replay: [ReplaySlot; REPLAY_CAPACITY],
     }
 
     impl BuffersOwner {
@@ -459,18 +462,18 @@ mod tests {
             Self {
                 receive: vec![0; wire::MAX_RECORD],
                 transmit: vec![0; CIPHERTEXT_CAPACITY],
-                plaintext: vec![0; wire::MAX_RECORD],
                 completions: [CompletionSlot::default()],
+                replay: [const { ReplaySlot::new() }; REPLAY_CAPACITY],
             }
         }
 
         fn buffers(&mut self) -> Buffers<'_> {
-            Buffers {
-                receive: &mut self.receive,
-                transmit: &mut self.transmit,
-                plaintext: &mut self.plaintext,
-                completions: &mut self.completions,
-            }
+            Buffers::borrowed(
+                &mut self.receive,
+                &mut self.transmit,
+                &mut self.completions,
+                &mut self.replay,
+            )
         }
     }
 

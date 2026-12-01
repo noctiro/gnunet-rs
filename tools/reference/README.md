@@ -2,7 +2,7 @@
 
 These tools build and run isolated official GNUnet software for component and
 interoperability comparisons. The [compatibility policy](../../spec/gnunet/compatibility-policy.json)
-selects the active release and commit. Specialized runners with version-specific
+selects the source tag and commit. Specialized runners with version-specific
 fixtures declare their own reference identity and scope.
 
 ## Build prerequisites
@@ -39,6 +39,26 @@ Set `CPPFLAGS` and `LDFLAGS` when using a non-default native dependency prefix.
 The builder selects normal Meson targets and retains source, configuration,
 compiler, library and executable identities in `build-result.json`.
 
+### Signed GNU package
+
+For package qualification, supply the archive, detached signature and
+`release-key.asc` in one directory. Use `build_reference.py --print-target`
+with `archive`, `signature` or `signing-key` to obtain the pinned input URLs.
+This path requires GnuPG and Python with `tarfile.data_filter` (Python 3.12 or
+a version with the extraction filter backported).
+
+```sh
+python3 -B tools/reference/build_reference.py --published-inputs "$published_inputs" \
+  --output "$gnunet_ref/published-build" --prefix "$gnunet_ref/published-prefix" \
+  --deps-prefix "$gnunet_ref/deps/prefix" --meson "$gnunet_ref/deps/venv/bin/meson" \
+  --ninja "$gnunet_ref/deps/venv/bin/ninja" --jobs 1
+```
+
+The builder verifies the package digests and signer before extracting. It
+checks source paths, bytes, executable bits and symbolic links against the
+archive and confirms the version in the generated configuration. The receipt
+identifies the published package; it has no Git revision.
+
 ## Compare STATISTICS clients and services
 
 ```sh
@@ -51,9 +71,9 @@ This builds `gnunet-statistics`, `gnunet-cli` and `gnunet-service-statistics`
 with the STATISTICS command feature and runs `statistics_daemons.py`. The
 smaller `cargo xtask verify reference` group performs component comparisons.
 
-The daemon runner checks C client→Rust service and Rust client→C service,
-GET/SET/WATCH, relative updates, persistent restart and cross-loading official
-SET dumps. It compares the standalone Rust `gnunet-statistics` absolute SET
+The daemon runner checks GET, SET and numeric WATCH updates in both directions,
+relative updates, persistent restart and cross-loading official SET dumps. It
+compares the standalone Rust `gnunet-statistics` absolute SET
 and quiet selector GET with the C service and client. The grouped
 `gnunet-cli statistics` supplies the JSON and relative-update comparisons.
 Direct harness invocations supply `--rust-statistics`, `--rust-client` and
@@ -65,7 +85,7 @@ service-exit requirement.
 
 On Linux, add `--capture-linux-images` to a direct `statistics_daemons.py` run to
 retain the executable and file-backed code mappings of each owned daemon at
-readiness and before graceful shutdown, and of the C WATCH client after its
+readiness and before graceful shutdown, and of a WATCH client after its
 first observed value and before graceful shutdown. The report records the
 mapped device and inode, content hashes and capture failures. The
 `linux_image_capture` result reports which long-lived actors had matching
@@ -86,14 +106,21 @@ processes:
 python3 -B tools/reference/statistics_daemons.py \
   --reference "$gnunet_ref/build/build-result.json" \
   --rust-service /absolute/path/to/gnunet-service-statistics \
-  --watch-initial-only --capture-linux-images \
+  --watch-initial C-to-Rust --capture-linux-images \
   --output target/statistics-watch-initial/new-run
 ```
 
-The Rust service loads a single public SET database frame. The official C
-WATCH client reads its initial numeric value over the private Unix socket.
+The selected service loads a single public SET database frame. Its WATCH client
+reads the initial numeric value over the private Unix socket. To exercise the
+official C service, select `--watch-initial Rust-to-C` and supply the standalone
+Rust program with `--rust-statistics`.
 Use the full suite for updates, persistence restarts and cross-loading.
-[Candidate evidence verifier](../external-contracts/README.md#statistics-watch).
+[Release evidence bundle](../external-contracts/README.md#statistics-watch).
+
+To compare against the signed package, pass its receipt to
+`statistics_daemons.py` with `--watch-initial` or `--normal-only`. The release
+bundle retains the package's two initial WATCH slots separately from the Git
+slots.
 
 For Unix/TCP listeners, inherited descriptors, ACL denial, configuration discovery,
 long-path handling and restart without a database, run:

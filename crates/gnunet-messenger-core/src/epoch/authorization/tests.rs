@@ -42,21 +42,20 @@ struct Scope<'id> {
     announcement: Slot,
     input: Slot,
     source: Source<'id>,
-    sender: Slot,
+    sender: ContactKey,
 }
 
 fn setup<'id>(core: &mut Core<'id>) -> Result<Scope<'id>, Error> {
-    let contact = core
-        .contacts
-        .insert(ContactRow {
+    let contact = crate::model::insert_contact_fixture(
+        core,
+        ContactRow {
             key: [3; 36],
             name: None,
             anonymous_context: None,
             local: false,
             canonical: true,
-            rooms: 1,
-        })
-        .map_err(|(e, _)| e)?;
+        },
+    )?;
     let room = core.room([1; 64], None)?;
     let source = core.attach_source(room, SourceRole::Client, Decode::Absent, None)?;
     core.create_submitted(source)?;
@@ -65,8 +64,7 @@ fn setup<'id>(core: &mut Core<'id>) -> Result<Scope<'id>, Error> {
         hash: EPOCH,
         parents: [[0; 64]; 2],
         mutation: EpochMutation::Merge,
-        members: crate::epoch::members::Snapshot::from_contacts([contact]),
-        complete: true,
+        members: Some(crate::epoch::members::Snapshot::from_contacts([contact])),
         groups: Slots::new(4)?,
         historical_groups: 0,
         nonces: Vec::with_capacity(4),
@@ -110,8 +108,8 @@ fn setup<'id>(core: &mut Core<'id>) -> Result<Scope<'id>, Error> {
         .rooms
         .get_mut(r)?
         .epochs
-        .insert(epoch)
-        .map_err(|(e, _)| e)?;
+        .prepare_admission(usize::MAX)?
+        .insert(epoch);
     core.rooms.get_mut(r)?.current_epoch = EPOCH;
     let key = crypto::AeadKey::from_bytes([9; 32]);
     let draft = Body::Announcement {
@@ -226,7 +224,7 @@ fn failed_mac_and_stale_context_never_promote_original_target_state() -> Result<
     assert!(core.events.is_empty());
     core.rooms
         .get_mut(scope.room)?
-        .nodes
+        .history
         .get_mut(scope.announcement)?
         .epoch = [4; 64];
     assert!(matches!(
@@ -235,7 +233,7 @@ fn failed_mac_and_stale_context_never_promote_original_target_state() -> Result<
     ));
     core.rooms
         .get_mut(scope.room)?
-        .nodes
+        .history
         .get_mut(scope.announcement)?
         .epoch = EPOCH;
     core.rooms

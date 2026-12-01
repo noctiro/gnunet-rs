@@ -1,6 +1,7 @@
 //! Two-byte ISO 2375 graphic repertoires in their original registered versions.
 
 mod cns11643;
+mod isoir165;
 mod jis0213;
 mod jis1978;
 
@@ -17,6 +18,7 @@ pub(super) enum DoubleByte94 {
     JisX0208Revision1,
     KsC5601,
     JisX0212,
+    IsoIr165,
     Cns11643(Cns11643),
     JisX0213(Jis0213),
 }
@@ -40,6 +42,7 @@ impl DoubleByte94 {
             b'B' => Self::JisX0208, // ISO-IR 87, JIS C 6226-1983
             b'C' => Self::KsC5601,  // ISO-IR 149, KS C 5601-1987
             b'D' => Self::JisX0212, // ISO-IR 159, JIS X 0212-1990
+            b'E' => Self::IsoIr165,
             b'G'..=b'M' => Self::Cns11643(Cns11643::designated(final_byte)?),
             b'O' => Self::JisX0213(Jis0213::First2000), // ISO-IR 228
             b'P' => Self::JisX0213(Jis0213::Second),    // ISO-IR 229
@@ -82,6 +85,7 @@ impl DoubleByte94 {
             // ISO-IR 159 assigns plain tilde here. WHATWG EUC-JP uses fullwidth tilde.
             Self::JisX0212 if (row, cell) == (0x22, 0x37) => Some('~'),
             Self::JisX0212 => scalar(EUC_JP, &[0x8f, euc_pair[0], euc_pair[1]]),
+            Self::IsoIr165 => isoir165::character(position),
             Self::Cns11643(plane) => plane.character(position),
             Self::JisX0213(edition) => return edition.glyph(position),
         }?;

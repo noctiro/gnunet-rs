@@ -16,6 +16,16 @@ pub(super) struct Announcement<'c> {
     until: Instant,
     phase: AnnouncementPhase<'c>,
 }
+impl Announcement<'_> {
+    pub(super) fn bounds(&self) -> Option<(u64, Instant)> {
+        matches!(
+            self.phase,
+            AnnouncementPhase::Peer | AnnouncementPhase::Miss
+        )
+        .then_some((self.deadline, self.until))
+    }
+}
+
 impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
     // Only an explicit OPEN invokes the original port factory. A port remains
     // owned by its shared room; local/remote ENTRY never implies hosting.
@@ -235,9 +245,6 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         Ok(true)
     }
     pub(super) fn room_step(&mut self) -> Result<bool, Error> {
-        if self.app_bootstrap()? {
-            return Ok(true);
-        }
         if !self.identity_ready() {
             return Ok(false);
         }
@@ -282,13 +289,16 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 .flatten()
                 .any(|a| a.rooms.iter().any(|l| l.room == room));
             if !live {
-                self.rooms[i].as_mut().ok_or(Fault::Stale)?.closing = true;
-                for t in self.tunnels.iter_mut().flatten() {
-                    if t.room == room {
-                        t.closing = true
+                if !r.closing {
+                    self.rooms[i].as_mut().ok_or(Fault::Stale)?.closing = true;
+                    for t in self.tunnels.iter_mut().flatten() {
+                        if t.room == room {
+                            t.closing = true;
+                        }
                     }
+                    self.discard_room_input(room);
+                    return Ok(true);
                 }
-                self.discard_room_input(room);
                 if self.tunnels.iter().flatten().any(|t| t.room == room) {
                     continue;
                 }
@@ -335,16 +345,9 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                         *r = None
                     }
                 }
-                for m in &mut self.messages {
-                    if m.as_ref().is_some_and(|m| m.room == room) {
-                        *m = None
-                    }
-                }
-                for t in &mut self.tasks {
-                    if t.as_ref().is_some_and(|t| t.room == room) {
-                        *t = None
-                    }
-                }
+                self.live_messages.discard_room(room);
+                self.tasks
+                    .discard_where(|task| task.delivery.original().room() == room);
                 return Ok(true);
             }
             if r.closing {
@@ -533,62 +536,6 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 }
                 self.room_reply(a, l, RoomReply::Sync)?;
                 self.apps[a].as_mut().ok_or(Fault::Stale)?.rooms[l].sync_until = None;
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    fn app_bootstrap(&mut self) -> Result<bool, Error> {
-        for a in 0..self.apps.len() {
-            let n = self.apps[a].as_ref().map_or(0, |a| a.rooms.len());
-            for l in 0..n {
-                let lease = &self.apps[a].as_ref().ok_or(Fault::Stale)?.rooms[l];
-                if !lease.phase.is_active()
-                    || lease.bootstrap >= self.messages.len()
-                    || self.core.service_member(lease.source)?.is_none()
-                {
-                    continue;
-                }
-                let (room, source, mut cursor) = (lease.room, lease.source, lease.bootstrap);
-                let client = self.apps[a].as_ref().ok_or(Fault::Stale)?.client.serial;
-                while cursor < self.messages.len() {
-                    let i = cursor;
-                    cursor += 1;
-                    let Some(m) = self.messages[i].as_ref() else {
-                        continue;
-                    };
-                    if m.room != room {
-                        continue;
-                    }
-                    let hash = m.hash;
-                    let msg = self.core.message(room, &hash)?;
-                    if msg.original().is_none() {
-                        continue;
-                    }
-                    let kind = msg.body()?.kind();
-                    if !matches!(
-                        kind,
-                        Kind::JOIN
-                            | Kind::LEAVE
-                            | Kind::KEY
-                            | Kind::ID
-                            | Kind::NAME
-                            | Kind::PEER
-                            | Kind::MERGE
-                            | Kind::CONNECTION
-                            | Kind::ANNOUNCEMENT
-                            | Kind::GROUP
-                    ) {
-                        continue;
-                    }
-                    if self.core.service_attribution(room, &hash).is_err() {
-                        continue;
-                    }
-                    self.add_task(room, hash, Destination::App { client, source }, false, true)?;
-                    self.apps[a].as_mut().ok_or(Fault::Stale)?.rooms[l].bootstrap = cursor;
-                    return Ok(true);
-                }
-                self.apps[a].as_mut().ok_or(Fault::Stale)?.rooms[l].bootstrap = cursor;
                 return Ok(true);
             }
         }

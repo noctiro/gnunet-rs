@@ -43,12 +43,6 @@ impl<S: Signer> Signer for ObservedSigner<'_, S> {
     }
 }
 
-pub(super) fn grant_failure(error: box_admission::Reason) -> TaskFailure {
-    match error {
-        box_admission::Reason::Deadline => TaskFailure::task(error.into()),
-        _ => TaskFailure::source(error.into()),
-    }
-}
 /// The shared Engine epoch, time and signer identity were checked before this
 /// synchronous call. Native IO is not performed here. A real signer refusal
 /// retains its own source scope rather than impersonating packet capacity.
@@ -143,14 +137,18 @@ mod tests {
     }
     #[test]
     fn grant_clock_deadline_keeps_its_source_and_cause() {
-        let source = grant_failure(box_admission::Reason::Clock(Protocol::Deadline));
+        let source = task_failure::actor(runtime::Error::Box(box_admission::Reason::Clock(
+            Protocol::Deadline,
+        )));
         assert_eq!(source.scope, TaskFailureScope::Source);
         assert!(matches!(
             source.error.cause,
-            Cause::Grant(box_admission::Reason::Clock(Protocol::Deadline))
+            Cause::Actor(runtime::Error::Box(box_admission::Reason::Clock(
+                Protocol::Deadline
+            )))
         ));
         assert_eq!(
-            grant_failure(box_admission::Reason::Deadline).scope,
+            task_failure::actor(runtime::Error::TaskBudgetExpired).scope,
             TaskFailureScope::Task
         );
     }

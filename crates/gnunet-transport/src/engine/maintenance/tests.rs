@@ -84,16 +84,16 @@ fn queue_setup_and_send_callback_do_not_pump_retained_transmission_jobs() -> Res
     check(
         maintain(&mut engine, &owner, &queue(peer, 1, 8)?, 11)? == Some(ReceiveOutcome::Accepted),
     )?;
-    check(engine.jobs.len() == 1 && engine.output.is_empty() && engine.attempts.is_empty())?;
-    engine.routes[0].valid_until = 1000;
-    engine.peers[0].connected = true;
-    engine.enqueue(None, peer, &message(64, 8)?, None, false)?;
+    check(engine.jobs.len() == 1 && engine.output.is_empty() && engine.callbacks.is_empty())?;
+    engine.routes.set_valid_until(0, 1000);
+    engine.set_peer_connected(0, true);
+    engine.enqueue(None, peer, &message(64, 8)?, None, Traffic::Payload)?;
     check(
         maintain(&mut engine, &owner, &callback(peer, 1)?, 12)? == Some(ReceiveOutcome::Accepted),
     )?;
     check(engine.jobs.len() == 2 && engine.jobs.iter().all(Job::fresh))?;
     check(
-        engine.output.is_empty() && engine.attempts.is_empty() && engine.routes[0].available == 8,
+        engine.output.is_empty() && engine.callbacks.is_empty() && engine.routes[0].available == 8,
     )?;
     check(engine.ignored_local_callbacks == 1)?;
     let mut update = message(1222, 64)?;
@@ -107,7 +107,102 @@ fn queue_setup_and_send_callback_do_not_pump_retained_transmission_jobs() -> Res
         &mut NoSigning,
         &mut FixedEntropy,
     )?;
-    check(!engine.output.is_empty() && !engine.attempts.is_empty())
+    check(!engine.output.is_empty() && !engine.callbacks.is_empty())
+}
+
+#[test]
+fn queue_setup_reserves_its_challenge_before_installing_the_route() -> Result<(), Error> {
+    let (mut engine, owner) = registered()?;
+    let peer = PeerId([2; 32]);
+    let other = PeerId([3; 32]);
+    engine.ensure_peer(other, 10)?;
+    let body = message(64, 4)?;
+    for _ in 0..engine.limits.messages + engine.limits.control_messages {
+        engine.enqueue(None, other, &body, None, Traffic::Control)?;
+    }
+    let setup = queue(peer, 1, 8)?;
+    let before = engine.snapshot();
+    check(
+        engine.receive_at(&owner, &setup, times(11), &mut NoSigning, &mut FixedEntropy)
+            == Err(Error::Capacity),
+    )?;
+    check(engine.snapshot() == before && engine.peers.len() == 1 && engine.route_serial == 0)?;
+    let freed = engine.jobs.remove(0).ok_or(Error::NotFound)?;
+    engine.buffered_other -= freed.charge();
+    check(maintain(&mut engine, &owner, &setup, 11)? == Some(ReceiveOutcome::Accepted))?;
+    check(
+        engine.routes.len() == 1
+            && engine.peers.len() == 2
+            && engine.jobs.back().is_some_and(|job| {
+                engine.peers[job.peer_slot].id() == peer
+                    && job.route == Some(engine.routes[0].serial)
+                    && Challenge::decode(&job.message).is_ok()
+            }),
+    )
+}
+
+#[test]
+fn whole_direct_handoff_releases_the_charge_after_a_blocked_original() -> Result<(), Error> {
+    let (mut engine, owner) = registered()?;
+    let core = engine.accept()?;
+    let mut start = [0; 40];
+    CoreRequest::Start(gnunet_client::transport::Start::new(
+        Some(NoSigning.identity()),
+        true,
+    ))
+    .encode(&mut start)?;
+    engine.receive_at(&core, &start, times(11), &mut NoSigning, &mut FixedEntropy)?;
+
+    let peer = PeerId([2; 32]);
+    maintain(&mut engine, &owner, &queue(peer, 5, 0)?, 12)?;
+    engine.routes.set_valid_until(0, 1000);
+    engine.set_peer_connected(0, true);
+
+    let original = [0, 8, 0, 64, 0x13, 0x54, 0x87, 0xca];
+    let mut submit = [0; 48];
+    CoreRequest::Send {
+        peer,
+        priority: 0,
+        message: &original,
+    }
+    .encode(&mut submit)?;
+    engine.receive_at(&core, &submit, times(13), &mut NoSigning, &mut FixedEntropy)?;
+    check(engine.buffered_bytes() == original.len() && engine.output().is_none())?;
+
+    let mut update = message(1222, 64)?;
+    update[4..8].copy_from_slice(&5u32.to_be_bytes());
+    update[8..40].copy_from_slice(&peer.0);
+    update[44..48].copy_from_slice(&1024u32.to_be_bytes());
+    update[48..56].copy_from_slice(&1u64.to_be_bytes());
+    engine.receive_at(
+        &owner,
+        &update,
+        times(14),
+        &mut NoSigning,
+        &mut FixedEntropy,
+    )?;
+    let Some(Output::Frame { client, bytes }) = engine.output() else {
+        return Err(Error::NotFound);
+    };
+    check(
+        client == owner
+            && matches!(
+                gnunet_wire::official::communicator::Response::decode(&bytes)?,
+                gnunet_wire::official::communicator::Response::Send(5, _, target, message)
+                    if target == peer.0 && message == original
+            ),
+    )?;
+    let Some(Output::Frame { client, bytes }) = engine.output() else {
+        return Err(Error::NotFound);
+    };
+    check(
+        client == core
+            && matches!(CoreResponse::decode(&bytes)?, CoreResponse::SendCredit(target) if target == peer)
+            && engine.buffered_bytes() == 0
+            && engine.jobs.is_empty()
+            && engine.routes[0].available == 0
+            && engine.output().is_none(),
+    )
 }
 
 #[test]
@@ -145,8 +240,8 @@ fn full_output_fifo_defers_effects_without_blocking_a_zero_output_callback() -> 
     ))
     .encode(&mut start)?;
     engine.receive_at(&core, &start, times(10), &mut NoSigning, &mut FixedEntropy)?;
-    engine.routes[0].valid_until = 1000;
-    engine.peers[0].connected = true;
+    engine.routes.set_valid_until(0, 1000);
+    engine.set_peer_connected(0, true);
     let maximum = engine.limits.messages + engine.limits.control_messages;
     for _ in 0..maximum {
         engine.emit(owner.clone(), message(99, 4)?)?;
@@ -169,7 +264,11 @@ fn full_output_fifo_defers_effects_without_blocking_a_zero_output_callback() -> 
     check(engine.output.len() == maximum && engine.ignored_local_callbacks == 1)?;
     drop(engine.output());
     check(maintain(&mut engine, &owner, &down, 12)? == Some(ReceiveOutcome::Accepted))?;
-    check(engine.routes.is_empty() && !engine.peers[0].connected && engine.output.len() == maximum)
+    check(
+        engine.routes.is_empty()
+            && !engine.peers[0].is_connected()
+            && engine.output.len() == maximum,
+    )
 }
 
 fn start_core(engine: &mut Engine) -> Result<ClientId, Error> {
@@ -195,28 +294,46 @@ fn output_pressure_retains_the_whole_liveness_notification() -> Result<(), Error
     let peer = PeerId([2; 32]);
     let _setup = maintain(&mut engine, &owner, &queue(peer, 1, 0)?, 10)?;
     let cores = [start_core(&mut engine)?, start_core(&mut engine)?];
-    engine.routes[0].valid_until = u64::MAX;
-    engine.peers[0].connected = true;
+    engine.routes.set_valid_until(0, u64::MAX);
+    engine.set_peer_connected(0, true);
     let maximum = engine.limits.messages + engine.limits.control_messages;
     for _ in 0..maximum - 1 {
         engine.emit(owner.clone(), message(99, 4)?)?;
     }
     let now = LIVENESS + 11;
+    let live = engine.dv_direct_queue_view(times(now))?;
+    let observed = live.observation().ok_or(Error::NotReady)?;
+    assert_eq!(live.iter().count(), 1, "queue deadline has not passed");
     engine.tick_at(times(now), &mut FixedEntropy)?;
+    let expired = engine.dv_direct_queue_view(times(now))?;
+    assert!(
+        !expired.unchanged_since(&observed),
+        "liveness must invalidate the queue view"
+    );
+    assert!(
+        expired.iter().next().is_none(),
+        "expired queue remained eligible"
+    );
     assert_eq!(
         engine.output.len(),
         maximum - 1,
         "partial loss notification"
     );
-    assert!(engine.peers[0].connected, "CORE loss debt was discarded");
     assert!(
-        !engine.payload_route_live(peer, now),
+        engine.peers[0].is_connected(),
+        "CORE loss debt was discarded"
+    );
+    assert!(
+        engine.peer_paths(0, now) != PathState::Reachable,
         "expired route was revived"
     );
 
     drop(engine.output());
     engine.tick_at(times(now + 1), &mut FixedEntropy)?;
-    assert!(!engine.peers[0].connected, "retained loss did not complete");
+    assert!(
+        !engine.peers[0].is_connected(),
+        "retained loss did not complete"
+    );
     let mut notified = Vec::new();
     while let Some(output) = engine.output() {
         if let Output::Frame { client, bytes } = output
@@ -245,10 +362,16 @@ fn output_pressure_retains_expired_send_credit() -> Result<(), Error> {
     let peer = PeerId([2; 32]);
     let _setup = maintain(&mut engine, &owner, &queue(peer, 1, 0)?, 10)?;
     let core = start_core(&mut engine)?;
-    engine.routes[0].valid_until = u64::MAX;
-    engine.peers[0].connected = true;
+    engine.routes.set_valid_until(0, u64::MAX);
+    engine.set_peer_connected(0, true);
     engine.peers[0].flow_next = u64::MAX;
-    engine.enqueue(None, peer, &message(64, 8)?, Some(core.clone()), false)?;
+    engine.enqueue(
+        None,
+        peer,
+        &message(64, 8)?,
+        Some(core.clone()),
+        Traffic::Payload,
+    )?;
     let id = engine.jobs[0].id;
     let expires = engine.jobs[0].expires;
     engine.peers[0].last_inbound = expires;
@@ -264,7 +387,11 @@ fn output_pressure_retains_expired_send_credit() -> Result<(), Error> {
         engine.jobs[0].expires, expires,
         "retention deadline was renewed"
     );
-    assert_eq!(engine.buffered, 8, "retained payload lost its byte charge");
+    assert_eq!(
+        engine.buffered_bytes(),
+        8,
+        "retained payload lost its byte charge"
+    );
     assert_eq!(engine.expired_messages, 0, "expiry was falsely settled");
 
     drop(engine.output());
@@ -287,12 +414,13 @@ fn output_pressure_retains_expired_send_credit() -> Result<(), Error> {
         1,
         "ordinary work sent an expired original"
     );
-    assert!(engine.attempts.is_empty(), "expiry admitted a new attempt");
+    assert!(engine.callbacks.is_empty(), "expiry admitted a new attempt");
     assert_eq!(engine.routes[0].available, 1, "expiry spent a packet grant");
     engine.tick_at(times(expires + 1), &mut FixedEntropy)?;
     assert!(engine.jobs.is_empty(), "retained expiry did not complete");
     assert_eq!(
-        engine.buffered, 0,
+        engine.buffered_bytes(),
+        0,
         "retired payload retained its byte charge"
     );
     assert_eq!(
@@ -322,7 +450,7 @@ fn raw_dv_maintenance_retains_original_source_targets_and_flow_debt() -> Result<
     let _setup = maintain(&mut engine, &owner, &queue(peer, 1, 0)?, 10)?;
     // This pure fixture supplies the same validated-route assumption required
     // by Inbox admission. An unvalidated route correctly retains Held instead.
-    engine.routes[0].valid_until = 1000;
+    engine.routes.set_valid_until(0, 1000);
     let source = engine.dv_attach_source(NoSigning.identity())?;
     let body = message(crate::dv::BOX_TYPE, 4)?;
     let bytes = incoming(peer, &body)?;
@@ -338,7 +466,7 @@ fn raw_dv_maintenance_retains_original_source_targets_and_flow_debt() -> Result<
             dv_bridge::NativeInput {
                 source: &source,
                 owner: &owner,
-                bytes: &bytes,
+                frame: bytes.as_slice().into(),
                 until,
                 absolute_until,
             },
@@ -360,7 +488,7 @@ fn raw_dv_maintenance_retains_original_source_targets_and_flow_debt() -> Result<
             dv_bridge::NativeInput {
                 source: &source,
                 owner: &owner,
-                bytes: &bytes,
+                frame: bytes.as_slice().into(),
                 until,
                 absolute_until
             },
@@ -381,7 +509,7 @@ fn raw_dv_maintenance_retains_original_source_targets_and_flow_debt() -> Result<
                 dv_bridge::NativeInput {
                     source: &source,
                     owner: &owner,
-                    bytes: &bytes,
+                    frame: bytes.as_slice().into(),
                     until: MonoInstant(until),
                     absolute_until: AbsoluteTime::from_micros(absolute_until)
                 },
@@ -411,7 +539,7 @@ fn raw_dv_maintenance_retains_original_source_targets_and_flow_debt() -> Result<
             dv_bridge::NativeInput {
                 source: &source,
                 owner: &owner,
-                bytes: &bytes,
+                frame: bytes.as_slice().into(),
                 until,
                 absolute_until
             },
@@ -501,7 +629,7 @@ fn validation_cannot_use_control_slots_above_the_ordinary_output_limit() -> Resu
     check(
         engine.output.len() == occupied
             && engine.validations == 0
-            && engine.routes[0].valid_until == 0
+            && engine.routes[0].valid_until() == 0
             && engine.routes[0].challenge_pending,
     )
 }

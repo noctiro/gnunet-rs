@@ -4,46 +4,61 @@ fn spend(budget: &mut usize, bytes: usize) -> Result<(), Error> {
     Ok(())
 }
 
-fn count(r: &mut Decoder<'_>, limit: usize) -> Result<usize, Error> {
+fn count(r: &mut InputDecoder<impl Input>, limit: usize) -> Result<usize, Error> {
     r.size(limit)
 }
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
-    fn read_contact_slot(&self, r: &mut Decoder<'_>) -> Result<Slot, Error> {
-        let slot = r.slot(self.limits.contacts)?;
-        self.contacts.get(slot)?;
-        Ok(slot)
+    fn read_contact_key(&self, r: &mut InputDecoder<impl Input>) -> Result<ContactKey, Error> {
+        let key = r.contact()?;
+        self.contacts.check_issued(key)?;
+        Ok(key)
     }
     pub(super) fn read_archive(
         &mut self,
-        r: &mut Decoder<'_>,
+        r: &mut InputDecoder<impl Input>,
         generation: u64,
-        originals: RecoveryOriginals,
+        paged_image: Option<&[u8]>,
     ) -> Result<(), Error> {
         let l = self.limits;
-        for _ in 0..count(r, l.contacts)? {
+        self.contacts.restore_generation(r.u64()?);
+        let contacts = count(r, l.contacts)?;
+        for _ in 0..contacts {
             let ContactRecord {
                 at: slot,
                 key,
                 name,
                 anonymous_context,
                 canonical,
-            } = ContactRecord::read(r, l)?;
+            } = ContactRecord::read(r, l, self.remaining_bytes())?;
+            let width = contacts.max(slot.index + 1);
+            let allocated = name.as_ref().map_or(0, ArchiveBytes::allocated);
+            let metadata = self.contacts.reserve_restore(
+                width,
+                self.remaining_bytes()
+                    .checked_sub(allocated)
+                    .ok_or(Fault::Capacity)?,
+            )?;
+            self.charge(metadata)?;
+            let budget = self.remaining_bytes();
+            let name = name
+                .map(|name| {
+                    self.names
+                        .retain(name, None, budget)
+                        .map_err(|(error, _)| error)
+                })
+                .transpose()?;
+            self.charge(name.as_ref().map_or(0, RetainedFrame::capacity))?;
             self.contacts.restore_entry(
-                slot.index,
-                slot.generation,
+                slot,
                 ContactRow {
                     key,
-                    name: None,
+                    name,
                     anonymous_context,
                     #[cfg(feature = "alloc")]
                     local: false,
                     canonical,
-                    rooms: 0,
                 },
             )?;
-            if let Some(name) = name {
-                self.replace_contact_name(slot, name)?;
-            }
         }
         self.contacts.finish_restore();
         for _ in 0..count(r, l.rooms)? {
@@ -64,28 +79,34 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             room.last_message = record.last_message;
             room.sequence = record.sequence;
             room.lineage = record.lineage;
-            for _ in 0..count(r, l.sessions_per_room)? {
+            let sessions = count(r, l.sessions_per_room)?;
+            for _ in 0..sessions {
                 let SessionRecord { at, row } = SessionRecord::read(r, l, &record)?;
                 self.contacts.get(row.contact)?;
+                if room.sessions.iter().any(|(_, other)| other.key == row.key) {
+                    return Err(Fault::Conflict.into());
+                }
+                let width = sessions.max(at.index + 1);
+                let metadata = room.sessions.reserve_restore(width, room_budget)?;
+                spend(&mut room_budget, metadata)?;
                 room.sessions.restore_entry(at.index, at.generation, row)?;
             }
             room.sessions.finish_restore();
-            for index in 0..room.sessions.limit() {
+            for index in 0..room.sessions.backed_slots() {
                 if let Some(session) = room.sessions.slot_at(index) {
                     room.schedule_completion(session)?;
                 }
             }
-            for _ in 0..count(r, l.messages_per_room)? {
-                let MessageRecord {
+            let messages = count(r, l.messages_per_room)?;
+            for _ in 0..messages {
+                let (record, _) = MessageRow::decode(r, l, room.sequence, room_budget)?;
+                let mut auth = record.auth();
+                let MessageRow {
                     at,
                     hash,
                     provenance,
                     phase,
                     frame,
-                    owner,
-                    session,
-                    public,
-                    peer,
                     padding,
                     layout,
                     cipher_layout,
@@ -110,9 +131,20 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     transcript,
                     private_recipient,
                     meta,
-                } = MessageRecord::read(r, l, room.sequence)?;
-                if let Some(owner) = owner {
-                    self.contacts.get(owner.contact)?;
+                    ..
+                } = record;
+                // Preserve sparse slot coordinates but avoid provisioning
+                // unused higher indices. Dense archives reserve once.
+                let width = messages.max(at.index + 1);
+                let allocated = frame.as_ref().map_or(0, |(_, bytes)| bytes.allocated());
+                let metadata = room.history.reserve_restore(
+                    width,
+                    room_budget.checked_sub(allocated).ok_or(Fault::Capacity)?,
+                )?;
+                spend(&mut room_budget, metadata)?;
+                if let Some(owner) = auth.owner {
+                    self.contacts.check_issued(owner.contact)?;
+                    auth.session = room.find_session(owner.session).map(|(at, _)| at);
                 }
                 let origin = NodeOrigin::archived(
                     ArchivedFact {
@@ -130,12 +162,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     frame: None,
                     #[cfg(feature = "alloc")]
                     plaintext: None,
-                    auth: Some(Authentication {
-                        owner,
-                        session,
-                        public,
-                        peer,
-                    }),
+                    auth: Some(auth),
                     padding,
                     layout,
                     cipher_layout,
@@ -154,7 +181,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     semantic_kind,
                     timestamp,
                     sequence,
-                    queued: false,
+                    work: Default::default(),
                     requested,
                     delete_at,
                     deleted_by,
@@ -166,63 +193,67 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     recipient: None,
                 };
                 if let Some((offset, bytes)) = frame {
-                    node.frame = Some(
-                        if matches!(originals, RecoveryOriginals::Paged)
-                            && node.can_archive_original()
-                        {
-                            // Keep only a locator. Global graph, body and signature
-                            // validation still run against this guarded image.
-                            RetainedFrame::Archived(ArchiveOriginalRange::at(offset, bytes))
-                        } else {
-                            let frame = self.frames.copy(bytes, room_budget)?;
-                            spend(&mut room_budget, frame.capacity())?;
-                            frame
-                        },
-                    );
+                    node.frame = Some(if paged_image.is_some() && node.can_archive_original() {
+                        // Keep only a locator. Global graph, body and signature
+                        // validation still run against this guarded image.
+                        RetainedFrame::Archived(ArchiveOriginalRange::at(offset, bytes.bytes()))
+                    } else {
+                        let frame = self
+                            .frames
+                            .retain(bytes, None, room_budget)
+                            .map_err(|(error, _)| error)?;
+                        spend(&mut room_budget, frame.capacity())?;
+                        frame
+                    });
                 }
-                room.restore_node(at, node)?;
+                room.history.restore_node(at, node)?;
             }
-            room.nodes.finish_restore();
-            for _ in 0..count(r, l.messages_per_room)? {
+            room.history.finish_restore();
+            let tips = count(r, l.messages_per_room)?;
+            if tips > room.history.len() {
+                return Err(Fault::Malformed.into());
+            }
+            for _ in 0..tips {
                 let hash = r.array()?;
-                if room.queues.frontier.contains(&hash) {
+                let at = room.find_node(&hash).ok_or(Fault::Malformed)?;
+                if !room.history.insert_tip(at)? {
                     return Err(Fault::Malformed.into());
                 }
-                room.queues.frontier.push(hash)?;
             }
             let aliases = alias_count(r, l)?;
-            if aliases > 0 {
-                let buckets = AliasBuckets::bucket_count(l.messages_per_room)?;
-                let bytes = room.epoch_aliases.initialize(buckets, room_budget)?;
-                spend(&mut room_budget, bytes)?;
-                for _ in 0..aliases {
-                    let key = r.array()?;
-                    let epoch = r.array()?;
-                    if key == [0; 64]
-                        || room.alias(&key).is_some()
-                        || room
-                            .find_node(&key)
-                            .and_then(|s| room.nodes.get(s).ok())
-                            .is_some_and(|n| crate::graph::discourse_kind(n.kind))
-                    {
-                        return Err(Fault::Malformed.into());
-                    }
-                    room.put_alias(key, epoch)?;
+            let bytes = room.epoch_aliases.reserve(aliases, room_budget)?;
+            spend(&mut room_budget, bytes)?;
+            for _ in 0..aliases {
+                let key = r.array()?;
+                let epoch = r.array()?;
+                if key == [0; 64]
+                    || room.alias(&key).is_some()
+                    || room
+                        .find_node(&key)
+                        .and_then(|s| room.history.get(s).ok())
+                        .is_some_and(|n| crate::graph::discourse_kind(n.kind))
+                {
+                    return Err(Fault::Malformed.into());
                 }
+                room.put_alias(key, epoch)?;
             }
-            for _ in 0..count(r, l.epochs_per_room)? {
+            let epochs = count(r, l.epochs_per_room)?;
+            for _ in 0..epochs {
                 use crate::epoch::EpochMutation;
                 let record = EpochRecord::read(r, l)?;
+                let width = epochs.max(record.at.index + 1);
+                let metadata = room.epochs.reserve_restore(width, room_budget)?;
+                spend(&mut room_budget, metadata)?;
                 if let EpochMutation::Join(contact) | EpochMutation::Leave(contact) =
                     record.mutation
                 {
-                    self.contacts.get(contact)?;
+                    self.contacts.check_issued(contact)?;
                 }
                 let members = room.member_arena.restore(
                     record.members,
                     l.sessions_per_room,
                     room_budget,
-                    || self.read_contact_slot(r),
+                    || self.read_contact_key(r),
                 )?;
                 spend(&mut room_budget, members.owned_bytes()?)?;
                 let (complete, revision) = record.finish(r)?;
@@ -236,15 +267,13 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                         record.hash,
                         record.parents,
                         record.mutation,
-                        members,
-                        complete,
+                        complete.then_some(members),
                         revision,
                     ),
                 )?;
             }
             room.epochs.finish_restore();
             no_subscriptions(r, l)?;
-            room.subscriptions.finish_restore();
             for _ in 0..count(r, l.sources_per_room)? {
                 let Some(peer) = read_peer(r)? else {
                     continue;
@@ -260,16 +289,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 .restore_entry(slot.index, slot.generation, room)?;
         }
         self.rooms.finish_restore();
-        for (_, c) in self.contacts.iter_mut() {
-            c.rooms = 0;
-        }
-        for (_, room) in self.rooms.iter() {
-            for (contact_slot, contact) in self.contacts.iter_mut() {
-                if room.sessions.iter().any(|(_, s)| s.contact == contact_slot) {
-                    contact.rooms = contact.rooms.checked_add(1).ok_or(Fault::Overflow)?
-                }
-            }
-        }
         Ok(())
     }
 }

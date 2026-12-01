@@ -353,10 +353,26 @@ struct Selected {
     duplicate: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Slot {
+    Malformed(u16),
+    Valid(Selected),
+}
+
+impl Slot {
+    const fn tag(&self) -> u16 {
+        match self {
+            Self::Malformed(tag) => *tag,
+            Self::Valid(field) => field.row.tag(),
+        }
+    }
+}
+
 // Each role has a fixed set of fields. Retain descriptors in one pass so that
 // linked offsets and EXIF versions can be resolved before reading values.
 struct Selection {
-    rows: [Option<Selected>; MAX_KNOWN_TAGS],
+    slots: [Option<Slot>; MAX_KNOWN_TAGS],
+    complete: bool,
 }
 
 struct LinkedPhoto {
@@ -443,36 +459,53 @@ impl Selection {
         mut directory: Directory,
         accepts: impl Fn(u16) -> bool,
     ) -> Result<Option<Self>, E> {
-        let mut rows = [None::<Selected>; MAX_KNOWN_TAGS];
-        while let Some(row) = tiff.next(&mut directory)? {
-            let tag = row.tag();
-            if !accepts(tag) {
+        let mut slots = [None::<Slot>; MAX_KNOWN_TAGS];
+        while let Some(record) = tiff.next(&mut directory)? {
+            if !accepts(record.tag) {
                 continue;
             }
-            let Some(slot) = rows
+            let Some(slot) = slots
                 .iter_mut()
-                .find(|entry| entry.is_none_or(|s| s.row.tag() == tag))
+                .find(|entry| entry.as_ref().is_none_or(|slot| slot.tag() == record.tag))
             else {
                 return Ok(None);
             };
-            match slot {
-                Some(previous) => previous.duplicate = true,
-                None => {
-                    *slot = Some(Selected {
+            match (slot.as_mut(), record.row) {
+                (Some(Slot::Valid(previous)), _) => previous.duplicate = true,
+                (_, Some(row)) => {
+                    *slot = Some(Slot::Valid(Selected {
                         row,
-                        duplicate: false,
-                    })
+                        duplicate: slot.is_some(),
+                    }));
                 }
+                (_, None) => *slot = Some(Slot::Malformed(record.tag)),
             }
         }
-        Ok(Some(Self { rows }))
+        Ok(Some(Self {
+            slots,
+            complete: directory.is_complete(),
+        }))
+    }
+
+    fn entries(&self) -> impl Iterator<Item = &Selected> {
+        self.slots.iter().filter_map(|slot| match slot {
+            Some(Slot::Valid(field)) => Some(field),
+            _ => None,
+        })
     }
 
     fn find(&self, tag: u16) -> Option<&Selected> {
-        self.rows
-            .iter()
-            .flatten()
-            .find(|field| field.row.tag() == tag)
+        self.entries().find(|field| field.row.tag() == tag)
+    }
+
+    // A partial observation can supply ordinary metadata but cannot prove that
+    // no unseen row claims the same tag.
+    fn unique_complete(&self, tag: u16) -> Option<Row> {
+        if !self.complete {
+            return None;
+        }
+        let field = self.find(tag)?;
+        (!field.duplicate).then_some(field.row)
     }
 
     fn child<E>(
@@ -539,7 +572,7 @@ impl Selection {
         field: impl Fn(u16) -> Option<(u32, Representation)>,
         emit: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        for selected in self.rows.iter().flatten() {
+        for selected in self.entries() {
             let Some((kind, representation)) = field(selected.row.tag()) else {
                 continue;
             };

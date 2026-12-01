@@ -9,7 +9,7 @@ mod manager;
 mod peer;
 use gnunet_crypto::{EddsaPrivateKey, Entropy};
 use gnunet_hello::{Hello, Limits, SignatureProfile};
-use gnunet_service_runtime::connection::Connection;
+use gnunet_service_runtime::{connection::Connection, framing::MAX_MESSAGE_SIZE};
 use gnunet_tcp_communicator_core::{
     services,
     session::{Session, Time},
@@ -17,8 +17,8 @@ use gnunet_tcp_communicator_core::{
 use gnunet_types::Error;
 use link::Link;
 pub use manager::{
-    Communicator, Connect, CreateId, CreateRequest, HandshakeBounds, ManagerCapacity,
-    NativeAdmission, OwnedFailure, Progress, Resources, SessionId,
+    AdmissionMark, Communicator, Connect, CreateId, CreateRequest, HandshakeBounds,
+    ManagerCapacity, NativeAdmission, OwnedFailure, Progress, Resources, RetiredSession, SessionId,
 };
 use std::{
     future::poll_fn,
@@ -364,10 +364,11 @@ pub struct PilsFeed {
     link: Link,
 }
 impl PilsFeed {
-    /// Take the one actual connected local PILS stream and allocate bounded RX.
+    /// Take the one actual connected local PILS stream. Allocate receive
+    /// storage only after seeing a valid frame header.
     pub fn new(connection: Connection) -> Result<Self, Error> {
         Ok(Self {
-            link: Link::new(connection, 65535, 1)?,
+            link: Link::new(connection, MAX_MESSAGE_SIZE, 1)?,
         })
     }
     /// Borrow only the complete received original message. Release it after

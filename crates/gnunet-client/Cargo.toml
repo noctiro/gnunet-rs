@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = []
-alloc = []
+alloc = ["gnunet-wire/alloc"]
 
 [dependencies]
 gnunet-types.workspace = true

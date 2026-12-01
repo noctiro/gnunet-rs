@@ -13,6 +13,8 @@ pub mod communicator;
 pub mod core;
 pub mod dht;
 mod frame;
+#[cfg(feature = "shared-frame")]
+mod frame_storage;
 pub mod fs;
 /// Official FS direct block-transfer messages carried inside CADET channels.
 pub mod fs_cadet;
@@ -31,6 +33,8 @@ pub mod nat;
 /// Official NAT-auto serialized configuration IPC.
 pub mod nat_auto;
 pub mod nse;
+#[cfg(feature = "alloc")]
+mod owned_frame;
 pub mod peerstore;
 pub mod pils;
 /// Official REGEX announcement/search client IPC.
@@ -49,7 +53,13 @@ mod time;
 pub mod transport_monitor;
 pub mod vpn;
 
-pub use frame::{Frame, Frames, MessageHeader, MessageType, SignaturePurpose};
+pub use frame::{
+    Frame, FrameParts, Frames, MessageHeader, MessageSequence, MessageType, SignaturePurpose,
+};
+#[cfg(feature = "shared-frame")]
+pub use frame_storage::{FrameStorage, FrameView, SharedFrame, SharedFrameTail};
+#[cfg(feature = "alloc")]
+pub use owned_frame::{FrameBuffer, FrameInput, OwnedFrame};
 pub use time::{AbsoluteTime, RelativeTime};
 
 /// Exact upstream source commit against which the codecs are validated.

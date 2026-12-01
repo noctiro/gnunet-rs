@@ -1,25 +1,30 @@
 //! Original PILS announcements and verified active CORE key derivation.
 use crate::{HostError, io::Link};
 use gnunet_core::session::Identity;
-use gnunet_hello::Hello;
+use gnunet_hello::{BLOCK_HEADER_LEN, Limits, Workspace};
 use gnunet_pils::{MasterKey, Profile};
 use gnunet_service_runtime::{
     clock::{RuntimeClock, SystemClock},
     connection::Connection,
 };
 use gnunet_types::Error;
-use gnunet_wire::official::pils::PeerUpdate;
+use gnunet_wire::official::{MAX_MESSAGE_SIZE, pils::PeerUpdate};
 use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use zeroize::Zeroizing;
+
+const HELLO_LIMITS: Limits = Limits {
+    maximum_input_bytes: MAX_MESSAGE_SIZE,
+    maximum_address_bytes: MAX_MESSAGE_SIZE - BLOCK_HEADER_LEN,
+    maximum_addresses: 128,
+};
 /// Actual official PILS1831 feed. Its update derives and verifies a new local
 /// identity before the enclosing owner replaces any active CORE sessions.
 /// It implements neither the PILS service nor signing/ECDH operation APIs.
 pub struct PilsFeed {
     link: Link,
-    scratch: Zeroizing<Vec<u8>>,
+    hello: Workspace,
     clock: Arc<dyn RuntimeClock>,
     profile: Profile,
 }
@@ -40,8 +45,8 @@ impl PilsFeed {
         profile: Profile,
     ) -> Result<Self, Error> {
         Ok(Self {
-            link: Link::new(connection, 65535, 1, 65535)?,
-            scratch: Zeroizing::new(vec![0; 65535]),
+            link: Link::new(connection, MAX_MESSAGE_SIZE, 1, MAX_MESSAGE_SIZE)?,
+            hello: Workspace::default(),
             clock,
             profile,
         })
@@ -49,30 +54,12 @@ impl PilsFeed {
     fn identity(&mut self, master: &MasterKey) -> Result<Identity, HostError> {
         let bytes = self.link.frame().ok_or(Error::NotReady)?;
         let update = PeerUpdate::decode(bytes)?;
-        let hello = Hello::parse_block(
-            update.block,
-            &mut self.scratch,
-            gnunet_hello::Limits {
-                maximum_input_bytes: 65535,
-                maximum_address_bytes: 65535,
-                maximum_addresses: 128,
-            },
-        )?;
-        let now = self
-            .clock
-            .sample()
-            .map_err(HostError::Clock)?
-            .now
-            .as_micros();
-        hello.verify_at(
-            self.profile.hello(),
-            gnunet_wire::official::AbsoluteTime::from_micros(now),
-        )?;
-        // The selected official build fixes address coverage. Reference029
-        // verifies metadata binding; deterministic also authenticates addresses.
-        if hello.address_hash(self.profile.hello()) != update.hash {
-            return Err(Error::Authentication.into());
-        }
+        let hello = self
+            .hello
+            .parse_block(update.block, HELLO_LIMITS)
+            .map_err(Error::from)?;
+        let now = self.clock.sample().map_err(HostError::Clock)?.now;
+        hello.verify_at_matching_address_hash(self.profile.hello(), now, &update.hash)?;
         let identity = master.with_active_seed(&update.hash, self.profile, |seed| {
             Identity::from_seed(*seed)
         })?;

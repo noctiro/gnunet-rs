@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise actual official C STATISTICS programs and the Rust implementation.
 
-Both directions use unmodified, normally linked C executables from the pinned
+Both directions use unmodified, normally linked C executables from a checked
 Meson build receipt. All services bind private Unix sockets in an owned 0700
 temporary directory. No ARM, peer transport, bootstrap or public network starts.
 """
@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 
-from build_reference import REVISION, source_state
+from build_reference import PUBLISHED_BUILD, check_reference_config, recorded_source_state
 from linux_images import Images
 from source_fingerprint import fingerprints
 
@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SUBSYSTEM = "rust-c-interop"
 COUNTER = "counter"
 TRANSIENT = "transient"
+DIRECTIONS = ("C-to-Rust", "Rust-to-C")
 
 
 def digest(path):
@@ -53,7 +54,8 @@ def signal_owned(process, signum):
     except ProcessLookupError:
         # It exited between poll and the signal. wait() still reaps that exact
         # owned child; no replacement PID or unrelated process is signalled.
-        pass
+        return False
+    return True
 
 
 def read_dump(path):
@@ -203,8 +205,8 @@ class Harness:
         process = owned["process"]
         if "ready_images" in owned["row"]:
             self.capture_images(owned, "pre_stop_images")
-        if process.poll() is None:
-            signal_owned(process, signal.SIGTERM)
+        if process.poll() is None and signal_owned(process, signal.SIGTERM):
+            owned["row"]["stop_signal"] = "SIGTERM"
         try:
             code = process.wait(timeout=10)
         except subprocess.TimeoutExpired:
@@ -317,6 +319,12 @@ class Harness:
         shutil.copy2(path, target)
         self.configurations[str(path)] = artifact(target, self.output)
 
+    def retain_bytes(self, name, data):
+        target = self.output / name
+        with target.open("xb") as stream:
+            stream.write(data)
+        return artifact(target, self.output)
+
     def configurations_unchanged(self):
         return all(digest(original) == digest(self.output / ref["path"]) == ref["sha256"]
                    for original, ref in self.configurations.items())
@@ -399,11 +407,15 @@ class Harness:
 
     def watch_value(self, owned, expected):
         deadline = time.monotonic() + 5
+        number = str(expected).encode()
         while time.monotonic() < deadline:
             if b"\n" in owned["pending"]:
                 line, owned["pending"] = owned["pending"].split(b"\n", 1)
-                self.check(owned["row"]["name"] + "-value-" + str(expected), line.strip() == str(expected).encode(), {"actual_line": line.decode(errors="replace"), "expected": expected})
+                self.check(owned["row"]["name"] + "-value-" + str(expected), line in (number, number + b"\r"),
+                           {"actual_line": line.decode(errors="replace"), "expected": expected})
                 return
+            if not (number + b"\r").startswith(owned["pending"]):
+                raise ValueError("WATCH emitted a nonnumeric or oversized notification")
             if owned["process"].poll() is not None:
                 raise ValueError("watch ended before notification")
             readable, _, _ = select.select([owned["master"]], [], [], .05)
@@ -418,7 +430,7 @@ class Harness:
                     raise ValueError("watch terminal reached EOF before notification")
                 owned["stdout"].write(chunk); owned["stdout"].flush()
                 owned["pending"] += chunk
-        raise ValueError("actual C WATCH_VALUE deadline elapsed")
+        raise ValueError("WATCH_VALUE deadline elapsed")
 
     def malformed(self, name, path):
         frames = {"undersized-header": b"\0\x03\0\xa9", "partial-eof": b"\0\x08\0\xa9s\0x"}
@@ -547,6 +559,20 @@ def c_set(harness, binary, conf, name, value, persistent=False):
     harness.command("c-set-" + name, [*argv, str(value)])
 
 
+def start_watch(harness, role, binary, conf, initial):
+    argv = [*text_selector(binary, conf, COUNTER, quiet=True), "-w"]
+    watcher = harness.start(role, argv, watch=True)
+    harness.watch_value(watcher, initial)
+    harness.capture_images(watcher, "ready_images")
+    return watcher
+
+
+def finish_watch(harness, watcher, expected):
+    harness.finish(watcher)
+    harness.check(watcher["row"]["name"] + "-exact-values",
+                  watcher["out_path"].read_bytes().splitlines() == [str(value).encode() for value in expected])
+
+
 def standalone_rust_roundtrip(harness, rust, reference, conf, name, value):
     raw = harness.command("rust-statistics-set-" + name, [*text_selector(rust, conf, name), "-p", str(value)])
     harness.check("rust-statistics-set-" + name + "-stdout", raw == b"", raw.decode(errors="replace"))
@@ -580,13 +606,18 @@ def normal_cases(harness, active, owned, report, normal_only):
     if not normal_only:
         harness.malformed("c-service", c_socket)
         c_get(harness, active["c_client"], c_conf, COUNTER, 41)
+    watcher = start_watch(harness, "rust-watch-c-service", active["rust_statistics"], c_conf, 41)
     standalone_rust_roundtrip(harness, active["rust_statistics"], active["c_client"], c_conf, COUNTER, 43)
+    harness.watch_value(watcher, 43)
     rust_get(harness, active["rust_client"], c_socket, COUNTER, 43, True)
     c_set(harness, active["c_client"], c_conf, COUNTER, 57)
+    harness.watch_value(watcher, 57)
     rust_get(harness, active["rust_client"], c_socket, COUNTER, 57, False)
     rust_set(harness, active["rust_client"], c_socket, COUNTER, 99, persistent=True)
+    harness.watch_value(watcher, 99)
     rust_set(harness, active["rust_client"], c_socket, TRANSIENT, 7)
     c_get(harness, active["c_client"], c_conf, TRANSIENT, 7)
+    finish_watch(harness, watcher, (41, 43, 57, 99))
     harness.finish(c_server)
     c_retained = output / "c-statistics.dat"
     shutil.copy2(c_dump, c_retained)
@@ -622,15 +653,12 @@ def normal_cases(harness, active, owned, report, normal_only):
         harness.malformed("rust-service", r_socket)
         harness.unknown_type("rust-service", r_socket, expect_timeout=False)
         c_get(harness, active["c_client"], r_conf, COUNTER, 55)
-    watcher = harness.start("c-watch-rust-service", [str(active["c_client"]), "-c", str(r_conf), "-L", "ERROR", "-q", "-w", "-s", SUBSYSTEM, "-n", COUNTER], watch=True)
-    harness.watch_value(watcher, 55)
-    harness.capture_images(watcher, "ready_images")
+    watcher = start_watch(harness, "c-watch-rust-service", active["c_client"], r_conf, 55)
     rust_set(harness, active["rust_client"], r_socket, COUNTER, 57, persistent=True)
     harness.watch_value(watcher, 57)
     rust_set(harness, active["rust_client"], r_socket, COUNTER, -9, persistent=True, relative=True)
     harness.watch_value(watcher, 48)
-    harness.finish(watcher)
-    harness.check("c-watch-exact-notifications", watcher["out_path"].read_bytes().splitlines() == [b"55", b"57", b"48"])
+    finish_watch(harness, watcher, (55, 57, 48))
     c_get(harness, active["c_client"], r_conf, COUNTER, 48)
     c_set(harness, active["c_client"], r_conf, TRANSIENT, 7)
     rust_get(harness, active["rust_client"], r_socket, TRANSIENT, 7, False)
@@ -667,7 +695,7 @@ def normal_cases(harness, active, owned, report, normal_only):
     harness.check("rust-cross-load-socket-cleanup", not cross_r_socket.exists())
 
 
-def watch_initial(harness, active, owned, report):
+def watch_initial(harness, active, owned, report, direction):
     value = 55
     socket_path, database, configuration = owned / "watch.sock", owned / "watch.dat", owned / "watch.conf"
     names = SUBSYSTEM.encode() + b"\0" + COUNTER.encode() + b"\0"
@@ -679,26 +707,34 @@ def watch_initial(harness, active, owned, report):
     shutil.copy2(fixture, database)
     harness.retain_config(configuration, socket_path, database, "watch-initial.conf")
 
-    service = harness.start("rust-service-watch-initial",
-                            [str(active["rust_service"]), "-c", str(configuration), "-L", "ERROR"])
-    harness.ready(service, socket_path, b"READY statistics persistence=official-set-snapshot\n")
-    command = [str(active["c_client"]), "-c", str(configuration), "-L", "ERROR",
-               "-q", "-w", "-s", SUBSYSTEM, "-n", COUNTER]
-    watcher = harness.start("c-watch-initial", command, watch=True)
-    harness.watch_value(watcher, value)
-    harness.capture_images(watcher, "ready_images")
-    harness.finish(watcher)
-    harness.check("c-watch-exact-initial-value",
-                  watcher["out_path"].read_bytes().splitlines() == [str(value).encode()])
+    if direction == "C-to-Rust":
+        service_actor, watch_actor = "rust_service", "c_client"
+        service_role, watch_role = "rust-service-watch-initial", "c-watch-initial"
+        ready_line = b"READY statistics persistence=official-set-snapshot\n"
+    elif direction == "Rust-to-C":
+        service_actor, watch_actor = "c_service", "rust_statistics"
+        service_role, watch_role = "c-service-watch-initial", "rust-watch-initial"
+        ready_line = None
+    else:
+        raise ValueError("unsupported WATCH direction")
+    common = ["-c", str(configuration), "-L", "ERROR"]
+    service = harness.start(service_role, [str(active[service_actor]), *common])
+    harness.ready(service, socket_path, ready_line)
+    report["full_c_statistics_daemon"] = service_actor == "c_service"
+    watcher = start_watch(harness, watch_role, active[watch_actor], configuration, value)
+    finish_watch(harness, watcher, (value,))
     harness.finish(service)
-    harness.check("watch-initial-socket-cleanup", not socket_path.exists())
+    if service_actor == "rust_service":
+        harness.check("watch-initial-socket-cleanup", not socket_path.exists())
 
 
 def run_suite(args):
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
-    capture_requested = getattr(args, "capture_linux_images", False)
-    watch_initial_only = getattr(args, "watch_initial_only", False)
+    watch_direction = getattr(args, "watch_initial", None)
+    storage_direction = getattr(args, "storage_interchange", None)
+    capture_requested = bool(storage_direction) or getattr(args, "capture_linux_images", False)
+    narrow_profile = bool(watch_direction or storage_direction)
     report = {"schema": 1, "kind": "official-c-statistics-daemon-ipc", "status": "failed",
               "full_c_statistics_daemon": False, "full_gnunet_peer": False, "p2p_peer_interoperation": False,
               "scope": "Actual upstream STATISTICS daemon and CLI in both directions, standalone Rust CLI absolute SET and selector GET, WATCH and observed graceful persistent restart. No whole GNUnet peer, ARM activation, crash consistency or full API-inventory certification.",
@@ -706,27 +742,40 @@ def run_suite(args):
               "unexecuted_profiles": ["malformed/partial-EOF", "unknown-message-type"] if args.normal_only else [],
               "executed_checks": 0, "commands": [], "checks": [],
               "linux_image_capture": {"status": "incomplete" if capture_requested else "not-requested"}}
-    if watch_initial_only:
-        report.update(selected_profile="watch-initial-only",
-                      scope="Official C WATCH initial numeric notification from an actual Rust STATISTICS daemon over private Unix IPC. Startup uses an independently encoded persistent SET fixture.",
+    if watch_direction:
+        report.update(selected_profile="watch-initial-only", watch_direction=watch_direction,
+                      scope="Initial numeric WATCH notification between the official C and Rust STATISTICS programs over private Unix IPC. Startup uses an independently encoded persistent SET fixture.",
                       unexecuted_profiles=["SET", "GET", "WATCH changes", "persistence restart", "diagnostics"])
+    elif storage_direction:
+        report.update(selected_profile="storage-interchange", storage_direction=storage_direction,
+                      scope="A production STATISTICS daemon loads the other daemon's actual public SET dump after graceful shutdown; an independent wire probe supplies SET and GET over private Unix IPC.",
+                      full_c_statistics_daemon=True,
+                      unexecuted_profiles=["CLI interoperability", "WATCH", "crash durability", "diagnostics"])
     harness = None
     owned = None
     try:
         raw_receipt = args.reference.read_bytes()
         receipt = json.loads(raw_receipt)
-        if receipt.get("status") != "passed" or receipt.get("kind") != "unmodified-official-c-reference-build" or receipt["upstream"]["revision"] != REVISION:
-            raise ValueError("a successful pinned unmodified-C build receipt is required")
-        original_state = source_state(Path(receipt["source"]))
+        if receipt.get("status") != "passed" or receipt.get("source_unchanged") is not True:
+            raise ValueError("a successful unmodified-C build receipt is required")
+        published = receipt["kind"] == PUBLISHED_BUILD
+        if published and not (args.normal_only or narrow_profile):
+            raise ValueError("diagnostics use the pinned Git reference")
+        original_state = recorded_source_state(receipt)
         if original_state != receipt["upstream"]:
             raise ValueError("reference source changed since build")
         reference_runtime_inputs = [*receipt["artifacts"].values(), *receipt["libraries"], *receipt["default_configurations"]]
+        if published or narrow_profile:
+            reference_runtime_inputs.append(receipt["generated_config"])
+            version = original_state["version"] if published else original_state["tag"].removeprefix("v")
+            check_reference_config(Path(receipt["generated_config"]["path"]), version)
         for row in reference_runtime_inputs:
             if digest(row["path"]) != row["sha256"]:
                 raise ValueError("reference artifact changed: " + row["path"])
         before = fingerprints(ROOT)
         report["input_fingerprints"] = before
         report["upstream"] = receipt["upstream"]
+        report["reference_build_kind"] = receipt["kind"]
         frozen_receipt = output / "reference-build.json"
         frozen_receipt.write_bytes(raw_receipt)
         report["reference_receipt"] = {"path": str(args.reference.resolve()),
@@ -734,12 +783,18 @@ def run_suite(args):
         report["retained_reference_receipt"] = artifact(frozen_receipt, output)
         binaries = output / "binaries"
         binaries.mkdir()
-        participants = {"c_client": Path(receipt["artifacts"]["client"]["path"]),
-                        "rust_service": args.rust_service.resolve()}
-        if not watch_initial_only:
+        participants = {}
+        if storage_direction:
             participants.update(c_service=Path(receipt["artifacts"]["service"]["path"]),
-                                rust_client=args.rust_client.resolve(),
+                                rust_service=args.rust_service.resolve())
+        if not storage_direction and watch_direction != "Rust-to-C":
+            participants.update(c_client=Path(receipt["artifacts"]["client"]["path"]),
+                                rust_service=args.rust_service.resolve())
+        if not storage_direction and watch_direction != "C-to-Rust":
+            participants.update(c_service=Path(receipt["artifacts"]["service"]["path"]),
                                 rust_statistics=args.rust_statistics.resolve())
+        if not narrow_profile:
+            participants["rust_client"] = args.rust_client.resolve()
         report["participants"] = {name: {"original": str(path), "sha256": digest(path)} for name, path in participants.items()}
         active = {name: snapshot(path, binaries, name) for name, path in participants.items()}
         for name, path in active.items():
@@ -748,9 +803,9 @@ def run_suite(args):
         # overrides replace these private fixtures. HOME is left untouched;
         # task-specific XDG locations isolate configuration/data without
         # changing the user's actual environment or home directory.
-        excluded = ("GNUNET_", "LD_", "DYLD_") if watch_initial_only else ("GNUNET_",)
+        excluded = ("GNUNET_", "LD_", "DYLD_") if narrow_profile else ("GNUNET_",)
         env = {name: value for name, value in os.environ.items() if not name.startswith(excluded)}
-        if watch_initial_only:
+        if narrow_profile:
             prefix = Path(receipt["prefix"])
             expected_env = {"GNUNET_PREFIX": str(prefix), "LD_LIBRARY_PATH": str(prefix / "lib"),
                             "DYLD_LIBRARY_PATH": str(prefix / "lib")}
@@ -771,12 +826,16 @@ def run_suite(args):
             directory.mkdir(mode=0o700)
             env[name] = str(directory)
         report["owned_runtime"] = str(owned)
-        if watch_initial_only:
-            watch_initial(harness, active, owned, report)
+        if watch_direction:
+            watch_initial(harness, active, owned, report, watch_direction)
+        elif storage_direction:
+            from statistics_storage_probe import run
+
+            run(harness, active, owned, report, storage_direction)
         else:
             normal_cases(harness, active, owned, report, args.normal_only)
         report["source_unchanged"] = fingerprints(ROOT) == before
-        report["reference_unchanged"] = source_state(Path(receipt["source"])) == original_state
+        report["reference_unchanged"] = recorded_source_state(receipt) == original_state
         report["reference_receipt_unchanged"] = (digest(args.reference) == digest(frozen_receipt)
                                                 == report["reference_receipt"]["sha256"])
         report["reference_runtime_inputs_unchanged"] = all(digest(row["path"]) == row["sha256"] for row in reference_runtime_inputs)
@@ -787,8 +846,8 @@ def run_suite(args):
         )
         report["reference_diagnostics"] = [{"name": row["name"], "stderr": row["stderr"], "bytes": (output / row["stderr"]).stat().st_size, "stderr_sha256": row["stderr_sha256"]}
                                            for row in harness.commands + harness.diagnostics["commands"] if row["name"].startswith("c-") and (output / row["stderr"]).stat().st_size]
-        report["known_variances"] = ["Pinned C WATCH client interprets persistence using the VALUE UID high bit, while the actual C and Rust servers emit flags bit 2. Numeric watch values are checked; this report does not erase that upstream flag interpretation discrepancy."]
-        if not args.normal_only and not watch_initial_only:
+        report["known_variances"] = [] if storage_direction else ["Pinned C WATCH client interprets persistence using the VALUE UID high bit, while the actual C and Rust servers emit flags bit 2. Numeric watch values are checked; this report does not erase that upstream flag interpretation discrepancy."]
+        if not args.normal_only and not narrow_profile:
             report["known_variances"].append("Pinned C MQ_inject_message does not handle NO for an unmatched type, leaving that invalid-message connection paused and preventing soft shutdown. A separate C diagnostic instance observes the read/soft-shutdown timeout and is explicitly killed and reaped. Normal persistent C instances must exit zero. Rust closes unsupported requests. This is not identical invalid-message behavior or whole-service compatibility credit.")
         harness.check("all-proof-inputs-unchanged", all(report[key] for key in (
             "source_unchanged", "reference_unchanged", "reference_receipt_unchanged",
@@ -829,6 +888,9 @@ def run_suite(args):
             report["status"] = "failed"
         if harness is not None:
             report["linux_image_capture"] = harness.image_coverage(report["participants"], report["status"] == "passed")
+            if (storage_direction and report["status"] == "passed"
+                    and report["linux_image_capture"]["status"] != "matched-long-lived-actors"):
+                report.update(status="failed", failure="missing complete live images for the storage exchange")
         try:
             save(output / "result.json", report)
         except BaseException as error:
@@ -845,16 +907,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", required=True, type=Path, help="build_reference.py build-result.json")
     parser.add_argument("--rust-client", type=Path, help="Rust gnunet-cli binary for the full suite")
-    parser.add_argument("--rust-statistics", type=Path, help="standalone Rust gnunet-statistics binary for the full suite")
-    parser.add_argument("--rust-service", required=True, type=Path)
+    parser.add_argument("--rust-statistics", type=Path, help="standalone Rust gnunet-statistics binary")
+    parser.add_argument("--rust-service", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     profiles = parser.add_mutually_exclusive_group()
     profiles.add_argument("--normal-only", action="store_true", help="Select normal Unix GET/SET, C WATCH and graceful persistence restart; exclude protocol-error probes")
-    profiles.add_argument("--watch-initial-only", action="store_true", help="Observe an official C WATCH of preloaded Rust STATISTICS state using only the two long-lived programs")
-    parser.add_argument("--capture-linux-images", action="store_true", help="Retain executable file mappings of ready daemons and the C WATCH client through graceful shutdown")
+    profiles.add_argument("--watch-initial", choices=DIRECTIONS, help="Observe the initial WATCH value with the selected client-to-service direction")
+    profiles.add_argument("--storage-interchange", choices=DIRECTIONS,
+                          help="Exchange the actual production daemon database in this writer-to-reader direction on Linux")
+    parser.add_argument("--capture-linux-images", action="store_true", help="Retain executable file mappings of ready actors through graceful shutdown")
     args = parser.parse_args()
-    if not args.watch_initial_only and (args.rust_client is None or args.rust_statistics is None):
-        parser.error("the daemon suite requires --rust-client and --rust-statistics")
+    if args.watch_initial != "Rust-to-C" and args.rust_service is None:
+        parser.error("this profile requires --rust-service")
+    if not args.storage_interchange and args.watch_initial != "C-to-Rust" and args.rust_statistics is None:
+        parser.error("this profile requires --rust-statistics")
+    if not (args.watch_initial or args.storage_interchange) and args.rust_client is None:
+        parser.error("the daemon suite requires --rust-client")
+    if args.storage_interchange and sys.platform != "linux":
+        parser.error("--storage-interchange requires Linux /proc and SO_PEERCRED")
     if args.capture_linux_images and sys.platform != "linux":
         parser.error("--capture-linux-images requires Linux /proc")
     return run_suite(args)

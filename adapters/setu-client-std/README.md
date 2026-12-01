@@ -8,14 +8,9 @@ GNUnet v0.29.1 SETU interface at upstream commit
 ports are the existing shared CLIENT/runtime components. There is no thread,
 service, storage backend, Resolver construction or implicit computation here.
 
-The Rust ownership/I/O structure was adapted from the repository's newly written
-`adapters/seti-client-std` implementation. Every SETU command, status, option and
-native layout was checked against the active SETU definitions; there is no REMOVE
-command or intersection-return selector in this interface.
-
 ## Callable surface
 
-- Exclusively borrow an `Instance` into `Client::new_set` or `new_listener`.
+- Pass an `Instance` to `Client::new_set` or `new_listener`.
   Each client owns a distinct physical MQ; listeners do not create sets.
 - Drive with `Client::drive` until actual `Written(_, _, Command::Create)` or
   `Written(_, _, Command::Listen)`. `initialized()` means only that this command
@@ -52,7 +47,7 @@ the physical MQ is retired. Callers drive both set and listener clients and sele
 the same SETU provider for an ACCEPT; local endpoint metadata is not peer
 or service authentication.
 
-## source ABI and option semantics
+## Source ABI and option semantics
 
 `Limits::abi` is `ipc::Abi { order, align64 }`. Supported alignment is 4 or 8;
 byte order is explicitly Little or Big. The default is `Abi::native()` for a
@@ -75,14 +70,11 @@ those reports. That is a service behavior, not a reason to invent callbacks.
 `Limits` bounds concurrent operations, pending suggestions, retained suggestion
 bytes, original output frames/bytes, frame size and bytes per syscall. Tokens are
 opaque and tied to the original nonzero-size `Instance`; RIDs never recycle within
-that client. Returned records and consumed suggestions may retain their owned
-bytes in the caller; the caller controls that lifetime. Retained input capacity
-backpressure still allows queued original REJECT/CANCEL output to drain.
+that client. Accepted large suggestions and results keep the original receive
+allocation. Pending suggestions are charged by retained buffer capacity.
+Returned records and consumed suggestions may retain their owned bytes in the
+caller. A suggestion that does not fit stays on the listener while queued
+REJECT and CANCEL output can still drain.
 
-`tests/native.rs` is one local Unix socket ownership model with three-byte
-native reads/writes. Its actor emits only FAILURE messages and suggestions;
-it does not compute a union or fabricate successful peer interoperability. It
-checks exact CREATE/ADD/EVALUATE option bytes, original RIDs, full and wholly
-unwritten cancellation, a late cancelled reply, ACCEPT on the set MQ, REJECT on
-the listener MQ, dropped/expired input retirement, a fresh listener epoch with a
-reused raw id, and set loss without replay.
+Operation and suggestion storage grows as requests arrive. Every accepted
+operation reserves space for its local end before the request is queued.

@@ -18,6 +18,13 @@ The [service or application guide](../../apps/gnunet-service-dht/README.md) owns
 and startup. The [API reference](API.md) documents constructor inputs, limits,
 cancellation and cleanup requirements.
 
+The host allocates its 1 MiB Argon2 workspace when the first authenticated
+revocation proof needs it and reuses that allocation for later proofs.
+
+Local IPC allocates connection storage on admission and polls ready streams.
+One native alarm serves the original first request, partial input and queued
+output deadlines. Backpressured requests retain their input and deadlines.
+
 The `startup` feature exposes `startup::serve_embedded`. It serves the same DHT
 protocol on the node's private IPC path and uses the supplied local CORE, PILS,
 PEERSTORE and TRANSPORT endpoints. Supply the node's NSE endpoint to consume

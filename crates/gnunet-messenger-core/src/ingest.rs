@@ -1,7 +1,7 @@
 //! Original-source admission, actual signature attribution and IPC observations.
 use crate::{
     archive::CommittedRoomHistory, engine::Core, graph::*, room_storage::RoomDirectory,
-    service_routing::VacantAlias, state::*, *,
+    service_routing::service_alias_claim, state::*, *,
 };
 use gnunet_crypto::hash512;
 use gnunet_types::Error as Fault;
@@ -129,7 +129,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         } else {
             // Completed sessions can only authenticate an already-owned original
             // hash. Retained auth metadata survives deletion and key rotation.
-            if let Some(node) = room.find_node(hash).and_then(|s| room.nodes.get(s).ok())
+            if let Some(node) = room.find_node(hash).and_then(|s| room.history.get(s).ok())
                 && let Some(auth) = node.auth
                 && auth.peer.is_none()
                 && crypto::signature::verify_member(message, wire::PublicKey::new(&auth.public)?)
@@ -142,7 +142,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     let historical = self.mode == Mode::Service
                         && session.archived
                         && session.historical_phase == SessionPhase::Active
-                        && session.successor.is_none();
+                        && session.transition.is_none();
                     if (!session.has_live_authority() && !historical)
                         || session.id != *header.sender_id
                     {
@@ -311,7 +311,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let original = self.decode_incoming(source, input, layout)?;
         if let Some(archive) = archive {
             let room = self.rooms.get(source.room)?;
-            archive.check_working_room(room, source.room, self.local_peer)?;
+            self.check_working_history(source.room, &archive)?;
             // A current observation shadows older durable records. A detached
             // hit never reaches the admission path that can create a node.
             if room.find_node(&original.hash).is_none()
@@ -326,13 +326,12 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     OriginalSigner::Peer(peer) => (Self::peer_auth(peer).public, Some(peer)),
                 };
                 layout.check_signer(public, peer)?;
+                let source = room.sources.get(source.slot)?;
                 if let Some(peer) = &peer {
-                    crypto::signature::verify_peer(original.message, peer)?;
-                    if let Body::Peer { peer: announced } = original.message.body()
-                        && announced != peer
-                    {
+                    if kind == Kind::INFO && source.role != SourceRole::Peer(*peer) {
                         return Err(Fault::Authentication.into());
                     }
+                    crypto::signature::verify_peer(original.message, peer)?;
                 } else {
                     crypto::signature::verify_member(
                         original.message,
@@ -340,7 +339,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     )?;
                 }
                 self.check_ingress_attribution(
-                    room.sources.get(source.slot)?,
+                    source,
                     header.sender_id,
                     &public,
                     peer.as_ref(),
@@ -409,7 +408,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         if peers.announcement(peer).is_none_or(|a| &a.hash != expected) {
             return Err(Fault::StaleGeneration.into());
         }
-        if !room.ready.is_empty() {
+        if room.history.has_ready() {
             return Err(Fault::WouldBlock.into());
         }
         if original.message.header().previous != &room.last_message {
@@ -425,7 +424,6 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         admission.route_loss = Some(LocalRouteLoss {
             target,
-            alias: room.vacant_alias(&admission.hash)?,
             epoch: room.alias(&admission.hash).unwrap_or(room.current_epoch),
             sequence: room.sequence.checked_add(1).ok_or(Fault::Overflow)?,
         });
@@ -490,7 +488,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         let existing = room.find_node(&hash);
         if let Some(slot) = existing {
-            let old = room.nodes.get(slot)?;
+            let old = room.history.get(slot)?;
             if let (Some(a), Some(b)) = (old.auth, auth)
                 && (a.public != b.public
                     || a.peer != b.peer
@@ -511,7 +509,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     Some(slot) => room.sessions.get(slot).is_ok_and(|session| {
                         session.archived
                             && session.historical_phase == SessionPhase::Active
-                            && session.successor.is_none()
+                            && session.transition.is_none()
                     }),
                 });
             // Matching a settled original, including one stored in the
@@ -546,7 +544,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 return Err(Fault::WouldBlock.into());
             }
         } else {
-            room.nodes.next_key()?;
+            room.history.check_slot()?;
         }
         room.sequence.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(Admission {
@@ -599,9 +597,14 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let (mut target, work) = self.frame_commit();
         match input {
             #[cfg(feature = "alloc")]
-            RetainedFrame::Heap(bytes) => target
-                .commit(source, meta, bytes, admission, charge)
-                .map_err(|(error, bytes)| (error, RetainedFrame::Heap(bytes))),
+            RetainedFrame::Heap(bytes) => {
+                let bytes = bytes
+                    .into_owned()
+                    .map_err(|bytes| (Fault::Conflict.into(), RetainedFrame::Heap(bytes)))?;
+                target
+                    .commit(source, meta, bytes, admission, charge)
+                    .map_err(|(error, bytes)| (error, RetainedFrame::from(bytes)))
+            }
             fixed @ RetainedFrame::Fixed { .. } => work
                 .consume_fixed(&fixed, |bytes| {
                     target
@@ -651,13 +654,13 @@ impl<'id, const ROOMS: usize> FrameCommit<'_, 'id, ROOMS> {
                 let result = (|| {
                     let room = self.rooms.get_mut(source.room)?;
                     let slot = a.existing.ok_or(Fault::Conflict)?;
-                    let old = room.nodes.get(slot)?;
+                    let old = room.history.get(slot)?;
                     if old.origin.live(self.instance) == Some(source)
                         && old.epoch == meta.epoch
                         && !old.frontier_recent
                     {
-                        room.queue_node(slot)?;
-                        room.nodes.get_mut(slot)?.frontier_recent = true;
+                        room.history.enqueue(slot)?;
+                        room.history.get_mut(slot)?.frontier_recent = true;
                     }
                     Ok::<(), Error>(())
                 })();
@@ -734,7 +737,7 @@ impl<'id, const ROOMS: usize> FrameCommit<'_, 'id, ROOMS> {
             semantic_kind: a.kind,
             timestamp: a.timestamp,
             sequence: loss.map_or(0, |loss| loss.sequence),
-            queued: true,
+            work: Default::default(),
             requested: meta.requested,
             delete_at: None,
             deleted_by: None,
@@ -745,24 +748,43 @@ impl<'id, const ROOMS: usize> FrameCommit<'_, 'id, ROOMS> {
             #[cfg(feature = "alloc")]
             recipient,
         };
+        let claim = if self.mode == Mode::Service && loss.is_none() && a.auth.is_some() {
+            service_alias_claim(&a.hash, &a.parents)
+        } else {
+            0
+        };
         let (used, capacity) = if let Some(slot) = a.existing {
-            let old = match room.nodes.get_mut(slot) {
-                Ok(n) => n,
+            let replacement = match room.history.prepare_replacement(slot) {
+                Ok(replacement) => replacement,
                 Err(error) => return Err((error, input)),
             };
-            let ready = if old.queued {
-                None
-            } else {
-                match room.ready.vacant() {
-                    Ok(ready) => Some(ready),
-                    Err(error) => return Err((error, input)),
-                }
-            };
+            let old = replacement.original();
             let Some(used) = used.checked_sub(old.payload_bytes()) else {
                 return Err((Fault::Conflict.into(), input));
             };
+            if self.mode == Mode::Service && old.epoch_indexed {
+                // Reattaching an accepted original cannot change its first
+                // write or acquire a new acceptance sequence.
+                node.epoch = old.epoch;
+                node.sequence = old.sequence;
+                node.epoch_indexed = true;
+            }
             let budget = self.total_bytes.saturating_sub(used);
-            let retained = self.frames.retain(input, old.frame.as_ref(), budget)?;
+            let reserved = if claim != 0 && !node.epoch_indexed {
+                let Some(space) = budget.checked_sub(self.frames.charge_for(&input)) else {
+                    return Err((Fault::Capacity.into(), input));
+                };
+                match room.epoch_aliases.prepare_claim(claim, space) {
+                    Ok(reserved) => Some(reserved),
+                    Err(error) => return Err((error, input)),
+                }
+            } else {
+                None
+            };
+            let alias_bytes = reserved.as_ref().map_or(0, |claim| claim.bytes());
+            let retained = self
+                .frames
+                .retain(input, old.frame.as_ref(), budget - alias_bytes)?;
             let capacity = retained.capacity();
             node.frame = Some(retained);
             node.origin = old.origin.with_source(source, a.source_role);
@@ -774,42 +796,72 @@ impl<'id, const ROOMS: usize> FrameCommit<'_, 'id, ROOMS> {
                 // cannot turn an archived route control into a live notice.
                 node.requested = true;
             }
-            *old = node;
-            if let Some(ready) = ready {
-                ready.insert(slot);
+            replacement.insert(node);
+            if let Some(reserved) = reserved {
+                reserved.commit();
             }
-            (used, capacity)
+            (used + alias_bytes, capacity)
         } else {
-            let index = match room
-                .index
-                .vacant(&a.hash, |slot| room.nodes.get(slot).map(|node| &node.hash))
-            {
-                Ok(index) => index,
-                Err(error) => return Err((error, input)),
+            let budget = self.total_bytes.saturating_sub(used);
+            let Some(metadata_budget) = budget.checked_sub(self.frames.charge_for(&input)) else {
+                return Err((Fault::Capacity.into(), input));
             };
-            let vacant = match room.nodes.vacant() {
+            let alias_budget = if loss.is_some() || claim != 0 {
+                // Preserve room for the history row before growing the alias index.
+                let minimum = match room.history.minimum_extra_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(error) => return Err((error, input)),
+                };
+                let Some(alias_budget) = metadata_budget.checked_sub(minimum) else {
+                    return Err((Fault::Capacity.into(), input));
+                };
+                alias_budget
+            } else {
+                0
+            };
+            let (alias, reserved) = if let Some(loss) = loss {
+                let alias =
+                    match room
+                        .epoch_aliases
+                        .prepare_insert(a.hash, loss.epoch, alias_budget)
+                    {
+                        Ok(alias) => alias,
+                        Err(error) => return Err((error, input)),
+                    };
+                (alias, None)
+            } else if claim != 0 {
+                match room.epoch_aliases.prepare_claim(claim, alias_budget) {
+                    Ok(reserved) => (None, Some(reserved)),
+                    Err(error) => return Err((error, input)),
+                }
+            } else {
+                (None, None)
+            };
+            let alias_bytes = alias.as_ref().map_or(0, AliasInsertion::bytes)
+                + reserved.as_ref().map_or(0, |claim| claim.bytes());
+            let vacant = match room
+                .history
+                .prepare_admission(&a.hash, metadata_budget - alias_bytes)
+            {
                 Ok(vacant) => vacant,
                 Err(error) => return Err((error, input)),
             };
-            let ready = match room.ready.vacant() {
-                Ok(ready) => ready,
-                Err(error) => return Err((error, input)),
-            };
-            let budget = self.total_bytes.saturating_sub(used);
-            let retained = self.frames.retain(input, None, budget)?;
+            let metadata = vacant.bytes() + alias_bytes;
+            let retained = self.frames.retain(input, None, budget - metadata)?;
             let capacity = retained.capacity();
             node.frame = Some(retained);
-            let slot = vacant.insert(node);
-            index.insert(slot);
-            ready.insert(slot);
+            vacant.insert(node);
+            if let Some(reserved) = reserved {
+                reserved.commit();
+            }
             if let Some(loss) = a.route_loss {
-                if let Some(alias) = loss.alias {
-                    room.insert_alias(alias, a.hash, loss.epoch);
+                if let Some(alias) = alias {
+                    alias.insert();
                 }
                 room.sequence = loss.sequence;
                 room.queues.peers.remove(&loss.target);
             }
-            (used, capacity)
+            (used + metadata, capacity)
         };
 
         *self.used = used + capacity;
@@ -843,7 +895,6 @@ pub(crate) struct Admission {
 /// succeed before installing any of these graph and routing changes.
 struct LocalRouteLoss {
     target: ShortHash,
-    alias: Option<VacantAlias>,
     epoch: Hash,
     sequence: u64,
 }

@@ -8,8 +8,11 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
     task::{Context, Poll, Wake, Waker},
+    thread,
+    time::Duration,
 };
 struct Wall(AtomicU64);
 impl WallClock for Wall {
@@ -87,18 +90,69 @@ fn changed_ready_poll_retains_waker_and_cancelled_wait_can_replace_it() -> Resul
     reason = "Independent owner and wake assertions in a fallible fixture test"
 )]
 fn drop_releases_only_its_original_slot_and_new_listener_has_no_old_wake() -> Result<(), Error> {
-    let clock = SharedClock::new(1, Arc::new(Wall(AtomicU64::new(1))))?;
+    let clock = SharedClock::new(2, Arc::new(Wall(AtomicU64::new(1))))?;
     let mut old = clock.subscribe()?;
-    let (count, waker) = counter();
-    let mut cx = Context::from_waker(&waker);
-    assert_eq!(old.poll_changed(&mut cx, 0), Poll::Pending);
+    let mut surviving = clock.subscribe()?;
+    let (retired_count, retired_waker) = counter();
+    let (live_count, live_waker) = counter();
+    let mut retired_cx = Context::from_waker(&retired_waker);
+    let mut live_cx = Context::from_waker(&live_waker);
+    assert_eq!(old.poll_changed(&mut retired_cx, 0), Poll::Pending);
+    assert_eq!(surviving.poll_changed(&mut live_cx, 0), Poll::Pending);
     drop(old);
-    assert_eq!(clock.listeners()?, 0);
-    let mut new = clock.subscribe()?;
-    clock.set_offset(1)?;
-    assert_eq!(count.0.load(Ordering::SeqCst), 0);
     assert_eq!(clock.listeners()?, 1);
-    assert!(new.poll_changed(&mut cx, 0).is_ready());
+    let mut new = clock.subscribe()?;
+    assert!(matches!(clock.subscribe(), Err(Error::Capacity)));
+    clock.set_offset(1)?;
+    assert_eq!(retired_count.0.load(Ordering::SeqCst), 0);
+    assert_eq!(live_count.0.load(Ordering::SeqCst), 1);
+    assert_eq!(clock.listeners()?, 2);
+    assert!(new.poll_changed(&mut retired_cx, 0).is_ready());
+    assert!(surviving.poll_changed(&mut live_cx, 0).is_ready());
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Check clock access from an actual wake callback"
+)]
+fn wake_can_read_the_published_revision_without_holding_the_state_lock()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct ReadOnWake {
+        clock: SharedClock,
+        result: mpsc::Sender<Result<gnunet_program_host::shared_clock::Sample, Error>>,
+    }
+
+    impl Wake for ReadOnWake {
+        fn wake(self: Arc<Self>) {
+            let _sent = self.result.send(self.clock.sample());
+        }
+    }
+
+    let clock = SharedClock::new(4096, Arc::new(Wall(AtomicU64::new(100))))?;
+    let mut subscriber = clock.subscribe()?;
+    let (tx, rx) = mpsc::channel();
+    let waker = Waker::from(Arc::new(ReadOnWake {
+        clock: clock.clone(),
+        result: tx,
+    }));
+    assert_eq!(
+        subscriber.poll_changed(&mut Context::from_waker(&waker), 0),
+        Poll::Pending
+    );
+
+    let update = thread::spawn(move || {
+        let result = clock.set_offset(20);
+        drop(subscriber);
+        result
+    });
+    let sample = rx.recv_timeout(Duration::from_secs(2))??;
+    assert_eq!(sample.now, AbsoluteTime::from_micros(120));
+    assert_eq!(sample.revision, 1);
+    update
+        .join()
+        .map_err(|_| "clock adjustment thread panicked")??;
     Ok(())
 }
 #[test]

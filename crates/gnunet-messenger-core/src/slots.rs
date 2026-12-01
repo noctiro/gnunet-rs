@@ -10,6 +10,16 @@ use core::{
 };
 use gnunet_types::Error as Fault;
 
+pub(crate) mod bounded;
+
+#[cfg(feature = "alloc")]
+const fn initial_key(index: usize) -> Slot {
+    Slot {
+        index,
+        generation: NonZeroU64::MIN.get(),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Index(NonZeroUsize);
 
@@ -98,18 +108,79 @@ pub(crate) struct VacantSlot<'a, T> {
     next: Option<FreeList>,
 }
 
-impl<T> VacantSlot<'_, T> {
-    pub fn insert(self, value: T) -> Slot {
-        *self.allocation = Allocation::Ready(self.next);
-        *self.entry = EntryState::Live {
-            generation: self.generation,
+/// A replacement backing for a full table. Dropping it leaves all old
+/// entries in place; insertion publishes the new backing and row together.
+#[cfg(feature = "alloc")]
+pub(crate) struct ExtendedSlot<'table, T, S, C> {
+    table: &'table mut Table<T, S, C>,
+    storage: S,
+    index: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl<T, S, C> ExtendedSlot<'_, T, S, C>
+where
+    S: AsRef<[C]> + AsMut<[C]>,
+    C: EntryCell<T>,
+{
+    fn key(&self) -> Slot {
+        initial_key(self.index)
+    }
+
+    pub(crate) fn insert(self, value: T) -> Slot {
+        self.insert_with_generation(NonZeroU64::MIN, value)
+    }
+
+    pub(crate) fn insert_with_generation(mut self, generation: NonZeroU64, value: T) -> Slot {
+        let key = Slot { index: self.index, generation: generation.get() };
+        let (prefix, added) = self.storage.as_mut().split_at_mut(self.index);
+        // extended_slot checked that the suffix has at least one slot.
+        added[0].entry_mut().0 = EntryState::Live {
+            generation,
             value,
         };
-        *self.live += 1;
+        let free = link_vacancies::<T, C>(added, self.index);
+        prefix.swap_with_slice(self.table.entries.as_mut());
+        self.table.entries = self.storage;
+        self.table.allocation = Allocation::Ready(free);
+        self.table.live += 1;
+        key
+    }
+}
+
+fn link_vacancies<T, C: EntryCell<T>>(cells: &mut [C], offset: usize) -> Option<FreeList> {
+    let mut free: Option<FreeList> = None;
+    for (index, entry) in cells.iter_mut().enumerate().rev() {
+        if let EntryState::Vacant { next, .. } = &mut entry.entry_mut().0 {
+            *next = free.map(|list| list.head);
+            free = Some(FreeList::prepend(Index::at(offset + index), free));
+        }
+    }
+    free
+}
+
+impl<T> VacantSlot<'_, T> {
+    fn key(&self) -> Slot {
         Slot {
             index: self.index,
             generation: self.generation.get(),
         }
+    }
+
+    pub fn insert(self, value: T) -> Slot {
+        let generation = self.generation;
+        self.insert_with_generation(generation, value)
+    }
+
+    pub fn insert_with_generation(self, generation: NonZeroU64, value: T) -> Slot {
+        let key = Slot { index: self.index, generation: generation.get() };
+        *self.allocation = Allocation::Ready(self.next);
+        *self.entry = EntryState::Live {
+            generation,
+            value,
+        };
+        *self.live += 1;
+        key
     }
 }
 
@@ -226,6 +297,7 @@ where
         self.available()?.ok_or_else(|| Fault::Capacity.into())
     }
 
+    /// Backed indices, which may be fewer than a growable owner's logical limit.
     pub fn limit(&self) -> usize {
         self.entries.as_ref().len()
     }
@@ -277,6 +349,35 @@ where
                 tail: free.tail,
             }),
         })
+    }
+
+    /// Stage a vacant index at the end of a full table. The supplied backing
+    /// must contain only fresh cells and be longer than the old backing.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn extended_slot(&mut self, storage: S) -> Result<ExtendedSlot<'_, T, S, C>, Error> {
+        let index = self.limit();
+        if self.available()?.is_some() || storage.as_ref().len() <= index {
+            return Err(Fault::Conflict.into());
+        }
+        Ok(ExtendedSlot {
+            table: self,
+            storage,
+            index,
+        })
+    }
+
+    /// Replace the backing during recovery without rebuilding the free list
+    /// for every extension. finish_restore publishes it once at the end.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn extend_restore(&mut self, mut storage: S) -> Result<(), Error> {
+        let old = self.entries.as_mut();
+        if storage.as_ref().len() <= old.len() {
+            return Err(Fault::Conflict.into());
+        }
+        storage.as_mut()[..old.len()].swap_with_slice(old);
+        self.entries = storage;
+        self.allocation = Allocation::Restoring;
+        Ok(())
     }
 
     pub fn insert(&mut self, value: T) -> Result<Slot, (Error, T)> {
@@ -396,14 +497,7 @@ where
         if !matches!(self.allocation, Allocation::Restoring) {
             return;
         }
-        let mut free: Option<FreeList> = None;
-        for (index, entry) in self.entries.as_mut().iter_mut().enumerate().rev() {
-            if let EntryState::Vacant { next, .. } = &mut entry.entry_mut().0 {
-                *next = free.map(|list| list.head);
-                free = Some(FreeList::prepend(Index::at(index), free));
-            }
-        }
-        self.allocation = Allocation::Ready(free);
+        self.allocation = Allocation::Ready(link_vacancies::<T, C>(self.entries.as_mut(), 0));
     }
 }
 

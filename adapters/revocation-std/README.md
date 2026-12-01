@@ -1,20 +1,49 @@
 # REVOCATION service runtime
 
-`gnunet-revocation-host` composes accepted SERVICE MQs, the shared CORE and SETU native clients, one explicit verification worker, and one explicit fenced snapshot worker. It is Unix host code; pure certificates/PoW/IPC remain in `gnunet-revocation`. No production libgnunet FFI, hidden Resolver, implicit runtime, or background network task is introduced.
+`gnunet-revocation-host` serves REVOCATION IPC and replicates durable facts over
+the shared CORE and SETU clients. It uses one verification worker and one
+snapshot worker. Certificate, proof-of-work and IPC types live in
+`gnunet-revocation`.
 
 The caller opens a new marked `Namespace::Revocation` store and passes its actual `Loaded` receipt, external CORE/SETU allocation domains, fixed endpoint sources, the same `Arc<dyn RuntimeClock>`, service ACL/Unix credential policy, resource limits, and explicit native ABI profiles to `Server::recover`. That method creates exactly two named workers. `Server::admit` is available for actual `AcceptedConnection` composition; `poll`/`drive` accept canonical listeners. Observations describe original admissions, bytes, statuses, and commits. `shutdown` physically closes all application/CORE/SETU MQs first, then drains the original admitted file job and joins both original workers; first service error, independent storage/verifier/network errors and counters remain available. Drop also closes sources before any worker join.
 
-An unknown certificate is checked in the one CPU worker with its original local request/source, logical deadline, and native hard bound. The worker owns one reusable1MiB scratch and one bounded command/result slot. Signature and nonce-order validation precede32 hashes; cancellation, source retirement, clock error and original deadlines are checked between every hash. CPU/OS progress is required to finish a hash/join; no hard wall-clock preemption of a native hash or filesystem syscall is claimed. No main-reactor loop runs32 hashes. Actual `CheckedCertificate` is a private production receipt, never constructed from a persisted score or mock.
+An unknown certificate is checked in the CPU worker under its original logical
+deadline and native hard bound. The worker validates the signature and nonce
+order before allocating 1 MiB of scratch for the first work hash. Later checks
+reuse that allocation. Cancellation, clock errors and the original deadlines
+are checked between hashes. An individual hash or filesystem call must finish
+before its worker can join. A `CheckedCertificate` comes from live verification.
 
 Only a matching original snapshot-worker `Committed` receipt advances the live inventory and permits a new REVOKE0 response. Local IPC writing, CORE payload completion, SETU CREATE/ADD/CANCEL writes, or a queued file job are not durable acceptance. Invalid signature/work/lifetime drops the original application MQ as pinned C does; a known nonpublication store failure produces REVOKE1 when its original MQ is still live. Uncertain publication latches admission and physically closes MQs without false success/failure. An admitted disk transaction may complete after its requesting MQ expires or closes; its result is retained and never replayed.
 
-The inner Rust image stores each complete372-byte public certificate plus its original admission score/time/policy, behind the shared marked, locked, checksummed, generation-fenced snapshot format. Only actual `Loaded` can restore this inventory. Restored durable accepted knowledge is not fresh PoW checking. Accepted keys stay revoked after their original admission lifetime; querying does not resurrect them. Already-known duplicate REVOKE returns0 without rechecking a replacement proof, matching active C behavior. New external certificates still require current policy/time checking. No C database, unmarked directory, or foreign namespace is adopted. Default8192 permanent facts fit the4MiB image; construction rejects configuration whose declared row capacity cannot fit the image. A staged mutation temporarily holds a second bounded fact vector and one bounded serialized body. A sorted index of one machine word per fact supports binary queries without copying public keys. Recovery sorts indices and checks adjacent duplicates in O(n log n), while publication inserts one index into reserved capacity. The fact vector stays append-only so existing CORE/SETU cursors remain valid.
+The private `GNRVDB01` image stores each complete 372-byte public certificate and
+its original admission time, score and policy in the [shared snapshot store](../snapshot-std/README.md).
+Recovery adopts the validated bytes and builds a sorted index of 32-bit append
+ordinals. The index supports binary lookup; replication borrows proofs in their
+original append order. Both allocations grow with actual facts, up to the
+configured capacity. The disk worker streams one prepared row append. The
+inventory and its index change only after the original commit receipt, so CORE
+and SETU cursors keep their meaning. Default capacity is 8,192 facts in a 4 MiB
+snapshot budget.
+
+Restored facts represent durable knowledge. Accepted keys stay revoked after
+the original admission expires. A duplicate REVOKE for a known key returns 0;
+new keys require verification against the current policy and time. Recovery
+requires the marked namespace and refuses duplicate keys and malformed rows.
 
 New durable public inventory drives full380-byte CORE REVOKE flood messages to announced peers, and type12 SETU elements under SHA512(`revocation-set-union-application-id`, no NUL). Appending knowledge advances a peer cursor only after the original full CORE payload write; that write proves no remote delivery. Reconnection begins a distinct knowledge intent from durable inventory, after original CORE sends/notices retire. No application mutation is replayed. The initial initiator comparison uses explicit native word order matching pinned C's reverse32-bit `GNUNET_CRYPTO_hash_cmp` profile. Two bounded union slots per peer also accept simultaneous operations. Periodic new reconciliations recover missed unadmitted candidates.
 
 SETU sets and listeners own separate MQs. A lost set is physically closed and its original local debts consumed before a fresh allocation reconstructs elements from durable inventory. An expired listener closes its original suggestions before a fresh listener allocation. No incoming ID is rebound. Each operation and partial send has an original hard deadline and bounded retirement grace; delayed polling cannot renew hard+grace. CREATE/ADD are local writes only; union DONE/FAILURE come only from result statuses. Every returned element must be kind12 with a full valid REVOKE frame before candidate admission. Full snapshot rebuild precedes outgoing/incoming reconciliation. Original source epochs/operation IDs remain on candidates and diagnostics.
 
-The network candidate FIFO is bounded (default64). While verifier/disk work is busy, existing bounded unverified candidates retain original deadlines. Further unadmitted network certificates can be dropped with explicit capacity counters and no ACK; later fresh reconciliation can offer still-missing inventory again. Complete application RX is instead retained under capacity while existing output drains. Peer rows, CORE sends, SETU operations/suggestions, frames, retained bytes, and both worker channels are independently bounded.
+The network candidate FIFO grows on demand up to its configured limit (64 by
+default). Queued candidates keep their original deadlines. A capacity refusal
+increments the drop counter; later reconciliation can offer the missing fact
+again. The IPC table polls only ready connections. It orders logical and native
+deadlines independently, so a clock adjustment cannot renew a native bound.
+A complete request waiting for the verifier remains on its original connection
+and resumes when work can be admitted. A reused slot cannot receive a previous
+client's reply. A remote peer row remains live while it owns a CORE connection,
+a flood send, or a SETU operation.
 
 Pinned C has externally relevant defects that are not copied into private Rust storage: `publicize_rm` persists only the8-byte header then recovery reads a proof beyond it, and its SETU consumer expects8 bytes although its producer adds the full message. Rust persists/consumes the complete original certificate. The official IPC/flood/SETU formats are retained; C's private corrupted storage format is not a compatibility requirement.
 

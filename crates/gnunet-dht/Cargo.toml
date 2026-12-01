@@ -7,7 +7,8 @@ license.workspace = true
 
 [features]
 default = []
-alloc = ["dep:gnunet-block", "dep:gnunet-hello"]
+alloc = ["gnunet-block/alloc", "dep:gnunet-hello", "dep:gnunet-resources", "gnunet-wire/alloc"]
+shared-frame = ["alloc", "gnunet-wire/shared-frame"]
 
 [dependencies]
 gnunet-types.workspace = true
@@ -15,6 +16,7 @@ gnunet-wire.workspace = true
 gnunet-crypto.workspace = true
 gnunet-block = { workspace = true, optional = true }
 gnunet-hello = { workspace = true, optional = true }
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 
 [lints]
 workspace = true

@@ -8,8 +8,19 @@
     "revision": "346358e26d4dcc2dc4f51bef5d52dca29c7d8165",
     "official_refs": "https://git.gnunet.org/gnunet/gnunet/refs.html",
     "living_standards": "https://lsd.gnunet.org/",
-    "checked_on": "2026-10-27",
+    "checked_on": "2026-12-01",
     "update_rule": "Recheck official releases and standards; review protocol differences and refresh affected evidence before changing the pinned interoperability target. Do not mix incompatible versions silently."
+  },
+  "published_release": {
+    "version": "0.29.0",
+    "archive": "https://ftp.gnu.org/gnu/gnunet/gnunet-0.29.0.tar.gz",
+    "archive_sha256": "c27055165d347388dd487a07d7d131506cae2eeca5ee2d49cfcccada1ac29acc",
+    "signature": "https://ftp.gnu.org/gnu/gnunet/gnunet-0.29.0.tar.gz.sig",
+    "signature_sha256": "ba28379e00d4369c4a5c76d2d3da00eb3388e288721416d987adb90abde64321",
+    "signing_key": "https://www.gnunet.org/~schanzen/3D11063C10F98D14BD24D1470B0998EF86F59B6A",
+    "signer_fingerprint": "3D11063C10F98D14BD24D1470B0998EF86F59B6A",
+    "announcement": "https://www.gnunet.org/en/news/2026-08-0.29.0.html",
+    "checked_on": "2026-12-01"
   },
   "coverage": {
     "required_subsystems": 34,

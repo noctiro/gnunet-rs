@@ -1,4 +1,4 @@
-//! Exclusive original byte storage and the separate history workspace.
+//! Retained original byte storage and the separate history workspace.
 
 use crate::{
     BorrowedBytes, ByteSlot, Error, OriginalPool, archive::ArchiveOriginalRange,
@@ -6,6 +6,8 @@ use crate::{
 };
 use core::ops::{Deref, DerefMut};
 use gnunet_types::Error as Fault;
+#[cfg(feature = "std")]
+use triomphe::{Arc, UniqueArc};
 use zeroize::Zeroize;
 #[cfg(feature = "alloc")]
 use {crate::OwnedBytes, alloc::vec::Vec, zeroize::Zeroizing};
@@ -26,7 +28,7 @@ pub(crate) struct FrameStore<'id> {
 
 pub(crate) enum RetainedFrame {
     #[cfg(feature = "alloc")]
-    Heap(OwnedBytes),
+    Heap(HeapFrame),
     Fixed {
         id: LocalOriginal,
         len: usize,
@@ -37,8 +39,47 @@ pub(crate) enum RetainedFrame {
 #[cfg(feature = "alloc")]
 impl From<OwnedBytes> for RetainedFrame {
     fn from(bytes: OwnedBytes) -> Self {
-        Self::Heap(bytes)
+        Self::Heap(HeapFrame::Owned(bytes))
     }
+}
+
+#[cfg(feature = "alloc")]
+pub(crate) enum HeapFrame {
+    Owned(OwnedBytes),
+    #[cfg(feature = "std")]
+    Shared(Arc<OwnedBytes>),
+}
+
+#[cfg(feature = "alloc")]
+impl HeapFrame {
+    fn expose(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes.expose(),
+            #[cfg(feature = "std")]
+            Self::Shared(bytes) => bytes.expose(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            Self::Owned(bytes) => bytes.capacity(),
+            #[cfg(feature = "std")]
+            Self::Shared(bytes) => bytes.capacity() + Self::SHARING_BYTES,
+        }
+    }
+
+    pub fn into_owned(self) -> Result<OwnedBytes, Self> {
+        match self {
+            Self::Owned(bytes) => Ok(bytes),
+            #[cfg(feature = "std")]
+            shared @ Self::Shared(_) => Err(shared),
+        }
+    }
+
+    // A thin Arc stores the original vector and one pointer-width strong count.
+    // The vector's backing allocation is still charged separately.
+    #[cfg(feature = "std")]
+    const SHARING_BYTES: usize = size_of::<OwnedBytes>() + size_of::<usize>();
 }
 
 impl RetainedFrame {
@@ -61,6 +102,38 @@ impl RetainedFrame {
 
     pub const fn is_resident(&self) -> bool {
         !matches!(self, Self::Archived(_))
+    }
+
+    /// Retain a shared reference for the storage worker without moving the
+    /// original allocation. If the optional reference cannot fit, the frame
+    /// stays exclusively owned and can still be encoded into the image.
+    #[cfg(feature = "std")]
+    pub fn enable_sharing(&mut self, budget: usize, segment_bytes: usize) -> usize {
+        let Self::Heap(heap) = self else {
+            return 0;
+        };
+        let HeapFrame::Owned(bytes) = heap else {
+            return 0;
+        };
+        let sharing = HeapFrame::SHARING_BYTES;
+        if sharing > budget || bytes.len() <= sharing.saturating_add(segment_bytes) {
+            return 0;
+        }
+        let empty = || OwnedBytes::new(Zeroizing::new(Vec::new()));
+        let Ok(mut slot) = UniqueArc::try_new(empty()) else {
+            return 0;
+        };
+        *slot = core::mem::replace(bytes, empty());
+        *heap = HeapFrame::Shared(slot.shareable());
+        sharing
+    }
+
+    #[cfg(feature = "std")]
+    pub fn shared(&self) -> Option<&Arc<OwnedBytes>> {
+        match self {
+            Self::Heap(HeapFrame::Shared(bytes)) => Some(bytes),
+            _ => None,
+        }
     }
 }
 
@@ -113,7 +186,10 @@ impl ByteStore<'_> {
     #[cfg(feature = "alloc")]
     pub fn take_owned(&mut self, frame: &mut Option<RetainedFrame>) -> Result<OwnedBytes, Error> {
         match frame.take() {
-            Some(RetainedFrame::Heap(bytes)) => Ok(bytes),
+            Some(RetainedFrame::Heap(bytes)) => bytes.into_owned().map_err(|bytes| {
+                *frame = Some(RetainedFrame::Heap(bytes));
+                Fault::Conflict.into()
+            }),
             Some(archived @ RetainedFrame::Archived(_)) => {
                 *frame = Some(archived);
                 Err(Fault::NotReady.into())
@@ -183,7 +259,7 @@ impl ByteStore<'_> {
                 }
                 // An already-owned input keeps its exact allocation; on success
                 // the previous row's heap bytes drop with that row.
-                input.adopt(budget).map(RetainedFrame::Heap)
+                input.adopt(budget).map(RetainedFrame::from)
             }
             Self::Fixed(pool) => {
                 let bytes = input.bytes();
@@ -206,12 +282,12 @@ impl ByteStore<'_> {
         }
     }
 
-    pub fn write(
+    pub fn write<T>(
         &mut self,
         len: usize,
         budget: usize,
-        write: impl FnOnce(&mut [u8]) -> Result<(), Error>,
-    ) -> Result<RetainedFrame, Error> {
+        write: impl FnOnce(&mut [u8]) -> Result<T, Error>,
+    ) -> Result<(RetainedFrame, T), Error> {
         if len > budget {
             return Err(Fault::Capacity.into());
         }
@@ -224,12 +300,18 @@ impl ByteStore<'_> {
                     return Err(Fault::Capacity.into());
                 }
                 bytes.resize(len, 0);
-                write(&mut bytes)?;
-                Ok(RetainedFrame::Heap(OwnedBytes::new(bytes)))
+                let result = write(&mut bytes)?;
+                Ok((RetainedFrame::from(OwnedBytes::new(bytes)), result))
             }
             Self::Fixed(pool) => {
-                let id = pool.write(len, write)?.local();
-                Ok(RetainedFrame::Fixed { id, len })
+                let (id, result) = pool.write_with(len, write)?;
+                Ok((
+                    RetainedFrame::Fixed {
+                        id: id.local(),
+                        len,
+                    },
+                    result,
+                ))
             }
         }
     }
@@ -284,10 +366,6 @@ impl<'id> FrameStore<'id> {
             bytes: ByteStore::Fixed(pool),
             workspace: Some(FrameWorkspace { buffer, used: 0 }),
         }
-    }
-
-    pub fn copy(&mut self, bytes: &[u8], budget: usize) -> Result<RetainedFrame, Error> {
-        self.retain(bytes, None, budget).map_err(|(error, _)| error)
     }
 
     pub fn checkout(
@@ -364,7 +442,7 @@ impl Drop for FrameWorkspace<'_> {
 /// erased slot so the room can mutate/compact the pool during interpretation.
 pub(crate) enum WorkingFrame<'id> {
     #[cfg(feature = "alloc")]
-    Heap(OwnedBytes),
+    Heap(HeapFrame),
     Fixed {
         retained: RetainedFrame,
         scratch: FrameWorkspace<'id>,

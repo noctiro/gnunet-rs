@@ -5,6 +5,14 @@ use crate::{engine::Core, state::*, *};
 use gnunet_types::Error as Fault;
 
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
+    /// Whether this Core has applied a local peer since it was initialized.
+    /// Restored signer provenance does not configure a peer. This says nothing
+    /// about the liveness of the host's signing connection.
+    #[must_use]
+    pub const fn has_configured_local_peer(&self) -> bool {
+        self.local_peer.is_some()
+    }
+
     /// Whether this peer was explicitly observed as a local signer or restored
     /// as such from trusted owned history. This is historical provenance only;
     /// it does not authorize a live source or signing with an old private key.

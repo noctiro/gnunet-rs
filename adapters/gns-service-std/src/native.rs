@@ -13,7 +13,7 @@ use std::{
     cell::RefCell,
     rc::Rc,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 use tokio::time::Instant;
 mod cache_ops;
@@ -21,6 +21,7 @@ pub mod diagnostics;
 mod error;
 mod query;
 mod remote;
+mod requests;
 pub use error::{CacheReport, Error, RemoteEnd, RemoteReport, Report, RevocationReport};
 
 /// Caller-owned native identity domains. They contain no keys or native handles.
@@ -60,7 +61,7 @@ pub struct Sources {
 pub struct Limits {
     /// Concurrent native effects. Match or exceed the manager's query capacity.
     pub operations: usize,
-    /// Maximum copied encrypted DHT candidate.
+    /// Maximum candidate bytes and retained storage from one DHT result.
     pub block_bytes: usize,
     /// Actual shared NAMECACHE client policy.
     pub namecache: cache::Limits,
@@ -73,9 +74,9 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             operations: 32,
-            block_bytes: 64_640,
+            block_bytes: gnunet_gns::MAX_WIRE_BLOCK_SIZE,
             namecache: cache::Limits {
-                block_bytes: 64_640,
+                block_bytes: gnunet_gns::MAX_WIRE_BLOCK_SIZE,
                 ..cache::Limits::default()
             },
             dht: dht::Limits::default(),
@@ -120,12 +121,12 @@ enum NativeOperation<'id, O: Operation<Error = Error<'id>, Report = Report<'id>>
     /// Original shared NAMECACHE row.
     Cache {
         state: cache_ops::SharedCache<'id>,
-        token: cache_ops::Token,
+        token: cache_ops::Token<'id>,
     },
     /// Original shared DHT GET.
     Remote {
         state: remote::SharedRemote<'id>,
-        token: remote::Token,
+        token: remote::Token<'id>,
     },
     /// Original dedicated REVOCATION MQ.
     Revocation(query::Query<'id>),
@@ -143,6 +144,12 @@ pub(super) fn guard(bounds: Bounds) -> Result<(), Fault> {
         Err(Fault::Timeout)
     } else {
         Ok(())
+    }
+}
+fn watch(wake: &mut Option<Waker>, cx: &Context<'_>) {
+    match wake {
+        Some(existing) => existing.clone_from(cx.waker()),
+        None => *wake = Some(cx.waker().clone()),
     }
 }
 impl<'id, B> NativeProvider<'id, B>
@@ -247,23 +254,29 @@ where
             return Err(Fault::Closed.into());
         }
         let inner = match effect {
-            EffectKind::Cache { key, .. } => {
+            EffectKind::Cache { key } => {
                 guard(bounds)?;
-                let token = self.cache.borrow_mut().admit(Some(key), None, bounds)?;
+                let token = self
+                    .cache
+                    .borrow_mut()
+                    .admit(cache_ops::Input::Lookup(key), bounds)?;
                 NativeOperation::Cache {
                     state: self.cache.clone(),
                     token,
                 }
             }
-            EffectKind::CachePut { block, .. } => {
+            EffectKind::CachePut { block } => {
                 guard(bounds)?;
-                let token = self.cache.borrow_mut().admit(None, Some(block), bounds)?;
+                let token = self
+                    .cache
+                    .borrow_mut()
+                    .admit(cache_ops::Input::Store(block), bounds)?;
                 NativeOperation::Cache {
                     state: self.cache.clone(),
                     token,
                 }
             }
-            EffectKind::Remote { key, .. } => {
+            EffectKind::Remote { key } => {
                 guard(bounds)?;
                 let token = self.remote.borrow_mut().admit(key, bounds)?;
                 NativeOperation::Remote {

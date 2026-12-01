@@ -5,7 +5,7 @@ use crate::{
     http,
     records::{self, Plan},
     socks, tls,
-    types::SessionInput,
+    types::{SessionContext, SessionInput},
     vpn, wire,
 };
 use gnunet_gns_host::tld;
@@ -252,46 +252,40 @@ fn lookup_progress<'g, 'id>(
     }
     None
 }
-async fn dns(plan: &mut Plan, input: &SessionInput, report: &mut Report) -> Result<(), Error> {
-    input.budget.check()?;
-    let now = input.budget.now()?;
-    let family = if input.disable_ipv6 {
+async fn dns(plan: &mut Plan, context: &SessionContext, report: &mut Report) -> Result<(), Error> {
+    let budget = &context.budget;
+    let ports = &context.ports;
+    let now = budget.now()?;
+    let family = if ports.disable_ipv6 {
         Family::V4
     } else {
         Family::Any
     };
-    let mut query = input
+    let mut query = ports
         .context
         .ip_get(
             plan.browser_host.as_bytes(),
             family,
-            gnunet_types::Duration(
-                input
-                    .budget
-                    .until()
-                    .checked_sub(now)
-                    .ok_or(Fault::Timeout)?,
-            ),
+            gnunet_types::Duration(budget.until().checked_sub(now).ok_or(Fault::Timeout)?),
         )
         .map_err(Error::Resolver)?;
     report.dns_shared_driver = true;
     let result: Result<(), Error> = async {
         loop {
-            let delivery = input
-                .budget
+            let delivery = budget
                 .wait(query.next())
                 .await?
                 .map_err(Error::Resolver)?
                 .ok_or(Fault::Unavailable)?;
             match delivery.reply()? {
                 Reply::Address(address) => {
-                    if input.disable_ipv6 && address.is_ipv6() {
+                    if ports.disable_ipv6 && address.is_ipv6() {
                         drop(delivery);
                         continue;
                     }
                     let address = SocketAddr::new(address, plan.port);
                     if !plan.addresses.contains(&address) {
-                        if plan.addresses.len() == input.limits.records.addresses {
+                        if plan.addresses.len() == ports.limits.records.addresses {
                             return Err(Fault::Capacity.into());
                         }
                         plan.addresses.try_reserve(1).map_err(Error::Allocation)?;
@@ -324,32 +318,34 @@ async fn dns(plan: &mut Plan, input: &SessionInput, report: &mut Report) -> Resu
 async fn resolve(
     name: &str,
     port: u16,
-    input: &SessionInput,
+    context: &SessionContext,
     report: &mut Report,
 ) -> Result<Plan, Error> {
-    input.budget.check()?;
+    let budget = &context.budget;
+    let ports = &context.ports;
+    budget.check()?;
     let mut domain = gnunet_gns_client_host::Instance::new();
     let identity = gnunet_identity_client_host::Instance::new();
     let mut lookup = tld::Lookup::new(
         &mut domain,
         &identity,
         tld::Sources {
-            gns: input.sources.gns.duplicate().map_err(Error::Connect)?,
-            identity: input.sources.identity.duplicate().map_err(Error::Connect)?,
+            gns: ports.sources.gns.duplicate().map_err(Error::Connect)?,
+            identity: ports.sources.identity.duplicate().map_err(Error::Connect)?,
         },
-        &input.configuration,
+        &ports.configuration,
         tld::Request {
             name: name.as_bytes(),
             record_type: gnunet_gns_client_host::RecordType::new(0),
             options: gnunet_gns_client_host::LocalOptions::DEFAULT,
             recursion_depth: 128,
         },
-        tld::Bounds::bounded(input.budget.until(), input.budget.hard()),
-        input.limits.lookup,
+        tld::Bounds::bounded(budget.until(), budget.hard()),
+        ports.limits.lookup,
     )
     .map_err(Error::Gns)?;
     loop {
-        let progress = match input.budget.wait(lookup.drive()).await {
+        let progress = match budget.wait(lookup.drive()).await {
             Ok(Ok(progress)) => progress,
             Ok(Err(failure)) => {
                 let (cause, diagnostics) = failure.into_diagnostics();
@@ -376,9 +372,9 @@ async fn resolve(
                     name,
                     port,
                     records,
-                    input.disable_ipv6,
-                    input.limits.records,
-                    &input.budget,
+                    ports.disable_ipv6,
+                    ports.limits.records,
+                    budget,
                 )?;
                 drop(answer);
                 Ok(plan)
@@ -387,12 +383,48 @@ async fn resolve(
                 report.was_not_gns = true;
                 report.lookup = Some(closed.into_diagnostics());
                 let mut plan = Plan::dns(name, port)?;
-                dns(&mut plan, input, report).await?;
+                dns(&mut plan, context, report).await?;
                 Ok(plan)
             }
         };
     }
 }
+
+async fn allocate_vpn(
+    plan: &mut Plan,
+    context: &SessionContext,
+    report: &mut Report,
+) -> Result<(), Error> {
+    let budget = &context.budget;
+    let ports = &context.ports;
+    let needs = std::mem::take(&mut plan.vpn);
+    report
+        .vpn
+        .try_reserve_exact(needs.len())
+        .map_err(Error::Allocation)?;
+    report
+        .vpn_errors
+        .try_reserve_exact(needs.len())
+        .map_err(Error::Allocation)?;
+    for need in needs {
+        budget.check()?;
+        let (allocation, closed) = vpn::allocate(
+            ports.sources.vpn.duplicate().map_err(Error::Connect)?,
+            budget.clone(),
+            need,
+            ports.limits.vpn_profile,
+            ports.limits.vpn,
+        )
+        .await;
+        report.vpn.push(closed);
+        match allocation {
+            Ok(allocation) => plan.allocated(allocation, ports.limits.records)?,
+            Err(error) => report.vpn_errors.push(error),
+        }
+    }
+    Ok(())
+}
+
 fn status(error: &Error) -> socks::Status {
     match error {
         Error::Deadline => socks::Status::Expired,
@@ -416,15 +448,17 @@ async fn retire_io(mut original: wire::Io, hard: Instant) -> Result<(), Error> {
     outcome
 }
 
-pub(crate) async fn run(mut input: SessionInput) -> Report {
+pub(crate) async fn run(input: SessionInput) -> Report {
+    let SessionInput {
+        socket,
+        context,
+        diagnostics,
+    } = input;
+    let budget = &context.budget;
+    let ports = &context.ports;
     let mut report = Report {
-        diagnostics: input.diagnostics.take(),
+        diagnostics: Some(diagnostics),
         ..Report::default()
-    };
-    // Move the unique accepted stream into its retained physical control.
-    let Some(socket) = input.socket.take() else {
-        report.error = Some(Fault::NotReady.into());
-        return report;
     };
     let (browser_control, browser) = wire::Control::new(socket);
     let mut browser = Some(browser);
@@ -434,83 +468,60 @@ pub(crate) async fn run(mut input: SessionInput) -> Report {
     let mut browser_tls = None;
     let mut connector = None;
     let outcome: Result<(), Error> = async {
-        input.budget.check()?;
-        let target =
-            socks::handshake(browser.as_mut().ok_or(Fault::Closed)?, &input.budget).await?;
+        budget.check()?;
+        let target = socks::handshake(browser.as_mut().ok_or(Fault::Closed)?, budget).await?;
         report.socks_request_received = true;
+        // Keep optional lookup, VPN and TLS state out of idle SOCKS sessions.
         let mut plan = match target {
-            socks::Target::Numeric(address) => Plan::numeric(address, input.disable_ipv6)?,
+            socks::Target::Numeric(address) => Plan::numeric(address, ports.disable_ipv6)?,
             socks::Target::Domain { name, port } => {
-                resolve(&name, port, &input, &mut report).await?
+                Box::pin(resolve(&name, port, &context, &mut report)).await?
             }
         };
         report.records = Some(plan.summary);
-        let needs = std::mem::take(&mut plan.vpn);
-        report
-            .vpn
-            .try_reserve_exact(needs.len())
-            .map_err(Error::Allocation)?;
-        report
-            .vpn_errors
-            .try_reserve_exact(needs.len())
-            .map_err(Error::Allocation)?;
-        for need in needs {
-            input.budget.check()?;
-            let (allocation, closed) = vpn::allocate(
-                input.sources.vpn.duplicate().map_err(Error::Connect)?,
-                input.budget.clone(),
-                need,
-                input.limits.vpn_profile,
-                input.limits.vpn,
-            )
-            .await;
-            report.vpn.push(closed);
-            match allocation {
-                Ok(allocation) => plan.allocated(allocation, input.limits.records)?,
-                Err(error) => report.vpn_errors.push(error),
-            }
+        if !plan.vpn.is_empty() {
+            Box::pin(allocate_vpn(&mut plan, &context, &mut report)).await?;
         }
         if plan.addresses.is_empty() {
             return Err(Fault::NotFound.into());
         }
-        input.budget.check()?;
+        budget.check()?;
         if plan.tls {
-            browser_tls = Some(input.authority.server_config(
+            browser_tls = Some(ports.authority.server_config(
                 &plan.browser_host,
                 records::system_time(plan.expires)?,
-                &input.budget.tls_guard(),
+                &budget.tls_guard(),
             )?);
         }
         let connection = Rc::new(Connector {
             plan: Rc::new(plan),
-            budget: input.budget.clone(),
-            roots: input.roots.clone(),
+            budget: budget.clone(),
+            roots: ports.roots.clone(),
             network: network.clone(),
             prepared: RefCell::new(None),
         });
         connector = Some(connection.clone());
-        let original = connection.open().await?;
+        let original = Box::pin(connection.open()).await?;
         *connection.prepared.borrow_mut() = Some(original);
         let bound = network.borrow().first_bound;
         socks::reply(
             browser.as_mut().ok_or(Fault::Closed)?,
             socks::Status::Granted,
             bound,
-            &input.budget,
+            budget,
         )
         .await?;
         report.socks_granted = true;
         let io: wire::Io = if let Some(config) = browser_tls.take() {
-            input.budget.check()?;
-            let stream = input
-                .budget
-                .wait(
+            budget.check()?;
+            let stream = budget
+                .wait(Box::pin(
                     tokio_rustls::TlsAcceptor::from(config)
                         .accept(browser.take().ok_or(Fault::Closed)?),
-                )
+                ))
                 .await??;
             report.browser_tls_completed = true;
-            input.budget.check()?;
+            budget.check()?;
             Box::new(stream)
         } else {
             Box::new(browser.take().ok_or(Fault::Closed)?)
@@ -521,16 +532,16 @@ pub(crate) async fn run(mut input: SessionInput) -> Report {
             port: connection.plan.port,
             tls: connection.plan.tls,
         };
-        input
-            .budget
-            .wait(http::serve(
+        budget
+            // Keep Hyper's connection state out of sessions still negotiating SOCKS.
+            .wait(Box::pin(http::serve(
                 io,
                 connection,
                 view,
-                input.limits.http,
-                input.budget.clone(),
+                ports.limits.http,
+                budget.clone(),
                 observer.clone(),
-            ))
+            )))
             .await??;
         Ok(())
     }
@@ -538,7 +549,7 @@ pub(crate) async fn run(mut input: SessionInput) -> Report {
     report.error = outcome.err();
     if report.socks_request_received
         && !report.socks_granted
-        && input.budget.check().is_ok()
+        && budget.check().is_ok()
         && let (Some(error), Some(browser)) = (&report.error, browser.as_mut())
     {
         let mut reply = status(error);
@@ -548,15 +559,15 @@ pub(crate) async fn run(mut input: SessionInput) -> Report {
             Some(io::ErrorKind::HostUnreachable) => reply = socks::Status::Host,
             _ => {}
         }
-        if let Err(error) = socks::reply(browser, reply, None, &input.budget).await {
+        if let Err(error) = socks::reply(browser, reply, None, budget).await {
             report.socks_error_reply = Some(error);
         }
     }
     let now = Instant::now();
-    let cleanup = input
-        .stop
+    let cleanup = budget
+        .stop()
         .cleanup_hard()
-        .or_else(|| now.checked_add(input.limits.cleanup_grace))
+        .or_else(|| now.checked_add(ports.limits.cleanup_grace))
         .unwrap_or(now);
     // Prepared upstream TLS may exist before browser handshake starts. Retire
     // that same IO explicitly even when HTTP never takes its first request.
@@ -605,6 +616,6 @@ pub(crate) async fn run(mut input: SessionInput) -> Report {
     report.connect_failures = network.connect_failures;
     report.tls_handshakes = network.tls_handshakes;
     report.authentication = network.authentication.take();
-    report.clock_error = input.budget.first_clock_error();
+    report.clock_error = budget.first_clock_error();
     report
 }

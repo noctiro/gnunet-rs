@@ -2,6 +2,25 @@
 //! route budget, and has no cache-hit renewal or authentication authority.
 use super::*;
 
+pub(crate) struct MaterialWindow {
+    pub(crate) source: Budget,
+    pub(crate) identity_until: u64,
+    pub(crate) lifetime: std::time::Duration,
+}
+
+impl MaterialWindow {
+    pub(crate) fn lease(&self, now: u64) -> Result<MaterialLease, Protocol> {
+        MaterialLease::capture(
+            now,
+            Instant::now(),
+            self.source.until.as_micros(),
+            self.identity_until,
+            self.source.hard,
+            self.lifetime,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct MaterialLease {
     pub(crate) until: u64,
@@ -157,34 +176,17 @@ impl<'slots, 'source, 'id> SendMaterials<'slots, 'source, 'id> {
         hit: SendHit<'id>,
         task: Task<'source, 'id>,
         now: u64,
-        packet: cache::Packet<'_>,
-        scratch: &mut [u8],
-        output: &mut [u8],
+        packet: cache::StagedBox<'_>,
     ) -> Result<Option<gnunet_transport_dv_crypto::Sealed<'id>>, Protocol> {
         if !self.live(hit.id, now)? {
-            scratch.zeroize();
             return Ok(None);
         }
-        self.cache
-            .seal(hit.id, task, now, packet, scratch, output)
-            .map(Some)
+        self.cache.seal_staged(hit.id, task, now, packet).map(Some)
     }
     pub(crate) fn close(&mut self) {
         self.cache.clear();
         self.leases.fill(None);
     }
-}
-
-/// Actual cache use always returns ownership of the complete plaintext loan.
-/// A miss grants no authentication and leaves packet/source/replay ownership
-/// with the original input row.
-pub(crate) enum ReceiveUse<'source, 'id, 'out> {
-    Opened(gnunet_transport_dv_crypto::Opened<'source, 'id, 'out>),
-    Miss(&'out mut [u8]),
-    Failed {
-        error: Protocol,
-        buffer: &'out mut [u8],
-    },
 }
 
 /// One owner for recipient material, exact lease provenance and replacement.
@@ -257,35 +259,16 @@ impl<'slots, 'source, 'id> ReceiveMaterials<'slots, 'source, 'id> {
         self.next = (self.next + 1) % self.leases.len();
         Ok(id)
     }
-    pub(crate) fn open<'packet, 'out>(
+    /// Check the native lease before the caller can consume the original frame.
+    pub(crate) fn active(
         &mut self,
         id: cache::ReceiveId<'id>,
-        request: gnunet_transport_dv_crypto::OpenRequest<'source, 'id, 'packet>,
         now: u64,
-        scratch: &mut [u8],
-        output: &'out mut [u8],
-    ) -> ReceiveUse<'source, 'id, 'out> {
-        match self.live(id, now) {
-            Ok(true) => match self.cache.open_recover(id, request, now, scratch, output) {
-                Ok(opened) => ReceiveUse::Opened(opened),
-                Err(failed) => ReceiveUse::Failed {
-                    error: failed.error(),
-                    buffer: failed.recycle(),
-                },
-            },
-            Ok(false) => {
-                scratch.zeroize();
-                output.zeroize();
-                ReceiveUse::Miss(output)
-            }
-            Err(error) => {
-                scratch.zeroize();
-                output.zeroize();
-                ReceiveUse::Failed {
-                    error,
-                    buffer: output,
-                }
-            }
+    ) -> Result<Option<cache::ReceiveEpoch<'_, 'source, 'id>>, Protocol> {
+        if self.live(id, now)? {
+            self.cache.opener(id).map(Some)
+        } else {
+            Ok(None)
         }
     }
     pub(crate) fn close(&mut self) {

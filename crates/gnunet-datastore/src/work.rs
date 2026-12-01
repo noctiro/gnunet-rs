@@ -1,13 +1,14 @@
 //! Admission and completion for hosts that yield during backend operations.
 
 use super::{
-    ClientId, ENTRY_OVERHEAD, Entropy, Fault, Instance, ReplyAction, Service, required_output,
+    ClientId, ENTRY_OVERHEAD, Entropy, Fault, Instance, ReplyAction, STATUS_BUFFER_BYTES, Service,
+    required_output,
 };
-use crate::backend::{Backend, BackendError, Put, PutPolicy, PutReport, Record, Selection, Usage};
+use crate::backend::{Backend, Put, PutPolicy, PutReport, SelectedValue, Selection, Usage};
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    AbsoluteTime,
-    datastore::{Data, Request, Response},
+    AbsoluteTime, HEADER_LEN,
+    datastore::{DATA_LEN, DataHeader, MAX_VALUE_BYTES, Request},
 };
 
 /// One admitted operation. The command borrows the original immutable request.
@@ -34,7 +35,9 @@ impl Command<'_> {
         }
     }
 
-    pub(super) fn execute<B: Backend>(self, backend: &mut B) -> Completion<'_, B::Error> {
+    /// Run this command once against its original backend. For a selection,
+    /// the exact row is reserved for reading by the service in `finish`.
+    pub fn execute<B: Backend>(self, backend: &mut B) -> Completion<B::Selected<'_>, B::Error> {
         match self {
             Self::Put(put, policy) => Completion::Put(backend.put(put, policy)),
             Self::Remove { key, value } => Completion::Remove(backend.remove(key, value)),
@@ -45,14 +48,38 @@ impl Command<'_> {
     }
 }
 
-/// The only completion accepted for an admitted command.
-pub enum Completion<'value, E> {
+/// The backend result for an admitted command. Selection bodies have yet to be
+/// read into reply storage.
+pub enum Completion<S, E> {
     /// The PUT and its reclamation have settled.
     Put(Result<PutReport, E>),
     /// The removal has settled.
     Remove(Result<bool, E>),
-    /// The read and any replication decrement have settled.
-    Select(Result<Option<Record<'value>>, E>),
+    /// The original selected row, before reading or decrementing its score.
+    Select(Result<Option<S>, E>),
+}
+
+/// Output storage for one original reply, provided by the caller or host.
+pub trait ReplyBuffer {
+    /// Make room for this reply size. Repeating the same size must reuse its
+    /// prepared storage so a status response remains available after a commit.
+    ///
+    /// # Errors
+    /// Returns an error if the requested size cannot be prepared.
+    fn prepare(&mut self, bytes: usize) -> Result<&mut [u8], Error>;
+}
+
+impl ReplyBuffer for [u8] {
+    fn prepare(&mut self, bytes: usize) -> Result<&mut [u8], Error> {
+        self.get_mut(..bytes).ok_or(Error::Capacity)
+    }
+}
+
+fn prepare(buffer: &mut (impl ReplyBuffer + ?Sized), length: usize) -> Result<&mut [u8], Error> {
+    buffer
+        .prepare(length)?
+        .get_mut(..length)
+        .ok_or(Error::Capacity)
 }
 
 /// The exact original command, scoped to one service owner.
@@ -82,18 +109,28 @@ enum Kind {
     Select,
 }
 
-struct ReplyContext {
-    required: usize,
-    hint: AbsoluteTime,
-}
-
 pub(super) struct Pending {
     pub(super) client: u64,
     kind: Kind,
-    reply: ReplyContext,
+    hint: AbsoluteTime,
 }
 
-impl<E> Completion<'_, E> {
+impl<S: SelectedValue, E> Completion<S, E> {
+    /// Exact bytes required for a DATA reply, or the status/header preflight.
+    pub fn output_bytes(&self) -> Result<usize, Error> {
+        match self {
+            Self::Select(Ok(Some(selected))) => {
+                let length = selected.value_bytes();
+                if length > MAX_VALUE_BYTES {
+                    return Err(Error::TooLarge);
+                }
+                Ok(DATA_LEN + length)
+            }
+            Self::Select(_) => Ok(HEADER_LEN),
+            Self::Put(_) | Self::Remove(_) => Ok(STATUS_BUFFER_BYTES),
+        }
+    }
+
     fn kind(&self) -> Kind {
         match self {
             Self::Put(_) => Kind::Put,
@@ -106,7 +143,8 @@ impl<E> Completion<'_, E> {
 impl<'id> Service<'id, '_> {
     /// Admit a validated official request once. Supply authoritative backend
     /// usage for reservation admission. A pending command excludes all other
-    /// admissions and maintenance until it settles.
+    /// admissions and maintenance until it settles. Selection requires only
+    /// header space at admission; the final reply is sized in `finish`.
     pub fn begin<'request, E>(
         &mut self,
         client: ClientId<'id>,
@@ -116,21 +154,67 @@ impl<'id> Service<'id, '_> {
         now: AbsoluteTime,
         entropy: &mut impl Entropy,
     ) -> Result<Dispatch<'id, 'request, E>, Error> {
+        self.admit(client, request, usage, output, now, entropy)
+    }
+
+    /// Process one complete typed official request in a single caller buffer.
+    /// Framing and capacity checks precede reservation or backend side effects.
+    pub fn handle<B: Backend>(
+        &mut self,
+        client: ClientId<'id>,
+        request: Request<'_>,
+        backend: &mut B,
+        output: &mut [u8],
+        now: AbsoluteTime,
+        entropy: &mut impl Entropy,
+    ) -> Result<ReplyAction<B::Error>, Error> {
+        self.handle_buffer(client, request, backend, output, now, entropy)
+    }
+
+    /// Process a request using reply storage that can grow to the actual DATA
+    /// size. The backend reads the payload directly into that reply.
+    ///
+    /// # Errors
+    /// Returns framing, admission or output errors. A refused reply buffer
+    /// prevents reading the selected body or changing its replication score.
+    pub fn handle_buffer<B: Backend>(
+        &mut self,
+        client: ClientId<'id>,
+        request: Request<'_>,
+        backend: &mut B,
+        output: &mut (impl ReplyBuffer + ?Sized),
+        now: AbsoluteTime,
+        entropy: &mut impl Entropy,
+    ) -> Result<ReplyAction<B::Error>, Error> {
+        match self.admit(client, request, || backend.usage(), output, now, entropy)? {
+            Dispatch::Reply(reply) => Ok(reply),
+            Dispatch::Run { id, command } => {
+                self.finish_buffer(&id, command.execute(backend), output)
+            }
+        }
+    }
+
+    fn admit<'request, E>(
+        &mut self,
+        client: ClientId<'id>,
+        request: Request<'request>,
+        usage: impl FnOnce() -> Usage,
+        output: &mut (impl ReplyBuffer + ?Sized),
+        now: AbsoluteTime,
+        entropy: &mut impl Entropy,
+    ) -> Result<Dispatch<'id, 'request, E>, Error> {
         if self.closed {
             return Err(Error::Closed);
         }
         if self.fenced {
             return Err(Error::OutcomeUnknown);
         }
-        self.index(client)?;
+        self.validate_client(client)?;
         if self.work.is_some() {
             return Err(Error::WouldBlock);
         }
         request.encoded_len()?;
-        let required = required_output(request);
-        if output.len() < required {
-            return Err(Error::Capacity);
-        }
+        let output = prepare(output, required_output(request))?;
         let hint = self.min_expiration;
         let reply = |action: Result<ReplyAction<E>, Error>| action.map(Dispatch::Reply);
         let command = match request {
@@ -138,7 +222,7 @@ impl<'id> Service<'id, '_> {
                 return reply(self.reserve(client, amount, entries, usage(), output));
             }
             Request::Release { reservation } => {
-                let Some(index) = self.reservation(client, reservation) else {
+                if !self.reservations.release(client.serial, reservation)? {
                     return reply(self.status(
                         output,
                         -1,
@@ -146,12 +230,7 @@ impl<'id> Service<'id, '_> {
                         hint,
                         None,
                     ));
-                };
-                self.reserved = self
-                    .reserved
-                    .checked_sub(self.reservations[index].remaining)
-                    .ok_or(Error::InvalidInput)?;
-                self.reservations[index] = Default::default();
+                }
                 return reply(self.status(output, 1, None, hint, None));
             }
             Request::Drop => {
@@ -162,7 +241,13 @@ impl<'id> Service<'id, '_> {
                 // An admitted PUT consumes the covered quota once, including
                 // when it merges, is cancelled, or fails before backend commit.
                 if data.reservation != 0 {
-                    let Some(index) = self.reservation(client, data.reservation) else {
+                    let charge = (data.value.len() as u64)
+                        .checked_add(ENTRY_OVERHEAD)
+                        .ok_or(Error::Overflow)?;
+                    if !self
+                        .reservations
+                        .spend(client.serial, data.reservation, charge)?
+                    {
                         return reply(self.status(
                             output,
                             -1,
@@ -170,16 +255,7 @@ impl<'id> Service<'id, '_> {
                             hint,
                             None,
                         ));
-                    };
-                    let charge = (data.value.len() as u64)
-                        .checked_add(ENTRY_OVERHEAD)
-                        .ok_or(Error::Overflow)?;
-                    let spent = self.reservations[index].remaining.min(charge);
-                    self.reserved = self
-                        .reserved
-                        .checked_sub(spent)
-                        .ok_or(Error::InvalidInput)?;
-                    self.reservations[index].remaining -= spent;
+                    }
                 }
                 if data.value.len() > self.config.max_value_bytes {
                     return reply(self.status(output, -1, Some(b"Data too large\0"), hint, None));
@@ -196,7 +272,11 @@ impl<'id> Service<'id, '_> {
                         ));
                     }
                 };
-                let quota = self.policy(now, self.reserved, self.config.max_put_evictions)?;
+                let quota = self.policy(
+                    now,
+                    self.reservations.total(),
+                    self.config.max_put_evictions,
+                )?;
                 Command::Put(
                     Put {
                         key: data.key,
@@ -257,7 +337,7 @@ impl<'id> Service<'id, '_> {
         self.work = Some(Pending {
             client: client.serial,
             kind: command.kind(),
-            reply: ReplyContext { required, hint },
+            hint,
         });
         Ok(Dispatch::Run {
             id: WorkId {
@@ -283,22 +363,47 @@ impl<'id> Service<'id, '_> {
         Ok(())
     }
 
-    /// Settle the original command and encode its official reply. A mismatched
-    /// completion or short output leaves the original command in flight.
-    pub fn finish<E: BackendError>(
+    /// Settle the original command and encode its official reply.
+    ///
+    /// # Errors
+    /// Stale or mismatched completions leave the original command pending. A
+    /// short DATA destination abandons the selection before it has any effect.
+    pub fn finish<S: SelectedValue>(
         &mut self,
         id: &WorkId<'id>,
-        completion: Completion<'_, E>,
+        completion: Completion<S, S::Error>,
         output: &mut [u8],
-    ) -> Result<ReplyAction<E>, Error> {
+    ) -> Result<ReplyAction<S::Error>, Error> {
+        self.finish_buffer(id, completion, output)
+    }
+
+    fn finish_buffer<S: SelectedValue>(
+        &mut self,
+        id: &WorkId<'id>,
+        completion: Completion<S, S::Error>,
+        output: &mut (impl ReplyBuffer + ?Sized),
+    ) -> Result<ReplyAction<S::Error>, Error> {
         let original = self.original(id)?;
         if completion.kind() != original.kind {
             return Err(Error::Conflict);
         }
-        if output.len() < original.reply.required {
-            return Err(Error::Capacity);
-        }
-        let hint = original.reply.hint;
+        let hint = original.hint;
+        let required = match completion.output_bytes() {
+            Ok(required) => required,
+            Err(error) => {
+                self.work = None;
+                return Err(error);
+            }
+        };
+        let output = match prepare(output, required) {
+            Ok(output) => output,
+            Err(error) => {
+                if matches!(completion, Completion::Select(Ok(Some(_)))) {
+                    self.work = None;
+                }
+                return Err(error);
+            }
+        };
         self.work = None;
         match completion {
             Completion::Put(Ok(report)) => {
@@ -312,9 +417,9 @@ impl<'id> Service<'id, '_> {
             Completion::Put(Err(error)) | Completion::Remove(Err(error)) => {
                 self.backend_failure(error, output, Some(-1), hint)
             }
-            Completion::Select(Ok(Some(record))) => {
-                let meta = record.meta;
-                let bytes = Response::Data(Data {
+            Completion::Select(Ok(Some(selected))) => {
+                let meta = selected.metadata();
+                DataHeader {
                     reservation: 0,
                     kind: meta.kind,
                     priority: meta.priority,
@@ -323,10 +428,15 @@ impl<'id> Service<'id, '_> {
                     uid: meta.uid,
                     expiration: meta.expiration,
                     key: &meta.key,
-                    value: record.value,
-                })
-                .encode(output)?;
-                Ok(ReplyAction::Reply { bytes, fault: None })
+                }
+                .encode_response(output)?;
+                match selected.read(&mut output[DATA_LEN..]) {
+                    Ok(()) => Ok(ReplyAction::Reply {
+                        bytes: required,
+                        fault: None,
+                    }),
+                    Err(error) => self.backend_failure(error, output, None, hint),
+                }
             }
             Completion::Select(Ok(None)) => self.empty(output, None),
             Completion::Select(Err(error)) => self.backend_failure(error, output, None, hint),

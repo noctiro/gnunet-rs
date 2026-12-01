@@ -13,7 +13,7 @@ use crate::Content;
 pub use frontier::{IndexInput, ReferenceFrontier};
 pub use geometry::{Layout, MAX_FRONTIER_KEYS, MAX_TREE_LEVELS, Node};
 use gnunet_crypto::{hash512, hkdf_gnunet};
-use gnunet_session_crypto::aead::{xchacha20poly1305_open, xchacha20poly1305_seal};
+use gnunet_session_crypto::aead::{Payload, open_xchacha, seal_xchacha};
 use gnunet_types::Error;
 pub use reader::{FileReader, RangeReader, VerifiedChunk, VerifiedFile, VerifiedRange};
 use subtle::ConstantTimeEq;
@@ -99,42 +99,39 @@ fn material(hash: &[u8; 64]) -> Result<Material, Error> {
 /// leaves the entire buffer unchanged; bytes after the written prefix are kept.
 /// No private header, type tag, AAD or padding is introduced.
 pub fn encode_data<'a>(plaintext: &[u8], output: &'a mut [u8]) -> Result<Encoded<'a>, Error> {
-    if plaintext.len() > BLOCK_BYTES {
-        return Err(Error::TooLarge);
-    }
-    let length = plaintext.len() + TAG_BYTES;
-    if output.len() < length {
-        return Err(Error::Capacity);
-    }
-    let key = hash512(plaintext);
-    let derived = material(&key)?;
-    let target = &mut output[..length];
-    target[..plaintext.len()].copy_from_slice(plaintext);
-    seal_data(key, &derived, plaintext.len(), target)
+    let target = encoded_target(output, plaintext.len())?;
+    seal_data(hash512(plaintext), target, Some(plaintext))
 }
 
 /// Encode the already initialized plaintext prefix as a DBLOCK in the same
 /// buffer. The buffer must also have room for the detached authentication tag.
 pub fn encode_data_in_place(output: &mut [u8], length: usize) -> Result<Encoded<'_>, Error> {
+    let target = encoded_target(output, length)?;
+    seal_data(hash512(&target[..length]), target, None)
+}
+
+fn encoded_target(output: &mut [u8], length: usize) -> Result<&mut [u8], Error> {
     if length > BLOCK_BYTES {
         return Err(Error::TooLarge);
     }
-    let target = output
-        .get_mut(..length + TAG_BYTES)
-        .ok_or(Error::Capacity)?;
-    let key = hash512(&target[..length]);
-    let derived = material(&key)?;
-    seal_data(key, &derived, length, target)
+    output.get_mut(..length + TAG_BYTES).ok_or(Error::Capacity)
 }
 
 fn seal_data<'a>(
     key: [u8; 64],
-    derived: &Material,
-    length: usize,
     target: &'a mut [u8],
+    separate_input: Option<&[u8]>,
 ) -> Result<Encoded<'a>, Error> {
-    match xchacha20poly1305_seal(&derived.secret, &derived.nonce, &[], &mut target[..length]) {
-        Ok(tag) => target[length..].copy_from_slice(&tag),
+    let derived = material(&key)?;
+    let (body, tag) = target
+        .split_last_chunk_mut::<TAG_BYTES>()
+        .ok_or(Error::Capacity)?;
+    let payload = match separate_input {
+        Some(input) => Payload::separate(input, body)?,
+        None => Payload::in_place(body),
+    };
+    match seal_xchacha(&derived.secret, &derived.nonce, &[], payload) {
+        Ok(value) => *tag = value,
         Err(error) => {
             target.zeroize();
             return Err(error);
@@ -175,35 +172,51 @@ pub fn open_data<'a>(
         target.zeroize();
         return Err(Error::Authentication);
     }
-    let derived = material(&key.key)?;
-    let mut tag = [0; TAG_BYTES];
-    tag.copy_from_slice(&ciphertext[length..]);
-    target.copy_from_slice(&ciphertext[..length]);
-    xchacha20poly1305_open(&derived.secret, &derived.nonce, &[], target, &tag)?;
-    if !bool::from(hash512(target).ct_eq(&key.key)) {
+    let (ciphertext, tag) = ciphertext
+        .split_last_chunk::<TAG_BYTES>()
+        .ok_or(Error::Truncated)?;
+    unseal_data(&key.key, Payload::separate(ciphertext, target)?, tag)
+}
+
+/// Open an owned ciphertext block in place, returning its authenticated
+/// plaintext prefix. Framing refusal leaves the buffer unchanged;
+/// authentication failure erases the plaintext-sized prefix.
+pub fn open_data_in_place(key: BlockKey, block: &mut [u8]) -> Result<&[u8], Error> {
+    let length = plain_len(block)?;
+    if !bool::from(hash512(block).ct_eq(&key.query)) {
+        block[..length].zeroize();
+        return Err(Error::Authentication);
+    }
+    let (target, tag) = block.split_last_chunk_mut().ok_or(Error::Truncated)?;
+    unseal_data(&key.key, Payload::in_place(target), tag)
+}
+
+fn unseal_data<'a>(
+    key: &[u8; 64],
+    payload: Payload<'_, 'a>,
+    tag: &[u8; TAG_BYTES],
+) -> Result<&'a [u8], Error> {
+    let derived = material(key)?;
+    let target = open_xchacha(&derived.secret, &derived.nonce, &[], payload, tag)?;
+    if !bool::from(hash512(target).ct_eq(key)) {
         target.zeroize();
         return Err(Error::Authentication);
     }
     Ok(target)
 }
 
-/// Encode an IBLOCK with 1..=256 ordered children, retaining duplicates. Scratch
-/// holds the raw key/query pairs; no count or type header is serialized. Capacity
-/// or child-count rejection leaves both scratch and output unchanged.
-pub fn encode_index<'a>(
-    children: &[BlockKey],
-    scratch: &mut [u8],
-    output: &'a mut [u8],
-) -> Result<Encoded<'a>, Error> {
+/// Encode an IBLOCK with 1..=256 ordered children, retaining duplicates. Write
+/// the key/query pairs into the output and seal them in place. Capacity or
+/// child-count refusal leaves the output unchanged.
+pub fn encode_index<'a>(children: &[BlockKey], output: &'a mut [u8]) -> Result<Encoded<'a>, Error> {
     if children.is_empty() || children.len() > MAX_CHILDREN {
         return Err(Error::InvalidInput);
     }
     let length = children.len() * CHK_BYTES;
-    if scratch.len() < length || output.len() < length + TAG_BYTES {
-        return Err(Error::Capacity);
-    }
-    let target = &mut scratch[..length];
-    for (chunk, child) in target
+    let target = output
+        .get_mut(..length + TAG_BYTES)
+        .ok_or(Error::Capacity)?;
+    for (chunk, child) in target[..length]
         .as_chunks_mut::<CHK_BYTES>()
         .0
         .iter_mut()
@@ -212,7 +225,7 @@ pub fn encode_index<'a>(
         chunk[..64].copy_from_slice(&child.key);
         chunk[64..].copy_from_slice(&child.query);
     }
-    encode_data(target, output)
+    encode_data_in_place(target, length)
 }
 
 /// An authenticated payload interpreted as ordered child references. The block

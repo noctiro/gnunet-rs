@@ -3,8 +3,8 @@
 #![cfg(any(unix, windows))]
 #![forbid(unsafe_code)]
 pub use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution};
-use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::{FrameBuffer, OwnedFrame};
 pub use gnunet_wire::official::{nat as ipc, nat_auto as auto_ipc};
 use std::{
     fmt,
@@ -18,6 +18,8 @@ mod types;
 pub use types::*;
 mod io;
 mod registration;
+#[cfg(all(test, unix))]
+mod tests;
 pub use registration::{
     Notification, OwnedNotification, Progress, Registration, RegistrationRequest,
 };
@@ -72,10 +74,7 @@ pub fn native_profile() -> Result<ipc::Profile, Error> {
     gnunet_service_runtime::network::native_sockaddr_profile().map_err(Into::into)
 }
 fn encoded(request: ipc::Request<'_>, profile: ipc::Profile) -> Result<OwnedFrame, Error> {
-    let n = request.encoded_len(profile)?;
-    let mut b = Vec::new();
-    b.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
-    b.resize(n, 0);
-    request.encode(profile, &mut b)?;
-    Ok(OwnedFrame::new(b))
+    let mut frame = FrameBuffer::zeroed(request.encoded_len(profile)?, 0)?;
+    request.encode(profile, frame.bytes_mut())?;
+    Ok(frame.freeze())
 }

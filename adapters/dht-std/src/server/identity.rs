@@ -2,7 +2,6 @@
 //! debt. A carrier's actual local identity is a separate, per-source fact.
 use super::*;
 use gnunet_crypto::EddsaSignature;
-use gnunet_wire::official::dht::{GetMessage, PutMessage, ResultMessage, RouteOptions};
 
 impl<'id> Server<'id> {
     /// Called only for the actual validated PILS Identity observation. The public
@@ -83,7 +82,7 @@ impl<'id> Server<'id> {
         let retiring = owner.job_info(job).ok_or(Fault::Stale)?.retiring;
         if retiring {
             owner.retired(job)?;
-            self.jobs.retain(|row| row.job != job);
+            self.jobs.remove(job);
             return Ok(match result {
                 Ok((peer, _)) if peer != original_peer => Some(Cause::Identity),
                 Ok(_) => None,
@@ -94,15 +93,15 @@ impl<'id> Server<'id> {
             Ok((peer, signature)) => {
                 if peer != original_peer || Some(*peer.as_bytes()) != self.routing_identity {
                     owner.signing_failed(job)?;
-                    self.jobs.retain(|row| row.job != job);
+                    self.jobs.remove(job);
                     return Err(Error(Arc::new(Cause::Identity)));
                 }
                 match owner.signed(job, *signature.as_bytes()) {
                     Ok(network::Signed::Ready) => {}
-                    Ok(network::Signed::Retired) => self.jobs.retain(|row| row.job != job),
+                    Ok(network::Signed::Retired) => self.jobs.remove(job),
                     Err(reason) => {
                         owner.signing_failed(job)?;
-                        self.jobs.retain(|row| row.job != job);
+                        self.jobs.remove(job);
                         return Err(reason.into());
                     }
                 }
@@ -110,21 +109,9 @@ impl<'id> Server<'id> {
             }
             Err(reason) => {
                 owner.signing_failed(job)?;
-                self.jobs.retain(|row| row.job != job);
+                self.jobs.remove(job);
                 Ok(Some(Cause::Signature(reason)))
             }
         }
     }
-}
-
-/// Inspect the original standard frame, including GET (which has no local SIGN
-/// job). No option is inferred from job kind or a remembered peer identity.
-pub(super) fn tracked(wire: &[u8]) -> Result<bool, Fault> {
-    let options = match Frame::decode(wire)?.header().message_type() {
-        mt::DHT_P2P_GET => GetMessage::decode(wire)?.options,
-        mt::DHT_P2P_PUT => PutMessage::decode(wire)?.options,
-        mt::DHT_P2P_RESULT => ResultMessage::decode(wire)?.options,
-        _ => return Ok(false),
-    };
-    Ok(options.contains(RouteOptions::RECORD_ROUTE))
 }

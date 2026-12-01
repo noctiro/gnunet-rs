@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = []
-providers = ["dep:gnunet-http-host", "dep:quick-xml", "dep:gnunet-nat-helper-host"]
+providers = ["dep:gnunet-http-host", "dep:quick-xml", "dep:gnunet-nat-helper-host", "dep:gnunet-resources"]
 service = ["providers", "dep:gnunet-resolver-broker"]
 program = ["service", "dep:gnunet-program-host", "dep:gnunet-service-startup"]
 
@@ -20,6 +20,7 @@ gnunet-native.workspace = true
 gnunet-config.workspace = true
 gnunet-client-host.workspace = true
 gnunet-http-host = { workspace = true, optional = true }
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-service-runtime.workspace = true
 gnunet-program-host = { workspace = true, features = ["resolver-broker", "service-runtime"], optional = true }
 gnunet-resolver-broker = { workspace = true, optional = true }

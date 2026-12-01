@@ -7,9 +7,7 @@ use gnunet_service_runtime::{
     service::ServiceOptions,
     signals::Termination,
 };
-use gnunet_vpn::{
-    ClientSlot, Engine, FlowSlot, Instance, LeaseSlot, PacketSlot, RequestSlot, Storage,
-};
+use gnunet_vpn::{ClientSlot, Engine, FlowSlot, Instance, LeaseSlot, PacketSlot, Storage};
 use gnunet_vpn_host::server::Server;
 use std::{
     error::Error,
@@ -41,18 +39,19 @@ fn main() -> Result<(), Failure> {
             let mut termination = Termination::new()?;
             let mut instance = Instance::new();
             let mut clients = [ClientSlot::new(); 8];
-            let mut requests = [RequestSlot::new(); 32];
             let mut leases = [LeaseSlot::new(); 1];
+            let mut leases_order = [0; 1];
             let mut flows = [FlowSlot::new(); 1];
+            let mut flows_order = [0; 1];
             let mut bytes = [0; 1284];
             let mut packets = [PacketSlot::new(&mut bytes)];
             let core = Engine::new(
                 &mut instance,
                 Storage {
                     clients: &mut clients,
-                    requests: &mut requests,
-                    leases: &mut leases,
-                    flows: &mut flows,
+                    requests: gnunet_vpn::RequestStorage::growing(32)?,
+                    leases: gnunet_vpn::IndexedStorage::new(&mut leases, &mut leases_order)?,
+                    flows: gnunet_vpn::IndexedStorage::new(&mut flows, &mut flows_order)?,
                     packets: &mut packets,
                 },
                 gnunet_vpn::Limits {

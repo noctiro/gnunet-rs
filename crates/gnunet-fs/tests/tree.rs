@@ -32,7 +32,6 @@ fn encode_file(input: &[u8]) -> Result<(Content, Vec<Stored>), Error> {
     let layout = Layout::new(input.len() as u64);
     let mut keys = vec![BlockKey::default(); layout.required_keys()];
     let mut encoder = FileEncoder::new(layout.size(), &mut keys)?;
-    let mut scratch = vec![0; BLOCK_BYTES];
     let mut output = vec![0; BLOCK_BYTES + TAG_BYTES];
     let mut stored = Vec::new();
     while let Some(node) = encoder.next() {
@@ -43,7 +42,7 @@ fn encode_file(input: &[u8]) -> Result<(Content, Vec<Stored>), Error> {
                 &mut output,
             )?
         } else {
-            encoder.emit_index(&mut scratch, &mut output)?
+            encoder.emit_index(&mut output)?
         };
         assert_eq!(produced.node(), node);
         stored.push(Stored {
@@ -347,11 +346,17 @@ fn real_encoder_capacity_refusal_never_advances_a_node() -> Result<(), Error> {
     assert_eq!(encoder.next(), Some(first));
     assert!(tiny.iter().all(|b| *b == 0x55));
     assert!(matches!(
-        encoder.emit_index(&mut [], &mut tiny),
+        encoder.emit_index(&mut tiny),
         Err(Error::WouldBlock)
     ));
+    assert!(matches!(
+        encoder.push_data_in_place(&mut tiny),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(encoder.next(), Some(first));
+    assert_eq!(tiny, [0x55; TAG_BYTES]);
     let mut output = vec![0; BLOCK_BYTES + TAG_BYTES];
-    encoder.push_data(&vec![0; BLOCK_BYTES], &mut output)?;
+    encoder.push_data_in_place(&mut output)?;
     encoder.push_data(b"x", &mut output)?;
     let index = encoder.next().ok_or(Error::NotReady)?;
     assert_eq!(index.level(), 1);
@@ -359,24 +364,16 @@ fn real_encoder_capacity_refusal_never_advances_a_node() -> Result<(), Error> {
         encoder.push_data(b"x", &mut tiny),
         Err(Error::WouldBlock)
     ));
-    let mut scratch = [0x55; 256];
-    let mut root = [0x55; 272];
+    let mut root = [0x55; 2 * CHK_BYTES + TAG_BYTES];
     assert!(matches!(
-        encoder.emit_index(&mut scratch[..255], &mut root),
-        Err(Error::Capacity)
-    ));
-    assert!(matches!(
-        encoder.emit_index(&mut scratch, &mut root[..271]),
+        encoder.emit_index(&mut root[..2 * CHK_BYTES + TAG_BYTES - 1]),
         Err(Error::Capacity)
     ));
     assert_eq!(encoder.next(), Some(index));
-    assert!(scratch.iter().chain(&root).all(|b| *b == 0x55));
-    encoder.emit_index(&mut scratch, &mut root)?;
+    assert!(root.iter().all(|b| *b == 0x55));
+    encoder.emit_index(&mut root)?;
     assert_eq!(encoder.next(), None);
-    assert!(matches!(
-        encoder.emit_index(&mut [], &mut []),
-        Err(Error::Closed)
-    ));
+    assert!(matches!(encoder.emit_index(&mut []), Err(Error::Closed)));
     assert!(matches!(
         encoder.push_data(b"x", &mut output),
         Err(Error::Closed)
@@ -502,9 +499,8 @@ fn authenticated_range_walk_prunes_and_retries_without_trusting_stale_nodes() ->
 fn file_size_binds_node_shapes_before_output_without_private_type_domains() -> Result<(), Error> {
     let mut leaf = [0; TAG_BYTES + 1];
     let leaf_key = content::encode_data(b"x", &mut leaf)?.key();
-    let mut scratch = [0; CHK_BYTES * 3];
     let mut output = [0; CHK_BYTES * 3 + TAG_BYTES];
-    let index = content::encode_index(&[leaf_key], &mut scratch, &mut output)?;
+    let index = content::encode_index(&[leaf_key], &mut output)?;
     let mut untouched = [0x55; BLOCK_BYTES];
     assert!(matches!(
         NodeRef::root(index.key().content(1)).open(index.bytes(), &mut untouched),
@@ -519,13 +515,13 @@ fn file_size_binds_node_shapes_before_output_without_private_type_domains() -> R
     assert_eq!(root.children().len(), 0);
     assert_eq!(root.child(0).map(NodeRef::node), Err(Error::InvalidInput));
     untouched.fill(0x55);
-    let index = content::encode_index(&[leaf_key; 3], &mut scratch, &mut output)?;
+    let index = content::encode_index(&[leaf_key; 3], &mut output)?;
     assert!(matches!(
         NodeRef::root(index.key().content(32769)).open(index.bytes(), &mut untouched),
         Err(Error::Malformed)
     ));
     assert!(untouched.iter().all(|byte| *byte == 0x55));
-    let index = content::encode_index(&[leaf_key; 2], &mut scratch, &mut output)?;
+    let index = content::encode_index(&[leaf_key; 2], &mut output)?;
     let mut root_scratch = [0; 256];
     let root = NodeRef::root(index.key().content(32769)).open(index.bytes(), &mut root_scratch)?;
     assert!(matches!(
@@ -551,7 +547,6 @@ fn authenticated_synthetic_u64_tail_path_is_not_a_complete_large_file_claim() ->
         path.push(parent.child(parent.child_count() - 1)?);
     }
     let mut output = vec![0; BLOCK_BYTES + TAG_BYTES];
-    let mut scratch = vec![0; BLOCK_BYTES];
     let mut nodes = Vec::new();
     let leaf = *path.last().ok_or(Error::NotReady)?;
     let block = content::encode_data(&pattern(leaf.plaintext_bytes()), &mut output)?;
@@ -564,7 +559,7 @@ fn authenticated_synthetic_u64_tail_path_is_not_a_complete_large_file_claim() ->
     for node in path[..path.len() - 1].iter().rev() {
         let mut children = vec![fake(71); node.child_count()];
         *children.last_mut().ok_or(Error::NotReady)? = key;
-        let block = content::encode_index(&children, &mut scratch, &mut output)?;
+        let block = content::encode_index(&children, &mut output)?;
         key = block.key();
         nodes.push(Stored {
             node: *node,

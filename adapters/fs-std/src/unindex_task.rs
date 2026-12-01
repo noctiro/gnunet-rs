@@ -882,7 +882,7 @@ impl Task {
         &mut self,
         buffers: &mut Buffers,
         fs_source: EndpointSource,
-        store: Client<'_, '_, '_>,
+        store: Client<'_, '_>,
         deadline: AbsoluteTime,
         native_deadline: Instant,
         mut control: impl FnMut(Observation) -> Control,

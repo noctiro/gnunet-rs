@@ -241,7 +241,7 @@ impl Buffers {
             {
                 return Err(ProtocolError::InvalidInput.into());
             }
-            self.prepare(content, options.download.limits)?;
+            self.prepare(content.size, options.download.limits)?;
             native_guard(options.native_deadline)?;
             if control(report.authenticated) == Control::Cancel {
                 return Err(Error::Cancelled(report.authenticated));
@@ -271,7 +271,7 @@ impl Buffers {
                     return Err(Error::Cancelled(report.authenticated));
                 }
                 let cached = if let Some(store) = cache.as_deref_mut() {
-                    match store.read_block(request, &mut self.encoded) {
+                    match store.read_block(request, &mut self.block) {
                         Ok(length) => Some(length),
                         Err(crate::Error::Io(error))
                             if error.kind() == std::io::ErrorKind::NotFound =>
@@ -301,13 +301,24 @@ impl Buffers {
                 if control(report.authenticated) == Control::Cancel {
                     return Err(Error::Cancelled(report.authenticated));
                 }
-                let bytes = match cached {
-                    Some(length) => self.encoded.get(..length).ok_or(ProtocolError::Malformed)?,
-                    None if buffered => window.block()?,
-                    None => lookup.block()?,
+                let (length, chunk, remote) = if let Some(length) = cached {
+                    let bytes = self
+                        .block
+                        .get_mut(..length)
+                        .ok_or(ProtocolError::Malformed)?;
+                    (length, reader.open_next_in_place(bytes)?, None)
+                } else {
+                    let bytes = if buffered {
+                        window.block()?
+                    } else {
+                        lookup.block()?
+                    };
+                    (
+                        bytes.len(),
+                        reader.open_next(bytes, &mut self.block)?,
+                        Some(bytes),
+                    )
                 };
-                let length = bytes.len();
-                let chunk = reader.open_next(bytes, &mut self.plain)?;
                 // Retain authentication facts before a later cache or sink
                 // failure. Cache storage cannot revoke this reader's receipt.
                 report.authenticated.blocks += 1;
@@ -316,7 +327,7 @@ impl Buffers {
                 if let Some(chunk) = chunk.as_ref() {
                     report.authenticated.plaintext_bytes += chunk.bytes().len() as u64;
                 }
-                if cached.is_none() {
+                if let Some(bytes) = remote {
                     if Instant::now() >= options.native_deadline {
                         return Err(Error::Deadline {
                             first_io: lookup.first_io.take(),
@@ -326,7 +337,7 @@ impl Buffers {
                         store.cache(request.key().query, bytes)?;
                     }
                     if buffered {
-                        window.release();
+                        window.release()?;
                     } else {
                         lookup.release();
                     }

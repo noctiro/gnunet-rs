@@ -13,7 +13,7 @@ use gnunet_service_runtime::{
 use gnunet_types::Error as Fault;
 use gnunet_vpn::{
     Address, ClientSlot, Engine, FlowSlot, Instance, LeaseSlot, Limits as CoreLimits, Outcome,
-    PacketSlot, RequestSlot, Response, Storage, WireRequest,
+    PacketSlot, Response, Storage, WireRequest,
 };
 use gnunet_vpn_host::server::{Error, Event, Limits, Progress, Server};
 use std::{
@@ -30,6 +30,10 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     time::Instant,
 };
+#[cfg(unix)]
+#[path = "native/scheduling.rs"]
+mod scheduling;
+
 struct Clock {
     fail: AtomicBool,
 }
@@ -99,18 +103,19 @@ fn bounded_capacity_original_rids_and_clock_loss_after_partial_write()
         });
         let mut domain = Instance::new();
         let mut clients = [ClientSlot::new(); 2];
-        let mut requests = [RequestSlot::new(); 1];
         let mut leases = [LeaseSlot::new(); 1];
+        let mut leases_order = [0; 1];
         let mut flows = [FlowSlot::new(); 1];
+        let mut flows_order = [0; 1];
         let mut slab = [0; 1284];
         let mut packets = [PacketSlot::new(&mut slab)];
         let core = Engine::new(
             &mut domain,
             Storage {
                 clients: &mut clients,
-                requests: &mut requests,
-                leases: &mut leases,
-                flows: &mut flows,
+                requests: gnunet_vpn::RequestStorage::growing(1)?,
+                leases: gnunet_vpn::IndexedStorage::new(&mut leases, &mut leases_order)?,
+                flows: gnunet_vpn::IndexedStorage::new(&mut flows, &mut flows_order)?,
                 packets: &mut packets,
             },
             CoreLimits {

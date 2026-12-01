@@ -76,7 +76,7 @@ impl OutputDir {
             return Err(ObservedFailure::operation(invalid_name()));
         }
         buffers
-            .prepare(content, options.download.limits)
+            .prepare(content.size, options.download.limits)
             .map_err(ObservedFailure::operation)?;
         let parts = components(relative.as_ref()).map_err(ObservedFailure::operation)?;
         let (name, ancestors) = parts
@@ -215,7 +215,7 @@ impl OutputDir {
             if selection.start > selection.end || selection.end > content.size {
                 return Err(invalid_name());
             }
-            buffers.prepare(content, limits)?;
+            buffers.prepare(content.size, limits)?;
             if control(Progress::default()) == Control::Cancel {
                 return Err(Error::Cancelled);
             }
@@ -309,24 +309,26 @@ fn compare_selection(
         Completion::EmptySelection
     } else {
         let mut reader = RangeReader::new(content, selection.clone(), &mut buffers.keys)?;
+        let mut comparison = [0; 8192];
         while let Some(request) = reader.next() {
             if control(progress) == Control::Cancel {
                 return Err(Error::Cancelled);
             }
-            let length = cache.read_block(request, &mut buffers.encoded)?;
-            let ciphertext = buffers.encoded.get(..length).ok_or(Error::Corrupt)?;
-            let chunk = reader.open_next(ciphertext, &mut buffers.plain)?;
+            let length = cache.read_block(request, &mut buffers.block)?;
+            let ciphertext = buffers.block.get_mut(..length).ok_or(Error::Corrupt)?;
+            let chunk = reader.open_next_in_place(ciphertext)?;
             progress.blocks += 1;
             progress.encoded_bytes += length as u128;
             if let Some(chunk) = chunk {
                 progress.plaintext_bytes += chunk.bytes().len() as u64;
-                let actual = buffers
-                    .index
-                    .get_mut(..chunk.bytes().len())
-                    .ok_or(Error::Corrupt)?;
-                file.read_exact_at(actual, chunk.range().start)?;
-                if actual != chunk.bytes() {
-                    return Err(Error::SourceChanged);
+                let mut position = chunk.range().start;
+                for expected in chunk.bytes().chunks(comparison.len()) {
+                    let observed = &mut comparison[..expected.len()];
+                    file.read_exact_at(observed, position)?;
+                    if observed != expected {
+                        return Err(Error::SourceChanged);
+                    }
+                    position += expected.len() as u64;
                 }
                 delivered_bytes += chunk.bytes().len() as u64;
                 delivered_chunks += 1;

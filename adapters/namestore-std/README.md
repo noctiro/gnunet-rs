@@ -8,12 +8,11 @@ Framed I/O. It borrows one separately and explicitly started
 identity runtime, key generator, cryptographic operation or GNS host.
 
 `database::Options` validates the service and offline tool's storage profile.
-Its `open` retains one qualified NAMESTORE writer and its loaded image as a
-single owner. Service recovery commits a new store's valid empty image under
-that lease before starting a worker or serving clients. A previously marked
-store requires a valid canonical image for service recovery. The offline
-tool can initialize an absent image or explicitly replace the original
-inventory under the same lease.
+Its `recover` reads directly into the inventory's owned records and returns them
+with the qualified writer. A new store commits an empty image under that lease
+before serving clients. A previously marked store requires a valid canonical
+image for service recovery. The offline tool can initialize an absent image or
+reset an intact snapshot without interpreting its old records.
 
 The store retains native file synchronization, publication exposure, readback
 and the available directory barrier through each transaction. The server
@@ -33,15 +32,15 @@ leave a prepared successful prefix: that prefix is durably committed through the
 same worker before the returned error code is sent. No standalone
 TX_CONTROL message or fabricated rollback is introduced.
 
-A mutation's immutable after-image is encoded into one zeroizing raw body and
-admitted to the one bounded worker. Only that admission calls Core.queued. Core Transaction, Zone, Snapshot, Query and Change remain on the caller's thread;
-none of their Rc brands cross the worker channel. Only an owned erased body,
-expected physical generation and the private native job are sent. The original
-private Completion must match that exact job/namespace and expected committed
-generation before Core.commit and the prepared result are released. Actual
-prepublication failure uses abort; Unknown fences Core reads/mutations,
-stops MQs, and requires external marked-store recovery. A client close never
-cancels, replays or pretends to settle its already admitted disk mutation.
+A mutation preflights the byte length of its immutable after-image and admits a
+reference to the image and its retention credit to the one bounded worker. The
+worker serializes the whole image to disk without allocating a second full copy.
+Only actual admission calls `Core::queued`. Transaction and stream authority
+stay on the service thread. The original completion must match the job,
+namespace and expected committed generation before `Core::commit` publishes
+the result. A prepublication failure aborts the mutation; an unknown outcome
+fences Core reads and mutations, stops MQs and requires store recovery. A client
+close never cancels or replays its already admitted disk mutation.
 
 Socket polling performs only bounded CPU preparation and nonblocking worker
 admission. Business filesystem writes/rename/fsync run on that explicit single
@@ -64,17 +63,19 @@ critical types; DNS returns false and other active built-ins provide no callback
 
 ## Real stream queues and slow monitors
 
-Each source has a bounded iterator table (default one, matching the public C
-exclusive iterator handle) plus an independent monitor slot. The pure
-stream captures its Core snapshot and source domain. It produces immutable
-Record/End/Sync descriptions; native code preflights, encodes one erased frame,
+Each source admits a bounded number of iterators (default one, matching the
+public C exclusive iterator handle) and one independent monitor. The table
+grows on demand, schedules live cursors, and releases its allocation when the
+last cursor retires. The pure stream captures its Core snapshot and source
+domain and produces immutable Record/End/Sync descriptions. Native code
+preflights, encodes one erased frame,
 actually enqueues it, and only then calls queued on the same original Write. Only positive original native writes call exposed; only that frame's complete
 native write calls written. Raw RID, private stream generation, source Client,
-native frame serial and pure Write remain distinct. A reused iterator slot cannot
-receive an old output callback. A stopped stream retains its already admitted
+native frame serial and pure Write remain distinct. Reusing a request ID cannot
+redirect an old output callback. A stopped stream retains its already admitted
 suffix until write or source retirement; STOP invents no End/ack.
 
-Monitor NEXT credit is granted from an complete admitted input, not from
+Monitor NEXT credit is granted from a complete admitted input, not from
 an invented ACK. Record results consume credit; SYNC and invisible revisions do
 not. Every committed revision, including hint-only empty changes, is
 offered exactly once. A monitor opened after a commit has that state in its
@@ -88,8 +89,9 @@ retires. Actual local queue admission is not consumer processing. No committed
 change is silently dropped. Hint-only revisions are offered but need not wait
 for record processing. Per-monitor pure backlogs and Core retained memory remain
 bounded. A slow monitor is physically retired at the first notification/output
-deadline; this releases the source obligation instead of faking its credit. Capacity-refused offers are retried after peer state advances; watermark
-waits sleep on IO/timers rather than busy rescanning.
+deadline, which releases that source's obligation. A refused offer is retried
+when that monitor frees a backlog slot. Other monitors and replacement
+connections do not affect its deadline.
 
 Sources keep bounded FIFO business replies. Queue overflow, permanent oversize,
 malformed data, stale references and expired first-input/output lifetimes close
@@ -99,13 +101,14 @@ and stream writes keep progressing. There is no unbounded diagnostic/job queue.
 
 ## Resource and close boundaries
 
-Defaults:32 MQ sources,8 pending reply items per source, one physical output frame
-with65535-byte budget, one iterator plus one monitor slot,8 committed pure monitor
-changes,16 scanned rows per pure turn,65535-byte RX frames,8MiB maximum private
-snapshot body,30s first-input/input/output/storage lifetimes. Large payloads are
-allocated only for requests/outputs/snapshots, not per empty iterator or
-peer. Core defaults additionally bound labels/zones, record sets and aggregate
-current/staged/history/query memory. The foreground exposes explicit overrides.
+The defaults allow 32 connections, 8 pending replies and one queued output frame
+per connection, with frames up to 65,535 bytes. Each connection can open one
+iterator and one monitor. A monitor can retain 8 committed changes and scan 16
+rows per turn. The snapshot body is limited to 8 MiB, and input, output and
+storage lifetimes default to 30 seconds. Connection and iterator storage grows
+on admission, and the service polls only live connections. Core limits also
+bound labels, zones, record sets and retained memory. The foreground exposes
+explicit overrides.
 
 `close`, `close_all`, Drop and shutdown independently retire native MQs without
 reading the clock before each pure stream's source_lost receipt. Original debt
@@ -115,8 +118,3 @@ result, then joins the worker. A socket grace does not bound or cancel an
 OS fsync/rename; the worker is joined rather than detached. Namespace/job checks
 are not promoted to durability by themselves; only the original physical worker
 receipt permits commit. No late result is sent to a replacement Client allocation.
-
-## Checks
-
-No storage, recovery, official C interoperability
-or whole-service qualification is claimed by those compile checks.

@@ -4,12 +4,10 @@ The service path combines pure NAT protocols/state with native network ports.
 
 ## Features
 
-The explicit `providers` feature includes the complete service, interface discovery,
-IGD HTTP/HTTPS, SOAP/XML and raw-helper supervision. `program` adds the normal
-PROGRAM entries and always enables these providers. The SDK's `official-nat`
-feature also selects the full provider composition.
-
-`service` enables the caller-driven foreground and shared Resolver broker.
+`providers` enables the IPC server, interface discovery, IGD over HTTP/HTTPS
+and raw helper supervision. `service` adds embedded startup with a shared
+Resolver broker. `program` adds the standalone executables. The SDK's
+`official-nat` feature selects the provider composition.
 
 Default features are empty. `deadline`, `interfaces`, `resolve` and `stun`
 are available to client/test adapters. This primitive profile avoids coupling
@@ -43,11 +41,25 @@ diagnostic. Native child retirement continues while the canonical clock
 stabilizes. Source reappearance creates a fresh helper generation.
 [Executable interfaces](../nat-helper-std/README.md#executable-interfaces)
 
-`auto::propose` parses the serialized configuration and returns its serialized diff. The active pinned C NAT-auto daemon only probes whether external upnpc exists; this implementation has a built-in Rust IGD backend and proposes ENABLE_UPNP=YES. It returns UNKNOWN classification, never a fictitious connectivity test. It does not apply/write configuration. The original codec retains raw0/unknown status/type values from official peers.
+`gnunet-service-nat-auto` listens on `[nat-auto]`. It reads serialized
+configurations and proposes `ENABLE_UPNP = YES` when the supplied value differs.
+Rust ships the IGD backend; the C daemon chooses `YES` or `NO` based on whether
+`upnpc` is available. The proposal has NAT type `0`, as in the active C service.
+The service does not read ordinary NAT discovery settings, acquire a Resolver,
+apply the diff or test connectivity. An accepted stream can make another request
+after its previous response finishes writing.
+The `[nat-rust] FIRST_INPUT_TIMEOUT` applies to the first complete request and
+starts again after each complete reply. A malformed request closes that stream.
 
-The public `gnunet-nat-server` listener decodes the16-byte official NAT_TEST. It writes the two exact opaque challenge bytes over TCP/UDP, or launches the two-packet raw reversal sender. As in the official production handler, the test request MQ can close immediately after admission while that original finite action finishes; its original Source tag/targets are retained and no output moves to another source. Ordinary NAT registration reversal work remains canceled with its source. There is no test-server ACK.
+`gnunet-nat-server` accepts one 16-byte `NAT_TEST` request per connection
+within the admission timeout (one second by default). It sends the two
+challenge bytes over TCP or UDP, or launches the raw reversal sender. The
+request connection closes after admission; the challenge keeps its own
+deadline. The service sends no IPC acknowledgement.
 
-Three foreground apps are included: gnunet-service-nat, gnunet-service-nat-auto and gnunet-nat-server. They perform once-only inherited-descriptor capture, shared PROGRAM preparation/clock, official service-user privilege policy, one shared Resolver broker, SERVICE bind/credentials/activation, signal/parent stop, finite source drain, child/router cleanup and independent final error reporting. PROGRAM's GNUNET_OK=1 is distinguished from process exit0. READY means local listener/owner setup, never NAT connectivity. STOPPED includes pending/unresolved cleanup; unresolved ownership does not become a clean shutdown.
+The three services share inherited listener adoption, service identity policy,
+access checks and shutdown. READY reports local listener setup. STOPPED
+includes any outstanding provider cleanup.
 
 ## STUN configuration
 
@@ -83,9 +95,9 @@ With feature `program`, `foreground::main(Mode)` is the unsafe fresh-executable
 entry shared by NAT, NAT-AUTO and the NAT test server. It captures original
 activation and parent control before other native owners. Unix applies the
 configured process identity; Windows verifies its token and imports activation.
-Settings, selected Reporter, one clock and one caller-driven Resolver remain
-shared with the original business loop. This PROGRAM entry has no SERVICE
-fork/detach option.
+The selected Reporter and clock remain shared with the service. NAT and
+NAT-TEST use a caller-driven Resolver broker. The executables run in the
+foreground.
 
 Readiness proves local listener and owner construction. Parent notification has
 a fixed native deadline and observes the same stop source and logging failure

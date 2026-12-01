@@ -6,6 +6,9 @@ license = "MPL-2.0"
 rust-version = "1.100.0"
 [workspace]
 
+[features]
+alloc = []
+
 [dependencies]
 gnunet-arm-core = { path = @ARM_CORE_PATH@, default-features = false }
 gnunet-types = { path = @TYPES_PATH@, default-features = false }

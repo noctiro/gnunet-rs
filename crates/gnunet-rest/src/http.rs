@@ -1,5 +1,9 @@
 //! Checked HTTP/1.0 and HTTP/1.1 request framing and finite whole responses.
 //! Truncated input consumes nothing: retain it on its ORIGINAL connection.
+mod chunk;
+mod framing;
+
+pub use framing::{RequestFramer, RequestProgress};
 use gnunet_types::Error;
 
 /// Explicit finite request framing resources.
@@ -65,8 +69,7 @@ impl core::fmt::Debug for Header<'_> {
 pub struct Body<'a> {
     wire: &'a [u8],
     bytes: usize,
-    chunked: bool,
-    limits: Limits,
+    chunked: Option<Limits>,
 }
 impl<'a> Body<'a> {
     /// Exact decoded byte count established by complete preflight.
@@ -80,18 +83,22 @@ impl<'a> Body<'a> {
     /// Zero-copy body for Content-Length/no-body messages. Chunked messages
     /// require decode into separate caller-owned storage on this original source.
     pub const fn contiguous(self) -> Option<&'a [u8]> {
-        if self.chunked { None } else { Some(self.wire) }
+        if self.chunked.is_some() {
+            None
+        } else {
+            Some(self.wire)
+        }
     }
     /// Decode after whole-body capacity preflight. It never exposes a chunk
     /// suffix as a new request or an unvalidated incomplete body as complete.
     pub fn decode(self, out: &mut [u8]) -> Result<usize, Error> {
         let out = out.get_mut(..self.bytes).ok_or(Error::Capacity)?;
-        if !self.chunked {
+        let Some(limits) = self.chunked else {
             out.copy_from_slice(self.wire);
             return Ok(self.bytes);
-        }
+        };
         let mut at = 0usize;
-        chunks(self.wire, self.limits, |part| {
+        chunk::Cursor::default().advance(self.wire, limits, |part| {
             out[at..at + part.len()].copy_from_slice(part);
             at += part.len();
         })?;
@@ -102,7 +109,7 @@ impl core::fmt::Debug for Body<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Body")
             .field("bytes", &self.bytes)
-            .field("chunked", &self.chunked)
+            .field("chunked", &self.chunked.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -122,6 +129,7 @@ pub struct RequestHead<'a> {
     method: &'a [u8],
     target: &'a [u8],
     headers: &'a [u8],
+    body_prefix: &'a [u8],
     length: usize,
     chunked: bool,
     http11: bool,
@@ -133,17 +141,13 @@ impl<'a> RequestHead<'a> {
     /// Known Content-Length oversize is rejected without waiting for that body.
     pub fn parse(input: &'a [u8], limits: Limits) -> Result<Self, Error> {
         limits.validate()?;
-        let scan = &input[..input.len().min(limits.header_bytes)];
-        let end = scan
-            .windows(4)
-            .position(|b| b == b"\r\n\r\n")
-            .map(|n| n + 4)
-            .ok_or(if input.len() >= limits.header_bytes {
-                Error::TooLarge
-            } else {
-                Error::Truncated
-            })?;
-        let first = scan
+        let mut search = 0;
+        let end = header_end(input, limits.header_bytes, &mut search)?;
+        Self::parse_prefix(input, end, limits)
+    }
+
+    fn parse_prefix(input: &'a [u8], end: usize, limits: Limits) -> Result<Self, Error> {
+        let first = input[..end]
             .windows(2)
             .position(|b| b == b"\r\n")
             .ok_or(Error::Malformed)?;
@@ -242,6 +246,7 @@ impl<'a> RequestHead<'a> {
             method,
             target,
             headers,
+            body_prefix: &input[end..],
             length: content,
             chunked,
             http11,
@@ -268,6 +273,32 @@ impl<'a> RequestHead<'a> {
             None
         } else {
             Some(self.end + self.length)
+        }
+    }
+    /// View a complete contiguous request from the same input used to parse this
+    /// head. Chunked input and unsupported expectations require separate handling.
+    #[must_use]
+    #[inline]
+    pub fn buffered_request(&self) -> Option<Request<'a>> {
+        if self.expectation == Expectation::Unsupported || self.chunked {
+            return None;
+        }
+        let wire = self.body_prefix.get(..self.length)?;
+        Some(self.with_body(Body {
+            wire,
+            bytes: self.length,
+            chunked: None,
+        }))
+    }
+
+    fn with_body(&self, body: Body<'a>) -> Request<'a> {
+        Request {
+            method: self.method,
+            target: self.target,
+            headers: self.headers,
+            consumed: self.end + body.wire.len(),
+            body,
+            http11: self.http11,
         }
     }
     /// Exact original validated header fields; body/trailers are not included.
@@ -319,31 +350,16 @@ impl<'a> Request<'a> {
         if head.expectation == Expectation::Unsupported {
             return Err(Error::Unsupported);
         }
-        let end = head.end;
-        let chunked = head.chunked;
-        let (wire_len, bytes) = if chunked {
-            chunks(&input[end..], limits, |_| {})?
-        } else {
-            let n = head.length;
-            if input.len() - end < n {
-                return Err(Error::Truncated);
-            }
-            (n, n)
-        };
-        let consumed = end.checked_add(wire_len).ok_or(Error::Overflow)?;
-        Ok(Self {
-            method: head.method,
-            target: head.target,
-            headers: head.headers,
-            body: Body {
-                wire: &input[end..consumed],
-                bytes,
-                chunked,
-                limits,
-            },
-            consumed,
-            http11: head.http11,
-        })
+        if !head.chunked {
+            return head.buffered_request().ok_or(Error::Truncated);
+        }
+        let (wire_len, bytes) =
+            chunk::Cursor::default().advance(head.body_prefix, limits, |_| {})?;
+        Ok(head.with_body(Body {
+            wire: &head.body_prefix[..wire_len],
+            bytes,
+            chunked: Some(limits),
+        }))
     }
     /// Original HTTP token; official route matching is case-insensitive like C.
     pub const fn method(&self) -> &'a [u8] {
@@ -471,148 +487,31 @@ fn decimal(b: &[u8]) -> Result<usize, Error> {
     }
     Ok(n)
 }
-fn chunks(
-    input: &[u8],
-    limits: Limits,
-    mut observe: impl FnMut(&[u8]),
-) -> Result<(usize, usize), Error> {
-    let (mut at, mut total, mut count) = (0usize, 0usize, 0usize);
-    loop {
-        count = count.checked_add(1).ok_or(Error::Overflow)?;
-        if count > limits.chunks {
-            return Err(Error::TooLarge);
-        }
-        let end = line_end(input, at, limits.line_bytes)?;
-        let size_line = &input[at..end];
-        let split = size_line
-            .iter()
-            .position(|b| *b == b';')
-            .unwrap_or(size_line.len());
-        let raw = &size_line[..split];
-        if raw.is_empty() {
-            return Err(Error::Malformed);
-        }
-        let mut size = 0usize;
-        for b in raw {
-            let v = match b {
-                b'0'..=b'9' => b - b'0',
-                b'a'..=b'f' => b - b'a' + 10,
-                b'A'..=b'F' => b - b'A' + 10,
-                _ => return Err(Error::Malformed),
-            };
-            size = size
-                .checked_mul(16)
-                .and_then(|n| n.checked_add(usize::from(v)))
-                .ok_or(Error::Overflow)?;
-        }
-        extensions(&size_line[split..])?;
-        at = end + 2;
-        if size == 0 {
-            let start = at;
-            let mut trailers = 0usize;
-            loop {
-                let end = line_end(input, at, limits.line_bytes)?;
-                if end + 2 - start > limits.header_bytes {
-                    return Err(Error::TooLarge);
-                }
-                if end == at {
-                    return Ok((end + 2, total));
-                }
-                trailers += 1;
-                if trailers > limits.headers || end + 2 - start > limits.header_bytes {
-                    return Err(Error::TooLarge);
-                }
-                let h = field(&input[at..end])?;
-                if [
-                    b"content-length".as_slice(),
-                    b"transfer-encoding",
-                    b"host",
-                    b"authorization",
-                    b"connection",
-                    b"content-type",
-                ]
-                .iter()
-                .any(|n| h.name.eq_ignore_ascii_case(n))
-                {
-                    return Err(Error::Malformed);
-                }
-                at = end + 2;
-            }
-        }
-        total = total.checked_add(size).ok_or(Error::Overflow)?;
-        if total > limits.body_bytes {
-            return Err(Error::TooLarge);
-        }
-        let end = at.checked_add(size).ok_or(Error::Overflow)?;
-        let data = input.get(at..end).ok_or(Error::Truncated)?;
-        if input.get(end..end + 2) != Some(b"\r\n") {
-            return Err(if input.len() < end + 2 {
-                Error::Truncated
-            } else {
-                Error::Malformed
-            });
-        }
-        observe(data);
-        at = end + 2;
-    }
-}
-fn line_end(input: &[u8], at: usize, maximum: usize) -> Result<usize, Error> {
-    let rest = input.get(at..).ok_or(Error::Truncated)?;
-    let cap = rest.len().min(maximum.saturating_add(2));
-    let pos = rest[..cap].windows(2).position(|b| b == b"\r\n").ok_or(
-        if rest.len() > maximum.saturating_add(1) {
+fn header_end(input: &[u8], maximum: usize, search: &mut usize) -> Result<usize, Error> {
+    find_end(&input[..input.len().min(maximum)], b"\r\n\r\n", search).ok_or(
+        if input.len() >= maximum {
             Error::TooLarge
         } else {
             Error::Truncated
         },
-    )?;
-    if pos > maximum {
-        return Err(Error::TooLarge);
-    }
-    Ok(at + pos)
+    )
 }
-fn extensions(mut b: &[u8]) -> Result<(), Error> {
-    while !b.is_empty() {
-        if b[0] != b';' {
-            return Err(Error::Malformed);
-        }
-        b = &b[1..];
-        let n = b.iter().take_while(|b| token(**b)).count();
-        if n == 0 {
-            return Err(Error::Malformed);
-        }
-        b = &b[n..];
-        if b.first() != Some(&b'=') {
-            continue;
-        }
-        b = &b[1..];
-        if b.first() == Some(&b'"') {
-            b = &b[1..];
-            loop {
-                let c = *b.first().ok_or(Error::Malformed)?;
-                b = &b[1..];
-                if c == b'"' {
-                    break;
-                }
-                if c == b'\\' {
-                    let c = *b.first().ok_or(Error::Malformed)?;
-                    b = &b[1..];
-                    if c < 0x20 && c != b'\t' {
-                        return Err(Error::Malformed);
-                    }
-                } else if (c < 0x20 && c != b'\t') || c == 0x7f {
-                    return Err(Error::Malformed);
-                }
-            }
-        } else {
-            let n = b.iter().take_while(|b| token(**b)).count();
-            if n == 0 {
-                return Err(Error::Malformed);
-            }
-            b = &b[n..];
-        }
+
+fn find_end<const N: usize>(
+    input: &[u8],
+    delimiter: &[u8; N],
+    search: &mut usize,
+) -> Option<usize> {
+    if let Some(at) = input
+        .get(*search..)?
+        .windows(N)
+        .position(|w| w == delimiter)
+    {
+        return Some(*search + at + N);
     }
-    Ok(())
+    // Only starts whose delimiter could cross the next read need another look.
+    *search = input.len().saturating_sub(N - 1);
+    None
 }
 /// Complete nonstreaming JSON/empty HTTP response. Caller retains this original
 /// immutable output through whole write or actual HTTP-source retirement.

@@ -121,7 +121,6 @@ pub enum Progress<'id> {
 pub struct Registration<'id> {
     io: io::Io<'id>,
     profiles: Profiles,
-    snapshot: OwnedFrame,
     limits: Limits,
     addresses: Vec<AddressEntry<'id>>,
     next_address: u64,
@@ -157,7 +156,7 @@ impl<'id> Registration<'id> {
             },
             profiles.request,
         )?;
-        Self::from_wire(instance, source, frame.bytes(), profiles, deadlines, limits)
+        Self::from_frame(instance, source, frame, profiles, deadlines, limits)
     }
     /// Preserve one exact already-produced REGISTER frame, including section tails,
     /// native sockaddr padding and length bytes. No normalization/re-encoding occurs.
@@ -169,36 +168,49 @@ impl<'id> Registration<'id> {
         deadlines: Deadlines,
         limits: Limits,
     ) -> Result<Self, Error> {
+        if register.len() > limits.initial_frame_limit() {
+            return Err(Fault::Capacity.into());
+        }
+        Self::from_frame(
+            instance,
+            source,
+            OwnedFrame::copy_from(register)?,
+            profiles,
+            deadlines,
+            limits,
+        )
+    }
+
+    fn from_frame(
+        instance: &'id Instance,
+        source: EndpointSource,
+        frame: OwnedFrame,
+        profiles: Profiles,
+        deadlines: Deadlines,
+        limits: Limits,
+    ) -> Result<Self, Error> {
         let ipc::Request::Register { flags, .. } =
-            ipc::Request::decode(register, profiles.request)?
+            ipc::Request::decode(frame.bytes(), profiles.request)?
         else {
             return Err(Fault::InvalidInput.into());
         };
         if flags & ipc::ADDRESSES != 0 && limits.addresses == 0 {
             return Err(Fault::Capacity.into());
         }
-        limits.validate()?;
-        if register.len() > limits.frame_bytes {
-            return Err(Fault::Capacity.into());
-        }
-        let snapshot = OwnedFrame::copy_from(register)?;
-        let first = OwnedFrame::copy_from(register)?;
+        let io = io::Io::new(
+            instance,
+            source,
+            io::InitialFrame::Register(frame),
+            deadlines,
+            limits,
+        )?;
         let mut addresses = Vec::new();
         addresses
             .try_reserve_exact(limits.addresses)
             .map_err(|_| Fault::Capacity)?;
-        let io = io::Io::new(
-            instance,
-            source,
-            first,
-            Command::Register,
-            deadlines,
-            limits,
-        )?;
         Ok(Self {
             io,
             profiles,
-            snapshot,
             limits,
             addresses,
             next_address: 0,
@@ -251,12 +263,12 @@ impl<'id> Registration<'id> {
     }
     /// Exact original snapshot, never reconstructed using live configuration.
     pub fn registration_bytes(&self) -> &[u8] {
-        self.snapshot.bytes()
+        self.io.initial_bytes()
     }
     /// Original borrowed REGISTER fields, including original raw section bytes.
     pub fn registration(&self) -> Result<ipc::Request<'_>, Error> {
         Ok(ipc::Request::decode(
-            self.snapshot.bytes(),
+            self.registration_bytes(),
             self.profiles.request,
         )?)
     }
@@ -393,7 +405,7 @@ impl<'id> Registration<'id> {
     }
     fn receive(&mut self) -> Result<Option<Progress<'id>>, Error> {
         let epoch = self.io.epoch.ok_or(Fault::Stale)?;
-        let frame = match self.io.copy_input() {
+        let frame = match self.io.take_input() {
             Ok(frame) => frame,
             Err(Fault::Capacity) => {
                 self.io.pause_capacity()?;

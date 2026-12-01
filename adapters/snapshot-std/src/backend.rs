@@ -1,14 +1,17 @@
 //! Independent marker-qualified snapshots with one original writer lease.
 //! Service codecs, business state and IPC stay outside this adapter.
+mod body;
 mod commit;
 mod failure;
 mod image;
 mod initialize;
 mod namespace;
 mod open;
+mod selection;
 #[cfg(test)]
 mod tests;
 
+pub use body::Body;
 pub use failure::{Exposure, Failure};
 use failure::{failure, os};
 pub use gnunet_native::DirectorySync;
@@ -16,7 +19,9 @@ use gnunet_native::filesystem::{
     Directory, ExclusiveFile, FileIdentity, private_single_file_identity,
 };
 use gnunet_types::Error;
+pub use image::RecoveryBody;
 pub use namespace::Namespace;
+pub use selection::{ObjectId, ObjectLimits, SnapshotCut};
 use std::{fs::File, io, mem::DropGuard, path::PathBuf, sync::Arc};
 use zeroize::Zeroizing;
 
@@ -34,47 +39,50 @@ impl Default for Limits {
         }
     }
 }
-/// Only actual recovery creates this value. Its secret body has no Debug/Clone.
-pub struct Loaded {
+/// Only actual recovery creates this value. The body is never logged or cloned.
+pub struct Loaded<T = Zeroizing<Vec<u8>>> {
+    state: OpenState,
+    body: T,
+}
+struct OpenState {
     namespace: Namespace,
     created_directory: bool,
     generation: u64,
-    body: Zeroizing<Vec<u8>>,
     recovered_temporaries: usize,
     directory_sync: DirectorySync,
 }
-impl Loaded {
+impl<T> Loaded<T> {
     /// Combined naming barriers observed for the store and its parent during recovery.
     #[must_use]
     pub const fn directory_sync(&self) -> DirectorySync {
-        self.directory_sync
+        self.state.directory_sync
     }
 
     /// Whether this exact open created the private directory. A marked directory
     /// with no canonical image is not a newly created store.
     #[must_use]
     pub const fn created_directory(&self) -> bool {
-        self.created_directory
+        self.state.created_directory
     }
     /// Actual qualified source namespace; check before interpreting its body.
     #[must_use]
     pub const fn namespace(&self) -> Namespace {
-        self.namespace
+        self.state.namespace
     }
 
-    /// Actual stored committed generation;0 means no prior canonical image.
+    /// Actual stored committed generation; 0 means no prior canonical image.
     #[must_use]
     pub const fn generation(&self) -> u64 {
-        self.generation
+        self.state.generation
     }
     /// Metadata count of safely retired pre-publication owned temporaries.
     #[must_use]
     pub const fn recovered_temporaries(&self) -> usize {
-        self.recovered_temporaries
+        self.state.recovered_temporaries
     }
-    /// Transfer secret snapshot ownership into the production pure service.
+    /// Transfer the recovered bytes or decoded value to the caller.
     #[must_use]
-    pub fn into_body(self) -> Zeroizing<Vec<u8>> {
+    pub fn into_body(self) -> T {
         self.body
     }
 }
@@ -158,6 +166,7 @@ pub struct Store {
     pending: Option<HeldFile>,
     generation: u64,
     limits: Limits,
+    selection: Option<selection::Selection>,
     failure: Option<Arc<Failure>>,
 }
 impl Store {

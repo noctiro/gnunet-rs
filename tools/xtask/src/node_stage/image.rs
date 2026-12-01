@@ -365,10 +365,14 @@ impl NodePolicy {
                 arguments.extend([flag.into(), image_path(path, paths.config_root)?]);
             }
         }
-        if let Some(dns) = fields.remove("dns_servers") {
-            let Value::Array(dns) = dns else {
-                return Err("dns_servers must be an array of numeric endpoints".into());
-            };
+        let dns = match fields.remove("dns_servers") {
+            None => Vec::new(),
+            Some(Value::Array(dns)) => dns,
+            Some(_) => return Err("dns_servers must be an array of numeric endpoints".into()),
+        };
+        if dns.is_empty() {
+            arguments.push("--no-dns".into());
+        } else {
             for address in dns {
                 let address = address
                     .as_str()
@@ -545,6 +549,7 @@ mod tests {
             || init["services"][0]["path"][0] != "/bin/gnunet-node"
             || init["services"][0]["path"][5] != "--require-storage-mount"
             || init["services"][0]["path"][6] != "/storage"
+            || init["services"][0]["path"][8] != "--no-dns"
             || init["services"][0]["uid"] != 3401
             || init["services"][0]["gid"] != 3402
             || init["services"][0]["caps"] != json!([])
@@ -565,9 +570,29 @@ mod tests {
                 "--ipc-directory",
                 "/data/gnunet/ipc",
                 "--outbound-tcp",
+                "--no-dns",
             ]
         {
             return Err("image did not preserve the exact foreground arguments".into());
+        }
+        let mut empty = policy();
+        empty["dns_servers"] = json!([]);
+        if HarmonyPolicy::parse(empty, false)?.node.arguments != base.node.arguments {
+            return Err("an empty list must use the same DNS policy as an omitted list".into());
+        }
+        let mut configured = policy();
+        configured["dns_servers"] = json!(["127.0.0.1:5353", "[fe80::1%4]:53"]);
+        let configured = HarmonyPolicy::parse(configured, false)?;
+        if configured.node.arguments[..base.node.arguments.len() - 1]
+            != base.node.arguments[..base.node.arguments.len() - 1]
+            || !configured.node.arguments.ends_with(&[
+                "--dns-server".into(),
+                "127.0.0.1:5353".into(),
+                "--dns-server".into(),
+                "[fe80::1%4]:53".into(),
+            ])
+        {
+            return Err("configured image DNS did not preserve ordered endpoints".into());
         }
         for (field, invalid) in [
             ("uid", json!(0)),
@@ -617,7 +642,7 @@ mod tests {
             || !default_init
                 .lines()
                 .next()
-                .is_some_and(|line| line.ends_with(" --outbound-tcp"))
+                .is_some_and(|line| line.ends_with(" --outbound-tcp --no-dns"))
         {
             return Err("default Android recipe selected optional NAT helpers".into());
         }

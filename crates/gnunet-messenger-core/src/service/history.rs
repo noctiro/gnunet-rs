@@ -3,17 +3,55 @@
 use super::ServiceRequestAuthority;
 use crate::{
     CommittedServiceOriginal, Core, Error, Hash, HistoryWorkspace, MessagePhase, MessageRef,
+    RetainedId, Source,
     archive::CommittedRoomHistory,
-    graph::{epoch_kind, knows_sequence},
+    graph::epoch_kind,
     room_history::{HistoryEntry, HistoryId, HistoryLocation, HistoryRead, LayeredHistory},
-    state::{RoomRow, SessionRow},
+    state::SessionReadBounds,
     wire,
 };
 use core::num::NonZeroU64;
 use gnunet_types::Error as Fault;
 
+#[cfg(feature = "alloc")]
+mod detached;
+#[cfg(feature = "alloc")]
+pub use detached::ServiceDetachedAnswer;
+
+/// One resident original selected for a particular authenticated REQUEST.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ServiceRequestAnswer<'id> {
+    request: ServiceRequestAuthority<'id>,
+    original: RetainedId<'id>,
+}
+
+impl core::fmt::Debug for ServiceRequestAnswer<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ServiceRequestAnswer")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'id> ServiceRequestAnswer<'id> {
+    /// The live source that authorized this answer.
+    pub const fn source(&self) -> Source<'id> {
+        self.request.source()
+    }
+
+    /// Signed request whose working authority is needed to deliver this answer.
+    #[must_use]
+    pub const fn request(&self) -> &ServiceRequestAuthority<'id> {
+        &self.request
+    }
+
+    /// The exact retained position; it never resolves to a reused slot.
+    pub const fn original(&self) -> RetainedId<'id> {
+        self.original
+    }
+}
+
 /// Authorized peer replay selected from the live room and its committed
-/// history. Both original variants carry the same room sequence semantics.
+/// history. All original variants carry the same room sequence semantics.
 pub enum ServiceHistoryItem<'a, 'id> {
     /// A readable original selected from the live room.
     Resident {
@@ -21,6 +59,8 @@ pub enum ServiceHistoryItem<'a, 'id> {
         sequence: NonZeroU64,
         /// The current room's authenticated message.
         message: MessageRef<'a, 'id>,
+        /// Provenance of this answer for delivery after waiting for credit.
+        answer: ServiceRequestAnswer<'id>,
     },
     /// A readable original lent by the exact committed checkpoint.
     Committed {
@@ -29,6 +69,9 @@ pub enum ServiceHistoryItem<'a, 'id> {
         /// The authorized original with its retained decoder layout.
         original: CommittedServiceOriginal<'a>,
     },
+    /// A readable original in indexed history whose bytes have not been lent.
+    #[cfg(feature = "alloc")]
+    Detached(ServiceDetachedAnswer<'id>),
     /// A hash for which an authenticated original has not resolved the request.
     Pending(Hash),
 }
@@ -55,50 +98,106 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         request: ServiceRequestAuthority<'id>,
         archive: Option<CommittedRoomHistory<'a, '_>>,
         workspace: &mut HistoryWorkspace<'_>,
-        mut visit: impl FnMut(ServiceHistoryItem<'a, 'id>),
+        mut visit: impl FnMut(ServiceHistoryItem<'a, 'id>) -> Result<(), Error>,
     ) -> Result<bool, Error> {
-        let (original, hash) = self.resolve_request(request, archive)?;
+        let resolved = self.resolve_request(request, archive)?;
         let row = self.rooms.get(request.source().room)?;
-        let member = original.attribution().member.ok_or(Fault::Authentication)?;
-        let session = row.sessions.get(member.slot)?;
         let resident = row.history_snapshot();
         let history = LayeredHistory::new(resident, archive)?;
-        visit_request_leaves(history, session, hash, workspace, |leaf| {
-            let item = match leaf {
-                RequestLeaf::Pending(hash) => ServiceHistoryItem::Pending(hash),
-                RequestLeaf::Readable { id, hash, sequence } => match history.location(id)? {
-                    HistoryLocation::Resident(at) => {
-                        let message = row.history_message(at, &self.frames, self.instance)?;
-                        if message.hash() != &hash {
-                            return Err(Error::AttributionConflict);
+        visit_request_leaves(
+            history,
+            resolved.bounds,
+            resolved.target,
+            workspace,
+            |leaf| {
+                let item = match leaf {
+                    RequestLeaf::Pending(hash) => ServiceHistoryItem::Pending(hash),
+                    RequestLeaf::Readable { id, hash, sequence } => match history.location(id)? {
+                        HistoryLocation::Resident(at) => {
+                            let message = row.history_message(at, &self.frames, self.instance)?;
+                            if message.hash() != &hash {
+                                return Err(Error::AttributionConflict);
+                            }
+                            let original = RetainedId::from_resident(
+                                self.instance.room_id(request.source().room),
+                                at,
+                            );
+                            let answer = ServiceRequestAnswer { request, original };
+                            replay_resident(message, sequence, answer, archive)?
                         }
-                        replay_resident(message, sequence, archive)?
-                    }
-                    HistoryLocation::Committed(at) => {
-                        let original = archive
-                            .ok_or(Fault::Conflict)?
-                            .original(at)?
-                            .ok_or(Fault::Conflict)?;
-                        if original.hash() != &hash {
-                            return Err(Error::AttributionConflict);
+                        HistoryLocation::Committed(at) => {
+                            let archive = archive.ok_or(Fault::Conflict)?;
+                            #[cfg(feature = "alloc")]
+                            if let Some(location) = archive.detached_original_location(&hash) {
+                                if location.sequence() != sequence {
+                                    return Err(Error::AttributionConflict);
+                                }
+                                return visit(ServiceHistoryItem::Detached(
+                                    ServiceDetachedAnswer::new(request, location),
+                                ));
+                            }
+                            let original = archive.original(at)?.ok_or(Fault::Conflict)?;
+                            if original.hash() != &hash {
+                                return Err(Error::AttributionConflict);
+                            }
+                            ServiceHistoryItem::Committed { sequence, original }
                         }
-                        ServiceHistoryItem::Committed { sequence, original }
-                    }
-                },
-            };
-            visit(item);
-            Ok(())
-        })
+                    },
+                };
+                visit(item)
+            },
+        )
+    }
+
+    /// Read a queued resident answer while its request and history rights
+    /// still apply. A deleted original or retired source yields no answer.
+    /// The selected room history supplies a retired REQUEST signing session.
+    ///
+    /// # Errors
+    /// Propagates inconsistent history or frame ownership.
+    pub fn read_service_request_answer(
+        &self,
+        answer: ServiceRequestAnswer<'id>,
+        archive: Option<CommittedRoomHistory<'_, '_>>,
+    ) -> Result<Option<MessageRef<'_, 'id>>, Error> {
+        let request = match self.resolve_request(answer.request, archive) {
+            Ok(request) => request,
+            Err(Error::Permission)
+            | Err(Error::Protocol(Fault::NotFound | Fault::NotReady | Fault::StaleGeneration)) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let room = self.rooms.get(answer.source().room)?;
+        let node = match room.history.get(answer.original.slot()) {
+            Ok(node) => node,
+            Err(Error::Protocol(Fault::StaleGeneration)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !node.has_original()
+            || !node.epoch_indexed
+            || matches!(node.phase, MessagePhase::Deleted | MessagePhase::Rejected)
+            || (node.kind == wire::envelope::Kind::JOIN && !node.semantic_applied)
+            || !may_read(request.bounds, node.kind, node.sequence)
+        {
+            return Ok(None);
+        }
+        MessageRef::new(node, room, &self.frames, self.instance).map(Some)
     }
 }
 
 fn replay_resident<'a, 'id>(
     message: MessageRef<'a, 'id>,
     sequence: NonZeroU64,
+    answer: ServiceRequestAnswer<'id>,
     archive: Option<CommittedRoomHistory<'a, '_>>,
 ) -> Result<ServiceHistoryItem<'a, 'id>, Error> {
     let (Some(expected), Some(mut archive)) = (message.archived_original(), archive) else {
-        return Ok(ServiceHistoryItem::Resident { sequence, message });
+        return Ok(ServiceHistoryItem::Resident {
+            sequence,
+            message,
+            answer,
+        });
     };
     // The working row supplied the current facts and authorization. Use the
     // already-lent archive only to read that exact original, without another
@@ -122,25 +221,6 @@ fn replay_resident<'a, 'id>(
     Ok(ServiceHistoryItem::Committed { sequence, original })
 }
 
-pub(super) fn check_archive(
-    room: &RoomRow<'_>,
-    at: crate::Slot,
-    local_peer: Option<crate::ShortHash>,
-    archive: Option<CommittedRoomHistory<'_, '_>>,
-) -> Result<(), Error> {
-    if let Some(current) = archive {
-        if current.room_key() != room.key || current.historical_peer() != local_peer {
-            return Err(Error::Permission);
-        }
-        if current.room_position() != (at.index, at.generation)
-            || current.room_sequence() != room.sequence
-        {
-            return Err(Fault::StaleGeneration.into());
-        }
-    }
-    Ok(())
-}
-
 enum RequestLeaf {
     Readable {
         id: HistoryId,
@@ -154,7 +234,7 @@ enum RequestLeaf {
 /// Resolving leaves does not require the retained originals or work rows.
 fn visit_request_leaves(
     history: impl HistoryRead,
-    session: &SessionRow,
+    bounds: SessionReadBounds,
     hash: &Hash,
     workspace: &mut HistoryWorkspace<'_>,
     mut visit: impl FnMut(RequestLeaf) -> Result<(), Error>,
@@ -165,17 +245,17 @@ fn visit_request_leaves(
             id,
             facts,
             sequence,
-        } if facts.kind != wire::envelope::Kind::INFO
-            && (epoch_kind(facts.kind) || knows_sequence(session, sequence.get())) =>
-        {
-            visit(RequestLeaf::Readable {
-                id,
-                hash: facts.hash,
-                sequence,
-            })
-        }
+        } if may_read(bounds, facts.kind, sequence.get()) => visit(RequestLeaf::Readable {
+            id,
+            hash: facts.hash,
+            sequence,
+        }),
         HistoryLeaf::Original { .. } => Ok(()),
     })
+}
+
+fn may_read(bounds: SessionReadBounds, kind: wire::envelope::Kind, sequence: u64) -> bool {
+    kind != wire::envelope::Kind::INFO && (epoch_kind(kind) || bounds.contains(sequence))
 }
 
 pub(super) enum HistoryLeaf {
@@ -198,29 +278,23 @@ pub(super) fn visit_history_leaves(
     if *hash == [0; 64] {
         return Ok(false);
     }
-    let Some(root) = history.locate(hash)? else {
+    let Some((root, entry)) = history.get(hash)? else {
         visit(HistoryLeaf::Pending(*hash))?;
         return Ok(false);
     };
+    let parents = match visit_history_entry(root, entry, &mut visit)? {
+        HistoryStep::Resolved => return Ok(true),
+        HistoryStep::Pending => return Ok(false),
+        HistoryStep::Parents(parents) => parents,
+    };
     let mut walk = workspace.start_history(history, root)?;
+    // Root is already classified. Keep its visited mark without rereading it.
+    walk.discard_top();
+    let mut parents = Some(parents);
     let mut resolved = false;
-    while let Some((id, entry)) = walk.pop()? {
-        let facts = match entry {
-            HistoryEntry::Accepted(facts) => facts,
-            HistoryEntry::Pending(hash) => {
-                visit(HistoryLeaf::Pending(hash))?;
-                continue;
-            }
-        };
-        if !facts.epoch_indexed
-            || facts.phase == MessagePhase::Rejected
-            || facts.kind == wire::envelope::Kind::JOIN && !facts.semantic_applied
-        {
-            visit(HistoryLeaf::Pending(facts.hash))?;
-            continue;
-        }
-        if facts.phase == MessagePhase::Deleted {
-            for parent in facts.parents.iter().rev() {
+    loop {
+        if let Some(parents) = parents.take() {
+            for parent in parents.iter().rev() {
                 if *parent == [0; 64] {
                     continue;
                 }
@@ -230,19 +304,56 @@ pub(super) fn visit_history_leaves(
                     visit(HistoryLeaf::Pending(*parent))?;
                 }
             }
-        } else if facts.has_original {
-            resolved = true;
-            let sequence = NonZeroU64::new(facts.sequence).ok_or(Fault::Conflict)?;
-            visit(HistoryLeaf::Original {
-                id,
-                facts,
-                sequence,
-            })?;
-        } else {
-            visit(HistoryLeaf::Pending(facts.hash))?;
+        }
+        let Some((id, entry)) = walk.pop()? else {
+            return Ok(resolved);
+        };
+        match visit_history_entry(id, entry, &mut visit)? {
+            HistoryStep::Resolved => resolved = true,
+            HistoryStep::Pending => {}
+            HistoryStep::Parents(next) => parents = Some(next),
         }
     }
-    Ok(resolved)
+}
+
+enum HistoryStep {
+    Resolved,
+    Pending,
+    Parents([Hash; 2]),
+}
+
+fn visit_history_entry(
+    id: HistoryId,
+    entry: HistoryEntry,
+    visit: &mut impl FnMut(HistoryLeaf) -> Result<(), Error>,
+) -> Result<HistoryStep, Error> {
+    let hash = match entry {
+        HistoryEntry::Accepted(facts) if is_attributed(&facts) => {
+            if facts.phase == MessagePhase::Deleted {
+                return Ok(HistoryStep::Parents(facts.parents));
+            }
+            if facts.has_original {
+                let sequence = NonZeroU64::new(facts.sequence).ok_or(Fault::Conflict)?;
+                visit(HistoryLeaf::Original {
+                    id,
+                    facts,
+                    sequence,
+                })?;
+                return Ok(HistoryStep::Resolved);
+            }
+            facts.hash
+        }
+        HistoryEntry::Accepted(facts) => facts.hash,
+        HistoryEntry::Pending(hash) => hash,
+    };
+    visit(HistoryLeaf::Pending(hash))?;
+    Ok(HistoryStep::Pending)
+}
+
+fn is_attributed(facts: &crate::room_history::AcceptedFacts) -> bool {
+    facts.epoch_indexed
+        && facts.phase != MessagePhase::Rejected
+        && (facts.kind != wire::envelope::Kind::JOIN || facts.semantic_applied)
 }
 
 #[cfg(all(test, feature = "alloc"))]
@@ -323,7 +434,7 @@ mod request_history_tests {
         records[6] = Some(deleted([3; 64], [[1; 64], [0; 64]]));
         records[7] = Some(original);
         let history = FinalizedHistory(&records);
-        let mut member = session(1, 1);
+        let mut member = session(1, 1)?;
         member.known_from = 7;
         let mut cells = [HistoryCell::EMPTY; 8];
         let mut workspace = HistoryWorkspace::from_cells(&mut cells)?;
@@ -331,7 +442,7 @@ mod request_history_tests {
         let mut pending = alloc::vec::Vec::new();
         assert!(visit_request_leaves(
             history,
-            &member,
+            member.read_bounds(),
             &[4; 64],
             &mut workspace,
             |leaf| {
@@ -350,7 +461,7 @@ mod request_history_tests {
         member.known_from = 8;
         assert!(visit_request_leaves(
             history,
-            &member,
+            member.read_bounds(),
             &[4; 64],
             &mut workspace,
             |leaf| {
@@ -398,20 +509,31 @@ mod request_history_tests {
             sequence: 8,
             ..current
         };
-        let resident = [Some(current), Some(second_branch)];
+        let mut instance = Instance::new();
+        let mut core = structural_core(&mut instance)?;
+        let room = core.room([8; 64], None)?;
+        let brand = core.instance;
+        let row = core.rooms.get_mut(room.slot)?;
+        for facts in [current, second_branch] {
+            let mut original = node(brand, facts.hash[0], 0, 1, 1, facts.sequence)?;
+            original.kind = facts.kind;
+            original.parents = facts.parents;
+            let at = row.insert_node(original)?;
+            row.erase_message(&mut core.frames, at, None)?;
+        }
         let committed = [Some(original), Some(before_delete)];
-        let history = LayeredHistory::new(
-            FinalizedHistory(&resident),
-            Some(FinalizedHistory(&committed)),
-        )?;
-        let mut member = session(1, 1);
+        let history =
+            LayeredHistory::new(row.history_snapshot(), Some(FinalizedHistory(&committed)))?;
+        let backed = row.history.backed_slots();
+        assert!(backed < row.history.logical_limit());
+        let mut member = session(1, 1)?;
         member.known_from = 7;
-        let mut cells = [HistoryCell::EMPTY; 4];
+        let mut cells = alloc::vec![HistoryCell::EMPTY; backed + committed.len()];
         let mut workspace = HistoryWorkspace::from_cells(&mut cells)?;
         let mut readable = alloc::vec::Vec::new();
         assert!(visit_request_leaves(
             history,
-            &member,
+            member.read_bounds(),
             &current.hash,
             &mut workspace,
             |leaf| {
@@ -430,7 +552,7 @@ mod request_history_tests {
         member.known_from = 8;
         assert!(visit_request_leaves(
             history,
-            &member,
+            member.read_bounds(),
             &current.hash,
             &mut workspace,
             |_| Err(Fault::Conflict.into())
@@ -438,7 +560,13 @@ mod request_history_tests {
         Ok(())
     }
 
-    fn request(brand: Brand<'_>, member: Slot, seed: u8, target: &Hash) -> Result<Node, Error> {
+    fn request(
+        brand: Brand<'_>,
+        member: Slot,
+        author: &crate::state::SessionRow,
+        seed: u8,
+        target: &Hash,
+    ) -> Result<Node, Error> {
         let mut key_bytes = Zeroizing::new([seed; 36]);
         key_bytes[..4].copy_from_slice(&wire::KeyType::Eddsa.value().to_be_bytes());
         let signer = SecretKey::from_serialized(&key_bytes[..])?;
@@ -462,6 +590,7 @@ mod request_history_tests {
         let auth = req.auth.as_mut().ok_or(Fault::Conflict)?;
         auth.public = public;
         auth.session = Some(member);
+        auth.owner = Some(crate::graph::owner(author));
         req.hash = *verified.digest();
         req.kind = Kind::REQUEST;
         req.semantic_kind = Kind::REQUEST;
@@ -496,13 +625,13 @@ mod request_history_tests {
         }
         let mut requests = [[0; 64]; 3];
         for ((hash, known_from), seed) in requests.iter_mut().zip([1, 3, 5]).zip(5..=7) {
-            let mut modeled = session(seed.into(), 1);
+            let mut modeled = session(seed.into(), 1)?;
             // Distinct sender IDs produce distinct hashes; the signature is
             // excluded from the official message hash.
             modeled.id = [seed; 32];
             modeled.known_from = known_from;
-            let member = row.sessions.insert(modeled).map_err(|(e, _)| e)?;
-            let mut req = request(brand, member, seed, &[4; 64])?;
+            let member = row.sessions.prepare_admission(usize::MAX)?.insert(modeled);
+            let mut req = request(brand, member, row.sessions.get(member)?, seed, &[4; 64])?;
             req.origin = NodeOrigin::from_source(source, role);
             row.sessions.get_mut(member)?.public = req.auth.ok_or(Fault::Conflict)?.public;
             *hash = req.hash;
@@ -512,7 +641,7 @@ mod request_history_tests {
         let mut workspace = HistoryWorkspace::from_cells(&mut cells)?;
         let mut answers = alloc::vec::Vec::new();
         let slot = row.find_node(&requests[0]).ok_or(Fault::NotFound)?;
-        let pending = row.nodes.get_mut(slot)?;
+        let pending = row.history.get_mut(slot)?;
         let sequence = core::mem::take(&mut pending.sequence);
         let authentication = pending.auth.take();
         pending.semantic_applied = false;
@@ -524,7 +653,7 @@ mod request_history_tests {
             core.service_request_original(first, None),
             Err(Error::Protocol(Fault::NotReady))
         ));
-        let applied = core.rooms.get_mut(room.slot)?.nodes.get_mut(slot)?;
+        let applied = core.rooms.get_mut(room.slot)?.history.get_mut(slot)?;
         applied.sequence = sequence;
         applied.auth = authentication;
         applied.semantic_applied = true;
@@ -533,14 +662,24 @@ mod request_history_tests {
             core.service_request_authority(other, &requests[0])?
                 .is_none()
         );
+        let mut queued = None;
         assert!(
             core.visit_service_request_history(first, None, &mut workspace, |item| {
-                if let ServiceHistoryItem::Resident { sequence, message } = item {
+                if let ServiceHistoryItem::Resident {
+                    sequence,
+                    message,
+                    answer,
+                } = item
+                {
                     answers.push((sequence.get(), *message.hash()));
+                    queued = Some(answer);
                 }
+                Ok(())
             })?
         );
         assert_eq!(answers.as_slice(), &[(1, [1; 64]), (2, [2; 64])]);
+        let queued = queued.ok_or(Fault::NotFound)?;
+        assert!(core.read_service_request_answer(queued, None)?.is_some());
         for req in &requests[1..] {
             answers.clear();
             let req = core
@@ -548,14 +687,19 @@ mod request_history_tests {
                 .ok_or(Fault::NotFound)?;
             assert!(
                 core.visit_service_request_history(req, None, &mut workspace, |item| {
-                    if let ServiceHistoryItem::Resident { sequence, message } = item {
+                    if let ServiceHistoryItem::Resident {
+                        sequence, message, ..
+                    } = item
+                    {
                         answers.push((sequence.get(), *message.hash()));
                     }
+                    Ok(())
                 })?
             );
             assert!(answers.is_empty());
         }
         core.source_stopped(source)?;
+        assert!(core.read_service_request_answer(queued, None)?.is_none());
         assert!(matches!(
             core.service_request_original(first, None),
             Err(Error::Permission)
@@ -583,15 +727,19 @@ mod request_history_tests {
             let slot = row.insert_node(vertex)?;
             row.erase_message(&mut core.frames, slot, None)?;
             if hash == 2 {
-                row.nodes.get_mut(slot)?.auth = None;
+                row.history.get_mut(slot)?.auth = None;
             }
         }
-        let member = row.sessions.insert(session(1, 1)).map_err(|(e, _)| e)?;
-        let mut exact_request = request(brand, member, 5, &[10; 64])?;
+        let member = row
+            .sessions
+            .prepare_admission(usize::MAX)?
+            .insert(session(1, 1)?);
+        let author = row.sessions.get(member)?;
+        let mut exact_request = request(brand, member, author, 5, &[10; 64])?;
         exact_request.origin = NodeOrigin::from_source(source, role);
         let exact_hash = exact_request.hash;
         row.insert_node(exact_request)?;
-        let mut branch_request = request(brand, member, 5, &[4; 64])?;
+        let mut branch_request = request(brand, member, row.sessions.get(member)?, 5, &[4; 64])?;
         branch_request.origin = NodeOrigin::from_source(source, role);
         let branch_hash = branch_request.hash;
         row.sessions.get_mut(member)?.public = branch_request.auth.ok_or(Fault::Conflict)?.public;
@@ -611,6 +759,7 @@ mod request_history_tests {
                 if let ServiceHistoryItem::Pending(hash) = item {
                     pending.push(hash);
                 }
+                Ok(())
             })?
         );
         assert_eq!(pending.as_slice(), &[[10; 64]]);
@@ -621,6 +770,7 @@ mod request_history_tests {
                 if let ServiceHistoryItem::Pending(hash) = item {
                     pending.push(hash);
                 }
+                Ok(())
             })?
         );
         pending.sort_unstable();
@@ -638,7 +788,10 @@ mod request_history_tests {
                     ServiceHistoryItem::Resident { message, .. } => read.push(*message.hash()),
                     ServiceHistoryItem::Pending(hash) => pending.push(hash),
                     ServiceHistoryItem::Committed { .. } => (),
+                    #[cfg(feature = "alloc")]
+                    ServiceHistoryItem::Detached(_) => (),
                 }
+                Ok(())
             })?
         );
         assert_eq!(read.as_slice(), &[[1; 64]]);

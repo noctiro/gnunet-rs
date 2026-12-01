@@ -68,17 +68,13 @@ diagnostics and shutdown orchestration.
 
 Modern flow selectors retain original `nw_endpoint_t` objects, including opaque
 hostname, Bonjour and URL endpoints. No address lookup or numeric conversion is
-needed to return an original UDP endpoint or create its TCP upstream. Opening
-supplies the provided local endpoint, and an application-bound endpoint takes
-precedence under the SDK contract. After opening, UDP also observes the
-original socket's local endpoint for scoped datagram admission.
-Numeric link-local and legacy site-local
-IPv6 require an explicit original zone and local endpoint. Numeric endpoints
-with the same scoped address class must agree on the zone. Link-local and site
-zones retain their distinct meanings. TCP multicast peers and UDP multicast
-reply sources are refused by their respective role checks. Interface and
-socket-replacement behavior require native qualification.
-[Flow opening](https://developer.apple.com/documentation/networkextension/neappproxyflow/open%28withlocalflowendpoint%3Acompletionhandler%3A%29)
+needed to return an original UDP endpoint or create its TCP upstream. UDP uses
+the original local endpoint when present and checks the same flow again after
+opening. Scoped UDP unicast peers require an explicit zone and that original
+local endpoint. TCP checks a link-local peer's explicit zone against the retained
+original interface. Legacy site-local TCP is refused because the SDK does not
+expose the original TCP local endpoint needed to qualify its site zone.
+[Native endpoint contract](../native-std/DNS_PROXY.md#flow-availability-and-endpoints)
 
 The configured GNUnet DNS resolver and PRE replies supply DNS bytes. Its
 ordinary gateway completes one answer per request. The separate
@@ -106,12 +102,12 @@ unsupported since macOS 11.
 
 Provider upstreams use Network.framework. TCP binds the connection to the exact
 original flow and retains its remote endpoint. macOS copies the flow's native
-metadata to the connection parameters. An application interface binding requires the
-original native interface object; an unbound flow is not frozen to a sampled
-interface. UDP retains explicit configured resolver peers and the shared pure
-DNSSTUB scheduler. A failed peer or flow does not replace another owner. The BSD
-socket variant requires a matching numeric endpoint and zone. Real-provider
-recursion behavior remains part of acceptance.
+metadata to the connection parameters. Application-bound and link-local flows
+use the original native interface object. Other admitted TCP flows use normal
+route selection. UDP retains explicit configured resolver peers and the shared
+pure DNSSTUB scheduler. A failed peer or flow does not replace another owner.
+The BSD socket variant requires a matching numeric endpoint and zone. Native
+qualification must check recursion, interface replacement and socket replacement.
 
 Provider UDP readiness and submitted sends have fixed monotonic bounds, including
 while canonical time is unavailable. Expiry stops only the original peer; native

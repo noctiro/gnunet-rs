@@ -1,5 +1,9 @@
 //! Incremental, original-directory enumeration with a caller-supplied work bound.
-use super::{Error, Files, ProtocolError, object::parse_object, temporary::is_temporary};
+use super::{
+    Error, Files, ProtocolError,
+    object::{parse_object, parse_staged_object},
+    temporary::is_temporary,
+};
 use gnunet_native::filesystem::private_single_file_identity;
 impl Files {
     pub(in super::super) fn reset_garbage(&mut self) {
@@ -56,23 +60,21 @@ impl Files {
             let name = name.map_err(|e| Error::io("garbage-entry", e))?;
             // Only ASCII internal names are recognized on every platform.
             let raw = name.as_encoded_bytes();
-            if in_values && let Some(uid) = parse_object(raw) {
-                if !live(uid) && self.remove_unreferenced(uid)? {
-                    removed += 1;
+            if in_values {
+                if let Some(uid) = parse_object(raw).or_else(|| parse_staged_object(raw))
+                    && !live(uid)
+                {
+                    removed += self.remove_unreferenced(uid)?;
                 }
             } else if is_temporary(raw) {
-                let directory = if in_values { &self.values } else { &self.root };
-                let file = directory
+                let file = self
+                    .root
                     .open_file(&name)
                     .map_err(|e| Error::io("stale-temporary-open", e))?;
                 private_single_file_identity(&file)
                     .map_err(|e| Error::io("stale-temporary-metadata", e))?;
-                if in_values {
-                    self.names.values = None;
-                } else {
-                    self.names.root = None;
-                }
-                directory
+                self.dirty(false);
+                self.root
                     .remove_file(&name, &file)
                     .map_err(|e| Error::io("stale-temporary-remove", e))?;
                 removed += 1;

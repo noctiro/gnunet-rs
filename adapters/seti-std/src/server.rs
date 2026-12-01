@@ -6,11 +6,12 @@ use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, RuntimeClock},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep},
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_seti::{self as core, Dispatch, Request};
 use gnunet_types::Error as ProtocolError;
+use gnunet_wire::official::FrameBuffer;
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -240,7 +241,6 @@ pub struct Close<'cadet> {
 struct App<'id> {
     client: core::Client<'id>,
     io: Framed<core::Effect<'id>>,
-    held: Option<(OwnedFrame, core::Effect<'id>)>,
     cursor: usize,
 }
 struct Listen<'id, 'cadet> {
@@ -279,10 +279,6 @@ struct Pending<'id, 'cadet> {
     action: Action<'id>,
     expires: Instant,
 }
-struct Held<'id> {
-    effect: core::Effect<'id>,
-    bytes: OwnedFrame,
-}
 /// One caller-driven native service. Core and CADET storage have independent
 /// lifetimes; moving this owner never builds self references or leaks contexts.
 pub struct Server<'id, 'store, 'bytes, 'cadet, 'cstore> {
@@ -292,7 +288,6 @@ pub struct Server<'id, 'store, 'bytes, 'cadet, 'cstore> {
     listeners: Vec<Option<Listen<'id, 'cadet>>>,
     links: Vec<Option<Link<'id, 'cadet>>>,
     pending: Option<Pending<'id, 'cadet>>,
-    held: Option<Held<'id>>,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
@@ -315,13 +310,6 @@ fn slots<T>(n: usize) -> Result<Vec<Option<T>>, ProtocolError> {
     v.try_reserve_exact(n)
         .map_err(|_| ProtocolError::Capacity)?;
     v.resize_with(n, || None);
-    Ok(v)
-}
-fn buffer(n: usize) -> Result<Vec<u8>, ProtocolError> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n)
-        .map_err(|_| ProtocolError::Capacity)?;
-    v.resize(n, 0);
     Ok(v)
 }
 impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, 'cstore> {
@@ -356,7 +344,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
             listeners: slots(limits.listeners)?,
             links: slots(limits.operations)?,
             pending: None,
-            held: None,
             limits,
             options,
             unix,
@@ -436,7 +423,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
         self.apps[index] = Some(App {
             client,
             io,
-            held: None,
             cursor: 0,
         });
         self.report.accepted = self.report.accepted.saturating_add(1);
@@ -453,7 +439,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
             .take()
             .ok_or(ProtocolError::StaleGeneration)?;
         app.io.retire();
-        drop(app.held.take());
         self.accept.client_closed();
         let loss = self.core.detach(app.client, cause.classification())?;
         self.report.closed = self.report.closed.saturating_add(1);
@@ -569,51 +554,37 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
         if app.io.queued_frames() != 0 {
             return Ok(false);
         }
-        if app.held.is_none() {
-            if !self.core.client_output_ready(app.client)? {
-                return Ok(false);
-            }
-            let mut bytes = match buffer(self.limits.frame_bytes) {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    self.stop(index, CloseCause::Fault(e.into()), observe)?;
-                    return Ok(true);
-                }
+        let queued = (|| {
+            let Some(len) = self.core.next_client_output_len(app.client)? else {
+                return Ok(None);
             };
-            let prepared = match self.core.prepare_client(app.client, &mut bytes) {
-                Ok(Some(p)) => p,
-                Ok(None) => return Ok(false),
-                Err(e) => {
-                    self.stop(index, CloseCause::Fault(e.into()), observe)?;
-                    return Ok(true);
-                }
-            };
-            let effect = prepared.effect;
-            let len = prepared.bytes.len();
-            bytes.truncate(len);
-            app.held = Some((OwnedFrame::new(bytes), effect));
-        }
-        let (frame, effect) = app.held.take().ok_or(ProtocolError::NotReady)?;
-        if let Err(e) = self.core.can_queue(effect) {
-            self.core.reject_prepared(effect)?;
-            drop(frame);
-            if e == ProtocolError::Closed {
-                return Ok(true);
+            if len > self.limits.frame_bytes {
+                return Err(ProtocolError::Capacity);
             }
-            self.stop(index, CloseCause::Fault(e.into()), observe)?;
-            return Ok(true);
-        }
-        match app.io.enqueue_owned(frame, effect, Class::Ordinary) {
-            Ok(()) => {
+            app.io.reserve(len, Class::Ordinary)?;
+            let mut frame = FrameBuffer::zeroed(len, 0)?;
+            let effect = self
+                .core
+                .prepare_client(app.client, frame.bytes_mut())?
+                .ok_or(ProtocolError::NotReady)?
+                .effect;
+            if let Err(reason) = self.core.can_queue(effect) {
+                self.core.reject_prepared(effect)?;
+                return Err(reason);
+            }
+            app.io
+                .enqueue_owned(frame.freeze(), effect, Class::Ordinary)
+                .map_err(|rejected| rejected.reason)?;
+            Ok(Some(effect))
+        })();
+        match queued {
+            Ok(Some(effect)) => {
                 self.core.queued(effect)?;
                 observe(Event::Queued(effect));
                 Ok(true)
             }
-            Err(rejected) => {
-                app.held = Some(rejected.value);
-                // One original empty MQ frame budget was preconfigured; repeated
-                // capacity refusal is an explicit source policy, never a fake ACK.
-                let e = rejected.reason;
+            Ok(None) => Ok(false),
+            Err(e) => {
                 self.stop(index, CloseCause::Fault(e.into()), observe)?;
                 Ok(true)
             }
@@ -746,14 +717,10 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
                             _ => false,
                         }))
             })
-        }) || self
-            .held
-            .as_ref()
-            .is_some_and(|h| h.effect.operation() == operation)
-            || self.pending.as_ref().is_some_and(|p| match p.action {
-                Action::Data(e) | Action::RetiredData(e) => e.operation() == operation,
-                _ => false,
-            })
+        }) || self.pending.as_ref().is_some_and(|p| match p.action {
+            Action::Data(e) | Action::RetiredData(e) => e.operation() == operation,
+            _ => false,
+        })
     }
     fn retire_one(&mut self) -> Result<bool, Error> {
         let next = self
@@ -953,7 +920,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
             }
         }
         self.pending = None;
-        self.held = None;
         let count = self.core.retained_operations().count();
         for _ in 0..count {
             if let Err(e) = self.retire_one()

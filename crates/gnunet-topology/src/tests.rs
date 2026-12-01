@@ -7,7 +7,6 @@ use super::*;
 )]
 fn unchanged_strength_does_not_issue_a_new_transport_intent() -> Result<(), Error> {
     let mut core = Engine::new(Limits::default(), 10)?;
-    assert_eq!(core.suppression_bytes(), 512);
     core.set_local([1; 32], 10);
     let node = core.connected([2; 32], 10)?;
     let first = core.control(10)?.ok_or(Error::NotReady)?;

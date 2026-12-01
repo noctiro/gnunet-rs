@@ -8,8 +8,14 @@ mod io;
 #[cfg(unix)]
 pub use io::RegisteredIo;
 mod listener;
+mod slots;
+mod sources;
+mod table;
 pub use gnunet_native::network::{SocketEvents, SocketInterest};
 pub use listener::RegisteredListener;
+pub use slots::ReadySlots;
+pub use sources::FramedSources;
+pub use table::ReadySources;
 /// Actual level-ready flags, preserved independently rather than inferred from a hint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Readiness {

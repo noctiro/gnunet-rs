@@ -160,8 +160,7 @@ pub(super) async fn store_keywords(
     control: impl FnMut(UblockProgress) -> Control,
 ) -> Result<Result<PublishedUblocks, Box<UblockFailure>>, gnunet::datastore_host::Error> {
     let mut identity = Instance::new();
-    let mut wire = vec![0; 65535];
-    let mut slots = [Slot::new(&mut wire)];
+    let mut slots = [Slot::new()];
     let mut reservations = [ReservationSlot::default(); 1];
     let client = datastore_client(&mut identity, &mut slots, &mut reservations, source)?;
     Ok(Buffers::new()
@@ -194,8 +193,7 @@ pub(super) fn namespace(
         .build()?
         .block_on(async {
             let mut identity = Instance::new();
-            let mut wire = vec![0; 65535];
-            let mut slots = [Slot::new(&mut wire)];
+            let mut slots = [Slot::new()];
             let mut reservations = [ReservationSlot::default(); 1];
             let client = datastore_client(&mut identity, &mut slots, &mut reservations, source)?;
             let result = Buffers::new()

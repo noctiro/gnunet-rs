@@ -5,10 +5,13 @@ use gnunet_wire::official::{Frame, MessageHeader, message_type};
 
 /// Total fixed part of an official resolver request.
 pub const REQUEST_LEN: usize = 16;
+const HOSTNAME_TERMINATOR_LEN: usize = 1;
+const IPV4_LEN: usize = Ipv4Addr::UNSPECIFIED.octets().len();
+const IPV6_LEN: usize = Ipv6Addr::UNSPECIFIED.octets().len();
 /// Total fixed part of a response, including the opaque ID; also END size.
 pub const RESPONSE_LEN: usize = 8;
 /// Largest hostname byte length admitted by the official C forward API.
-pub const MAX_HOSTNAME_LEN: usize = 65_518;
+pub const MAX_HOSTNAME_LEN: usize = u16::MAX as usize - REQUEST_LEN - HOSTNAME_TERMINATOR_LEN;
 
 /// Host-native local IPC address-family values, encoded in network byte order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,20 +188,31 @@ impl<'a> Request<'a> {
     pub const fn raw_direction(self) -> i32 {
         self.direction
     }
+    /// Complete forward frame length, including the terminating NUL.
+    ///
+    /// # Errors
+    ///
+    /// Returns `TooLarge` if the name cannot fit the official frame.
+    pub fn forward_encoded_len(hostname_len: usize) -> Result<usize, Error> {
+        if hostname_len > MAX_HOSTNAME_LEN {
+            return Err(Error::TooLarge);
+        }
+        Ok(REQUEST_LEN + hostname_len + HOSTNAME_TERMINATOR_LEN)
+    }
+    /// Complete reverse frame length for the original address family.
+    #[must_use]
+    pub const fn reverse_encoded_len(address: IpAddr) -> usize {
+        REQUEST_LEN
+            + match address {
+                IpAddr::V4(_) => IPV4_LEN,
+                IpAddr::V6(_) => IPV6_LEN,
+            }
+    }
     /// Exact complete frame length, bounded to the BE16 framing maximum.
     pub fn encoded_len(self) -> Result<usize, Error> {
-        let payload = match self.query {
-            Query::Forward { hostname, .. } => {
-                hostname.len().checked_add(1).ok_or(Error::Overflow)?
-            }
-            Query::Reverse(IpAddr::V4(_)) => 4,
-            Query::Reverse(IpAddr::V6(_)) => 16,
-        };
-        let len = REQUEST_LEN.checked_add(payload).ok_or(Error::Overflow)?;
-        if len > u16::MAX as usize {
-            Err(Error::TooLarge)
-        } else {
-            Ok(len)
+        match self.query {
+            Query::Forward { hostname, .. } => Self::forward_encoded_len(hostname.len()),
+            Query::Reverse(address) => Ok(Self::reverse_encoded_len(address)),
         }
     }
     /// Encode after complete validation. Rejection leaves all destination bytes unchanged.

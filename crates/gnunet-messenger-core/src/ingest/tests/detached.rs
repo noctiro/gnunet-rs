@@ -4,7 +4,7 @@ use crate::{
         ArchiveHistoryCell, ArchiveOriginalCell, ArchiveOriginals, CommittedGraphPage,
         CommittedGraphPageBytes, GraphPageIdentity,
     },
-    model::{node, structural_core},
+    model::{member_auth_fixture, node, structural_core},
 };
 use core::num::NonZeroU64;
 use gnunet_identity::SecretKey;
@@ -54,6 +54,7 @@ fn detached_original_and_tombstone_verify_replays_without_retaining_them() -> Re
     let room = core.room(room_key, None)?;
     let role = SourceRole::Peer([11; 32]);
     let source = core.attach_source(room, role, padding::Decode::Absent, None)?;
+    let auth = member_auth_fixture(&mut core, room.slot, public)?;
 
     let mut originals: [SensitiveBuffer<FRAME_BYTES>; 2] =
         core::array::from_fn(|_| SensitiveBuffer::new());
@@ -81,12 +82,7 @@ fn detached_original_and_tombstone_verify_replays_without_retaining_them() -> Re
         original.timestamp = sequence;
         original.origin = NodeOrigin::from_source(source, role);
         original.complete = true;
-        original.auth = Some(Authentication {
-            owner: None,
-            session: None,
-            public,
-            peer: None,
-        });
+        original.auth = Some(auth);
         if sequence == 1 {
             original.frame = Some(OwnedBytes::copy_from(frame.expose())?.into());
         } else {
@@ -97,7 +93,7 @@ fn detached_original_and_tombstone_verify_replays_without_retaining_them() -> Re
         hashes[index] = hash;
     }
     core.rooms.get_mut(room.slot)?.sequence = 2;
-    let identity = GraphPageIdentity::new(namespace, local, room_key, NonZeroU64::MIN, 0);
+    let identity = GraphPageIdentity::new(namespace, room_key, NonZeroU64::MIN, 0);
     let mut ordered = hashes;
     ordered.sort_unstable();
     let mut bytes = [0; 4096];
@@ -121,9 +117,8 @@ fn detached_original_and_tombstone_verify_replays_without_retaining_them() -> Re
     );
 
     let working = core.rooms.get_mut(room.slot)?;
-    working.index.retain(|_| false);
     for slot in slots {
-        working.nodes.remove(slot)?;
+        working.history.remove(slot)?;
     }
     let checkpoint = core.prepare_archive(8192)?.into_body();
     let checkpoint = Committed(&checkpoint);
@@ -177,7 +172,8 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
 {
     const ROOM: Hash = [9; 64];
     const NAMESPACE: [u8; 16] = [17; 16];
-    const KINDS: [Kind; 3] = [Kind::PEER, Kind::CONNECTION, Kind::MISS];
+    const KINDS: [Kind; 4] = [Kind::PEER, Kind::CONNECTION, Kind::INFO, Kind::MISS];
+    const ROWS: usize = KINDS.len() + 1;
     let local = EddsaPrivateKey::from_seed([15; 32]).public_key();
     let signer = EddsaPrivateKey::from_seed([42; 32]);
     let peer = *signer.public_key().as_bytes();
@@ -191,14 +187,17 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
     let source = core.attach_source(room, SourceRole::Peer(peer), padding::Decode::Absent, None)?;
     let relay_source =
         core.attach_source(room, SourceRole::Peer(relay), padding::Decode::Absent, None)?;
-    let mut frames = [[0; FRAME_BYTES]; 4];
-    let mut lengths = [0; 4];
-    let mut hashes = [ZERO; 4];
+    let mut frames = [[0; FRAME_BYTES]; ROWS];
+    let mut lengths = [0; ROWS];
+    let mut hashes = [ZERO; ROWS];
     let controls = [
         Body::Peer { peer: &peer },
         Body::Connection {
             amount: 1,
             flags: 0,
+        },
+        Body::Info {
+            version: wire::VERSION,
         },
         Body::Miss { peer: &peer },
         Body::Peer { peer: &relay },
@@ -225,14 +224,17 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
             padding::Encode::Absent,
             &mut frames[index],
         )?;
-        previous =
+        let hash =
             core.receive_borrowed(ingress, META, LAYOUT, &frames[index][..lengths[index]])?;
-        hashes[index] = previous;
+        hashes[index] = hash;
+        if body.kind() != Kind::INFO {
+            previous = hash;
+        }
         core.advance(room, 10)?;
         let row = core.rooms.get(room.slot)?;
         assert_eq!(
             row.current_peer_announcement(&peer, &hashes[0]),
-            (index < 2).then_some(NonZeroU64::MIN)
+            (index < 3).then_some(NonZeroU64::MIN)
         );
         let mut before = None;
         while let Some(event) = core.pop_event() {
@@ -250,12 +252,13 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
     assert!(core.service_peer_candidates(room)?.eq([&relay]));
 
     let limits = core.limits;
-    let identity = GraphPageIdentity::new(NAMESPACE, local, ROOM, NonZeroU64::MIN, 0);
-    let mut ordered = [hashes[0], hashes[1], hashes[2]];
+    let identity = GraphPageIdentity::new(NAMESPACE, ROOM, NonZeroU64::MIN, 0);
+    let [peer_hash, connection, info, miss, relay_hash] = hashes;
+    let mut ordered = [peer_hash, connection, info, miss];
     ordered.sort_unstable();
     let mut page_bytes = [0; 4096];
     let mut image = [0; 8192];
-    let mut cells = [const { ArchiveOriginalCell::EMPTY }; 4];
+    let mut cells = [const { ArchiveOriginalCell::EMPTY }; ROWS];
     let mut originals = ArchiveOriginals::new(&mut cells);
     let plan = core.begin_graph_detachment(room, &ordered)?;
     let page =
@@ -269,7 +272,7 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
     })?;
     plan.settle(&originals)?;
     let page = Committed(page.expose());
-    let mut page_index = [ArchiveHistoryCell::EMPTY; 3];
+    let mut page_index = [ArchiveHistoryCell::EMPTY; KINDS.len()];
     let pages = [CommittedGraphPage::open(
         &page,
         identity,
@@ -288,17 +291,27 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
     };
     let mut after = 0;
     let charged = core.charged_bytes();
+    let page_end = KINDS.len() as u64;
     for (index, kind) in KINDS.into_iter().enumerate() {
         let original = history
-            .next_applied_original(after, 3, |original| Ok(!original.requested))?
+            .next_applied_original(after, page_end, |original| Ok(!original.requested))?
             .ok_or(Fault::NotFound)?;
         assert_eq!(original.original.kind(), kind);
         assert_eq!(*original.original.hash(), hashes[index]);
         let raw = &mut frames[index][..lengths[index]];
         assert_eq!(original.original.bytes(), &*raw);
         after = original.sequence.get();
+        let ingress = if kind == Kind::INFO {
+            assert!(matches!(
+                core.receive_borrowed_with_history(relay_source, meta, LAYOUT, raw, history),
+                Err(Error::Protocol(Fault::Authentication))
+            ));
+            source
+        } else {
+            relay_source
+        };
         assert_eq!(
-            core.receive_borrowed_with_history(relay_source, meta, LAYOUT, raw, history)?,
+            core.receive_borrowed_with_history(ingress, meta, LAYOUT, raw, history)?,
             hashes[index]
         );
         let wrong = OriginalLayout {
@@ -306,7 +319,7 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
             ..LAYOUT
         };
         assert!(matches!(
-            core.receive_borrowed_with_history(relay_source, meta, wrong, raw, history),
+            core.receive_borrowed_with_history(ingress, meta, wrong, raw, history),
             Err(Error::Protocol(Fault::Authentication))
         ));
         raw[SIGNATURE_LEN - 1] ^= 1;
@@ -315,7 +328,7 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
             hashes[index]
         );
         assert!(
-            core.receive_borrowed_with_history(relay_source, meta, LAYOUT, raw, history)
+            core.receive_borrowed_with_history(ingress, meta, LAYOUT, raw, history)
                 .is_err()
         );
         assert!(matches!(
@@ -325,23 +338,23 @@ fn detached_peer_controls_keep_the_original_signer_without_reapplying_routes() -
     }
     assert!(
         history
-            .next_applied_original(after, 3, |original| Ok(!original.requested))?
+            .next_applied_original(after, page_end, |original| Ok(!original.requested))?
             .is_none()
     );
     assert_eq!(
         *history
-            .next_applied_original(after, 4, |original| Ok(!original.requested))?
+            .next_applied_original(after, ROWS as u64, |original| Ok(!original.requested))?
             .ok_or(Fault::NotFound)?
             .original
             .hash(),
-        hashes[3]
+        relay_hash
     );
     assert!(core.service_peer_candidates(room)?.eq([&relay]));
     let row = core.rooms.get(room.slot)?;
     assert_eq!(row.current_peer_announcement(&peer, &hashes[0]), None);
     assert_eq!(
-        row.current_peer_announcement(&relay, &hashes[3]),
-        NonZeroU64::new(4)
+        row.current_peer_announcement(&relay, &relay_hash),
+        NonZeroU64::new(ROWS as u64)
     );
     assert_eq!(core.charged_bytes(), charged);
     assert!(core.pop_event().is_none());

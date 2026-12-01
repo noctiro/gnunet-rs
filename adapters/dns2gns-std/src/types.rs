@@ -231,7 +231,7 @@ pub struct DatagramErrors {
 pub struct Report {
     /// The two original bind attempts, in IPv4/IPv6 order.
     pub bindings: [Binding; 2],
-    /// Actual received datagrams admitted into bounded request slots.
+    /// Actual datagrams accepted from the listeners for request processing.
     pub received: u64,
     /// Actual complete UDP replies sent.
     pub sent: u64,

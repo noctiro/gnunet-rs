@@ -1,15 +1,15 @@
 //! Bounded gateway construction retaining original owners on every refusal.
 use super::{
-    Error, Gateway, GatewayLimits, GatewayReport, PacketSource, RejectedGateway, ResolveMap,
-    Server, Span, UPSTREAM_SOCKETS, Upstream,
+    Error, Gateway, GatewayLimits, GatewayReport, PacketSource, RejectedGateway, Requests,
+    ResolverJobs, Server, Upstream,
 };
 use crate::core;
 use gnunet_types::Error as Fault;
 use tokio::time::Instant;
 
 struct Parts<'id> {
-    maps: Vec<Option<ResolveMap<'id>>>,
-    spans: Vec<Option<Span<'id>>>,
+    jobs: ResolverJobs<'id>,
+    requests: Requests<'id>,
 }
 impl<'id> Gateway<'id> {
     /// Adopt one original application flow into the existing service. Drive the
@@ -65,8 +65,9 @@ impl<'id> Gateway<'id> {
         }
         Self::with_upstream(server, packets, stub, limits)
     }
-    /// Adopt the original configured upstream, including sockets reserved before
-    /// capture opened. A mismatched capture exemption refuses construction.
+    /// Adopt a configured upstream with no live requests, including sockets
+    /// reserved before capture opened. A mismatched capture exemption refuses
+    /// construction.
     #[expect(
         clippy::result_large_err,
         reason = "Rejected construction retains original native owners for explicit retirement"
@@ -86,11 +87,12 @@ impl<'id> Gateway<'id> {
             });
         }
         let prepared = (|| -> Result<Parts<'id>, Error> {
+            let slot_count = stub.slot_count();
             if !packets.initialized()
                 || !packets.matches_upstream(&stub)
-                || stub.slot_count() != limits.resolver_sockets
+                || slot_count != limits.resolver_sockets
                 || stub.is_stopped()
-                || !(1..=UPSTREAM_SOCKETS).contains(&limits.resolver_sockets)
+                || stub.pending_requests() != 0
                 || limits.request_lifetime.is_zero()
                 || limits.request_hard_lifetime < limits.request_lifetime
             {
@@ -103,18 +105,12 @@ impl<'id> Gateway<'id> {
                 }
             }
             let count = server.engine().request_capacity();
-            let mut maps = Vec::new();
-            maps.try_reserve_exact(UPSTREAM_SOCKETS)
-                .map_err(|_| Fault::Capacity)?;
-            maps.resize_with(UPSTREAM_SOCKETS, || None);
-            let mut spans = Vec::new();
-            spans
-                .try_reserve_exact(count)
-                .map_err(|_| Fault::Capacity)?;
-            spans.resize_with(count, || None);
-            Ok(Parts { maps, spans })
+            Ok(Parts {
+                jobs: ResolverJobs::new(slot_count)?,
+                requests: Requests::new(count)?,
+            })
         })();
-        let Parts { maps, spans } = match prepared {
+        let Parts { jobs, requests } = match prepared {
             Ok(p) => p,
             Err(error) => {
                 return Err(RejectedGateway {
@@ -141,11 +137,10 @@ impl<'id> Gateway<'id> {
             packets,
             source,
             stub,
-            maps,
-            spans,
+            jobs,
+            requests,
             limits,
             held_input: None,
-            cursor: 0,
             class: 0,
             closing: false,
             source_done: false,

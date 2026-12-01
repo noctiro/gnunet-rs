@@ -73,13 +73,12 @@ pub struct ReadFile {
     /// Generic caller writers make no filesystem observation and return None.
     pub directory_sync: Option<crate::DirectorySync>,
 }
-/// Reusable bounded host buffers. There is no per-block allocation or whole-file
-/// copy. Directory record carry grows only when its actual parser requests it.
+/// Reusable host workspace. Allocate one block buffer and the required CHK
+/// frontier on demand, then reuse them across blocks. Directory parsing owns
+/// separate record and metadata scratch only when needed.
 pub struct Buffers {
     pub(crate) keys: Vec<BlockKey>,
-    pub(crate) plain: Vec<u8>,
-    pub(crate) encoded: Vec<u8>,
-    pub(crate) index: Vec<u8>,
+    pub(crate) block: Vec<u8>,
     pub(crate) record: Vec<u8>,
     pub(crate) metadata_plain: Vec<u8>,
 }
@@ -89,26 +88,36 @@ impl Default for Buffers {
     }
 }
 impl Buffers {
-    /// Allocate reusable protocol-sized block buffers, with a small record arena.
+    /// Create an empty workspace without allocating.
     #[must_use]
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             keys: Vec::new(),
-            plain: vec![0; BLOCK_BYTES],
-            encoded: vec![0; BLOCK_BYTES + TAG_BYTES],
-            index: vec![0; BLOCK_BYTES],
-            record: vec![0; 4096],
+            block: Vec::new(),
+            record: Vec::new(),
             metadata_plain: Vec::new(),
         }
     }
-    pub(crate) fn prepare(&mut self, content: Content, limits: Limits) -> Result<()> {
-        let layout = Layout::new(content.size);
-        if content.size > limits.max_file_bytes
-            || layout.encoded_tree_bytes() > limits.max_encoded_bytes
-        {
+    pub(crate) fn prepare(&mut self, size: u64, limits: Limits) -> Result<()> {
+        let layout = Layout::new(size);
+        if size > limits.max_file_bytes || layout.encoded_tree_bytes() > limits.max_encoded_bytes {
             return Err(Error::Limit);
         }
-        crate::resize(&mut self.keys, layout.required_keys(), BlockKey::default())?;
+        self.reserve_layout(layout)
+    }
+
+    pub(crate) fn reserve_layout(&mut self, layout: Layout) -> Result<()> {
+        let keys = self.keys.len().max(layout.required_keys());
+        crate::resize(&mut self.keys, keys, BlockKey::default())?;
+        let bytes = layout.size().min(BLOCK_BYTES as u64) as usize + TAG_BYTES;
+        let bytes = self.block.len().max(bytes);
+        crate::resize(&mut self.block, bytes, 0)
+    }
+
+    pub(crate) fn prepare_record(&mut self) -> Result<()> {
+        if self.record.is_empty() {
+            crate::resize(&mut self.record, 4096, 0)?;
+        }
         Ok(())
     }
     /// Stream exactly size bytes into real data/index blocks and retain each in
@@ -155,14 +164,7 @@ impl Buffers {
         mut control: impl FnMut(Progress) -> Control,
         mut emit: impl FnMut(EncodedNode<'_>) -> Result<()>,
     ) -> Result<(Content, Progress)> {
-        self.prepare(
-            Content {
-                key: [0; 64],
-                query: [0; 64],
-                size,
-            },
-            limits,
-        )?;
+        self.prepare(size, limits)?;
         let mut encoder = FileEncoder::new(size, &mut self.keys)?;
         let mut progress = Progress::default();
         while let Some(node) = encoder.next() {
@@ -171,10 +173,10 @@ impl Buffers {
             }
             let encoded = if node.level() == 0 {
                 let length = node.plaintext_bytes();
-                input.read_exact(&mut self.plain[..length])?;
-                encoder.push_data(&self.plain[..length], &mut self.encoded)?
+                input.read_exact(&mut self.block[..length])?;
+                encoder.push_data_in_place(&mut self.block)?
             } else {
-                encoder.emit_index(&mut self.index, &mut self.encoded)?
+                encoder.emit_index(&mut self.block)?
             };
             let length = encoded.block().bytes().len();
             emit(encoded)?;
@@ -209,16 +211,16 @@ impl Buffers {
         limits: Limits,
         mut control: impl FnMut(Progress) -> Control,
     ) -> Result<ReadFile> {
-        self.prepare(content, limits)?;
+        self.prepare(content.size, limits)?;
         let mut reader = FileReader::new(content, &mut self.keys)?;
         let mut progress = Progress::default();
         while let Some(request) = reader.next() {
             if control(progress) == Control::Cancel {
                 return Err(Error::Cancelled);
             }
-            let length = source.read_block(request, &mut self.encoded)?;
-            let ciphertext = self.encoded.get(..length).ok_or(Error::Corrupt)?;
-            if let Some(chunk) = reader.open_next(ciphertext, &mut self.plain)? {
+            let length = source.read_block(request, &mut self.block)?;
+            let ciphertext = self.block.get_mut(..length).ok_or(Error::Corrupt)?;
+            if let Some(chunk) = reader.open_next_in_place(ciphertext)? {
                 output.write_all(chunk.bytes())?;
                 progress.plaintext_bytes += chunk.bytes().len() as u64;
             }

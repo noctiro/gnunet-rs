@@ -12,10 +12,12 @@ use gnunet_datastore::{
     Config,
     backend::{Backend, Failure},
 };
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, SocketEvent},
     clock::RuntimeClock,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep, ReceiveStorage},
+    readiness::ReadySlots,
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as ProtocolError;
@@ -26,7 +28,7 @@ use std::{
     io,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
@@ -199,23 +201,25 @@ enum PendingKind {
 }
 struct Peer {
     serial: u64,
+    // A closed socket has no framing owner. The row remains until its final
+    // command settles and its worker binding is detached.
     framed: Option<Framed<u64>>,
     pending: Option<(PendingKind, Pending)>,
     attached: bool,
-    closing: bool,
+    wake: Waker,
 }
 // Peer fields are dropped before Worker. Its only command senders are either
 // retained here or in Worker, so Drop cannot leave a hidden producer alive.
 /// Bounded native socket owners and their original dedicated backend worker.
 pub struct Server {
-    peers: Vec<Option<Peer>>,
+    peers: PackedSlots<Peer>,
+    ready: ReadySlots,
     worker: Worker,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
     accept: AcceptState,
     serial: u64,
-    cursor: usize,
     listener_cursor: usize,
     class_cursor: u8,
     shutting_down: bool,
@@ -245,11 +249,10 @@ impl Server {
         limits
             .validate()
             .map_err(|error| Arc::new(Error::Protocol(error)))?;
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Arc::new(Error::Protocol(ProtocolError::Capacity)))?;
-        peers.resize_with(limits.clients, || None);
+        let peers =
+            PackedSlots::new(limits.clients).map_err(|error| Arc::new(Error::Protocol(error)))?;
+        let ready =
+            ReadySlots::new(limits.clients).map_err(|error| Arc::new(Error::Protocol(error)))?;
         let worker = Worker::start(backend, config, limits, clock).await?;
         let shutdown_mode = options.shutdown;
         let next_tick = Instant::now()
@@ -257,13 +260,13 @@ impl Server {
             .ok_or_else(|| Arc::new(Error::Protocol(ProtocolError::Overflow)))?;
         Ok(Self {
             peers,
+            ready,
             worker,
             limits,
             options,
             unix,
             accept: AcceptState::default(),
             serial: 0,
-            cursor: 0,
             listener_cursor: 0,
             class_cursor: 0,
             shutting_down: false,
@@ -285,6 +288,11 @@ impl Server {
     /// now; Soft drains original jobs/replies before closing. Both retain the
     /// worker and its original accepted operations until actual settlement.
     pub fn request_shutdown(&mut self, mode: ShutdownMode) {
+        if !self.shutting_down || self.shutdown_mode != mode {
+            // Idle sockets and pending commands must see a local shutdown
+            // transition even when neither the reactor nor worker wakes them.
+            self.ready.schedule_all();
+        }
         self.shutting_down = true;
         self.shutdown_mode = mode;
     }
@@ -297,59 +305,46 @@ impl Server {
         }
         observe(Event::Fault { client, cause });
     }
-    fn close_wire(&mut self, index: usize, observe: &mut impl FnMut(Event)) {
-        if let Some(peer) = &mut self.peers[index] {
-            if let Some(mut framed) = peer.framed.take() {
-                framed.retire();
-                self.accept.client_closed();
-                self.report.closed = self.report.closed.saturating_add(1);
-                observe(Event::ClientClosed(peer.serial));
-            }
-            peer.closing = true;
+    fn close_wire(&mut self, slot: PackedSlot, observe: &mut impl FnMut(Event)) {
+        if let Some(peer) = self.peers.get_mut(slot)
+            && let Some(mut framed) = peer.framed.take()
+        {
+            framed.retire();
+            self.accept.client_closed();
+            self.report.closed = self.report.closed.saturating_add(1);
+            observe(Event::ClientClosed(peer.serial));
         }
+    }
+    fn remove_peer(&mut self, slot: PackedSlot) {
+        self.ready.remove(slot.offset());
+        self.peers.remove_retaining_initial_capacity(slot);
+        self.peers.reclaim_sparse_capacity();
     }
     fn poll_peer(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event),
     ) -> Poll<()> {
-        if self.peers[index].is_none() {
-            return Poll::Pending;
-        }
         if self.shutting_down && self.shutdown_mode == ShutdownMode::Immediate {
-            self.close_wire(index, observe);
+            self.close_wire(slot, observe);
         }
-        let ready = {
-            let peer = self.peers[index].as_mut().ok_or(());
-            match peer {
-                Ok(peer) => peer.pending.as_mut().map(|(_, job)| job.poll(cx)),
-                Err(()) => None,
-            }
-        };
-        if let Some(Poll::Ready(answer)) = ready {
-            let Some(peer) = self.peers[index].as_mut() else {
-                return Poll::Ready(());
+        let ready = self.peers.get_mut(slot).and_then(|peer| {
+            let (kind, job) = peer.pending.as_mut()?;
+            let Poll::Ready(answer) = job.poll(cx) else {
+                return None;
             };
-            let serial = peer.serial;
-            let Some((kind, _)) = peer.pending.take() else {
-                self.fault(
-                    Some(serial),
-                    Arc::new(Error::Protocol(ProtocolError::Stale)),
-                    observe,
-                );
-                self.close_wire(index, observe);
-                return Poll::Ready(());
-            };
+            let kind = *kind;
+            peer.pending = None;
+            Some((peer.serial, kind, answer))
+        });
+        if let Some((serial, kind, answer)) = ready {
             match answer {
                 Err(error) => {
                     self.fault(Some(serial), error, observe);
-                    self.close_wire(index, observe);
-                    if matches!(kind, PendingKind::Attach | PendingKind::Detach) {
-                        self.peers[index] = None;
-                    } else if let Some(peer) = &mut self.peers[index] {
-                        peer.attached = false;
-                    }
+                    self.close_wire(slot, observe);
+                    // A lost worker response cannot leave a runnable binding.
+                    self.remove_peer(slot);
                 }
                 Ok(answer) => {
                     if let Some(error) = answer.diagnostic {
@@ -358,24 +353,24 @@ impl Server {
                     match answer.action {
                         Err(error) => {
                             self.fault(Some(serial), error, observe);
-                            self.close_wire(index, observe);
+                            self.close_wire(slot, observe);
                             if matches!(kind, PendingKind::Attach | PendingKind::Detach) {
                                 if matches!(kind, PendingKind::Detach) {
                                     self.request_shutdown(ShutdownMode::Immediate);
                                 }
-                                self.peers[index] = None;
+                                self.remove_peer(slot);
                             }
                         }
                         Ok(Action::Attached) => {
-                            if let Some(peer) = &mut self.peers[index] {
+                            if let Some(peer) = self.peers.get_mut(slot) {
                                 peer.attached = true;
                             }
                         }
                         Ok(Action::Detached) => {
-                            self.peers[index] = None;
+                            self.remove_peer(slot);
                         }
                         Ok(Action::Reply(frame)) => {
-                            if let Some(peer) = &mut self.peers[index]
+                            if let Some(peer) = self.peers.get_mut(slot)
                                 && let Some(framed) = &mut peer.framed
                             {
                                 match framed.enqueue_owned(frame, serial, Class::Ordinary) {
@@ -388,7 +383,7 @@ impl Server {
                                             Arc::new(Error::Protocol(rejected.reason)),
                                             observe,
                                         );
-                                        self.close_wire(index, observe);
+                                        self.close_wire(slot, observe);
                                     }
                                 }
                             }
@@ -400,39 +395,35 @@ impl Server {
                                 Arc::new(Error::Protocol(ProtocolError::Stale)),
                                 observe,
                             );
-                            self.close_wire(index, observe);
+                            self.close_wire(slot, observe);
                         }
                     }
                 }
             }
             return Poll::Ready(());
         }
-        let Some(peer) = self.peers[index].as_mut() else {
+        let Some(peer) = self.peers.get_mut(slot) else {
             return Poll::Pending;
         };
-        if peer.closing {
+        let Some(framed) = &mut peer.framed else {
             if peer.pending.is_some() {
                 return Poll::Pending;
             }
             if !peer.attached {
-                self.peers[index] = None;
+                self.remove_peer(slot);
                 return Poll::Ready(());
             }
             let serial = peer.serial;
             match self.worker.submit(Command::Detach(serial)) {
                 Ok(job) => {
                     peer.pending = Some((PendingKind::Detach, job));
-                    cx.waker().wake_by_ref();
                 }
                 Err(error) => {
                     self.fault(Some(serial), error, observe);
-                    self.peers[index] = None;
+                    self.remove_peer(slot);
                 }
             }
             return Poll::Ready(());
-        }
-        let Some(framed) = &mut peer.framed else {
-            return Poll::Pending;
         };
         match framed.poll_write(cx) {
             Poll::Ready(Ok(progress)) => {
@@ -445,24 +436,24 @@ impl Server {
             Poll::Ready(Err(error)) => {
                 let serial = peer.serial;
                 self.fault(Some(serial), Arc::new(Error::Io(error)), observe);
-                self.close_wire(index, observe);
+                self.close_wire(slot, observe);
                 return Poll::Ready(());
             }
             Poll::Pending => {}
         }
         if self.shutting_down && peer.pending.is_none() && framed.queued_frames() == 0 {
-            self.close_wire(index, observe);
+            self.close_wire(slot, observe);
             return Poll::Ready(());
         }
         if peer.pending.is_none()
             && peer.attached
             && !self.shutting_down
             && framed.queued_frames() == 0
-            && framed.frame().is_some()
+            && let Some(frame) = framed.frame()
         {
-            let required = framed
-                .frame()
-                .and_then(|frame| Request::decode(frame).ok())
+            let length = frame.len();
+            let required = Request::decode(frame)
+                .ok()
                 .map(gnunet_datastore::required_output)
                 .unwrap_or(0);
             if required > 0
@@ -470,18 +461,16 @@ impl Server {
             {
                 let serial = peer.serial;
                 self.fault(Some(serial), Arc::new(Error::Protocol(error)), observe);
-                self.close_wire(index, observe);
+                self.close_wire(slot, observe);
                 return Poll::Ready(());
             }
-            let Some(frame) = framed.frame() else {
-                return Poll::Pending;
-            };
-            let request = match OwnedFrame::copy_from(frame) {
-                Ok(frame) => frame,
+            let request = match framed.try_retain_frame(length, |_| Ok(())) {
+                Ok(Some((frame, ()))) => frame,
+                Ok(None) => return Poll::Pending,
                 Err(error) => {
                     let serial = peer.serial;
                     self.fault(Some(serial), Arc::new(Error::Protocol(error)), observe);
-                    self.close_wire(index, observe);
+                    self.close_wire(slot, observe);
                     return Poll::Ready(());
                 }
             };
@@ -492,14 +481,12 @@ impl Server {
             }) {
                 Ok(job) => {
                     peer.pending = Some((PendingKind::Request, job));
-                    framed.release_frame();
                     self.report.requests = self.report.requests.saturating_add(1);
-                    cx.waker().wake_by_ref();
                 }
                 Err(error) => {
                     let serial = peer.serial;
                     self.fault(Some(serial), error, observe);
-                    self.close_wire(index, observe);
+                    self.close_wire(slot, observe);
                 }
             }
             return Poll::Ready(());
@@ -511,16 +498,61 @@ impl Server {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(ReadStep::Progress { .. })) => Poll::Ready(()),
             Poll::Ready(Ok(ReadStep::Eof)) => {
-                self.close_wire(index, observe);
+                self.close_wire(slot, observe);
                 Poll::Ready(())
             }
             Poll::Ready(Err(error)) => {
                 let serial = peer.serial;
                 self.fault(Some(serial), Arc::new(Error::Io(error)), observe);
-                self.close_wire(index, observe);
+                self.close_wire(slot, observe);
                 Poll::Ready(())
             }
         }
+    }
+    fn poll_clients(&mut self, cx: &mut Context<'_>, observe: &mut impl FnMut(Event)) -> Poll<()> {
+        if self.peers.is_empty() {
+            return Poll::Pending;
+        }
+        self.ready.begin(cx.waker());
+        while let Some(slot) = self.ready.pop().and_then(PackedSlot::from_offset) {
+            let Some(peer) = self.peers.get(slot) else {
+                continue;
+            };
+            let wake = peer.wake.clone();
+            if self
+                .poll_peer(&mut Context::from_waker(&wake), slot, observe)
+                .is_ready()
+            {
+                self.ready.schedule(slot.offset());
+                return Poll::Ready(());
+            }
+        }
+        if self.ready.is_pending() {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+    fn attach(&mut self, serial: u64, framed: Framed<u64>) -> Result<(), Arc<Error>> {
+        let slot = self
+            .peers
+            .reserve_slot()
+            .map_err(|error| Arc::new(Error::Protocol(error)))?;
+        self.ready
+            .reserve(slot.offset())
+            .map_err(|error| Arc::new(Error::Protocol(error)))?;
+        let pending = self.worker.submit(Command::Attach(serial))?;
+        self.peers
+            .insert_reserved_with(|slot| {
+                Ok(Peer {
+                    serial,
+                    framed: Some(framed),
+                    pending: Some((PendingKind::Attach, pending)),
+                    attached: false,
+                    wake: self.ready.install(slot.offset())?,
+                })
+            })
+            .map_err(|error| Arc::new(Error::Protocol(error)))?;
+        Ok(())
     }
     fn poll_accept(
         &mut self,
@@ -528,12 +560,9 @@ impl Server {
         listeners: &[Listener<'_>],
         observe: &mut impl FnMut(Event),
     ) -> Poll<Progress> {
-        if self.shutting_down || !self.accept.ready() {
+        if self.shutting_down || !self.accept.ready() || self.peers.is_full() {
             return Poll::Pending;
         }
-        let Some(slot) = self.peers.iter().position(Option::is_none) else {
-            return Poll::Pending;
-        };
         for offset in 0..listeners.len() {
             let index = (self.listener_cursor + offset) % listeners.len();
             match listeners[index].poll_canonical_connection(cx) {
@@ -574,32 +603,24 @@ impl Server {
                         self.request_shutdown(ShutdownMode::Immediate);
                         return Poll::Ready(Progress::Activity);
                     };
-                    let framed = match Framed::new(connection, self.limits.framing()) {
+                    let framed = match Framed::with_receive_storage(
+                        connection,
+                        self.limits.framing(),
+                        ReceiveStorage::TransferLarge,
+                    ) {
                         Ok(framed) => framed,
                         Err(error) => {
                             self.fault(None, Arc::new(Error::Protocol(error)), observe);
                             return Poll::Ready(Progress::Activity);
                         }
                     };
-                    let pending = match self.worker.submit(Command::Attach(serial)) {
-                        Ok(pending) => pending,
-                        Err(error) => {
-                            drop(framed);
-                            self.fault(None, error, observe);
-                            return Poll::Ready(Progress::Activity);
-                        }
-                    };
+                    if let Err(error) = self.attach(serial, framed) {
+                        self.fault(None, error, observe);
+                        return Poll::Ready(Progress::Activity);
+                    }
                     self.serial = serial;
-                    self.peers[slot] = Some(Peer {
-                        serial,
-                        framed: Some(framed),
-                        pending: Some((PendingKind::Attach, pending)),
-                        attached: false,
-                        closing: false,
-                    });
                     self.report.accepted = self.report.accepted.saturating_add(1);
                     self.listener_cursor = (index + 1) % listeners.len();
-                    cx.waker().wake_by_ref();
                     return Poll::Ready(Progress::Accepted);
                 }
             }
@@ -638,10 +659,7 @@ impl Server {
             }
             return Poll::Ready(());
         }
-        if self.shutting_down
-            && self.peers.iter().all(Option::is_none)
-            && self.maintenance.is_none()
-        {
+        if self.shutting_down && self.peers.is_empty() && self.maintenance.is_none() {
             if self.stop.is_none() {
                 match self.worker.submit(Command::Stop) {
                     Ok(job) => self.stop = Some(job),
@@ -713,18 +731,7 @@ impl Server {
                         Progress::Activity
                     }
                 }),
-                1 => {
-                    let mut result = Poll::Pending;
-                    for offset in 0..self.peers.len() {
-                        let index = (self.cursor + offset) % self.peers.len();
-                        if self.poll_peer(cx, index, observe).is_ready() {
-                            self.cursor = (index + 1) % self.peers.len();
-                            result = Poll::Ready(Progress::Activity);
-                            break;
-                        }
-                    }
-                    result
-                }
+                1 => self.poll_clients(cx, observe).map(|()| Progress::Activity),
                 _ => self.poll_accept(cx, listeners, observe),
             };
             if let Poll::Ready(progress) = ready {
@@ -776,7 +783,8 @@ impl Server {
 }
 impl Drop for Server {
     fn drop(&mut self) {
-        for peer in self.peers.iter_mut().flatten() {
+        self.ready.clear();
+        for peer in self.peers.values_mut() {
             if let Some(mut framed) = peer.framed.take() {
                 framed.retire();
             }

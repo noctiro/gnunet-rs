@@ -91,11 +91,18 @@ pub struct Outbound {
     /// Bytes encoded into caller storage.
     pub len: usize,
 }
-#[derive(Clone, Copy)]
-enum Kind {
-    Forward(Family),
+enum Kind<Name> {
+    Local(Local),
+    Forward { family: Family, hostname: Name },
     Reverse(IpAddr),
 }
+
+impl<Name> Kind<Name> {
+    fn is_remote(&self) -> bool {
+        !matches!(self, Self::Local(_))
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Local {
     first: IpAddr,
@@ -110,16 +117,11 @@ enum Phase {
     Cancelled,
     Finishing { reason: Completion, fallback: bool },
 }
-#[derive(Clone, Copy)]
-struct State<const N: usize> {
-    name: [u8; N],
-    name_len: usize,
-    kind: Kind,
-    local: Option<Local>,
+struct State<Name> {
+    kind: Kind<Name>,
     wire: WireId,
     phase: Phase,
     next: Option<usize>,
-    remote: bool,
     deadline: AbsoluteTime,
     // Registration can put a timeout on the ready queue before a later rollback.
     // Keep the original absolute deadline separately for queries and retries.
@@ -128,13 +130,12 @@ struct State<const N: usize> {
     received_name: bool,
     finish_sequence: u64,
 }
-#[derive(Clone, Copy)]
-struct Slot<const N: usize> {
+struct Slot<Name> {
     generation: u32,
     retired: bool,
-    state: Option<State<N>>,
+    state: Option<State<Name>>,
 }
-impl<const N: usize> Slot<N> {
+impl<Name> Slot<Name> {
     const EMPTY: Self = Self {
         generation: 0,
         retired: false,
@@ -145,7 +146,7 @@ impl<const N: usize> Slot<N> {
 /// draining and event slots. N bounds each owned forward name.
 /// No completion queue can overflow after admission.
 pub struct ResolverHandle<const R: usize, const N: usize, S: SlotStorage = InlineSlots> {
-    slots: Table<S, Slot<N>, R>,
+    slots: Table<S, Slot<S::Name<N>>, R>,
     head: Option<usize>,
     tail: Option<usize>,
     profile: FamilyProfile,
@@ -160,7 +161,7 @@ pub struct ResolverHandle<const R: usize, const N: usize, S: SlotStorage = Inlin
     continuation: Option<RequestId>,
     finish_sequence: u64,
 }
-/// Resolver owner with the same protocol logic and a heap-backed slot table.
+/// Resolver owner with heap-backed metadata and names allocated as needed.
 #[cfg(feature = "alloc")]
 pub type HeapResolverHandle<const R: usize, const N: usize> = ResolverHandle<R, N, HeapSlots>;
 
@@ -169,14 +170,23 @@ impl<const R: usize, const N: usize> ResolverHandle<R, N> {
     /// actual configuration check.
     pub fn new(profile: FamilyProfile, configured: bool) -> Result<Self, Error> {
         Self::validate_capacity()?;
-        Ok(Self::with_slots(profile, configured, [Slot::EMPTY; R]))
+        Ok(Self::with_slots(
+            profile,
+            configured,
+            [const { Slot::EMPTY }; R],
+        ))
     }
 }
 
 #[cfg(feature = "alloc")]
 impl<const R: usize, const N: usize> HeapResolverHandle<R, N> {
-    /// Allocate and initialize R slots directly on the heap. Allocation failure
-    /// returns [`Error::Capacity`]. This starts no network I/O.
+    /// Allocate R metadata slots on the heap. Forward names are allocated on
+    /// admission, and released with their request. This starts no network I/O.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Capacity`] if the metadata allocation fails or
+    /// [`Error::TooLarge`] if R exceeds the slot index space.
     pub fn new_heap(profile: FamilyProfile, configured: bool) -> Result<Self, Error> {
         Self::validate_capacity()?;
         let mut slots = alloc::vec::Vec::new();
@@ -194,7 +204,11 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         Ok(())
     }
 
-    fn with_slots(profile: FamilyProfile, configured: bool, slots: S::Entries<Slot<N>, R>) -> Self {
+    fn with_slots(
+        profile: FamilyProfile,
+        configured: bool,
+        slots: S::Entries<Slot<S::Name<N>>, R>,
+    ) -> Self {
         Self {
             slots: Table::new(slots),
             head: None,
@@ -263,16 +277,16 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
             let Some(position) = current else {
                 return;
             };
-            let Some(state) = self.slots[position].state else {
+            let Some(next) = self.slots[position].state.as_ref().map(|state| state.next) else {
                 return;
             };
             if position == index {
                 if let Some(prev) = previous {
                     if let Some(s) = self.slots[prev].state.as_mut() {
-                        s.next = state.next;
+                        s.next = next;
                     }
                 } else {
-                    self.head = state.next;
+                    self.head = next;
                 }
                 if self.tail == Some(index) {
                     self.tail = previous;
@@ -283,13 +297,14 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
                 return;
             }
             previous = Some(position);
-            current = state.next;
+            current = next;
         }
     }
     fn live_remote(&self) -> bool {
         self.slots.iter().any(|slot| {
-            slot.state
-                .is_some_and(|s| s.remote && matches!(s.phase, Phase::Queued | Phase::Submitted))
+            slot.state.as_ref().is_some_and(|s| {
+                s.kind.is_remote() && matches!(s.phase, Phase::Queued | Phase::Submitted)
+            })
         })
     }
     fn soon(now: AbsoluteTime, delay: Duration) -> AbsoluteTime {
@@ -312,23 +327,12 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
     }
     fn admit(
         &mut self,
-        kind: Kind,
-        name: &[u8],
-        local: Option<Local>,
+        kind: Kind<&[u8]>,
         timeout: Duration,
         now: AbsoluteTime,
     ) -> Result<RequestId, Error> {
         // Official relative_to_absolute treats FOREVER and finite overflow as FOREVER.
         let deadline = AbsoluteTime::from_micros(now.as_micros().saturating_add(timeout.0));
-        if name.contains(&0) {
-            return Err(Error::InvalidInput);
-        }
-        if name.len() > MAX_HOSTNAME_LEN {
-            return Err(Error::TooLarge);
-        }
-        if name.len() > N {
-            return Err(Error::Capacity);
-        }
         let index = self
             .slots
             .iter()
@@ -343,30 +347,32 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
             if !self
                 .slots
                 .iter()
-                .any(|slot| slot.state.is_some_and(|s| s.wire == candidate))
+                .any(|slot| slot.state.as_ref().is_some_and(|s| s.wire == candidate))
             {
                 selected = Some(candidate);
                 break;
             }
         }
         let wire = selected.ok_or(Error::Capacity)?;
-        let mut bytes = [0; N];
-        bytes[..name.len()].copy_from_slice(name);
-        let remote = local.is_none();
+        let remote = kind.is_remote();
+        let kind = match kind {
+            Kind::Local(local) => Kind::Local(local),
+            Kind::Forward { family, hostname } => Kind::Forward {
+                family,
+                hostname: S::retain_name::<N>(hostname)?,
+            },
+            Kind::Reverse(address) => Kind::Reverse(address),
+        };
         let phase = if remote {
             Phase::Queued
         } else {
             Phase::Local(0)
         };
         let state = State {
-            name: bytes,
-            name_len: name.len(),
             kind,
-            local,
             wire,
             phase,
             next: None,
-            remote,
             deadline,
             registered_ready: !remote || (timeout.0 == 0 && deadline.as_micros() != u64::MAX),
             order,
@@ -404,7 +410,17 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         if local.is_none() && !self.configured {
             return Err(Error::Unavailable);
         }
-        self.admit(Kind::Forward(family), hostname, local, timeout, now)
+        if hostname.contains(&0) {
+            return Err(Error::InvalidInput);
+        }
+        if hostname.len() > MAX_HOSTNAME_LEN {
+            return Err(Error::TooLarge);
+        }
+        if hostname.len() > N {
+            return Err(Error::Capacity);
+        }
+        let kind = local.map_or(Kind::Forward { family, hostname }, Kind::Local);
+        self.admit(kind, timeout, now)
     }
     /// Admit reverse numeric or resolving lookup. Configuration is required even
     /// when resolve is false; native sockaddr length validation belongs to the host.
@@ -418,18 +434,25 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         if !self.configured {
             return Err(Error::Unavailable);
         }
-        let local = (!resolve).then_some(Local {
-            first: address,
-            second: None,
-            reverse: true,
-        });
-        self.admit(Kind::Reverse(address), &[], local, timeout, now)
+        let kind = if resolve {
+            Kind::Reverse(address)
+        } else {
+            Kind::Local(Local {
+                first: address,
+                second: None,
+                reverse: true,
+            })
+        };
+        self.admit(kind, timeout, now)
     }
     /// Cancel a pending original-owner token. Sent requests remain drainable until
     /// END/error/idle close. No cancel message or callback is invented.
     pub fn request_cancel(&mut self, id: RequestId, now: AbsoluteTime) -> Result<(), Error> {
         let index = self.index(id)?;
-        let state = self.slots[index].state.ok_or(Error::StaleGeneration)?;
+        let state = self.slots[index]
+            .state
+            .as_ref()
+            .ok_or(Error::StaleGeneration)?;
         if state.phase == Phase::Cancelled {
             return Err(Error::StaleGeneration);
         }
@@ -438,7 +461,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
                 s.phase = Phase::Cancelled;
             }
         } else {
-            if state.remote {
+            if state.kind.is_remote() {
                 self.unlink(index);
             }
             self.free(index);
@@ -447,7 +470,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         Ok(())
     }
     fn ready(&self, index: usize, now: AbsoluteTime) -> Option<(AbsoluteTime, u64)> {
-        let state = self.slots[index].state?;
+        let state = self.slots[index].state.as_ref()?;
         match state.phase {
             // add_now and an in-progress synchronous callback stack are already
             // runnable. Ready tasks retain FIFO even when their admission times
@@ -491,7 +514,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         let continuation = self.continuation.and_then(|id| self.index(id).ok());
         let finishing = (0..R)
             .filter_map(|i| {
-                self.slots[i].state.and_then(|s| {
+                self.slots[i].state.as_ref().and_then(|s| {
                     matches!(s.phase, Phase::Finishing { .. }).then_some((s.finish_sequence, i))
                 })
             })
@@ -503,15 +526,17 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
                 .min_by_key(|(key, _)| *key)
                 .map(|(_, i)| i)
         })?;
-        let mut state = self.slots[index].state?;
+        let mut state = self.slots[index].state.as_ref()?;
         if matches!(state.phase, Phase::Queued | Phase::Submitted) {
             self.finish(index, Completion::Timeout);
-            state = self.slots[index].state?;
+            state = self.slots[index].state.as_ref()?;
         }
         let id = self.id(index);
         match state.phase {
             Phase::Local(cursor) => {
-                let local = state.local?;
+                let Kind::Local(local) = state.kind else {
+                    return None;
+                };
                 if cursor == 0 {
                     if let Some(s) = self.slots[index].state.as_mut() {
                         s.phase = Phase::Local(1);
@@ -630,8 +655,9 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
     #[must_use]
     pub fn terminal_callbacks_pending(&self) -> bool {
         self.slots.iter().any(|slot| {
-            slot.state
-                .is_some_and(|state| state.remote && matches!(state.phase, Phase::Finishing { .. }))
+            slot.state.as_ref().is_some_and(|state| {
+                state.kind.is_remote() && matches!(state.phase, Phase::Finishing { .. })
+            })
         })
     }
     fn epoch(&self, epoch: ConnectionEpoch) -> Result<(), Error> {
@@ -650,23 +676,28 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         output: &mut [u8],
         now: AbsoluteTime,
     ) -> Result<Outbound, Error> {
-        self.encode_head(epoch, output, Some(now))
+        self.encode_head(epoch, |_| Ok(output), Some(now))
     }
     /// Copy a head at the source's synchronous process_requests boundary. This
     /// does not dispatch unrelated due scheduler tasks before MQ admission.
-    /// The host must already own immutable output capacity/credit; callbacks
-    /// still complete before the caller invokes this continuation after END.
-    pub fn next_request_inline(
+    /// The host supplies the reserved output slice for the selected request.
+    /// Callbacks still complete before the continuation is invoked after END.
+    ///
+    /// # Errors
+    ///
+    /// Returns the connection or output error without submitting the request.
+    /// Returns `WouldBlock` when no head is ready to submit.
+    pub fn next_request_inline<'output>(
         &mut self,
         epoch: ConnectionEpoch,
-        output: &mut [u8],
+        output: impl FnOnce(RequestId) -> Result<&'output mut [u8], Error>,
     ) -> Result<Outbound, Error> {
         self.encode_head(epoch, output, None)
     }
-    fn encode_head(
+    fn encode_head<'output>(
         &mut self,
         epoch: ConnectionEpoch,
-        output: &mut [u8],
+        output: impl FnOnce(RequestId) -> Result<&'output mut [u8], Error>,
         now: Option<AbsoluteTime>,
     ) -> Result<Outbound, Error> {
         self.epoch(epoch)?;
@@ -678,15 +709,16 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         if state.phase != Phase::Queued {
             return Err(Error::WouldBlock);
         }
-        let request = match state.kind {
-            Kind::Forward(family) => {
-                Request::forward(state.wire, family, &state.name[..state.name_len])?
+        let request = match &state.kind {
+            Kind::Forward { family, hostname } => {
+                Request::forward(state.wire, *family, hostname.as_ref())?
             }
-            Kind::Reverse(address) => Request::reverse(state.wire, address),
+            Kind::Reverse(address) => Request::reverse(state.wire, *address),
+            Kind::Local(_) => return Err(Error::Stale),
         };
-        let len = request.encode(self.profile, output)?;
         let wire_id = state.wire;
         let id = self.id(index);
+        let len = request.encode(self.profile, output(id)?)?;
         if let Some(s) = self.slots[index].state.as_mut() {
             s.phase = Phase::Submitted;
         }
@@ -707,7 +739,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         self.epoch(epoch)?;
         self.connection = None;
         if let Some(head) = self.head
-            && let Some(state) = self.slots[head].state
+            && let Some(state) = self.slots[head].state.as_ref()
         {
             match state.phase {
                 Phase::Submitted => {
@@ -748,8 +780,8 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
             }
         };
         let Some(index) = self.slots.iter().position(|slot| {
-            slot.state.is_some_and(|s| {
-                s.remote
+            slot.state.as_ref().is_some_and(|s| {
+                s.kind.is_remote()
                     && s.wire == response.id()
                     && matches!(s.phase, Phase::Queued | Phase::Submitted | Phase::Cancelled)
             })
@@ -757,18 +789,16 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
             self.connection_lost(epoch, now)?;
             return Err(Error::Malformed);
         };
-        let state = self.slots[index].state.ok_or(Error::Stale)?;
+        let state = self.slots[index].state.as_ref().ok_or(Error::Stale)?;
         let id = self.id(index);
-        if state.phase != Phase::Cancelled
-            && state.deadline.as_micros() != u64::MAX
-            && now >= state.deadline
-        {
+        let cancelled = state.phase == Phase::Cancelled;
+        if !cancelled && state.deadline.as_micros() != u64::MAX && now >= state.deadline {
             self.finish(index, Completion::Timeout);
             self.connection_lost(epoch, now)?;
             return Err(Error::Deadline);
         }
         if response.is_end() {
-            if state.phase == Phase::Cancelled {
+            if cancelled {
                 self.unlink(index);
                 self.free(index);
                 self.check_idle(now);
@@ -778,7 +808,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
             return Ok(None);
         }
         let event = match state.kind {
-            Kind::Forward(_) => response.address().and_then(|address| {
+            Kind::Forward { .. } => response.address().and_then(|address| {
                 address
                     .map(|address| Event::Address {
                         request: id,
@@ -794,11 +824,12 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
                     })
                     .ok_or(Error::Malformed)
             }),
+            Kind::Local(_) => Err(Error::Stale),
         };
         let event = match event {
             Ok(value) => value,
             Err(error) => {
-                if state.phase == Phase::Cancelled {
+                if cancelled {
                     self.unlink(index);
                     self.free(index);
                 } else {
@@ -813,11 +844,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         {
             s.received_name = true;
         }
-        if state.phase == Phase::Cancelled {
-            Ok(None)
-        } else {
-            Ok(Some(event))
-        }
+        if cancelled { Ok(None) } else { Ok(Some(event)) }
     }
     /// Perform the source's 1 ms idle close when no remote requests remain live.
     /// Return the actual epoch for the host to close; even None reclaims canceled
@@ -836,6 +863,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         for index in 0..R {
             if self.slots[index]
                 .state
+                .as_ref()
                 .is_some_and(|s| s.phase == Phase::Cancelled)
             {
                 self.unlink(index);
@@ -850,13 +878,15 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
     pub fn disconnect(&mut self) -> Result<Option<ConnectionEpoch>, Error> {
         if self.slots.iter().any(|slot| {
             slot.state
-                .is_some_and(|s| s.remote && s.phase != Phase::Cancelled)
+                .as_ref()
+                .is_some_and(|s| s.kind.is_remote() && s.phase != Phase::Cancelled)
         }) {
             return Err(Error::WouldBlock);
         }
         for index in 0..R {
             if self.slots[index]
                 .state
+                .as_ref()
                 .is_some_and(|s| s.phase == Phase::Cancelled)
             {
                 self.unlink(index);
@@ -874,7 +904,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         self.slots
             .iter()
             .filter_map(|slot| {
-                slot.state.and_then(|s| match s.phase {
+                slot.state.as_ref().and_then(|s| match s.phase {
                     Phase::Local(_) | Phase::Finishing { .. } => Some(AbsoluteTime::from_micros(0)),
                     Phase::Queued | Phase::Submitted if s.registered_ready => {
                         Some(AbsoluteTime::from_micros(0))
@@ -904,7 +934,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
     pub fn callbacks_enabled(&self, id: RequestId) -> bool {
         self.index(id)
             .ok()
-            .and_then(|i| self.slots[i].state)
+            .and_then(|i| self.slots[i].state.as_ref())
             .is_some_and(|s| s.phase != Phase::Cancelled)
     }
     /// Count all reserved slots, including sent-cancel drains and pending terminal events.
@@ -918,6 +948,7 @@ impl<const R: usize, const N: usize, S: SlotStorage> ResolverHandle<R, N, S> {
         let index = self.index(id)?;
         self.slots[index]
             .state
+            .as_ref()
             .map(|s| s.deadline)
             .ok_or(Error::StaleGeneration)
     }
@@ -1041,7 +1072,7 @@ mod boundaries {
         )?;
         let index = h.index(zero)?;
         assert_eq!(
-            h.slots[index].state.ok_or(Error::Stale)?.wire,
+            h.slots[index].state.as_ref().ok_or(Error::Stale)?.wire,
             WireId::from_native(0)
         );
         h.request_cancel(zero, AbsoluteTime::from_micros(0))?;
@@ -1053,7 +1084,11 @@ mod boundaries {
             AbsoluteTime::from_micros(0),
         )?;
         assert_eq!(
-            h.slots[h.index(second)?].state.ok_or(Error::Stale)?.wire,
+            h.slots[h.index(second)?]
+                .state
+                .as_ref()
+                .ok_or(Error::Stale)?
+                .wire,
             WireId::from_native(2)
         );
         assert!(h.owns_request(first));

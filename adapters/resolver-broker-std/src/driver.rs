@@ -1,10 +1,10 @@
 //! Unique physical owner; all poll cursors survive canceled wait futures.
-use crate::{BrokerError, ClockSubscription, Context, Limits};
+use crate::{BrokerError, ClockSubscription, Context, Limits, mq::Write, shared::Callback};
 use gnunet_client::resolver_handle::ConnectionEpoch;
 use gnunet_client_host::{ConnectionAttempt, Endpoint};
-use gnunet_service_runtime::connection::Connection;
+use gnunet_service_runtime::framing::{FrameReadError, FrameReader, ReadStep};
 use gnunet_types::{AbsoluteTime, Error};
-use gnunet_wire::official::{Frame, MessageHeader, message_type};
+use gnunet_wire::official::{Frame, message_type};
 use std::{
     future::{Future, poll_fn},
     io,
@@ -12,10 +12,7 @@ use std::{
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, ReadBuf},
-    time::{Instant, Sleep},
-};
+use tokio::time::{Instant, Sleep};
 /// Actual host observations, distinct from the public DNS callbacks.
 #[derive(Clone, Copy, Debug)]
 pub enum DriverEvent {
@@ -58,7 +55,7 @@ pub struct Driver<const R: usize, const N: usize> {
     limits: Limits,
     epoch: Option<ConnectionEpoch>,
     endpoint: Option<Endpoint>,
-    stream: Option<Connection>,
+    stream: Option<FrameReader>,
     connecting: Option<ConnectionAttempt>,
     pending_native_error: Option<io::Error>,
     socket_retry: Option<AbsoluteTime>,
@@ -67,10 +64,6 @@ pub struct Driver<const R: usize, const N: usize> {
     socket_ready: bool,
     socket_backoff: u64,
     socket_round: u64,
-    output: Vec<u8>,
-    input: Vec<u8>,
-    used: usize,
-    expected: usize,
     timer: Option<Pin<Box<Sleep>>>,
     read_first: bool,
     clock_revision: u64,
@@ -78,14 +71,9 @@ pub struct Driver<const R: usize, const N: usize> {
     last_io_error: Option<io::Error>,
     last_connect_error: Option<BrokerError>,
 }
-fn buffer(size: usize) -> Result<Vec<u8>, Error> {
-    let mut data = Vec::new();
-    data.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
-    data.resize(size, 0);
-    Ok(data)
-}
 impl<const R: usize, const N: usize> Driver<R, N> {
-    pub(crate) fn build(context: Context<R, N>, limits: Limits) -> Result<Self, BrokerError> {
+    pub(crate) fn build(context: Context<R, N>) -> Result<Self, BrokerError> {
+        let limits = context.shared.limits;
         let clock_subscription = context.shared.clock.subscribe()?;
         Ok(Self {
             clock_subscription,
@@ -100,10 +88,6 @@ impl<const R: usize, const N: usize> Driver<R, N> {
             socket_ready: false,
             socket_backoff: 0,
             socket_round: 0,
-            output: buffer(limits.max_frame_bytes)?,
-            input: buffer(limits.max_frame_bytes)?,
-            used: 0,
-            expected: 4,
             timer: None,
             read_first: false,
             clock_revision: 0,
@@ -119,7 +103,7 @@ impl<const R: usize, const N: usize> Driver<R, N> {
     /// Immutable envelopes held by this actual MQ, including older timed-out
     /// requests. This is queue ownership, not proof of physical transmission.
     pub fn queued_frames(&self) -> Result<usize, BrokerError> {
-        Ok(self.context.lock()?.mq.queue.len())
+        Ok(self.context.lock()?.mq.queued())
     }
     /// Take the actual most recent physical failure, with no synthetic DNS status.
     pub fn take_io_error(&mut self) -> Option<io::Error> {
@@ -141,8 +125,6 @@ impl<const R: usize, const N: usize> Driver<R, N> {
         if let Ok(mut state) = self.context.lock() {
             state.clear_mq();
         }
-        self.used = 0;
-        self.expected = 4;
     }
     fn sync(&mut self) -> Result<(), BrokerError> {
         let epoch = { self.context.lock()?.core.connection_epoch() };
@@ -235,7 +217,7 @@ impl<const R: usize, const N: usize> Driver<R, N> {
         now: AbsoluteTime,
         observer: &mut impl FnMut(DriverEvent),
     ) -> Poll<Result<Progress, BrokerError>> {
-        let Some(stream) = self.stream.as_ref() else {
+        let Some(stream) = self.stream.as_ref().map(FrameReader::connection) else {
             return Poll::Pending;
         };
         match stream.poll_write_ready(cx) {
@@ -246,45 +228,23 @@ impl<const R: usize, const N: usize> Driver<R, N> {
             }
             Poll::Ready(Ok(())) => {}
         }
-        let copied = {
-            let state = self.context.lock()?;
-            if let Some(envelope) = state.mq.queue.front() {
-                let end = envelope
-                    .written
-                    .saturating_add(self.limits.io_chunk_bytes)
-                    .min(envelope.len);
-                let count = end - envelope.written;
-                self.output[..count].copy_from_slice(&envelope.bytes[envelope.written..end]);
-                Some((envelope.request, envelope.written, count))
-            } else {
-                None
+        let written = {
+            let mut state = self.context.lock()?;
+            // Readiness and wakeups stay outside this lock. The one bounded
+            // nonblocking write borrows the original frame and commits its cursor.
+            let written = state
+                .mq
+                .write(self.limits.io_chunk_bytes, |bytes| stream.try_write(bytes))?;
+            if matches!(written, Write::Complete) {
+                state.reconcile_credits();
             }
+            written
         };
-        let Some((id, offset, count)) = copied else {
-            return Poll::Pending;
-        };
-        match stream.try_write(&self.output[..count]) {
-            Ok(0) => Poll::Ready(self.lost(epoch, Error::Io, now, observer)),
-            Ok(n) => {
-                let mut state = self.context.lock()?;
-                let front = state.mq.queue.front_mut().ok_or(Error::NotReady)?;
-                if front.request != id || front.written != offset {
-                    return Poll::Ready(Err(Error::Stale.into()));
-                }
-                front.written += n;
-                if front.written == front.len {
-                    let envelope = state.mq.queue.pop_front().ok_or(Error::NotReady)?;
-                    state.mq.free.push(envelope.bytes);
-                    if let Some(credit) = state.credits.iter_mut().find(|credit| credit.id == id) {
-                        credit.pending_tx = false;
-                    } else {
-                        return Poll::Ready(Err(Error::Stale.into()));
-                    }
-                    state.reconcile_credits();
-                }
-                Poll::Ready(Ok(Progress::Activity))
-            }
-            Err(error)
+        match written {
+            Write::Empty => Poll::Pending,
+            Write::Closed => Poll::Ready(self.lost(epoch, Error::Io, now, observer)),
+            Write::Partial | Write::Complete => Poll::Ready(Ok(Progress::Activity)),
+            Write::Io(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
@@ -293,7 +253,7 @@ impl<const R: usize, const N: usize> Driver<R, N> {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
-            Err(error) => {
+            Write::Io(error) => {
                 self.last_io_error = Some(error);
                 Poll::Ready(self.lost(epoch, Error::Io, now, observer))
             }
@@ -309,60 +269,56 @@ impl<const R: usize, const N: usize> Driver<R, N> {
         let Some(stream) = self.stream.as_mut() else {
             return Poll::Pending;
         };
-        let end = self
-            .expected
-            .min(self.used.saturating_add(self.limits.io_chunk_bytes));
-        let mut output = ReadBuf::new(&mut self.input[self.used..end]);
-        match Pin::new(stream).poll_read(cx, &mut output) {
+        match stream.poll_read(cx) {
             Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {
+            Poll::Ready(Err(FrameReadError::Io(e))) if e.kind() == io::ErrorKind::Interrupted => {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            Poll::Ready(Err(e)) => {
-                self.last_io_error = Some(e);
+            Poll::Ready(Err(error)) => {
+                let cause = match error {
+                    FrameReadError::MalformedLength => Error::InvalidInput,
+                    FrameReadError::FrameLimit | FrameReadError::Allocation => Error::Capacity,
+                    FrameReadError::Truncated => Error::Truncated,
+                    FrameReadError::Io(error) => {
+                        self.last_io_error = Some(error);
+                        Error::Io
+                    }
+                };
+                return Poll::Ready(self.lost(epoch, cause, now, observer));
+            }
+            Poll::Ready(Ok(ReadStep::Eof)) => {
                 return Poll::Ready(self.lost(epoch, Error::Io, now, observer));
             }
-            Poll::Ready(Ok(())) => {}
-        }
-        let n = output.filled().len();
-        if n == 0 {
-            return Poll::Ready(self.lost(
-                epoch,
-                if self.used == 0 {
-                    Error::Io
-                } else {
-                    Error::Truncated
-                },
-                now,
-                observer,
-            ));
-        }
-        self.used += n;
-        if self.used == 4 {
-            let header = match MessageHeader::decode(&self.input[..4]) {
-                Ok(h) => h,
-                Err(e) => return Poll::Ready(self.lost(epoch, e, now, observer)),
-            };
-            if header.size() > self.input.len() {
-                return Poll::Ready(self.lost(epoch, Error::Capacity, now, observer));
+            Poll::Ready(Ok(ReadStep::Progress {
+                complete: false, ..
+            })) => {
+                return Poll::Ready(Ok(Progress::Activity));
             }
-            self.expected = header.size();
+            Poll::Ready(Ok(ReadStep::Progress { complete: true, .. })) => {}
         }
-        if self.used != self.expected {
-            return Poll::Ready(Ok(Progress::Activity));
-        }
-        let size = self.expected;
-        self.used = 0;
-        self.expected = 4;
-        let frame = Frame::decode(&self.input[..size])?;
+
+        let frame = Frame::decode(stream.frame().ok_or(Error::Stale)?)?;
         if frame.header().message_type() != message_type::RESOLVER_RESPONSE {
+            stream.release();
             return Poll::Ready(Ok(Progress::Activity));
         }
-        let result = { self.context.lock()?.core.receive(epoch, frame, now) };
+        let result = self
+            .context
+            .lock()?
+            .core
+            .receive(epoch, frame, now)
+            .map(|event| event.map(Callback::from));
         match result {
-            Ok(Some(event)) => self.context.publish(event)?,
+            Ok(Some(callback)) => {
+                let published = self
+                    .context
+                    .publish(callback, || stream.take_cached_frame());
+                stream.release();
+                published?;
+            }
             Ok(None) => {
+                stream.release();
                 let continuation = {
                     let mut state = self.context.lock()?;
                     if state.core.terminal_callbacks_pending() {
@@ -372,7 +328,7 @@ impl<const R: usize, const N: usize> Driver<R, N> {
                     }
                 };
                 if let Some(event) = continuation {
-                    self.context.publish(event)?;
+                    self.context.publish_local(event)?;
                 } else {
                     self.context.lock()?.pump(now);
                 }
@@ -395,7 +351,11 @@ impl<const R: usize, const N: usize> Driver<R, N> {
                 Poll::Pending => {}
                 Poll::Ready(Ok(stream)) => {
                     self.connecting = None;
-                    self.stream = Some(stream);
+                    self.stream = Some(FrameReader::new(
+                        stream,
+                        self.limits.max_frame_bytes,
+                        self.limits.io_chunk_bytes,
+                    )?);
                     self.socket_retry = None;
                     observer(DriverEvent::Connected(epoch));
                     return Poll::Ready(Ok(Progress::Activity));
@@ -487,7 +447,7 @@ impl<const R: usize, const N: usize> Driver<R, N> {
         self.sync()?;
         let event = { self.context.lock()?.core.next_event(now) };
         if let Some(event) = event {
-            self.context.publish(event)?;
+            self.context.publish_local(event)?;
             return Poll::Ready(Ok(Progress::Activity));
         }
         let idle = { self.context.lock()?.core.poll_idle_close(now) };

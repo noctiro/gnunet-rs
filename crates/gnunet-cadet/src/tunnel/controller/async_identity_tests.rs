@@ -5,9 +5,9 @@
 )]
 use super::*;
 use crate::{
-    connection::{FrameSlot, Instance, NeighborSlot, RouteSlot},
+    connection::{FrameSlot, Instance, NeighborSlot, RouteSlot, RouteStorage},
     tunnel::{
-        SkippedSlot,
+        SkippedChainSlot, SkippedSlot,
         identity_dh::{Completion, Port, Request, Source},
     },
 };
@@ -114,7 +114,13 @@ fn fixture(
     let mut an = [NeighborSlot::new(); 1];
     let mut bn = [NeighborSlot::new(); 1];
     let mut ar = [RouteSlot::<2>::new(); 1];
+    let mut ar_cid_order = [0; 1];
+    let mut ar_endpoint_order = [0; 1];
+    let mut ar_route_work = [Default::default(); 1];
     let mut br = [RouteSlot::<2>::new(); 1];
+    let mut br_cid_order = [0; 1];
+    let mut br_endpoint_order = [0; 1];
+    let mut br_route_work = [Default::default(); 1];
     let mut ao = [];
     let mut bo = [];
     let mut ab = [0; 256];
@@ -125,7 +131,12 @@ fn fixture(
         &mut ai,
         a.peer(),
         &mut an,
-        &mut ar,
+        RouteStorage::new(
+            &mut ar,
+            &mut ar_cid_order,
+            &mut ar_endpoint_order,
+            &mut ar_route_work,
+        )?,
         &mut ao,
         &mut af,
         MonoInstant(0),
@@ -135,20 +146,25 @@ fn fixture(
         &mut bi,
         b.peer(),
         &mut bn,
-        &mut br,
+        RouteStorage::new(
+            &mut br,
+            &mut br_cid_order,
+            &mut br_endpoint_order,
+            &mut br_route_work,
+        )?,
         &mut bo,
         &mut bf,
         MonoInstant(0),
         connection::Limits::default(),
     )?;
     let mut as1 = [const { SkippedSlot::new() }; 2];
-    let mut at1 = [const { SkippedSlot::new() }; 2];
+    let mut ac1 = [const { SkippedChainSlot::new() }; 2];
     let mut as2 = [const { SkippedSlot::new() }; 2];
-    let mut at2 = [const { SkippedSlot::new() }; 2];
+    let mut ac2 = [const { SkippedChainSlot::new() }; 2];
     let mut bs1 = [const { SkippedSlot::new() }; 2];
-    let mut bt1 = [const { SkippedSlot::new() }; 2];
+    let mut bc1 = [const { SkippedChainSlot::new() }; 2];
     let mut bs2 = [const { SkippedSlot::new() }; 2];
-    let mut bt2 = [const { SkippedSlot::new() }; 2];
+    let mut bc2 = [const { SkippedChainSlot::new() }; 2];
     let limits = Limits {
         crypto: CryptoLimits {
             plaintext_bytes: 256,
@@ -162,14 +178,8 @@ fn fixture(
         asource,
         abook.reset_authority(),
         Stores {
-            first: Storage {
-                skipped: &mut as1,
-                staging: &mut at1,
-            },
-            second: Storage {
-                skipped: &mut as2,
-                staging: &mut at2,
-            },
+            first: Storage::borrowed(&mut as1, &mut ac1)?,
+            second: Storage::borrowed(&mut as2, &mut ac2)?,
         },
         limits,
         MonoInstant(0),
@@ -179,14 +189,8 @@ fn fixture(
         bsource,
         bbook.reset_authority(),
         Stores {
-            first: Storage {
-                skipped: &mut bs1,
-                staging: &mut bt1,
-            },
-            second: Storage {
-                skipped: &mut bs2,
-                staging: &mut bt2,
-            },
+            first: Storage::borrowed(&mut bs1, &mut bc1)?,
+            second: Storage::borrowed(&mut bs2, &mut bc2)?,
         },
         limits,
         MonoInstant(0),

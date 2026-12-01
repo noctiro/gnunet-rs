@@ -6,13 +6,20 @@ use crate::{
     scope::Scope,
 };
 use gnunet_client_host::channel::Channel;
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
-    framing::{Class, OwnedFrame},
+    framing::Class,
 };
 use gnunet_types::Error as ProtocolError;
-use std::{collections::VecDeque, pin::Pin, sync::Arc};
+use std::sync::Arc;
+mod events;
 mod io;
+mod operations;
+mod start;
+use events::{Completion, Events, Loss};
+use operations::{Operations, Retention, State, Work};
+use start::Start;
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Mode {
     Requests,
@@ -25,24 +32,9 @@ struct Origin<'a> {
     write: WriteId<'a>,
     command: Command,
 }
-struct State<'a> {
-    operation: Operation<'a>,
-    rid: u32,
-    kind: Kind,
-    source: Option<OwnedFrame>,
-    expires: u64,
-    epoch: Option<Epoch<'a>>,
-    queued: bool,
-    started: bool,
-    exposed: bool,
-    pending: usize,
-    next_pending: bool,
-    stop_queued: bool,
-    credit: u64,
-    synced: bool,
-    reason: Option<Reason>,
-    hard: Option<u64>,
-    done: bool,
+struct RequestAlarm {
+    target: u64,
+    deadline: Deadline,
 }
 /// One caller-driven bounded MQ. `new` multiplexes STORE/iterators; `new_monitor`
 /// reserves a separate explicit MQ because official MONITOR_NEXT has no RID.
@@ -53,19 +45,37 @@ pub struct Client<'a> {
     clock: Arc<dyn RuntimeClock>,
     limits: Limits,
     mode: Mode,
-    slots: Vec<Option<State<'a>>>,
+    operations: Operations<'a>,
     source_bytes: usize,
-    next_rid: u64,
     epoch: Option<Epoch<'a>>,
-    events: VecDeque<Progress<'a>>,
-    alarm: Option<Pin<Box<Deadline>>>,
-    alarm_at: Option<u64>,
+    events: Events<'a>,
+    alarm: Option<Box<RequestAlarm>>,
     read_first: bool,
     yield_due: bool,
     closed: bool,
     clock_fault: Option<ProtocolError>,
     port_blocked: bool,
 }
+
+/// An original dedicated monitor scope without a channel or clock subscription.
+/// A scope can be reactivated after its preceding client fully drains. Receipt
+/// identities remain distinct across activations, even if they outlive a client.
+pub struct MonitorSlot<'a>(Scope<'a>);
+
+impl<'a> MonitorSlot<'a> {
+    /// Borrow identity storage without creating native resources.
+    #[must_use]
+    pub fn new(instance: &'a mut Instance) -> Self {
+        Self(Scope::new(instance))
+    }
+
+    /// Activate the original scope. Refusal leaves it available for another
+    /// attempt; success transfers it exclusively to the returned client.
+    pub fn open(&mut self, source: EndpointSource, limits: Limits) -> Result<Client<'a>, Error> {
+        Client::construct(source, limits, Mode::Monitor, || self.0.take())
+    }
+}
+
 impl<'a> Client<'a> {
     /// Reserve bounded general STORE/iterator ownership without performing IO.
     pub fn new(
@@ -73,7 +83,7 @@ impl<'a> Client<'a> {
         source: EndpointSource,
         limits: Limits,
     ) -> Result<Self, Error> {
-        Self::construct(instance, source, limits, Mode::Requests)
+        Self::construct(source, limits, Mode::Requests, || Ok(Scope::new(instance)))
     }
     /// Reserve one dedicated monitor MQ explicitly. Use a separate Instance from
     /// the general client; there is no implicit per-peer/per-operation thread.
@@ -82,39 +92,32 @@ impl<'a> Client<'a> {
         source: EndpointSource,
         limits: Limits,
     ) -> Result<Self, Error> {
-        Self::construct(instance, source, limits, Mode::Monitor)
+        Self::construct(source, limits, Mode::Monitor, || Ok(Scope::new(instance)))
     }
     fn construct(
-        instance: &'a mut Instance,
         source: EndpointSource,
         limits: Limits,
         mode: Mode,
+        scope: impl FnOnce() -> Result<Scope<'a>, ProtocolError>,
     ) -> Result<Self, Error> {
         limits.validate()?;
         let clock = source.clock();
         let channel = Channel::new(source, limits.framing())?;
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(limits.operations)
-            .map_err(|_| ProtocolError::Capacity)?;
-        slots.resize_with(limits.operations, || None);
-        let mut events = VecDeque::new();
-        events
-            .try_reserve_exact(limits.operations + 1)
-            .map_err(|_| ProtocolError::Capacity)?;
+        let operations = Operations::new(match mode {
+            Mode::Requests => limits.operations,
+            Mode::Monitor => 1,
+        })?;
         Ok(Self {
-            scope: Scope::new(instance),
+            scope: scope()?,
             channel,
             clock,
             limits,
             mode,
-            slots,
+            operations,
             source_bytes: 0,
-            next_rid: 0,
             epoch: None,
-            events,
+            events: Events::default(),
             alarm: None,
-            alarm_at: None,
             read_first: false,
             yield_due: false,
             closed: false,
@@ -122,28 +125,21 @@ impl<'a> Client<'a> {
             port_blocked: false,
         })
     }
-    fn index(&self, operation: Operation<'_>) -> Result<usize, ProtocolError> {
-        if !self.scope.owns(operation) {
-            return Err(ProtocolError::Stale);
-        }
-        self.slots
-            .iter()
-            .position(|state| {
-                state
-                    .as_ref()
-                    .is_some_and(|state| state.operation == operation)
-            })
+    fn locate(&self, operation: Operation<'_>) -> Result<(PackedSlot, &State<'a>), ProtocolError> {
+        let slot = operation.slot();
+        self.operations
+            .get(slot)
+            .filter(|state| state.operation == operation)
+            .map(|state| (slot, state))
             .ok_or(ProtocolError::Stale)
+    }
+    fn state(&self, slot: PackedSlot) -> Result<&State<'a>, ProtocolError> {
+        self.operations.get(slot).ok_or(ProtocolError::Stale)
     }
     fn now(&self) -> Result<u64, ProtocolError> {
         Ok(self.clock.sample()?.now.as_micros())
     }
-    fn admit(
-        &mut self,
-        request: Request<'_>,
-        kind: Kind,
-        expires: u64,
-    ) -> Result<Operation<'a>, Error> {
+    fn admit(&mut self, request: Request<'_>, expires: u64) -> Result<Operation<'a>, Error> {
         if self.closed {
             return Err(ProtocolError::Closed.into());
         }
@@ -159,11 +155,9 @@ impl<'a> Client<'a> {
         {
             return Err(ProtocolError::Deadline.into());
         }
-        let index = self
-            .slots
-            .iter()
-            .position(Option::is_none)
-            .ok_or(ProtocolError::Capacity)?;
+        if self.operations.is_full() {
+            return Err(ProtocolError::Capacity.into());
+        }
         let len = request.encoded_len()?;
         let charged = self
             .source_bytes
@@ -172,46 +166,17 @@ impl<'a> Client<'a> {
         if len > self.limits.frame_bytes || charged > self.limits.source_bytes {
             return Err(ProtocolError::Capacity.into());
         }
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(len)
-            .map_err(|_| ProtocolError::Capacity)?;
-        bytes.resize(len, 0);
-        request.encode(&mut bytes)?;
-        let rid = match request {
-            Request::Store(envelope) => envelope.rid,
-            Request::IterateStart(start) => start.rid,
-            Request::MonitorStart(start) => start.rid,
-            _ => return Err(ProtocolError::InvalidInput.into()),
-        };
-        let operation = self.scope.operation()?;
-        self.slots[index] = Some(State {
-            operation,
-            rid,
-            kind,
-            source: Some(OwnedFrame::new(bytes)),
-            expires,
-            epoch: None,
-            queued: false,
-            started: false,
-            exposed: false,
-            pending: 0,
-            next_pending: false,
-            stop_queued: false,
-            credit: 0,
-            synced: false,
-            reason: None,
-            hard: None,
-            done: false,
-        });
+        // A full detach can complete every live operation before returning.
+        self.events
+            .reserve_admission(self.operations.len() + 1, self.operations.limit())?;
+        let scope = &mut self.scope;
+        let operation = self.operations.insert(|slot| {
+            let (rid, start) = Start::encode(request, len)?;
+            Ok(State::new(scope.operation(rid, slot)?, start, expires))
+        })?;
         self.source_bytes = charged;
-        self.next_rid += 1;
-        self.alarm = None;
-        self.alarm_at = None;
+        self.refresh_alarm();
         Ok(operation)
-    }
-    fn rid(&self) -> Result<u32, ProtocolError> {
-        u32::try_from(self.next_rid).map_err(|_| ProtocolError::Overflow)
     }
     /// Admit a real official STORE. `expires` is a finite original absolute UTC
     /// operation deadline, separate from the record's own cache expiry. Only a
@@ -227,12 +192,11 @@ impl<'a> Client<'a> {
         }
         self.admit(
             Request::Store(Envelope {
-                rid: self.rid()?,
+                rid: self.scope.rid()?,
                 options,
                 reserved: 0,
                 record,
             }),
-            Kind::Store,
             expires,
         )
     }
@@ -244,11 +208,10 @@ impl<'a> Client<'a> {
         }
         self.admit(
             Request::IterateStart(Iteration {
-                rid: self.rid()?,
+                rid: self.scope.rid()?,
                 filter,
                 reserved: 0,
             }),
-            Kind::Iteration,
             expires,
         )
     }
@@ -261,19 +224,15 @@ impl<'a> Client<'a> {
         iterate_first: bool,
         expires: u64,
     ) -> Result<Operation<'a>, Error> {
-        if self.mode != Mode::Monitor
-            || filter.subsystem.is_none()
-            || self.slots.iter().any(Option::is_some)
-        {
+        if self.mode != Mode::Monitor || filter.subsystem.is_none() || !self.operations.is_empty() {
             return Err(ProtocolError::InvalidInput.into());
         }
         self.admit(
             Request::MonitorStart(Monitor {
-                rid: self.rid()?,
+                rid: self.scope.rid()?,
                 filter,
                 iterate_first,
             }),
-            Kind::Monitor,
             expires,
         )
     }
@@ -285,96 +244,100 @@ impl<'a> Client<'a> {
     /// Whether this original operation remains logically active, excluding canceled debt.
     #[must_use]
     pub fn live(&self, operation: Operation<'_>) -> bool {
-        self.index(operation).ok().is_some_and(|i| {
-            self.slots[i]
-                .as_ref()
-                .is_some_and(|state| !state.done && state.reason.is_none())
-        })
+        self.locate(operation).is_ok_and(|(_, state)| state.live())
     }
     /// Remaining record credit from actually fully written starts/grants.
     pub fn credit(&self, operation: Operation<'_>) -> Result<u64, Error> {
-        Ok(self.slots[self.index(operation)?]
-            .as_ref()
-            .ok_or(ProtocolError::Stale)?
-            .credit)
+        Ok(self.locate(operation)?.1.credit)
     }
     /// Original earliest soft/hard absolute target; a clock listener wakes its owner.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
-        self.slots
-            .iter()
-            .filter_map(|state| state.as_ref())
-            .map(|state| state.hard.unwrap_or(state.expires))
-            .min()
+        self.operations.next_deadline().map(|(target, _)| target)
     }
     /// No logical/debt rows or undelivered original observations remain. This
     /// grants no source/result authority; it permits exclusive compound helpers
     /// to start without swallowing an earlier operation's terminal observation.
     #[must_use]
     pub fn is_idle(&self) -> bool {
-        self.slots.iter().all(Option::is_none) && self.events.is_empty()
+        self.operations.is_empty() && self.events.is_empty()
     }
     /// Original pending logical/debt slots, bounded by Limits.operations.
     #[must_use]
     pub fn pending(&self) -> usize {
-        self.slots.iter().filter(|state| state.is_some()).count()
+        self.operations.len()
     }
     /// Take one already retained actual/local terminal observation without IO.
     pub fn next_event(&mut self) -> Option<Progress<'a>> {
-        self.events.pop_front()
+        let next = self.events.pop();
+        if self.operations.is_empty() {
+            self.events.reclaim_idle();
+        }
+        next
     }
-    fn drop_source(&mut self, index: usize) {
-        if let Some(source) = self.slots[index]
-            .as_mut()
-            .and_then(|state| state.source.take())
+    fn release_start(&mut self, slot: PackedSlot) {
+        if let Ok(released) = self
+            .operations
+            .change(slot, |state| Ok(state.start.release()))
         {
-            self.source_bytes -= source.len();
+            self.source_bytes -= released;
         }
     }
-    fn remove(&mut self, index: usize) {
-        self.drop_source(index);
-        self.slots[index] = None;
-        self.alarm = None;
-        self.alarm_at = None;
+    fn remove(&mut self, slot: PackedSlot) {
+        let retention = if self.closed {
+            Retention::Release
+        } else {
+            Retention::Reuse
+        };
+        if let Some(state) = self.operations.remove(slot, retention) {
+            self.source_bytes -= state.start.charge();
+        }
+        self.refresh_alarm();
     }
-    fn complete(&mut self, index: usize, outcome: Outcome, now: u64) -> Result<(), Error> {
-        let state = self.slots[index].as_mut().ok_or(ProtocolError::Stale)?;
-        if state.done {
+    fn complete(&mut self, slot: PackedSlot, outcome: Outcome, now: u64) -> Result<(), Error> {
+        let grace = self.limits.retirement_grace_micros;
+        let completion = self.operations.change(slot, |state| {
+            if state.completed() {
+                return Ok(None);
+            }
+            let remove = !state.has_write();
+            if !remove {
+                state.complete(now, grace);
+            }
+            Ok(Some((
+                remove,
+                Completion {
+                    epoch: state.epoch(),
+                    operation: state.operation,
+                    kind: state.kind(),
+                    outcome,
+                },
+            )))
+        })?;
+        let Some((remove, completion)) = completion else {
             return Ok(());
-        }
-        state.done = true;
-        if state.pending != 0 {
-            state.hard = Some(
-                now.saturating_add(self.limits.retirement_grace_micros)
-                    .min(state.expires + self.limits.retirement_grace_micros),
-            );
-        }
-        self.events.push_back(Progress::Completed {
-            epoch: state.epoch,
-            operation: state.operation,
-            kind: state.kind,
-            outcome,
-        });
-        let remove = state.pending == 0;
-        self.drop_source(index);
+        };
+        self.events.complete(completion);
         if remove {
-            self.remove(index);
+            self.remove(slot);
+        } else {
+            self.release_start(slot);
+            self.refresh_alarm();
         }
-        self.alarm = None;
-        self.alarm_at = None;
         Ok(())
     }
-    fn complete_retired(&mut self, index: usize, outcome: Outcome) -> Result<(), Error> {
-        let state = self.slots[index].as_ref().ok_or(ProtocolError::Stale)?;
-        if !state.done {
-            self.events.push_back(Progress::Completed {
-                epoch: state.epoch,
+    fn complete_retired(&mut self, slot: PackedSlot, outcome: Outcome) -> Result<(), Error> {
+        let state = self.state(slot)?;
+        if !state.completed() {
+            let completion = Completion {
+                epoch: state.epoch(),
                 operation: state.operation,
-                kind: state.kind,
+                kind: state.kind(),
                 outcome,
-            });
+            };
+            self.events.complete(completion);
         }
-        self.remove(index);
+        self.remove(slot);
         Ok(())
     }
     fn sample(&mut self) -> Result<u64, Error> {
@@ -387,68 +350,55 @@ impl<'a> Client<'a> {
         match self.now() {
             Ok(now) => Ok(now),
             Err(error) => {
-                self.clock_fault = Some(error);
                 let lost = self.refuse_clock(error)?;
-                self.events.push_back(lost);
+                self.events.defer_loss(lost);
                 Err(error.into())
             }
         }
     }
     fn refuse_ports(&mut self, error: Error) -> Result<Progress<'a>, Error> {
         self.port_blocked = true;
-        self.retire(LossCause::Ports(error), false)
+        self.retire_event(LossCause::Ports(error), false)
     }
-    fn refuse_clock(&mut self, error: ProtocolError) -> Result<Progress<'a>, Error> {
+    fn refuse_clock(&mut self, error: ProtocolError) -> Result<Loss<'a>, Error> {
         self.clock_fault = Some(error);
         self.retire(LossCause::Clock(error), false)
     }
-    fn submission(state: &State<'_>) -> Submission {
-        if state.exposed {
-            Submission::Unknown
-        } else {
-            Submission::Unsent
+    fn refresh_alarm(&mut self) {
+        if self
+            .alarm
+            .as_ref()
+            .is_some_and(|alarm| Some(alarm.target) != self.next_deadline())
+        {
+            self.alarm = None;
         }
     }
-    fn remove_unwritten(&mut self, index: usize) -> Result<(), Error> {
-        let operation = self.slots[index]
-            .as_ref()
-            .ok_or(ProtocolError::Stale)?
-            .operation;
+    fn remove_unwritten(&mut self, slot: PackedSlot) -> Result<(), Error> {
+        let operation = self.state(slot)?.operation;
         let count = self.channel.framing_mut().map_or(0, |frame| {
             frame.remove_unwritten(|origin, _| origin.operation == operation, |_, _| {})
         });
-        let state = self.slots[index].as_mut().ok_or(ProtocolError::Stale)?;
-        state.pending = state
-            .pending
-            .checked_sub(count)
-            .ok_or(ProtocolError::Stale)?;
-        if state.pending == 0 {
-            state.next_pending = false;
-        }
-        Ok(())
+        self.operations.change(slot, |state| {
+            state.discard_unwritten(count)?;
+            Ok(())
+        })
     }
     fn retire_operation(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         reason: Reason,
         now: u64,
     ) -> Result<Cancel, Error> {
-        if self.slots[index]
-            .as_ref()
-            .is_none_or(|state| state.done || state.reason.is_some())
-        {
+        let state = self.state(slot)?;
+        if !state.live() {
             return Err(ProtocolError::Stale.into());
         }
-        self.remove_unwritten(index)?;
-        let state = self.slots[index].as_mut().ok_or(ProtocolError::Stale)?;
-        state.reason = Some(reason);
-        state.hard = Some(
-            now.saturating_add(self.limits.retirement_grace_micros)
-                .min(state.expires + self.limits.retirement_grace_micros),
-        );
-        let submission = Self::submission(state);
-        let kind = state.kind;
-        let pending = state.pending;
+        self.remove_unwritten(slot)?;
+        let grace = self.limits.retirement_grace_micros;
+        let (submission, kind, pending) = self.operations.change(slot, |state| {
+            state.retire(reason, now, grace);
+            Ok((state.submission(), state.kind(), state.has_write()))
+        })?;
         if kind == Kind::Monitor {
             let cause = if reason == Reason::Deadline {
                 LossCause::Deadline
@@ -457,55 +407,48 @@ impl<'a> Client<'a> {
             };
             let lost = self.retire(cause, false)?;
             // Retain the actual physical-retirement observation after cancellation.
-            self.events.push_back(lost);
+            self.events.defer_loss(lost);
             return Ok(Cancel::MonitorClosed);
         }
-        if submission == Submission::Unsent && pending == 0 {
-            self.complete(index, Outcome::Local { reason, submission }, now)?;
+        if submission == Submission::Unsent && !pending {
+            self.complete(slot, Outcome::Local { reason, submission }, now)?;
             return Ok(Cancel::Unsent);
         }
-        if kind == Kind::Store && pending == 0 {
-            self.complete(index, Outcome::Local { reason, submission }, now)?;
+        if kind == Kind::Store && !pending {
+            self.complete(slot, Outcome::Local { reason, submission }, now)?;
             return Ok(Cancel::Unknown);
         }
-        self.alarm = None;
-        self.alarm_at = None;
+        self.refresh_alarm();
         Ok(Cancel::Draining)
     }
     /// Cancel only this exact original operation. A partial frame drains on its
     /// original MQ, ITERATE_STOP remains FIFO, and monitor cancellation physically
     /// closes its dedicated MQ (there is no official MONITOR_STOP message).
     pub fn cancel(&mut self, operation: Operation<'_>) -> Result<Cancel, Error> {
-        let index = self.index(operation)?;
+        let (slot, _) = self.locate(operation)?;
         let now = self.sample()?;
-        self.retire_operation(index, Reason::Cancelled, now)
+        self.retire_operation(slot, Reason::Cancelled, now)
     }
     /// Grant a real next round. Iterators require exhausted current credit and
     /// at most one pending grant; monitors add credit. The service clamps each
     /// increment to256; iteration grants must be nonzero. Monitor zero remains
     /// an official no-op. Credit changes only on actual full local writing.
     pub fn next(&mut self, operation: Operation<'_>, limit: u64) -> Result<(), Error> {
-        let index = self.index(operation)?;
+        let (slot, _) = self.locate(operation)?;
         let now = self.sample()?;
-        if now
-            >= self.slots[index]
-                .as_ref()
-                .ok_or(ProtocolError::Stale)?
-                .expires
-        {
-            self.retire_operation(index, Reason::Deadline, now)?;
+        let state = self.state(slot)?;
+        if state.live() && now >= state.deadline() {
+            self.retire_operation(slot, Reason::Deadline, now)?;
             return Err(ProtocolError::Deadline.into());
         }
-        let state = self.slots[index].as_ref().ok_or(ProtocolError::Stale)?;
-        if limit == 0 && state.kind != Kind::Monitor {
+        if limit == 0 && state.kind() != Kind::Monitor {
             return Err(ProtocolError::InvalidInput.into());
         }
-        if state.done
-            || state.reason.is_some()
-            || !state.started
-            || state.next_pending
-            || state.kind == Kind::Store
-            || (state.kind == Kind::Iteration && state.credit != 0)
+        if !state.live()
+            || !state.started()
+            || state.has_write()
+            || state.kind() == Kind::Store
+            || (state.kind() == Kind::Iteration && state.credit != 0)
         {
             return Err(ProtocolError::NotReady.into());
         }
@@ -514,165 +457,124 @@ impl<'a> Client<'a> {
             .credit
             .checked_add(limit)
             .ok_or(ProtocolError::Overflow)?;
-        let request = if state.kind == Kind::Monitor {
+        let request = if state.kind() == Kind::Monitor {
             Request::MonitorNext { limit }
         } else {
             Request::IterateNext {
-                rid: state.rid,
+                rid: state.operation.rid(),
                 limit,
             }
         };
-        self.enqueue(index, request, Command::Next { limit })?;
-        self.slots[index]
-            .as_mut()
-            .ok_or(ProtocolError::Stale)?
-            .next_pending = true;
-        Ok(())
+        self.enqueue(slot, request, Command::Next { limit })
     }
     fn enqueue(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         request: Request<'_>,
         command: Command,
     ) -> Result<(), Error> {
         let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
-        let state = self.slots[index].as_ref().ok_or(ProtocolError::Stale)?;
+        let state = self.state(slot)?;
+        if state.has_write() {
+            return Err(ProtocolError::NotReady.into());
+        }
         let operation = state.operation;
-        let pending = state
-            .pending
-            .checked_add(1)
-            .ok_or(ProtocolError::Capacity)?;
         let size = request.encoded_len()?;
         let frame = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
         frame.reserve(size, Class::Ordinary)?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|_| ProtocolError::Capacity)?;
-        bytes.resize(size, 0);
-        request.encode(&mut bytes)?;
         let write = self.scope.write()?;
-        frame
-            .enqueue_owned(
-                OwnedFrame::new(bytes),
-                Origin {
-                    epoch,
-                    operation,
-                    write,
-                    command,
-                },
-                Class::Ordinary,
-            )
-            .map_err(|rejected| rejected.reason)?;
-        let state = self.slots[index].as_mut().ok_or(ProtocolError::Stale)?;
-        state.pending = pending;
-        state.epoch = Some(epoch);
-        Ok(())
+        frame.send_queue().enqueue_encoded(
+            size,
+            Origin {
+                epoch,
+                operation,
+                write,
+                command,
+            },
+            Class::Ordinary,
+            |bytes| request.encode(bytes),
+        )?;
+        self.operations.change(slot, |state| {
+            state.queue_write(command, epoch);
+            Ok(())
+        })
     }
     fn prepare(&mut self) -> Result<(), Error> {
         let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
-        for index in 0..self.slots.len() {
-            let Some(state) = &self.slots[index] else {
-                continue;
-            };
-            if state.done {
-                continue;
+        let mut next = 0;
+        while let Some((slot, work)) = self.operations.next_work(next) {
+            next = slot.after();
+            if matches!(work, Work::Stop) {
+                let rid = self.state(slot)?.operation.rid();
+                return match self.enqueue(slot, Request::IterateStop { rid }, Command::Stop) {
+                    Ok(()) | Err(Error::Protocol(ProtocolError::WouldBlock)) => Ok(()),
+                    Err(error) => Err(error),
+                };
             }
-            if state.reason.is_some() {
-                if state.kind == Kind::Iteration
-                    && state.started
-                    && state.pending == 0
-                    && !state.stop_queued
-                {
-                    let rid = state.rid;
-                    match self.enqueue(index, Request::IterateStop { rid }, Command::Stop) {
-                        Ok(()) => {
-                            self.slots[index]
-                                .as_mut()
-                                .ok_or(ProtocolError::Stale)?
-                                .stop_queued = true
-                        }
-                        Err(Error::Protocol(ProtocolError::WouldBlock)) => {}
-                        Err(error) => return Err(error),
-                    }
-                    return Ok(());
-                }
-                continue;
-            }
-            if state.queued {
-                continue;
-            }
-            let pending = state
-                .pending
-                .checked_add(1)
-                .ok_or(ProtocolError::Capacity)?;
-            let source = state.source.as_ref().ok_or(ProtocolError::Stale)?;
             let frame = self.channel.framing_mut().ok_or(ProtocolError::NotReady)?;
-            if !frame.capacity(source.len(), Class::Ordinary) {
-                continue;
+            let scope = &mut self.scope;
+            let queued = self.operations.change(slot, |state| {
+                let bytes = state.start.ready_len()?;
+                if !frame.capacity(bytes, Class::Ordinary) {
+                    return Ok(false);
+                }
+                frame.reserve(bytes, Class::Ordinary)?;
+                let origin = Origin {
+                    epoch,
+                    operation: state.operation,
+                    write: scope.write()?,
+                    command: Command::Start,
+                };
+                state.start.enqueue(frame.send_queue(), origin)?;
+                state.queue_write(Command::Start, epoch);
+                Ok(true)
+            })?;
+            if queued {
+                break;
             }
-            frame.reserve(source.len(), Class::Ordinary)?;
-            let bytes = OwnedFrame::copy_from(source.bytes())?;
-            let origin = Origin {
-                epoch,
-                operation: state.operation,
-                write: self.scope.write()?,
-                command: Command::Start,
-            };
-            frame
-                .enqueue_owned(bytes, origin, Class::Ordinary)
-                .map_err(|rejected| rejected.reason)?;
-            let state = self.slots[index].as_mut().ok_or(ProtocolError::Stale)?;
-            state.queued = true;
-            state.epoch = Some(epoch);
-            state.pending = pending;
-            return Ok(());
         }
         Ok(())
     }
-    fn retire(&mut self, cause: LossCause, retry: bool) -> Result<Progress<'a>, Error> {
+    fn retire(&mut self, cause: LossCause, retry: bool) -> Result<Loss<'a>, Error> {
         let epoch = self.epoch.take();
         self.channel.detach(); // physical fence always precedes logical result/restoration
         let mut monitor_retained = false;
-        for index in 0..self.slots.len() {
-            let Some(state) = &mut self.slots[index] else {
-                continue;
-            };
-            state.pending = 0;
-            if state.done {
-                self.remove(index);
+        let mut next = 0;
+        while let Some(slot) = self.operations.first_slot_from(next) {
+            next = slot.after();
+            let state = self.state(slot)?;
+            if state.completed() {
+                self.remove(slot);
                 continue;
             }
-            if state.kind == Kind::Monitor && state.reason.is_none() && !self.closed && retry {
-                state.epoch = None;
-                state.queued = false;
-                state.started = false;
-                state.exposed = false;
-                state.next_pending = false;
-                state.stop_queued = false;
-                state.credit = 0;
-                state.synced = false;
+            if state.kind() == Kind::Monitor && state.live() && !self.closed && retry {
+                self.operations.change(slot, |state| {
+                    state.restore_monitor();
+                    Ok(())
+                })?;
                 monitor_retained = true;
                 continue;
             }
-            let reason = state.reason.unwrap_or(if self.closed {
+            let reason = state.reason().unwrap_or(if self.closed {
                 Reason::Closed
             } else {
                 Reason::Lost
             });
-            let submission = Self::submission(state);
-            self.complete_retired(index, Outcome::Local { reason, submission })?;
+            let submission = state.submission();
+            self.complete_retired(slot, Outcome::Local { reason, submission })?;
         }
         self.alarm = None;
-        self.alarm_at = None;
         if retry && !self.closed {
             self.channel.schedule_retry()?;
         }
-        Ok(Progress::Lost {
+        Ok(Loss {
             epoch,
             cause,
             monitor_retained,
         })
+    }
+    fn retire_event(&mut self, cause: LossCause, retry: bool) -> Result<Progress<'a>, Error> {
+        self.retire(cause, retry).map(Into::into)
     }
     /// Close the original MQ before any replacement. Stores/iterators terminate
     /// as local Unsent/Unknown; only monitor intent may restore on a new epoch.
@@ -680,8 +582,30 @@ impl<'a> Client<'a> {
         if self.closed {
             return Err(ProtocolError::Closed.into());
         }
-        self.retire(LossCause::Requested, true)
+        self.retire_event(LossCause::Requested, true)
     }
+
+    /// Release an idle dedicated monitor's physical channel and subscription.
+    /// All operations and observations must already have drained. This client
+    /// is closed after success; only the returned slot can activate it again.
+    pub fn park_monitor(&mut self) -> Result<MonitorSlot<'a>, Error> {
+        if self.closed {
+            return Err(ProtocolError::Closed.into());
+        }
+        if self.mode != Mode::Monitor {
+            return Err(ProtocolError::InvalidInput.into());
+        }
+        if !self.is_idle() {
+            return Err(ProtocolError::WouldBlock.into());
+        }
+        let scope = self.scope.take()?;
+        self.closed = true;
+        self.channel.close();
+        self.epoch = None;
+        self.alarm = None;
+        Ok(MonitorSlot(scope))
+    }
+
     /// Permanently close physical owners first. Retained completions remain
     /// available through next_event/drive, with no new key/socket/worker ownership.
     pub fn close(&mut self) -> Result<Option<Progress<'a>>, Error> {
@@ -690,7 +614,7 @@ impl<'a> Client<'a> {
         }
         self.closed = true;
         self.channel.close();
-        self.retire(LossCause::Closed, false).map(Some)
+        self.retire_event(LossCause::Closed, false).map(Some)
     }
     /// Explicitly recover a refused CLIENT clock/timer/Resolver port. Original
     /// STOREs and iterators are never reconstructed or replayed by this action.

@@ -4,8 +4,8 @@
     reason = "Fallible tests assert protocol and original-operation resource invariants"
 )]
 use gnunet_client::transport::{
-    ConnectionEpoch, Event, Instance, Peer, PeerId, Request, Response, SEND_WINDOW, SendOutcome,
-    Start, TransportClient,
+    ConnectionEpoch, Event, Instance, Peer, PeerId, Request, Response, SEND_PREFIX_LEN,
+    SEND_WINDOW, SendOutcome, Start, TransportClient,
 };
 use gnunet_types::Error;
 
@@ -148,6 +148,29 @@ fn rejected_encodes_are_atomic_and_enforce_current_envelope_limit() -> Result<()
         }
         .encode(&mut destination)?,
         65_535
+    );
+    Ok(())
+}
+
+#[test]
+fn in_place_send_preserves_the_prepared_inner_frame_and_rejects_trailing_bytes() -> Result<(), Error>
+{
+    let mut bytes = [0xa5; SEND_PREFIX_LEN + MESSAGE.len() + 1];
+    bytes[SEND_PREFIX_LEN..SEND_PREFIX_LEN + MESSAGE.len()].copy_from_slice(&MESSAGE);
+    let original = bytes;
+    let priority = 0x0102_0304;
+    assert!(Request::encode_send_in_place(A, priority, &mut bytes).is_err());
+    assert_eq!(bytes, original);
+    let len = bytes.len() - 1;
+    Request::encode_send_in_place(A, priority, &mut bytes[..len])?;
+    assert_eq!(bytes[SEND_PREFIX_LEN..], original[SEND_PREFIX_LEN..]);
+    assert_eq!(
+        Request::decode(&bytes[..len])?,
+        Request::Send {
+            peer: A,
+            priority,
+            message: &MESSAGE,
+        }
     );
     Ok(())
 }

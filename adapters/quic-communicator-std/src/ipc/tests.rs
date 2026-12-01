@@ -29,6 +29,10 @@ impl Directory {
         let path = base.join(name);
         Ok(Self(path))
     }
+
+    pub(crate) fn socket(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
 }
 impl Drop for Directory {
     fn drop(&mut self) {
@@ -81,7 +85,7 @@ pub(crate) async fn attach(
     .await?
 }
 pub(crate) fn new_ipc(directory: &Directory) -> Result<(Ipc, LocalListener, Instant), TestError> {
-    let path = directory.0.join("s");
+    let path = directory.socket("s");
     let listener = LocalListener::bind(&path)?;
     let hard = Instant::now() + Duration::from_secs(30);
     let ipc = Ipc::new(
@@ -486,7 +490,7 @@ fn recovery_bound_stops_connect_and_write_after_a_slow_clock_provider() -> Resul
                 return Err("slow provider crossed the original IPC bound".into());
             }
             if let Some(peer)=peer {
-                if ipc.outputs.front().is_none_or(|output|output.bytes!=0)
+                if ipc.outputs.front_bytes() != Some(0)
                     || !matches!(peer.try_read(&mut [0;32]),Err(error) if error.kind()==std::io::ErrorKind::WouldBlock) {
                     return Err("late guard wrote an original prefix".into());
                 }

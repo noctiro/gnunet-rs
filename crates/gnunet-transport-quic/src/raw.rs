@@ -1,6 +1,7 @@
 //! quic- address profile: naked32-byte initiator peer proposal followed by
 //! existing GNUnet frames on bidirectional stream4. This is not HTTP/3.
 use crate::{ClaimedPeer, Epoch, Instance, Role, Scope, frame};
+use core::task::{Poll, ready};
 use gnunet_types::{Error, MonoInstant};
 /// Canonical original producer's application stream.
 pub const STREAM_ID: u64 = 4;
@@ -13,7 +14,7 @@ pub const ALPN_VECTOR: &[u8] = b"\x0ahq-interop\x05hq-29\x05hq-28\x05hq-27\x08ht
 pub const ADDRESS_PREFIX: &str = "quic";
 /// Original C advertised communicator queue MTU (not UDP datagram MTU).
 pub const ADVERTISED_MTU: usize = 1000;
-/// Result after preserving the caller's exact unconsumed suffix.
+/// Progress on stream input without advancing past a held frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Progress {
     /// Exact original stream bytes consumed this call.
@@ -32,7 +33,7 @@ pub struct Options {
     pub role: Role,
     /// Fixed source deadline, not renewed per stream.
     pub until: MonoInstant,
-    /// Caller frame and scratch budget.
+    /// Maximum frame size and capacity required of the receive slot.
     pub max_frame: usize,
 }
 /// One caller-buffer bounded raw profile connection, without a QUIC engine.
@@ -58,7 +59,13 @@ impl<'id, 'buf> Connection<'id, 'buf> {
         buffer: &'buf mut [u8],
         options: Options,
     ) -> Result<Self, Error> {
-        Self::new_in(instance, alpn, now, &mut Some(buffer), options)
+        Self::new_in(
+            instance,
+            alpn,
+            now,
+            &mut Some(frame::Slot::borrowed(buffer)),
+            options,
+        )
     }
     /// Recoverable caller-loan admission. Original Option, ALPN, buffer bounds
     /// and finite source deadline are checked before source allocation. Only
@@ -67,7 +74,7 @@ impl<'id, 'buf> Connection<'id, 'buf> {
         instance: &'id Instance,
         alpn: &[u8],
         now: MonoInstant,
-        loan: &mut Option<&'buf mut [u8]>,
+        loan: &mut Option<frame::Slot<'buf>>,
         options: Options,
     ) -> Result<Self, Error> {
         let Options {
@@ -76,18 +83,18 @@ impl<'id, 'buf> Connection<'id, 'buf> {
             until,
             max_frame,
         } = options;
-        let bytes = loan.as_ref().ok_or(Error::InvalidInput)?.len();
+        let slot = loan.as_ref().ok_or(Error::InvalidInput)?;
         if !ALPNS.contains(&alpn) {
             return Err(Error::Unsupported);
         }
-        frame::Decoder::validate(bytes, max_frame)?;
+        slot.validate(max_frame)?;
         let scope = Scope::new(instance, until, now)?;
         let peer = match role {
             Role::Initiator { expected } => Some(ClaimedPeer(expected)),
             Role::Acceptor => None,
         };
         match loan.take() {
-            Some(buffer) => Ok(Self {
+            Some(slot) => Ok(Self {
                 scope,
                 role,
                 peer,
@@ -95,7 +102,7 @@ impl<'id, 'buf> Connection<'id, 'buf> {
                 identity_accepted: 0,
                 claim: [0; 32],
                 claim_used: 0,
-                decoder: frame::Decoder::validated(buffer, max_frame),
+                decoder: frame::Decoder::validated(slot, max_frame),
                 fin: false,
             }),
             None => Err(Error::InvalidInput),
@@ -154,6 +161,48 @@ impl<'id, 'buf> Connection<'id, 'buf> {
     /// Incremental original stream bytes. Partial32-byte identity, split GNUnet
     /// headers/bodies and concatenated reads all preserve the original cursor.
     pub fn push(&mut self, stream: u64, input: &[u8], now: MonoInstant) -> Result<Progress, Error> {
+        self.check_input(stream, now)?;
+        if self.peer.is_none() {
+            let window = &mut self.claim[self.claim_used..];
+            let count = window.len().min(input.len());
+            window[..count].copy_from_slice(&input[..count]);
+            return Ok(self.record_claim(count));
+        }
+        Ok(Self::frame_progress(self.decoder.push(input)?))
+    }
+
+    /// Poll an ordered read directly into the identity or frame storage.
+    ///
+    /// The provider receives a nonempty window, writes only the reported
+    /// prefix, and returns zero at EOF. `Ready(Ok(None))` records a valid FIN;
+    /// EOF with an incomplete identity or frame fails. A new claim or a held
+    /// frame is returned before any subsequent input is exposed. Bytes beyond
+    /// the current frame stay in the slab until the consumer releases it.
+    pub fn poll_receive<E: From<Error>>(
+        &mut self,
+        stream: u64,
+        now: MonoInstant,
+        read: impl FnOnce(&mut [u8]) -> Poll<Result<usize, E>>,
+    ) -> Poll<Result<Option<Progress>, E>> {
+        self.check_input(stream, now)?;
+        if self.peer.is_none() {
+            let window = &mut self.claim[self.claim_used..];
+            let capacity = window.len();
+            let count = ready!(read(window))?;
+            if count > capacity {
+                return Poll::Ready(Err(Error::InvalidInput.into()));
+            }
+            if count != 0 {
+                return Poll::Ready(Ok(Some(self.record_claim(count))));
+            }
+        } else if let Some(step) = ready!(self.decoder.poll_read(read))? {
+            return Poll::Ready(Ok(Some(Self::frame_progress(step))));
+        }
+        self.finish(stream)?;
+        Poll::Ready(Ok(None))
+    }
+
+    fn check_input(&self, stream: u64, now: MonoInstant) -> Result<(), Error> {
         self.scope.live(now)?;
         if stream != STREAM_ID {
             return Err(Error::Unsupported);
@@ -161,33 +210,26 @@ impl<'id, 'buf> Connection<'id, 'buf> {
         if self.fin {
             return Err(Error::Closed);
         }
-        let mut consumed = 0;
-        let mut claim = None;
-        if self.peer.is_none() {
-            let count = (32 - self.claim_used).min(input.len());
-            self.claim[self.claim_used..self.claim_used + count].copy_from_slice(&input[..count]);
-            self.claim_used += count;
-            consumed += count;
-            if self.claim_used == 32 {
-                let peer = ClaimedPeer(self.claim);
-                self.peer = Some(peer);
-                claim = Some(peer);
-            }
-            // Return the new claim before processing its same-read frame suffix,
-            // so downstream can actually admit its source/queue first.
-            return Ok(Progress {
-                consumed,
-                claim,
-                frame: false,
-            });
-        }
-        let step = self.decoder.push(input)?;
-        consumed += step.consumed;
-        Ok(Progress {
+        Ok(())
+    }
+
+    fn record_claim(&mut self, consumed: usize) -> Progress {
+        self.claim_used += consumed;
+        let claim = (self.claim_used == self.claim.len()).then_some(ClaimedPeer(self.claim));
+        self.peer = claim;
+        Progress {
             consumed,
             claim,
+            frame: false,
+        }
+    }
+
+    fn frame_progress(step: frame::Progress) -> Progress {
+        Progress {
+            consumed: step.consumed,
+            claim: None,
             frame: step.ready,
-        })
+        }
     }
     /// One exact held GNUnet frame; release only after actual consumer admission.
     pub fn frame(&self, now: MonoInstant) -> Result<&[u8], Error> {
@@ -215,10 +257,10 @@ impl<'id, 'buf> Connection<'id, 'buf> {
     pub const fn finished(&self) -> bool {
         self.fin
     }
-    /// Consume this local profile authorization and return its wiped complete
-    /// caller loan. Host may recycle only after actual original connection,
+    /// Consume this local profile authorization and return its cleared slot.
+    /// Host may recycle only after actual original connection,
     /// driver and IO debts retire; this method fabricates none of those facts.
-    pub fn recycle(mut self) -> &'buf mut [u8] {
+    pub fn recycle(mut self) -> frame::Slot<'buf> {
         self.scope.closed = true;
         self.decoder.recycle()
     }

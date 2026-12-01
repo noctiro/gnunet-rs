@@ -8,11 +8,11 @@ use crate::{
     durable::store::Store,
     input_tree::{InputDir, stamp},
 };
-use gnunet_crypto::Hash512State;
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
 };
+mod codec;
 mod image;
 use image::Image;
 const MARK: u16 = 0x4153;
@@ -20,6 +20,8 @@ const MAGIC: &[u8; 8] = b"FSASHR03";
 const IMAGE: &str = "catalog.image";
 const NEXT: &str = "catalog.next";
 const MAX_IMAGE: usize = 8 * 1024 * 1024;
+const MANIFEST_HEADER: usize = 48;
+const MAX_MANIFEST_PATH: usize = 4096;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
     Preparing,
@@ -78,11 +80,6 @@ pub(super) struct Catalog {
     next: u64,
     fenced: bool,
 }
-fn hash(bytes: &[u8]) -> [u8; 64] {
-    let mut h = Hash512State::new();
-    h.update(bytes);
-    h.finish()
-}
 fn copy(b: &[u8]) -> Result<Vec<u8>, Error> {
     let mut v = Vec::new();
     v.try_reserve_exact(b.len())
@@ -90,54 +87,7 @@ fn copy(b: &[u8]) -> Result<Vec<u8>, Error> {
     v.extend_from_slice(b);
     Ok(v)
 }
-fn put(v: &mut Vec<u8>, b: &[u8]) -> Result<(), Error> {
-    if v.len().checked_add(b.len()).is_none_or(|n| n > MAX_IMAGE) {
-        return Err(Error::Binding("auto-share catalog image bound"));
-    }
-    v.try_reserve(b.len())
-        .map_err(|_| Error::Binding("catalog allocation"))?;
-    v.extend_from_slice(b);
-    Ok(())
-}
-fn num(v: &mut Vec<u8>, n: u64) -> Result<(), Error> {
-    put(v, &n.to_be_bytes())
-}
-fn blob(v: &mut Vec<u8>, b: &[u8]) -> Result<(), Error> {
-    num(v, b.len() as u64)?;
-    put(v, b)
-}
-struct Reader<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        let end = self
-            .p
-            .checked_add(n)
-            .ok_or(Error::Binding("catalog decode overflow"))?;
-        let b = self
-            .b
-            .get(self.p..end)
-            .ok_or(Error::Binding("short catalog image"))?;
-        self.p = end;
-        Ok(b)
-    }
-    fn n(&mut self) -> Result<u64, Error> {
-        Ok(u64::from_be_bytes(
-            self.take(8)?
-                .try_into()
-                .map_err(|_| Error::Binding("catalog integer"))?,
-        ))
-    }
-    fn bytes(&mut self, limit: usize) -> Result<Vec<u8>, Error> {
-        let n = usize::try_from(self.n()?).map_err(|_| Error::Binding("catalog length"))?;
-        if n > limit {
-            return Err(Error::Binding("catalog field bound"));
-        }
-        copy(self.take(n)?)
-    }
-}
+
 fn io(
     stage: &'static str,
     visible: bool,
@@ -157,6 +107,14 @@ impl Catalog {
         let input = InputDir::open(&root).map_err(super::ScanError::from)?;
         let stamp = stamp(input.descriptor()).map_err(super::ScanError::from)?;
         let directory = root.join(component(STATE)?);
+        let root_bytes = gnunet_native::os_bytes::encode(root.as_os_str());
+        if root_bytes.len() > MAX_MANIFEST_PATH {
+            return Err(Error::Binding("auto-share root path bound"));
+        }
+        let mut prefix = [0; MANIFEST_HEADER];
+        prefix[..8].copy_from_slice(MAGIC);
+        prefix[8..40].copy_from_slice(stamp.identity.as_bytes());
+        prefix[40..].copy_from_slice(&(root_bytes.len() as u64).to_be_bytes());
         let (mut store, created) = match std::fs::symlink_metadata(&directory) {
             Ok(_) => (Store::open(&directory, limits.catalog)?, false),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -166,12 +124,11 @@ impl Catalog {
                     limits.catalog,
                 )?;
                 let mut header = Vec::new();
-                put(&mut header, MAGIC)?;
-                put(&mut header, stamp.identity.as_bytes())?;
-                blob(
-                    &mut header,
-                    gnunet_native::os_bytes::encode(root.as_os_str()).as_ref(),
-                )?;
+                header
+                    .try_reserve_exact(prefix.len() + root_bytes.len())
+                    .map_err(|_| Error::Binding("catalog manifest allocation"))?;
+                header.extend_from_slice(&prefix);
+                header.extend_from_slice(&root_bytes);
                 s.append(MARK, &header)?;
                 (s, true)
             }
@@ -186,18 +143,13 @@ impl Catalog {
                 "foreign FS store is not an auto-share catalog",
             ));
         }
-        let mut header = Reader {
-            b: first.bytes,
-            p: 0,
-        };
-        if header.take(8)? != MAGIC
-            || header.take(32)? != stamp.identity.as_bytes()
-            || header.bytes(4096)? != gnunet_native::os_bytes::encode(root.as_os_str()).as_ref()
-            || header.p != header.b.len()
-        {
+        if first.bytes.strip_prefix(prefix.as_slice()) != Some(root_bytes.as_ref()) {
             return Err(Error::Binding("auto-share root/manifest mismatch"));
         }
-        let image = Image::new(store.directory())?;
+        drop(root_bytes);
+        let mut image = Image::new(store.directory())?;
+        let recovered =
+            image.read(|reader, bytes| codec::decode(reader, bytes, store.task_id(), limits))?;
         let mut this = Self {
             store,
             image,
@@ -210,8 +162,12 @@ impl Catalog {
             next: 1,
             fenced: false,
         };
-        match this.image.read()? {
-            Some(bytes) => this.decode(&bytes)?,
+        match recovered {
+            Some(recovered) => {
+                this.generation = recovered.generation;
+                this.next = recovered.next;
+                this.versions = recovered.versions;
+            }
             None => {
                 if !created {
                     return Err(Error::Binding(
@@ -402,251 +358,20 @@ impl Catalog {
         v.charged = bytes;
         self.commit()
     }
-    fn encode(&self, generation: u64) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
-        put(&mut out, MAGIC)?;
-        put(&mut out, self.store.task_id())?;
-        num(&mut out, generation)?;
-        num(&mut out, self.next)?;
-        num(&mut out, self.versions.len() as u64)?;
-        for v in &self.versions {
-            num(&mut out, v.id)?;
-            blob(&mut out, &v.name)?;
-            put(&mut out, &v.fingerprint)?;
-            put(
-                &mut out,
-                &[
-                    match v.kind {
-                        EntryKind::File => 1,
-                        EntryKind::Directory => 2,
-                    },
-                    match v.phase {
-                        Phase::Preparing => 1,
-                        Phase::Ready => 2,
-                        Phase::Blocked => 3,
-                        Phase::Complete => 4,
-                        Phase::Superseded => 5,
-                    },
-                ],
-            )?;
-            num(&mut out, v.charged)?;
-            blob(&mut out, &v.uri)?;
-            num(&mut out, v.tasks.len() as u64)?;
-            for t in &v.tasks {
-                blob(&mut out, &t.name)?;
-                put(&mut out, &t.id)?;
-                blob(&mut out, &t.uri)?;
-                blob(&mut out, &t.target)?
-            }
-            num(&mut out, v.metadata.len() as u64)?;
-            for m in &v.metadata {
-                blob(&mut out, &m.name)?;
-                blob(&mut out, &m.relative)?;
-                blob(&mut out, &m.target)?;
-                put(&mut out, &m.hash)?;
-                num(&mut out, m.bytes as u64)?;
-            }
-            num(&mut out, v.replies.len() as u64)?;
-            for r in &v.replies {
-                num(&mut out, r.task as u64)?;
-                put(&mut out, &[u8::from(r.index)])?;
-                num(&mut out, r.attempt as u64)?;
-                put(&mut out, &r.request)?;
-                blob(&mut out, &r.bytes)?
-            }
-        }
-        let check = hash(&out);
-        put(&mut out, &check)?;
-        Ok(out)
-    }
-    fn decode(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let split = bytes
-            .len()
-            .checked_sub(64)
-            .ok_or(Error::Binding("short auto-share image"))?;
-        let (body, checksum) = bytes.split_at(split);
-        if hash(body) != checksum {
-            return Err(Error::Binding("auto-share image checksum"));
-        }
-        let mut r = Reader { b: body, p: 0 };
-        if r.take(8)? != MAGIC || r.take(32)? != self.store.task_id() {
-            return Err(Error::Binding("foreign auto-share image"));
-        }
-        self.generation = r.n()?;
-        self.next = r.n()?;
-        let count = usize::try_from(r.n()?).map_err(|_| Error::Binding("version count"))?;
-        if self.generation == 0 || self.next == 0 || count > self.limits.versions {
-            return Err(Error::Binding("auto-share generation/count"));
-        }
-        self.versions
-            .try_reserve_exact(count)
-            .map_err(|_| Error::Binding("catalog allocation"))?;
-        let mut previous = 0;
-        let mut charged = 0u64;
-        let mut names = std::collections::HashSet::new();
-        names
-            .try_reserve(self.limits.entries)
-            .map_err(|_| Error::Binding("catalog name allocation"))?;
-        for _ in 0..count {
-            let id = r.n()?;
-            let name = r.bytes(self.limits.scan.name_bytes)?;
-            component(&name)?;
-            if id <= previous || id >= self.next {
-                return Err(Error::Binding("reused auto-share version"));
-            }
-            previous = id;
-            names.insert(copy(&name)?);
-            if names.len() > self.limits.entries {
-                return Err(Error::Binding("catalog entry count"));
-            }
-            let fingerprint = r
-                .take(64)?
-                .try_into()
-                .map_err(|_| Error::Binding("fingerprint"))?;
-            let tag = r.take(2)?;
-            let kind = match tag[0] {
-                1 => EntryKind::File,
-                2 => EntryKind::Directory,
-                _ => return Err(Error::Binding("catalog entry type")),
-            };
-            let phase = match tag[1] {
-                1 => Phase::Preparing,
-                2 => Phase::Ready,
-                3 => Phase::Blocked,
-                4 => Phase::Complete,
-                5 => Phase::Superseded,
-                _ => return Err(Error::Binding("catalog phase")),
-            };
-            let bytes = r.n()?;
-            charged = charged
-                .checked_add(bytes)
-                .filter(|n| *n <= self.limits.retained_bytes)
-                .ok_or(Error::Binding("catalog retained quota"))?;
-            let uri = r.bytes(65535)?;
-            let n = usize::try_from(r.n()?).map_err(|_| Error::Binding("task count"))?;
-            if n > 4097 {
-                return Err(Error::Binding("task count bound"));
-            }
-            let mut tasks = Vec::new();
-            tasks
-                .try_reserve_exact(n)
-                .map_err(|_| Error::Binding("task table allocation"))?;
-            for _ in 0..n {
-                let name = r.bytes(255)?;
-                component(&name)?;
-                let id = r
-                    .take(32)?
-                    .try_into()
-                    .map_err(|_| Error::Binding("task id"))?;
-                if tasks.iter().any(|t: &TaskRef| t.name == name) {
-                    return Err(Error::Binding("duplicate task name"));
-                }
-                tasks.push(TaskRef {
-                    name,
-                    id,
-                    uri: r.bytes(65535)?,
-                    target: r.bytes(65535)?,
-                })
-            }
-            let n = usize::try_from(r.n()?).map_err(|_| Error::Binding("metadata count"))?;
-            if u64::try_from(n).map_err(|_| Error::Binding("metadata count conversion"))?
-                > self.limits.scan.objects
-            {
-                return Err(Error::Binding("metadata count bound"));
-            }
-            let mut metadata = Vec::new();
-            metadata
-                .try_reserve_exact(n)
-                .map_err(|_| Error::Binding("metadata table allocation"))?;
-            for _ in 0..n {
-                let name = r.bytes(255)?;
-                component(&name)?;
-                let relative = r.bytes(self.limits.scan.names_bytes)?;
-                metadata_relative(&relative)?;
-                let target = r.bytes(65535)?;
-                let hash = r
-                    .take(64)?
-                    .try_into()
-                    .map_err(|_| Error::Binding("metadata hash"))?;
-                let bytes =
-                    usize::try_from(r.n()?).map_err(|_| Error::Binding("metadata bytes"))?;
-                if bytes > self.limits.preparation.metadata.max_metadata_bytes
-                    || metadata
-                        .iter()
-                        .any(|m: &MetadataRef| m.name == name || m.relative == relative)
-                {
-                    return Err(Error::Binding("metadata size/duplicate binding"));
-                }
-                metadata.push(MetadataRef {
-                    name,
-                    relative,
-                    target,
-                    hash,
-                    bytes,
-                });
-            }
-            let n = usize::try_from(r.n()?).map_err(|_| Error::Binding("reply count"))?;
-            if n > 2 {
-                return Err(Error::Binding("reply count bound"));
-            }
-            let mut replies = Vec::new();
-            replies
-                .try_reserve_exact(n)
-                .map_err(|_| Error::Binding("reply allocation"))?;
-            for _ in 0..n {
-                let task = usize::try_from(r.n()?).map_err(|_| Error::Binding("reply task"))?;
-                let index = match r.take(1)?[0] {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(Error::Binding("reply type")),
-                };
-                let attempt =
-                    usize::try_from(r.n()?).map_err(|_| Error::Binding("reply attempt"))?;
-                let request = r
-                    .take(64)?
-                    .try_into()
-                    .map_err(|_| Error::Binding("request hash"))?;
-                let bytes = r.bytes(65535)?;
-                if task >= tasks.len() {
-                    return Err(Error::Binding("reply task binding"));
-                }
-                replies.push(Reply {
-                    task,
-                    index,
-                    attempt,
-                    request,
-                    bytes,
-                })
-            }
-            if matches!(phase, Phase::Ready | Phase::Complete) && tasks.is_empty() {
-                return Err(Error::Binding("ready version without original tasks"));
-            }
-            self.versions.push(Version {
-                id,
-                name,
-                fingerprint,
-                kind,
-                phase,
-                tasks,
-                metadata,
-                uri,
-                charged: bytes,
-                replies,
-            });
-        }
-        if r.p != body.len() {
-            return Err(Error::Binding("trailing auto-share image"));
-        }
-        Ok(())
-    }
     fn commit(&mut self) -> Result<(), Error> {
         self.check_root().inspect_err(|_| self.fenced = true)?;
         let generation = self
             .generation
             .checked_add(1)
             .ok_or(Error::Binding("catalog generation exhausted"))?;
-        let bytes = self.encode(generation)?;
-        if let Err(error) = self.image.write(&bytes) {
+        let encoded = codec::Snapshot {
+            task_id: self.store.task_id(),
+            generation,
+            next: self.next,
+            versions: &self.versions,
+        }
+        .prepare()?;
+        if let Err(error) = self.image.write(encoded.len(), |out| encoded.write(out)) {
             self.fenced = true;
             return Err(error);
         }

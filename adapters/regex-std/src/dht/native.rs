@@ -2,6 +2,7 @@
 use super::{Event, Failure, Get, Provider, Put};
 use gnunet_dht_client_host as client;
 use gnunet_regex_service::{JobId, Reply};
+use gnunet_resources::try_reserve_bounded;
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::AbsoluteTime;
@@ -167,7 +168,7 @@ pub struct Native<'a> {
     cursor: usize,
 }
 impl<'a> Native<'a> {
-    /// Reserve original metadata and the one real DHT client without starting IO.
+    /// Construct the original DHT client without starting I/O.
     pub fn new(
         instance: &'a mut client::Instance,
         source: client::EndpointSource,
@@ -192,9 +193,6 @@ impl<'a> Native<'a> {
                 return Err(Fault::Deadline.into());
             }
         }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(limits.operations)
-            .map_err(|_| Fault::Capacity)?;
         let mut native = client::Limits::default();
         native.protocol.gets = limits.operations;
         native.protocol.operations = limits.operations;
@@ -214,7 +212,7 @@ impl<'a> Native<'a> {
             client: client::Client::new(instance, source, native)?,
             clock,
             limits,
-            rows,
+            rows: Vec::new(),
             refused: None,
             pending: None,
             deferred_source: None,
@@ -249,14 +247,16 @@ impl<'a> Native<'a> {
         if self.refused.is_some() {
             return Err(Fault::NotReady.into());
         }
-        if self.closing || self.rows.len() == self.limits.operations {
+        let reserved = if self.closing {
+            Err(Fault::Closed)
+        } else {
+            try_reserve_bounded(&mut self.rows, self.limits.operations, 1)
+        };
+        if let Err(error) = reserved {
+            // A refusal before DHT admission still needs an exact identity for
+            // quiescent/release, even when growing the table itself failed.
             self.refused = Some(job.clone());
-            return Err(if self.closing {
-                Fault::Closed
-            } else {
-                Fault::Capacity
-            }
-            .into());
+            return Err(error.into());
         }
         let at = self.rows.len();
         self.rows.push(Row {
@@ -269,6 +269,15 @@ impl<'a> Native<'a> {
             failure: None,
         });
         Ok(at)
+    }
+    fn discard_closed_storage(&mut self) {
+        if self.closing && self.rows.is_empty() {
+            self.rows = Vec::new();
+        }
+    }
+    fn remove_row(&mut self, index: usize) {
+        self.rows.swap_remove(index);
+        self.discard_closed_storage();
     }
     fn collected(&mut self, completion: client::Completion<'a>) -> Result<(), Failure> {
         let row = self
@@ -785,7 +794,7 @@ impl Provider for Native<'_> {
         {
             return Ok(false);
         }
-        self.rows.swap_remove(at);
+        self.remove_row(at);
         Ok(true)
     }
     fn poll_native_guard(&mut self, cx: &mut Context<'_>) -> Result<bool, Failure> {
@@ -844,7 +853,7 @@ impl Provider for Native<'_> {
             (Pending::Source(error), None) => Ok(Some(error)),
             (Pending::Reply(_) | Pending::Rejected(_, _), None) => Ok(None),
             (Pending::Complete(_), Some(at)) => {
-                self.rows.swap_remove(at);
+                self.remove_row(at);
                 Ok(None)
             }
             (Pending::Failed(job), Some(at)) => {
@@ -852,7 +861,7 @@ impl Provider for Native<'_> {
                     self.pending = Some(Pending::Failed(job));
                     return Err(Fault::NotReady.into());
                 };
-                self.rows.swap_remove(at);
+                self.remove_row(at);
                 Ok(Some(error))
             }
             (pending, _) => {
@@ -879,6 +888,7 @@ impl Provider for Native<'_> {
                 row.quiet = true;
             }
         }
+        self.discard_closed_storage();
         self.collect()
     }
     fn is_closed(&self) -> bool {

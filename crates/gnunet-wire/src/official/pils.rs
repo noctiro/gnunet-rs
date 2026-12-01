@@ -1,6 +1,8 @@
 //! Official v0.29.1 PILS IPC. Decoding grants no identity or key authority.
-use super::{Frame, MessageHeader, MessageType, SignaturePurpose, message_type as mt};
+use super::{Frame, HEADER_LEN, MessageHeader, MessageType, SignaturePurpose, message_type as mt};
 use gnunet_types::Error;
+
+const FEED_REQUEST_PREFIX: usize = HEADER_LEN + size_of::<u32>();
 
 /// Bytes before the HELLO block in a peer update.
 pub const PEER_UPDATE_PREFIX: usize = 72;
@@ -10,6 +12,30 @@ pub const KEY_MESSAGE_LEN: usize = 40;
 pub const ECDH_RESULT_LEN: usize = 72;
 /// Fixed signature result length.
 pub const SIGN_RESULT_LEN: usize = 104;
+
+/// Complete FEED frame size for the given raw HELLO block size.
+///
+/// # Errors
+/// Refuses a length outside the official frame width.
+pub fn feed_request_len(block_bytes: usize) -> Result<usize, Error> {
+    length(FEED_REQUEST_PREFIX, block_bytes)
+}
+
+/// Encode a FEED prefix and lend the exact final block region to the encoder.
+/// The caller fills that region before sending the complete frame.
+///
+/// # Errors
+/// Invalid lengths or short output leave the destination unchanged.
+pub fn prepare_feed(block_bytes: usize, out: &mut [u8]) -> Result<&mut [u8], Error> {
+    let n = feed_request_len(block_bytes)?;
+    Ok(prepare_feed_body(prepare(mt::PILS_FEED_ADDRESSES, n, out)?))
+}
+
+fn prepare_feed_body(frame: &mut [u8]) -> &mut [u8] {
+    let (prefix, body) = frame.split_at_mut(FEED_REQUEST_PREFIX);
+    prefix[HEADER_LEN..].copy_from_slice(&(body.len() as u32).to_be_bytes());
+    body
+}
 
 /// Complete standard SIGN request extent for a purpose region. This checks
 /// the same nonempty payload and16-bit envelope used by normal serialization.
@@ -86,7 +112,7 @@ impl<'a> Request<'a> {
     pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
         match Frame::decode(bytes)?.header().message_type() {
             mt::PILS_FEED_ADDRESSES => Ok(Self::Feed {
-                block: block(bytes, 8, 4)?,
+                block: block(bytes, FEED_REQUEST_PREFIX, HEADER_LEN)?,
             }),
             mt::PILS_SIGN_REQUEST => {
                 let region = bytes.get(8..).ok_or(Error::Truncated)?;
@@ -116,7 +142,7 @@ impl<'a> Request<'a> {
     /// Encode one complete frame; failed preflight preserves the whole output.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
         let (kind, n) = match self {
-            Self::Feed { block } => (mt::PILS_FEED_ADDRESSES, length(8, block.len())?),
+            Self::Feed { block } => (mt::PILS_FEED_ADDRESSES, feed_request_len(block.len())?),
             Self::Sign { region, .. } => {
                 check_region(region)?;
                 (mt::PILS_SIGN_REQUEST, sign_request_len(region.len())?)
@@ -126,10 +152,7 @@ impl<'a> Request<'a> {
         };
         let b = prepare(kind, n, out)?;
         match self {
-            Self::Feed { block } => {
-                b[4..8].copy_from_slice(&(block.len() as u32).to_be_bytes());
-                b[8..n].copy_from_slice(block);
-            }
+            Self::Feed { block } => prepare_feed_body(b).copy_from_slice(block),
             Self::Sign { request, region } => {
                 b[4..8].copy_from_slice(&request.to_be_bytes());
                 b[8..n].copy_from_slice(region);

@@ -10,9 +10,9 @@ pub(in super::super) struct Temporary {
     pub(super) published: bool,
 }
 impl Files {
-    pub(in super::super) fn temporary(&mut self, values: bool) -> Result<Temporary, Error> {
-        let directory = if values { &self.values } else { &self.root };
-        let directory = directory
+    pub(in super::super) fn temporary_snapshot(&mut self) -> Result<Temporary, Error> {
+        let directory = self
+            .root
             .duplicate()
             .map_err(|e| Error::io("temporary-directory", e))?;
         for _ in 0..1024 {
@@ -22,7 +22,7 @@ impl Files {
                 .ok_or_else(|| Error::protocol("temporary-sequence", ProtocolError::Overflow))?;
             let name = format!(".tmp-{}-{nonce}", std::process::id());
             // A failed creation can have consumed a name; retire old receipts.
-            self.dirty(values);
+            self.dirty(false);
             match directory.create_private_file(OsStr::new(&name)) {
                 Ok(file) => {
                     let pending = DropGuard::new(file, |file| {
@@ -63,13 +63,6 @@ impl Temporary {
                 ProtocolError::Conflict,
             ));
         }
-        Ok(())
-    }
-    pub(super) fn remove(&mut self) -> Result<(), Error> {
-        self.directory
-            .remove_file(OsStr::new(&self.name), &self.file)
-            .map_err(|e| Error::io("temporary-cleanup", e))?;
-        self.published = true;
         Ok(())
     }
 }

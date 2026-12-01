@@ -3,9 +3,21 @@
 //! Accepted MQ generations, logical channels, shared retained payloads and real
 //! output effects have different opaque tokens. No peer connection, port proof,
 //! peer DATA_ACK or physical write is synthesized by this service owner.
+mod channels;
+mod membership;
+mod payloads;
+mod window;
+
+pub use channels::ChannelSlot;
+use channels::{Channels, Signal, Signals};
+use membership::Membership;
+pub use payloads::MessageSlot;
+use payloads::{Pool, SourceSlot};
+use window::{Index, MAX_WINDOW, Queued, Ticket, Tx, Window, Work};
+
 use crate::peer;
-use core::{fmt, ptr};
-use gnunet_types::Error;
+use core::{fmt, mem, num::NonZeroU64, ptr};
+use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::cadet::{
     CLIENT_CHANNEL_BOUNDARY, DATA_PREFIX, MAX_APPLICATION_MESSAGE_SIZE, Request, Response,
 };
@@ -58,11 +70,18 @@ impl Client<'_> {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ChannelRef {
-    slot: usize,
+    slot: u32,
     serial: u64,
     client: ClientRef,
     wire: u32,
 }
+
+impl ChannelRef {
+    fn index(self) -> usize {
+        self.slot as usize
+    }
+}
+
 /// One original local application channel on one exact accepted MQ.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Channel<'a> {
@@ -70,6 +89,12 @@ pub struct Channel<'a> {
     reference: ChannelRef,
 }
 impl<'a> Channel<'a> {
+    /// Non-reused allocation number within this service, for local indexing.
+    /// A hit still needs to match the original channel token.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.reference.serial
+    }
     /// Actual local channel integer, not generation authority.
     #[must_use]
     pub const fn wire_id(self) -> u32 {
@@ -91,16 +116,11 @@ pub struct Port<'a> {
     slot: usize,
     serial: u64,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct MessageRef {
-    slot: usize,
-    serial: u64,
-}
-/// One original shared-pool payload generation, not a wire request identifier.
+/// One original retained application payload, not a wire request identifier.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Message<'a> {
-    brand: Brand<'a>,
-    reference: MessageRef,
+    channel: Channel<'a>,
+    ticket: Ticket,
 }
 /// Actual local output kind; all use the ordinary official IPC structures.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -189,7 +209,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            window: 4,
+            window: MAX_WINDOW,
             loop_payload_bytes: LOOP_PAYLOAD_LIMIT,
             remote_payload_bytes: MAX_APPLICATION_MESSAGE_SIZE,
         }
@@ -200,6 +220,7 @@ struct ClientRecord<'id> {
     serial: u64,
     next_incoming: Option<u32>,
     pending: Option<Pending<'id>>,
+    channels: Membership,
     cursor: usize,
     retiring: bool,
 }
@@ -256,34 +277,39 @@ pub enum Phase {
 enum Side {
     LocalWaiting,
     Loop(ChannelRef),
-    Remote {
-        started: bool,
-        binding: u64,
-        close_started: bool,
-    },
+    Remote(Remote),
+}
+
+#[derive(Clone, Copy)]
+enum Remote {
+    AwaitingOpen,
+    Opening,
+    Bound(NonZeroU64),
+    Closing(NonZeroU64),
+    Retired,
+}
+
+impl Remote {
+    fn owes_peer(self) -> bool {
+        matches!(self, Self::Opening | Self::Bound(_) | Self::Closing(_))
+    }
+}
+
+impl Side {
+    fn binding(self) -> Option<NonZeroU64> {
+        match self {
+            Self::Remote(Remote::Bound(serial) | Remote::Closing(serial)) => Some(serial),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum AppReceive {
     Ready,
-    Writing(u64),
-    Waiting(u64),
-}
-#[derive(Clone, Copy)]
-enum TxState {
-    LoopQueued,
-    LoopWriting,
-    RemoteQueued,
-    RemoteAdmitted(u64),
-}
-#[derive(Clone, Copy)]
-struct Tx {
-    serial: u64,
-    state: TxState,
-}
-#[derive(Clone, Copy)]
-struct PeerReceive {
-    serial: u64,
-    done_due: bool,
+    PeerQueued(Work),
+    Writing { output: u64, peer: Option<Work> },
+    Waiting { peer: Option<Work> },
+    PeerDone(Work),
 }
 #[derive(Clone, Copy)]
 struct ChannelRecord {
@@ -299,87 +325,75 @@ struct ChannelRecord {
     announced: bool,
     destroy_due: bool,
     draining: bool,
-    allowance: u8,
-    credit_due: u8,
-    source_slots: u8,
-    tx: [Option<Tx>; 4],
+    send: Window,
     receive: AppReceive,
-    peer_receive: Option<PeerReceive>,
-    peer_last_send: u64,
     payload_limit: usize,
     drop_type_bytes: Option<[u8; 2]>,
 }
-/// Caller-owned small channel metadata. Payload bytes are never embedded here.
-#[derive(Clone, Copy, Default)]
-pub struct ChannelSlot {
-    record: Option<ChannelRecord>,
-}
-impl ChannelSlot {
-    /// Empty fixed endpoint metadata.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { record: None }
+
+impl ChannelRecord {
+    fn is_original(&self, reference: ChannelRef) -> bool {
+        self.serial == reference.serial
+            && self.client == reference.client
+            && self.wire == reference.wire
+    }
+
+    fn signals(&self) -> Signals {
+        let mut signals = Signals::one(Signal::Identity);
+        match (self.phase, self.side) {
+            (_, Side::Loop(_))
+            | (
+                Phase::Closing,
+                Side::LocalWaiting | Side::Remote(Remote::Retired | Remote::AwaitingOpen),
+            ) => return Signals::default(),
+            (Phase::Opening, Side::LocalWaiting) => signals.add(Signal::LocalOpen),
+            (Phase::Opening, Side::Remote(Remote::AwaitingOpen)) => signals.add(Signal::PeerOpen),
+            (Phase::Closing, Side::Remote(Remote::Opening)) => signals.add(Signal::CancelOpen),
+            (Phase::Closing, Side::Remote(Remote::Bound(_))) => signals.add(Signal::PeerClose),
+            (Phase::Ready, Side::Remote(Remote::Bound(_))) => {
+                if self.send.has_queued() {
+                    signals.add(Signal::PeerSend);
+                }
+                if matches!(self.receive, AppReceive::PeerDone(_)) {
+                    signals.add(Signal::ReceiveDone);
+                }
+            }
+            _ => {}
+        }
+        signals
     }
 }
 #[derive(Clone, Copy)]
-enum MessageKind {
-    Credit {
-        source: ChannelRef,
-        granted: bool,
-    },
+enum Data {
     Loop {
         source: ChannelRef,
-        tx: u8,
-        work: u64,
-        target: ChannelRef,
+        index: Index,
+        queued: Queued,
     },
-    Remote {
-        source: ChannelRef,
-        tx: u8,
-        work: u64,
-    },
-    Peer {
-        target: ChannelRef,
-        work: u64,
-    },
+    Peer(Work),
 }
-#[derive(Clone, Copy)]
-struct MessageRecord {
-    serial: u64,
-    length: usize,
-    order: u64,
-    priority: u32,
-    kind: MessageKind,
-}
-/// One caller-provided shared payload buffer. First client_slots.len() slots
-/// reserve one remote-ingress staging buffer per MQ; the remainder share all
-/// locally granted source credits and accepted outgoing application strings.
-pub struct MessageSlot<'bytes> {
-    bytes: &'bytes mut [u8],
-    record: Option<MessageRecord>,
-}
-impl<'bytes> MessageSlot<'bytes> {
-    /// Wrap empty fixed storage without allocation.
-    #[must_use]
-    pub fn new(bytes: &'bytes mut [u8]) -> Self {
-        Self {
-            bytes,
-            record: None,
+
+impl Data {
+    fn work(self) -> Work {
+        match self {
+            Self::Loop { queued, .. } => queued.work,
+            Self::Peer(work) => work,
         }
     }
 }
+
+#[derive(Clone, Copy)]
+struct LoopWrite {
+    source: ChannelRef,
+    ticket: Ticket,
+}
+
 #[derive(Clone, Copy)]
 enum Action {
-    Incoming(ChannelRef),
+    Incoming,
     Destroy,
-    Credit {
-        channel: ChannelRef,
-        reservation: MessageRef,
-    },
-    Data {
-        channel: ChannelRef,
-        source: Option<(ChannelRef, u8, u64)>,
-    },
+    Credit(Index),
+    Data(Option<LoopWrite>),
 }
 #[derive(Clone, Copy)]
 struct Pending<'id> {
@@ -393,11 +407,12 @@ enum Choice {
     Destroy(ChannelRef),
     Credit {
         channel: ChannelRef,
-        slot: usize,
+        index: Index,
+        slot: SourceSlot,
     },
     Data {
         channel: ChannelRef,
-        message: MessageRef,
+        data: Data,
     },
 }
 /// Actual application-side protocol input result; no peer/physical fact is implied.
@@ -470,7 +485,7 @@ impl<'a> Open<'a> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding<'id, 'peer> {
     channel: Channel<'id>,
-    serial: u64,
+    serial: NonZeroU64,
     application: peer::Application<'peer>,
 }
 impl<'id, 'peer> Binding<'id, 'peer> {
@@ -490,9 +505,7 @@ impl<'id, 'peer> Binding<'id, 'peer> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Send<'id> {
     channel: Channel<'id>,
-    message: MessageRef,
-    tx: u8,
-    work: u64,
+    ticket: Ticket,
 }
 impl<'id> Send<'id> {
     /// Original application endpoint whose explicit peer port must admit this payload.
@@ -501,7 +514,7 @@ impl<'id> Send<'id> {
         self.channel
     }
 }
-/// Borrowed actual effect payload, before a fallible peer-side copy/admission.
+/// Original queued payload preview and the effect used to admit it.
 pub struct Sending<'id, 'bytes> {
     /// Original exact service effect.
     pub effect: Send<'id>,
@@ -514,8 +527,7 @@ pub struct Sending<'id, 'bytes> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Admitted<'id, 'peer> {
     binding: Binding<'id, 'peer>,
-    tx: u8,
-    work: u64,
+    ticket: Ticket,
     send: peer::Send<'peer>,
 }
 impl<'id, 'peer> Admitted<'id, 'peer> {
@@ -534,7 +546,7 @@ impl<'id, 'peer> Admitted<'id, 'peer> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PeerDelivery<'id, 'peer> {
     binding: Binding<'id, 'peer>,
-    work: u64,
+    work: Work,
     delivery: peer::Delivery<'peer>,
 }
 impl<'id> PeerDelivery<'id, '_> {
@@ -548,8 +560,8 @@ impl<'id> PeerDelivery<'id, '_> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReceiveDone<'id> {
     channel: Channel<'id>,
-    binding: u64,
-    work: u64,
+    binding: NonZeroU64,
+    work: Work,
 }
 impl<'id> ReceiveDone<'id> {
     /// Original application endpoint whose actual peer delivery must be released.
@@ -562,7 +574,7 @@ impl<'id> ReceiveDone<'id> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Close<'id> {
     channel: Channel<'id>,
-    binding: u64,
+    binding: NonZeroU64,
 }
 impl<'id> Close<'id> {
     /// Original application endpoint whose actual peer port must retire.
@@ -580,21 +592,20 @@ pub struct Service<'id, 'slots, 'bytes> {
     local: [u8; 32],
     clients: &'slots mut [ClientSlot<'id>],
     ports: &'slots mut [PortSlot],
-    channels: &'slots mut [ChannelSlot],
-    messages: &'slots mut [MessageSlot<'bytes>],
+    channels: Channels<'slots>,
+    messages: Pool<'slots, 'bytes>,
     limits: Limits,
     next_client: u64,
     next_channel: u64,
     next_port: u64,
-    next_message: u64,
     next_work: u64,
     next_output: u64,
     next_binding: u64,
-    funded: usize,
+    funded_channels: usize,
     statistics: crate::statistics::OwnedStore,
 }
 impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
-    /// Borrow all finite resources. One max-sized source slot per possible local
+    /// Borrow all finite slot tables. One max-sized source slot per possible local
     /// endpoint guarantees baseline credit without idle-credit starvation; extra
     /// source capacity is shared up to window 4. Per-MQ ingress reserves prevent
     /// one blocked application socket from monopolizing every remote receiver.
@@ -607,34 +618,28 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         messages: &'slots mut [MessageSlot<'bytes>],
         limits: Limits,
     ) -> Result<Self, Error> {
-        let maximum = limits.loop_payload_bytes.max(limits.remote_payload_bytes);
         if clients.is_empty()
             || channels.is_empty()
-            || !(1..=4).contains(&limits.window)
+            || !(1..=MAX_WINDOW).contains(&limits.window)
             || !(4..=LOOP_PAYLOAD_LIMIT).contains(&limits.loop_payload_bytes)
             || !(4..=MAX_APPLICATION_MESSAGE_SIZE).contains(&limits.remote_payload_bytes)
             || messages.len() < clients.len()
         {
             return Err(Error::InvalidInput);
         }
-        if messages[..clients.len()]
-            .iter()
-            .any(|slot| slot.bytes.len() < limits.remote_payload_bytes)
-            || messages[clients.len()..]
-                .iter()
-                .filter(|slot| slot.bytes.len() >= maximum)
-                .count()
-                < channels.len()
-        {
-            return Err(Error::Capacity);
-        }
         if clients.iter().any(|slot| slot.record.is_some())
             || ports.iter().any(|slot| slot.record.is_some())
-            || channels.iter().any(|slot| slot.record.is_some())
-            || messages.iter().any(|slot| slot.record.is_some())
         {
             return Err(Error::Conflict);
         }
+        let channels = Channels::new(channels)?;
+        let messages = Pool::new(
+            messages,
+            clients.len(),
+            channels.len(),
+            limits.remote_payload_bytes,
+            limits.loop_payload_bytes.max(limits.remote_payload_bytes),
+        )?;
         Ok(Self {
             brand: Brand(instance),
             local,
@@ -646,11 +651,10 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             next_client: 0,
             next_channel: 0,
             next_port: 0,
-            next_message: 0,
             next_work: 0,
             next_output: 0,
             next_binding: 0,
-            funded: 0,
+            funded_channels: 0,
             statistics: crate::statistics::OwnedStore::new(),
         })
     }
@@ -666,9 +670,10 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             reference,
         }
     }
-    fn channel_ref(slot: usize, record: ChannelRecord) -> ChannelRef {
+    fn channel_ref(slot: usize, record: &ChannelRecord) -> ChannelRef {
         ChannelRef {
-            slot,
+            // Channels validates the bounds before any row is issued.
+            slot: slot as u32,
             serial: record.serial,
             client: record.client,
             wire: record.wire,
@@ -692,37 +697,51 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     }
     fn channel_ref_record(&self, reference: ChannelRef) -> Result<&ChannelRecord, Error> {
         self.channels
-            .get(reference.slot)
-            .and_then(|slot| slot.record.as_ref())
-            .filter(|record| {
-                record.serial == reference.serial
-                    && record.client == reference.client
-                    && record.wire == reference.wire
-            })
+            .record(reference.index())
+            .filter(|record| record.is_original(reference))
             .ok_or(Error::StaleGeneration)
     }
-    fn message_record(&self, reference: MessageRef) -> Result<&MessageRecord, Error> {
-        self.messages
-            .get(reference.slot)
-            .and_then(|slot| slot.record.as_ref())
-            .filter(|record| record.serial == reference.serial)
-            .ok_or(Error::StaleGeneration)
+
+    fn new_work(&self) -> Result<Work, Error> {
+        self.next_work
+            .checked_add(1)
+            .and_then(Work::new)
+            .ok_or(Error::Overflow)
     }
+
+    fn new_binding(&self) -> Result<NonZeroU64, Error> {
+        self.next_binding
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Error::Overflow)
+    }
+
+    fn client_channels(
+        &self,
+        client: ClientRef,
+    ) -> impl Iterator<Item = (usize, &ChannelRecord)> + Clone {
+        let membership = self
+            .client_record(self.client(client))
+            .map_or_else(|_| Membership::default(), |record| record.channels);
+        self.channels.members(membership)
+    }
+
+    fn insert_channel(&mut self, slot: usize, record: ChannelRecord) -> Result<ChannelRef, Error> {
+        let client = self.clients[record.client.slot]
+            .record
+            .as_mut()
+            .filter(|client| client.serial == record.client.serial)
+            .ok_or(Error::StaleGeneration)?;
+        let reference = Self::channel_ref(slot, &record);
+        self.channels.insert(&mut client.channels, slot, record)?;
+        Ok(reference)
+    }
+
     fn find_channel(&self, client: ClientRef, wire: u32) -> Option<ChannelRef> {
-        self.channels
-            .iter()
-            .enumerate()
-            .find_map(|(slot, channel)| {
-                channel
-                    .record
-                    .filter(|record| {
-                        record.client == client
-                            && record.wire == wire
-                            && record.phase != Phase::Closing
-                            && !record.draining
-                    })
-                    .map(|record| Self::channel_ref(slot, record))
-            })
+        let (slot, record) = self.client_channels(client).find(|(_, record)| {
+            record.wire == wire && record.phase != Phase::Closing && !record.draining
+        })?;
+        Some(Self::channel_ref(slot, record))
     }
     fn listener(&self, hash: [u8; 64]) -> Option<PortRecord> {
         self.ports
@@ -746,6 +765,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             serial,
             next_incoming: Some(0),
             pending: None,
+            channels: Membership::default(),
             cursor: 0,
             retiring: false,
         });
@@ -773,7 +793,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// this method cannot manufacture their completion.
     pub fn retire_identity_channels(&mut self) -> Result<(), Error> {
         for slot in 0..self.channels.len() {
-            if let Some(record) = self.channels[slot].record
+            if let Some(record) = self.channels.record(slot)
                 && !matches!(record.side, Side::Loop(_))
             {
                 self.close_channel(Self::channel_ref(slot, record), true)?;
@@ -808,17 +828,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// actual operations; this predicate alone cannot certify their quiescence.
     #[must_use]
     pub fn identity_channels_retired(&self) -> bool {
-        !self
-            .channels
-            .iter()
-            .filter_map(|slot| slot.record)
-            .any(|record| match record.side {
-                Side::Loop(_) => false,
-                Side::LocalWaiting => record.phase != Phase::Closing,
-                Side::Remote {
-                    started, binding, ..
-                } => record.phase != Phase::Closing || started || binding != 0,
-            })
+        !self.channels.has(Signal::Identity)
     }
     /// Copy current original channel observations without granting credit.
     pub fn channel_info(&self, channel: Channel<'id>) -> Result<ChannelInfo, Error> {
@@ -828,8 +838,11 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             peer: record.peer,
             port: record.port,
             phase: record.phase,
-            allowance: record.allowance,
-            receive_pending: record.receive != AppReceive::Ready,
+            allowance: record.send.allowance(),
+            receive_pending: matches!(
+                record.receive,
+                AppReceive::Writing { .. } | AppReceive::Waiting { .. }
+            ),
             payload_limit: record.payload_limit,
             draining: record.draining,
         })
@@ -856,21 +869,21 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             .map(|record| record.hash)
             .ok_or(Error::StaleGeneration)
     }
-    /// Borrow the original still-retained source payload; stale pool generations refuse.
+    /// Borrow the original queued payload; stale window generations refuse.
     /// Preparing native DATA or admitting a real peer send transfers that retention.
     pub fn message_bytes(&self, message: Message<'id>) -> Result<&[u8], Error> {
-        if message.brand != self.brand {
-            return Err(Error::StaleGeneration);
-        }
-        let record = self.message_record(message.reference)?;
-        Ok(&self.messages[message.reference.slot].bytes[..record.length])
+        let record = self.channel_record(message.channel)?;
+        let queued = record
+            .send
+            .queued(message.ticket)
+            .ok_or(Error::StaleGeneration)?;
+        Ok(self.messages.source(queued.slot))
     }
     #[expect(
         clippy::too_many_arguments,
         reason = "Small channel metadata is built from explicit original MQ, wire identity, phase and resource policy"
     )]
     fn new_channel(
-        &self,
         serial: u64,
         client: ClientRef,
         wire: u32,
@@ -894,17 +907,8 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             announced: !incoming,
             destroy_due: false,
             draining: false,
-            allowance: 0,
-            credit_due: if phase == Phase::Ready {
-                self.limits.window
-            } else {
-                0
-            },
-            source_slots: 0,
-            tx: [None; 4],
+            send: Window::default(),
             receive: AppReceive::Ready,
-            peer_receive: None,
-            peer_last_send: 0,
             payload_limit,
             drop_type_bytes: None,
         }
@@ -972,14 +976,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                 // The C API immediately releases and reuses its current raw
                 // number on local Destroy. A retained peer close/drain is a
                 // different original owner, not a live application binding.
-                let same_wire = |record: ChannelRecord| {
-                    record.client == client.reference && record.wire == wire
-                };
-                if self.channels.iter().any(|slot| {
-                    slot.record.is_some_and(|record| {
-                        same_wire(record) && record.phase != Phase::Closing && !record.draining
-                    })
-                }) {
+                if self.find_channel(client.reference, wire).is_some() {
                     return Err(Error::Conflict);
                 }
                 // Old raw controls must actually settle before that number
@@ -989,35 +986,26 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                     .client_record(client)?
                     .pending
                     .is_some_and(|pending| pending.output.channel.wire == wire)
-                    || self.channels.iter().any(|slot| {
-                        slot.record
-                            .is_some_and(|record| same_wire(record) && record.destroy_due)
-                    })
+                    || self
+                        .client_channels(client.reference)
+                        .any(|(_, record)| record.wire == wire && record.destroy_due)
                 {
                     return Err(Error::WouldBlock);
                 }
-                let slot = self
-                    .channels
-                    .iter()
-                    .position(|slot| slot.record.is_none())
-                    .ok_or(Error::Capacity)?;
+                let slot = self.channels.vacant().ok_or(Error::Capacity)?;
                 let serial = self.next_channel.checked_add(1).ok_or(Error::Overflow)?;
                 let local = peer == self.local;
                 let side = if local {
                     Side::LocalWaiting
                 } else {
-                    Side::Remote {
-                        started: false,
-                        binding: 0,
-                        close_started: false,
-                    }
+                    Side::Remote(Remote::AwaitingOpen)
                 };
                 let limit = if local {
                     self.limits.loop_payload_bytes
                 } else {
                     self.limits.remote_payload_bytes
                 };
-                let record = self.new_channel(
+                let record = Self::new_channel(
                     serial,
                     client.reference,
                     wire,
@@ -1028,54 +1016,13 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                     false,
                     limit,
                 );
-                self.channels[slot].record = Some(record);
+                let channel = self.insert_channel(slot, record)?;
                 self.next_channel = serial;
                 self.statistics.add(crate::statistics::Metric::Channels, 1);
-                Ok(Event::ChannelCreated(
-                    self.channel(Self::channel_ref(slot, record)),
-                ))
+                Ok(Event::ChannelCreated(self.channel(channel)))
             }
             Request::ChannelDestroy { channel: wire } => {
-                let channel = self.find_channel(client.reference, wire).or_else(|| {
-                    // An explicit local close can race an unissued remote
-                    // notification. Remove that local intent without dropping
-                    // any original immutable output already prepared for it.
-                    self.channels.iter().enumerate().find_map(|(slot, row)| {
-                        row.record
-                            .filter(|record| {
-                                record.client == client.reference
-                                    && record.wire == wire
-                                    && record.phase == Phase::Closing
-                                    && record.destroy_due
-                            })
-                            .map(|record| Self::channel_ref(slot, record))
-                    })
-                });
-                let Some(channel) = channel else {
-                    return Ok(Event::Ignored);
-                };
-                let record = *self.channel_ref_record(channel)?;
-                if record.phase == Phase::Closing {
-                    self.channels[channel.slot]
-                        .record
-                        .as_mut()
-                        .ok_or(Error::StaleGeneration)?
-                        .destroy_due = false;
-                    self.cleanup(channel);
-                    return Ok(Event::ChannelClosed);
-                }
-                if record.phase == Phase::Ready && record.tx.iter().any(Option::is_some) {
-                    let record = self.channels[channel.slot]
-                        .record
-                        .as_mut()
-                        .ok_or(Error::StaleGeneration)?;
-                    record.draining = true;
-                    record.allowance = 0;
-                    record.credit_due = 0;
-                    return Ok(Event::ChannelDraining(self.channel(channel)));
-                }
-                self.close_channel(channel, false)?;
-                Ok(Event::ChannelClosed)
+                self.destroy(client.reference, wire, |_| Ok(()))
             }
             Request::Data {
                 channel: wire,
@@ -1096,18 +1043,18 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                 let Some(channel) = self.find_channel(client.reference, wire) else {
                     return Ok(Event::Ignored);
                 };
-                let record = self.channels[channel.slot]
-                    .record
-                    .as_mut()
-                    .ok_or(Error::StaleGeneration)?;
-                if !matches!(record.receive, AppReceive::Waiting(serial) if serial != 0) {
-                    return Ok(Event::Ignored);
-                }
-                record.receive = AppReceive::Ready;
-                if let Some(received) = record.peer_receive.as_mut() {
-                    received.done_due = true;
-                }
-                Ok(Event::ReceiveDone(self.channel(channel)))
+                let done = self.channels.edit(channel, |record| {
+                    let AppReceive::Waiting { peer } = record.receive else {
+                        return false;
+                    };
+                    record.receive = peer.map_or(AppReceive::Ready, AppReceive::PeerDone);
+                    true
+                })?;
+                Ok(if done {
+                    Event::ReceiveDone(self.channel(channel))
+                } else {
+                    Event::Ignored
+                })
             }
             Request::DropMessage {
                 channel: wire,
@@ -1116,19 +1063,78 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                 let Some(reference) = self.find_channel(client.reference, wire) else {
                     return Ok(Event::Ignored);
                 };
-                let record = self.channels[reference.slot]
-                    .record
-                    .as_mut()
-                    .ok_or(Error::StaleGeneration)?;
                 // The fixed daemon compares these two opaque C bytes directly
                 // with the encoded peer header. Preserve them without a cast.
-                record.drop_type_bytes =
-                    (message_type_bytes != [0; 2]).then_some(message_type_bytes);
+                self.channels.edit(reference, |record| {
+                    record.drop_type_bytes =
+                        (message_type_bytes != [0; 2]).then_some(message_type_bytes);
+                })?;
                 Ok(Event::DropConfigured(self.channel(reference)))
             }
             _ => Err(Error::Unsupported),
         }
     }
+
+    /// Consume a Destroy after reserving the resources for any resulting drain.
+    ///
+    /// The admission callback runs only when a channel first needs to retain
+    /// accepted outgoing work. Immediate closes and late requests need no row.
+    ///
+    /// # Errors
+    ///
+    /// Refuses stale or retiring clients. A callback error leaves the channel
+    /// and its credits unchanged so the physical owner can retry the request.
+    pub fn receive_destroy(
+        &mut self,
+        client: Client<'id>,
+        wire: u32,
+        admit_drain: impl FnOnce(Channel<'id>) -> Result<(), Error>,
+    ) -> Result<Event<'id>, Error> {
+        if self.client_record(client)?.retiring {
+            return Err(Error::Closed);
+        }
+        self.destroy(client.reference, wire, admit_drain)
+    }
+
+    fn destroy(
+        &mut self,
+        client: ClientRef,
+        wire: u32,
+        admit_drain: impl FnOnce(Channel<'id>) -> Result<(), Error>,
+    ) -> Result<Event<'id>, Error> {
+        let channel = self.find_channel(client, wire).or_else(|| {
+            // An explicit local close can race an unissued remote notification.
+            // Cancel the intent without dropping already prepared output.
+            self.client_channels(client)
+                .find(|(_, record)| {
+                    record.wire == wire && record.phase == Phase::Closing && record.destroy_due
+                })
+                .map(|(slot, record)| Self::channel_ref(slot, record))
+        });
+        let Some(channel) = channel else {
+            return Ok(Event::Ignored);
+        };
+        let record = *self.channel_ref_record(channel)?;
+        if record.phase == Phase::Closing {
+            self.channels
+                .edit(channel, |record| record.destroy_due = false)?;
+            self.cleanup(channel);
+            return Ok(Event::ChannelClosed);
+        }
+        if record.phase == Phase::Ready && record.send.accepted() {
+            let original = self.channel(channel);
+            admit_drain(original)?;
+            self.channels
+                .edit(channel, |record| record.draining = true)?;
+            for index in record.send.unused_credits() {
+                self.replace_tx(channel, index, Tx::Vacant)?;
+            }
+            return Ok(Event::ChannelDraining(original));
+        }
+        self.close_channel(channel, false)?;
+        Ok(Event::ChannelClosed)
+    }
+
     /// Consume only a matching prepared peer packet's one-shot selector. Raw
     /// local wire IDs cannot select another channel generation/client/domain.
     /// Loopback never passes this tunnel boundary and is therefore not dropped.
@@ -1138,128 +1144,108 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         message_type_bytes: [u8; 2],
     ) -> Result<bool, Error> {
         self.channel_record(channel)?;
-        let record = self.channels[channel.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?;
-        if record.drop_type_bytes == Some(message_type_bytes) {
-            record.drop_type_bytes = None;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        self.channels.edit(channel.reference, |record| {
+            if record.drop_type_bytes == Some(message_type_bytes) {
+                record.drop_type_bytes = None;
+                true
+            } else {
+                false
+            }
+        })
     }
     /// Bind one actual local loopback pair to a currently registered real port.
     /// No peer/tunnel is constructed for own-peer traffic. Repeated calls progress
     /// bounded waiting channels; closing a port never destroys an existing pair.
     pub fn progress(&mut self) -> Result<Option<Channel<'id>>, Error> {
-        for slot in 0..self.channels.len() {
-            let Some(mut source) = self.channels[slot].record else {
-                continue;
-            };
-            if source.phase != Phase::Opening || !matches!(source.side, Side::LocalWaiting) {
-                continue;
-            }
-            let Some(port) = self.listener(source.port) else {
-                continue;
-            };
-            let target_slot = self
-                .channels
-                .iter()
-                .position(|slot| slot.record.is_none())
-                .ok_or(Error::Capacity)?;
-            let target_client = self.client(port.client);
-            let wire = self
-                .client_record(target_client)?
-                .next_incoming
-                .ok_or(Error::Capacity)?;
-            if wire >= CLIENT_CHANNEL_BOUNDARY {
-                return Err(Error::Capacity);
-            }
-            let serial = self.next_channel.checked_add(1).ok_or(Error::Overflow)?;
-            let source_ref = Self::channel_ref(slot, source);
-            let target = self.new_channel(
-                serial,
-                port.client,
-                wire,
-                source.peer,
-                source.port,
-                Side::Loop(source_ref),
-                Phase::Ready,
-                true,
-                self.limits.loop_payload_bytes,
-            );
-            let target_ref = Self::channel_ref(target_slot, target);
-            source.phase = Phase::Ready;
-            source.side = Side::Loop(target_ref);
-            source.credit_due = self.limits.window;
-            self.channels[slot].record = Some(source);
-            self.channels[target_slot].record = Some(target);
-            self.next_channel = serial;
-            self.clients[port.client.slot]
-                .record
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .next_incoming = wire
-                .checked_add(1)
-                .filter(|next| *next < CLIENT_CHANNEL_BOUNDARY);
-            return Ok(Some(self.channel(target_ref)));
+        let Some((source, peer, port)) = self.channels.find(Signal::LocalOpen, |slot, source| {
+            let port = self.listener(source.port)?;
+            Some((Self::channel_ref(slot, source), source.peer, port))
+        }) else {
+            return Ok(None);
+        };
+        let target_slot = self.channels.vacant().ok_or(Error::Capacity)?;
+        let target_client = self.client(port.client);
+        let wire = self
+            .client_record(target_client)?
+            .next_incoming
+            .ok_or(Error::Capacity)?;
+        if wire >= CLIENT_CHANNEL_BOUNDARY {
+            return Err(Error::Capacity);
         }
-        Ok(None)
-    }
-    fn source_acquire(&mut self, channel: ChannelRef) -> Result<(), Error> {
-        let record = self.channel_ref_record(channel)?;
-        let count = record.source_slots.checked_add(1).ok_or(Error::Overflow)?;
-        if record.source_slots == 0 {
-            self.funded += 1;
-        }
-        self.channels[channel.slot]
+        let serial = self.next_channel.checked_add(1).ok_or(Error::Overflow)?;
+        let target = Self::new_channel(
+            serial,
+            port.client,
+            wire,
+            peer,
+            port.hash,
+            Side::Loop(source),
+            Phase::Ready,
+            true,
+            self.limits.loop_payload_bytes,
+        );
+        let target_ref = self.insert_channel(target_slot, target)?;
+        self.channels.edit(source, |record| {
+            record.phase = Phase::Ready;
+            record.side = Side::Loop(target_ref);
+        })?;
+        self.next_channel = serial;
+        self.clients[port.client.slot]
             .record
             .as_mut()
             .ok_or(Error::StaleGeneration)?
-            .source_slots = count;
+            .next_incoming = wire
+            .checked_add(1)
+            .filter(|next| *next < CLIENT_CHANNEL_BOUNDARY);
+        Ok(Some(self.channel(target_ref)))
+    }
+    fn reserve_credit(
+        &mut self,
+        channel: ChannelRef,
+        index: Index,
+        slot: SourceSlot,
+    ) -> Result<(), Error> {
+        self.channels.edit(channel, |record| {
+            if !matches!(record.send.at(index), Tx::Vacant) {
+                return Err(Error::Conflict);
+            }
+            self.messages.reserve(slot, record.payload_limit)?;
+            self.funded_channels += usize::from(!record.send.funded());
+            record.send.replace(index, Tx::Preparing(slot));
+            Ok(())
+        })?
+    }
+
+    fn replace_tx(&mut self, channel: ChannelRef, index: Index, next: Tx) -> Result<(), Error> {
+        let released = self.channels.edit(channel, |record| {
+            let before = record.send.replace(index, next).source();
+            before
+                .filter(|slot| Some(*slot) != next.source())
+                .map(|slot| (slot, !record.send.funded()))
+        })?;
+        if let Some((slot, unfunded)) = released {
+            self.messages.release(slot);
+            self.funded_channels -= usize::from(unfunded);
+        }
         Ok(())
     }
-    fn free_message(&mut self, message: MessageRef) {
-        let Some(record) = self
-            .messages
-            .get(message.slot)
-            .and_then(|slot| slot.record)
-            .filter(|record| record.serial == message.serial)
-        else {
-            return;
-        };
-        self.messages[message.slot].record = None;
-        self.messages[message.slot].bytes[..record.length].fill(0);
-        let source = match record.kind {
-            MessageKind::Credit { source, .. }
-            | MessageKind::Loop { source, .. }
-            | MessageKind::Remote { source, .. } => Some(source),
-            MessageKind::Peer { .. } => None,
-        };
-        if let Some(source) = source
-            && self.channel_ref_record(source).is_ok()
-            && let Some(channel) = self.channels[source.slot].record.as_mut()
-        {
-            channel.source_slots = channel.source_slots.saturating_sub(1);
-            if channel.source_slots == 0 {
-                self.funded = self.funded.saturating_sub(1);
-            }
-        }
-    }
+
     fn data(
         &mut self,
         channel: ChannelRef,
         priority: u32,
         payload: &[u8],
     ) -> Result<Event<'id>, Error> {
-        let record = *self.channel_ref_record(channel)?;
+        let record = self.channel_ref_record(channel)?;
         if record.draining {
             return Ok(Event::Ignored);
         }
-        if record.phase != Phase::Ready || record.allowance == 0 {
+        if record.phase != Phase::Ready {
             return Err(Error::PermissionDenied);
         }
+        let Some((index, slot)) = record.send.granted() else {
+            return Err(Error::PermissionDenied);
+        };
         if payload.len() > record.payload_limit {
             self.close_channel(channel, true)?;
             return Ok(Event::Rejected {
@@ -1267,109 +1253,46 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                 reason: Error::TooLarge,
             });
         }
-        let slot = self.messages.iter().position(|slot| slot.record.is_some_and(|message| matches!(message.kind, MessageKind::Credit { source, granted: true } if source == channel))).ok_or(Error::Conflict)?;
-        let message = self.messages[slot].record.ok_or(Error::StaleGeneration)?;
-        let reference = MessageRef {
-            slot,
-            serial: message.serial,
-        };
         if payload.is_empty() {
-            self.channels[channel.slot]
-                .record
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .allowance -= 1;
-            self.channels[channel.slot]
-                .record
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?
-                .credit_due += 1;
-            self.free_message(reference);
+            self.replace_tx(channel, index, Tx::Vacant)?;
             return Ok(Event::Empty(self.channel(channel)));
         }
-        let tx_slot = record
-            .tx
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Conflict)?;
-        let work = self.next_work.checked_add(1).ok_or(Error::Overflow)?;
-        let (kind, state) = match record.side {
-            Side::Loop(target) => (
-                MessageKind::Loop {
-                    source: channel,
-                    tx: tx_slot as u8,
-                    work,
-                    target,
-                },
-                TxState::LoopQueued,
-            ),
-            Side::Remote { binding, .. } if binding != 0 => (
-                MessageKind::Remote {
-                    source: channel,
-                    tx: tx_slot as u8,
-                    work,
-                },
-                TxState::RemoteQueued,
-            ),
-            _ => return Err(Error::NotReady),
-        };
-        self.messages[slot].bytes[..payload.len()].copy_from_slice(payload);
-        self.messages[slot].record = Some(MessageRecord {
-            serial: message.serial,
-            length: payload.len(),
-            order: work,
-            priority,
-            kind,
-        });
-        let active = self.channels[channel.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?;
-        active.allowance -= 1;
-        active.tx[tx_slot] = Some(Tx {
-            serial: work,
-            state,
-        });
-        self.next_work = work;
+        if !matches!(record.side, Side::Loop(_) | Side::Remote(Remote::Bound(_))) {
+            return Err(Error::NotReady);
+        }
+        let work = self.new_work()?;
+        self.messages.source_mut(slot).copy_from(payload)?;
+        self.replace_tx(
+            channel,
+            index,
+            Tx::Queued(Queued {
+                slot,
+                work,
+                priority,
+            }),
+        )?;
+        self.next_work = work.get();
         Ok(Event::DataQueued(Message {
-            brand: self.brand,
-            reference,
+            channel: self.channel(channel),
+            ticket: Ticket { index, work },
         }))
     }
-    fn reserve_slot(&self, channel: ChannelRef) -> Option<usize> {
-        let record = self.channel_ref_record(channel).ok()?;
-        let maximum = self
-            .limits
-            .loop_payload_bytes
-            .max(self.limits.remote_payload_bytes);
-        let free_big = self.messages[self.clients.len()..]
-            .iter()
-            .filter(|slot| slot.record.is_none() && slot.bytes.len() >= maximum)
-            .count();
-        let missing = self
+
+    fn reserve_slot(&self, channel: &ChannelRecord) -> Option<SourceSlot> {
+        let keep_full = self
             .channels
             .len()
-            .saturating_sub(self.funded + usize::from(record.source_slots == 0));
-        self.messages
-            .iter()
-            .enumerate()
-            .skip(self.clients.len())
-            .filter(|(_, slot)| slot.record.is_none() && slot.bytes.len() >= record.payload_limit)
-            .filter(|(_, slot)| {
-                free_big.saturating_sub(usize::from(slot.bytes.len() >= maximum)) >= missing
-            })
-            .min_by_key(|(_, slot)| slot.bytes.len())
-            .map(|(slot, _)| slot)
+            .saturating_sub(self.funded_channels + usize::from(!channel.send.funded()));
+        self.messages.select(channel.payload_limit, keep_full)
     }
+
     fn choice(&self, client: ClientRef) -> Option<Choice> {
-        let current = self.clients.get(client.slot)?.record?;
+        let current = self.clients.get(client.slot)?.record.as_ref()?;
         if current.serial != client.serial || current.pending.is_some() || current.retiring {
             return None;
         }
-        for (slot, channel) in self.channels.iter().enumerate() {
-            let Some(record) = channel.record.filter(|record| record.client == client) else {
-                continue;
-            };
+        let rows = self.channels.members(current.channels);
+        for (slot, record) in rows.clone() {
             let reference = Self::channel_ref(slot, record);
             if record.create_due && record.phase == Phase::Ready {
                 return Some(Choice::Incoming(reference));
@@ -1378,56 +1301,49 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
                 return Some(Choice::Destroy(reference));
             }
         }
-        for offset in 0..self.channels.len() {
-            let slot = (current.cursor + offset) % self.channels.len();
-            let Some(record) = self.channels[slot].record.filter(|record| {
-                record.client == client
-                    && record.phase == Phase::Ready
-                    && record.announced
-                    && !record.draining
-                    && record.credit_due != 0
-            }) else {
+        let after = rows.clone().skip_while(|(slot, _)| *slot < current.cursor);
+        let before = rows.clone().take_while(|(slot, _)| *slot < current.cursor);
+        for (slot, record) in after.chain(before) {
+            if record.phase != Phase::Ready || !record.announced || record.draining {
                 continue;
-            };
-            let reference = Self::channel_ref(slot, record);
-            if let Some(slot) = self.reserve_slot(reference) {
+            }
+            if let Some(index) = record.send.vacant(self.limits.window)
+                && let Some(reservation) = self.reserve_slot(record)
+            {
                 return Some(Choice::Credit {
-                    channel: reference,
-                    slot,
+                    channel: Self::channel_ref(slot, record),
+                    index,
+                    slot: reservation,
                 });
             }
         }
-        self.messages
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, message)| {
-                let record = message.record?;
-                let target = match record.kind {
-                    MessageKind::Loop { target, .. } | MessageKind::Peer { target, .. } => target,
-                    _ => return None,
-                };
-                let channel = self.channel_ref_record(target).ok()?;
-                if channel.client != client
-                    || channel.phase != Phase::Ready
-                    || !channel.announced
-                    || channel.draining
-                    || channel.receive != AppReceive::Ready
-                {
-                    return None;
+        rows.filter_map(|(slot, record)| {
+            if record.phase != Phase::Ready || !record.announced || record.draining {
+                return None;
+            }
+            let data = match (record.side, record.receive) {
+                (Side::Loop(source), AppReceive::Ready) => {
+                    let sender = self.channel_ref_record(source).ok()?;
+                    let (ticket, queued) = sender.send.head()?;
+                    Data::Loop {
+                        source,
+                        index: ticket.index,
+                        queued,
+                    }
                 }
-                Some((
-                    record.order,
-                    Choice::Data {
-                        channel: target,
-                        message: MessageRef {
-                            slot,
-                            serial: record.serial,
-                        },
-                    },
-                ))
-            })
-            .min_by_key(|(order, _)| *order)
-            .map(|(_, choice)| choice)
+                (Side::Remote(Remote::Bound(_)), AppReceive::PeerQueued(work)) => Data::Peer(work),
+                _ => return None,
+            };
+            Some((
+                data.work(),
+                Choice::Data {
+                    channel: Self::channel_ref(slot, record),
+                    data,
+                },
+            ))
+        })
+        .min_by_key(|(order, _)| *order)
+        .map(|(_, choice)| choice)
     }
     fn response(&self, choice: Choice) -> Result<Response<'_>, Error> {
         Ok(match choice {
@@ -1446,12 +1362,17 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             Choice::Credit { channel, .. } => Response::Ack {
                 channel: channel.wire,
             },
-            Choice::Data { channel, message } => {
-                let record = self.message_record(message)?;
+            Choice::Data { channel, data } => {
+                let (priority, messages) = match data {
+                    Data::Loop { queued, .. } => {
+                        (queued.priority, self.messages.source(queued.slot))
+                    }
+                    Data::Peer(_) => (0, self.messages.ingress(channel.client.slot)),
+                };
                 Response::Data {
                     channel: channel.wire,
-                    priority: record.priority,
-                    messages: &self.messages[message.slot].bytes[..record.length],
+                    priority,
+                    messages,
                 }
             }
         })
@@ -1463,9 +1384,10 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             .map(|choice| self.response(choice)?.encoded_len())
             .transpose()
     }
-    /// Encode into already preflighted final native frame storage. One original
-    /// output per MQ remains pending until actual full write or physical detach.
-    /// No waiting-future cancellation rolls this operation back or regenerates it.
+    /// Encode into already preflighted final native frame storage. A credit
+    /// also reserves its source payload backing before it can become pending.
+    /// One original output per MQ remains pending until actual full write or
+    /// physical detach. Waiting-future cancellation does not roll it back.
     pub fn prepare_output<'output>(
         &mut self,
         client: Client<'id>,
@@ -1479,94 +1401,52 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             return Ok(None);
         };
         let serial = self.next_output.checked_add(1).ok_or(Error::Overflow)?;
-        let reserve_serial = if matches!(choice, Choice::Credit { .. }) {
-            Some(self.next_message.checked_add(1).ok_or(Error::Overflow)?)
-        } else {
-            None
-        };
         let length = self.response(choice)?.encode(output)?;
         let (channel, kind, action) = match choice {
             Choice::Incoming(channel) => {
-                self.channels[channel.slot]
-                    .record
-                    .as_mut()
-                    .ok_or(Error::StaleGeneration)?
-                    .create_due = false;
-                (channel, OutputKind::Incoming, Action::Incoming(channel))
+                self.channels
+                    .edit(channel, |record| record.create_due = false)?;
+                (channel, OutputKind::Incoming, Action::Incoming)
             }
             Choice::Destroy(channel) => {
-                self.channels[channel.slot]
-                    .record
-                    .as_mut()
-                    .ok_or(Error::StaleGeneration)?
-                    .destroy_due = false;
+                self.channels
+                    .edit(channel, |record| record.destroy_due = false)?;
                 (channel, OutputKind::Destroy, Action::Destroy)
             }
-            Choice::Credit { channel, slot } => {
-                let generation = reserve_serial.ok_or(Error::Conflict)?;
-                let reservation = MessageRef {
-                    slot,
-                    serial: generation,
-                };
-                self.messages[slot].record = Some(MessageRecord {
-                    serial: generation,
-                    length: 0,
-                    order: 0,
-                    priority: 0,
-                    kind: MessageKind::Credit {
-                        source: channel,
-                        granted: false,
-                    },
-                });
-                self.source_acquire(channel)?;
-                self.next_message = generation;
-                (
-                    channel,
-                    OutputKind::Credit,
-                    Action::Credit {
-                        channel,
-                        reservation,
-                    },
-                )
+            Choice::Credit {
+                channel,
+                index,
+                slot,
+            } => {
+                self.reserve_credit(channel, index, slot)?;
+                (channel, OutputKind::Credit, Action::Credit(index))
             }
-            Choice::Data { channel, message } => {
-                let record = *self.message_record(message)?;
-                let source = match record.kind {
-                    MessageKind::Loop {
-                        source, tx, work, ..
+            Choice::Data { channel, data } => {
+                let (source, peer) = match data {
+                    Data::Loop {
+                        source,
+                        index,
+                        queued,
                     } => {
-                        if let Some(record) = self
-                            .channels
-                            .get_mut(source.slot)
-                            .and_then(|slot| slot.record.as_mut())
-                            .filter(|record| record.serial == source.serial)
-                            && let Some(pending) = record.tx[usize::from(tx)]
-                                .as_mut()
-                                .filter(|pending| pending.serial == work)
-                        {
-                            pending.state = TxState::LoopWriting;
-                        }
-                        Some((source, tx, work))
+                        let ticket = Ticket {
+                            index,
+                            work: queued.work,
+                        };
+                        self.replace_tx(source, index, Tx::LoopWriting(queued.work))?;
+                        (Some(LoopWrite { source, ticket }), None)
                     }
-                    MessageKind::Peer { work, .. } => {
-                        if self
-                            .channel_ref_record(channel)?
-                            .peer_receive
-                            .is_none_or(|received| received.serial != work)
-                        {
-                            return Err(Error::StaleGeneration);
-                        }
-                        None
+                    Data::Peer(work) => {
+                        self.messages.release_ingress(channel.client.slot);
+                        (None, Some(work))
                     }
-                    _ => return Err(Error::Conflict),
                 };
-                self.channels[channel.slot]
-                    .record
-                    .as_mut()
-                    .ok_or(Error::StaleGeneration)?
-                    .receive = AppReceive::Writing(serial);
-                self.free_message(message);
-                (channel, OutputKind::Data, Action::Data { channel, source })
+                self.channels.edit(channel, |record| {
+                    record.receive = AppReceive::Writing {
+                        output: serial,
+                        peer,
+                    };
+                })?;
+                (channel, OutputKind::Data, Action::Data(source))
             }
         };
         let token = Output {
@@ -1589,7 +1469,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             .record
             .as_mut()
             .ok_or(Error::StaleGeneration)?
-            .cursor = (channel.slot + 1) % self.channels.len();
+            .cursor = (channel.index() + 1) % self.channels.len();
         self.next_output = serial;
         self.cleanup(channel);
         Ok(Some(Prepared {
@@ -1621,63 +1501,50 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         if !pending.exposed {
             return Err(Error::NotReady);
         }
+        let channel = output.channel;
         let mut drained_source = None;
+        // Frozen output can settle after retirement. Apply its effects only to
+        // the original generation that still owns them.
         match pending.action {
-            Action::Incoming(channel) => {
-                if self.channel_ref_record(channel).is_ok()
-                    && let Some(record) = self.channels[channel.slot].record.as_mut()
-                    && record.phase == Phase::Ready
-                {
-                    record.announced = true;
-                }
+            Action::Incoming => {
+                let _original = self.channels.edit(channel, |record| {
+                    if record.phase == Phase::Ready {
+                        record.announced = true;
+                    }
+                });
             }
             Action::Destroy => {}
-            Action::Credit {
-                channel,
-                reservation,
-            } => {
-                if self
-                    .channel_ref_record(channel)
-                    .is_ok_and(|record| record.phase == Phase::Ready && !record.draining)
-                    && self.message_record(reservation).is_ok()
+            Action::Credit(index) => {
+                if let Ok(record) = self.channel_ref_record(channel)
+                    && let Tx::Preparing(slot) = record.send.at(index)
                 {
-                    if let Some(record) = self.messages[reservation.slot].record.as_mut() {
-                        record.kind = MessageKind::Credit {
-                            source: channel,
-                            granted: true,
-                        };
-                    }
-                    let record = self.channels[channel.slot]
-                        .record
-                        .as_mut()
-                        .ok_or(Error::StaleGeneration)?;
-                    record.credit_due = record.credit_due.checked_sub(1).ok_or(Error::Conflict)?;
-                    record.allowance = record.allowance.checked_add(1).ok_or(Error::Overflow)?;
-                } else {
-                    self.free_message(reservation);
+                    let next = if record.phase == Phase::Ready && !record.draining {
+                        Tx::Granted(slot)
+                    } else {
+                        Tx::Vacant
+                    };
+                    self.replace_tx(channel, index, next)?;
                 }
             }
-            Action::Data { channel, source } => {
-                if self.channel_ref_record(channel).is_ok()
-                    && let Some(record) = self.channels[channel.slot].record.as_mut()
-                    && record.receive == AppReceive::Writing(output.serial)
-                    && record.phase == Phase::Ready
-                {
-                    record.receive = AppReceive::Waiting(output.serial);
-                }
-                if let Some((source, tx, work)) = source
-                    && self.channel_ref_record(source).is_ok()
-                    && let Some(record) = self.channels[source.slot].record.as_mut()
-                    && record.phase == Phase::Ready
-                    && record.tx[usize::from(tx)].is_some_and(|pending| {
-                        pending.serial == work && matches!(pending.state, TxState::LoopWriting)
+            Action::Data(source) => {
+                let _original = self.channels.edit(channel, |record| {
+                    if let AppReceive::Writing {
+                        output: original,
+                        peer,
+                    } = record.receive
+                        && original == output.serial
+                        && record.phase == Phase::Ready
+                    {
+                        record.receive = AppReceive::Waiting { peer };
+                    }
+                });
+                if let Some(LoopWrite { source, ticket }) = source
+                    && self.channel_ref_record(source).is_ok_and(|record| {
+                        record.phase == Phase::Ready
+                            && matches!(record.send.at(ticket.index), Tx::LoopWriting(work) if work == ticket.work)
                     })
                 {
-                    record.tx[usize::from(tx)] = None;
-                    if !record.draining {
-                        record.credit_due =
-                            record.credit_due.checked_add(1).ok_or(Error::Overflow)?;
-                    }
+                    self.replace_tx(source, ticket.index, Tx::Vacant)?;
                     drained_source = Some(source);
                 }
             }
@@ -1693,7 +1560,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         self.cleanup(output.channel);
         Ok(())
     }
-    /// Bounded metadata needed by a physical owner before any socket admission.
+    /// Maximum number of channel rows that the physical owner can correlate.
     #[must_use]
     pub fn channel_capacity(&self) -> usize {
         self.channels.len()
@@ -1709,14 +1576,24 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     fn finish_draining(&mut self, channel: ChannelRef) -> Result<(), Error> {
         if self
             .channel_ref_record(channel)
-            .is_ok_and(|record| record.draining && record.tx.iter().all(Option::is_none))
+            .is_ok_and(|record| record.draining && !record.send.accepted())
         {
             self.close_channel(channel, false)?;
         }
         Ok(())
     }
     fn known(&self, channel: ChannelRef) -> bool {
-        self.channel_ref_record(channel).is_ok_and(|record| !record.incoming || record.announced) || self.clients.get(channel.client.slot).and_then(|slot| slot.record).filter(|record| record.serial == channel.client.serial).and_then(|record| record.pending).is_some_and(|pending| matches!(pending.action, Action::Incoming(original) if original == channel))
+        self.channel_ref_record(channel)
+            .is_ok_and(|record| !record.incoming || record.announced)
+            || self
+                .clients
+                .get(channel.client.slot)
+                .and_then(|slot| slot.record)
+                .filter(|record| record.serial == channel.client.serial)
+                .and_then(|record| record.pending)
+                .is_some_and(|pending| {
+                    matches!(pending.action, Action::Incoming) && pending.output.channel == channel
+                })
     }
     fn close_channel(&mut self, channel: ChannelRef, notify: bool) -> Result<(), Error> {
         let record = *self.channel_ref_record(channel)?;
@@ -1727,11 +1604,11 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             Side::Loop(other) => Some(other),
             _ => None,
         };
-        self.close_one(channel, notify);
+        self.close_one(channel, notify)?;
         if let Some(other) = other
             && self.channel_ref_record(other).is_ok()
         {
-            self.close_one(other, true);
+            self.close_one(other, true)?;
         }
         self.cleanup(channel);
         if let Some(other) = other {
@@ -1739,62 +1616,41 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         }
         Ok(())
     }
-    fn close_one(&mut self, channel: ChannelRef, notify: bool) {
-        let known = self.known(channel);
-        if let Some(record) = self
-            .channels
-            .get_mut(channel.slot)
-            .and_then(|slot| slot.record.as_mut())
-            .filter(|record| record.serial == channel.serial && record.client == channel.client)
-        {
+    fn close_one(&mut self, channel: ChannelRef, notify: bool) -> Result<(), Error> {
+        let notify = notify
+            && self.known(channel)
+            && self
+                .clients
+                .get(channel.client.slot)
+                .and_then(|slot| slot.record)
+                .is_some_and(|client| client.serial == channel.client.serial);
+        self.channels.edit(channel, |record| {
             // The local application already detached this raw name when it
             // requested a drain. A late peer failure must not send an old raw
             // Destroy to a replacement endpoint using the same number.
-            let notify = notify && !record.draining;
+            record.destroy_due = notify && !record.draining;
             record.phase = Phase::Closing;
             record.draining = false;
-            record.destroy_due = notify
-                && known
-                && self
-                    .clients
-                    .get(channel.client.slot)
-                    .and_then(|slot| slot.record)
-                    .is_some_and(|client| client.serial == channel.client.serial);
-            record.create_due = false;
-            record.credit_due = 0;
-            record.allowance = 0;
-            record.tx = [None; 4];
-            record.receive = AppReceive::Ready;
-            record.peer_receive = None;
-        }
-        for slot in 0..self.messages.len() {
-            if let Some(record) = self.messages[slot].record {
-                let related = match record.kind {
-                    MessageKind::Credit { source, .. } | MessageKind::Remote { source, .. } => {
-                        source == channel
-                    }
-                    MessageKind::Loop { source, target, .. } => {
-                        source == channel || target == channel
-                    }
-                    MessageKind::Peer { target, .. } => target == channel,
-                };
-                if related {
-                    self.free_message(MessageRef {
-                        slot,
-                        serial: record.serial,
-                    });
-                }
+            if matches!(record.side, Side::Remote(Remote::AwaitingOpen)) {
+                record.side = Side::Remote(Remote::Retired);
             }
-        }
+            record.create_due = false;
+            let send = mem::take(&mut record.send);
+            self.funded_channels -= usize::from(send.funded());
+            for slot in send.sources() {
+                self.messages.release(slot);
+            }
+            if matches!(record.receive, AppReceive::PeerQueued(_)) {
+                self.messages.release_ingress(channel.client.slot);
+            }
+            record.receive = AppReceive::Ready;
+        })
     }
     fn cleanup(&mut self, channel: ChannelRef) {
         let Ok(record) = self.channel_ref_record(channel) else {
             return;
         };
-        let remote = matches!(
-            record.side,
-            Side::Remote { started: true, .. } | Side::Remote { binding: 1.., .. }
-        );
+        let remote = matches!(record.side, Side::Remote(remote) if remote.owes_peer());
         let pending_output = self
             .clients
             .get(channel.client.slot)
@@ -1806,7 +1662,14 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         // Raw-number reuse is checked separately: a detached local name does
         // not keep a live binding merely because peer teardown is pending.
         if record.phase == Phase::Closing && !record.destroy_due && !remote && !pending_output {
-            self.channels[channel.slot].record = None;
+            // A detached MQ's old links may outlive its client slot. Unlink
+            // only from the original MQ, never from a replacement.
+            let membership = self.clients[channel.client.slot]
+                .record
+                .as_mut()
+                .filter(|client| client.serial == channel.client.serial)
+                .map(|client| &mut client.channels);
+            self.channels.remove(membership, channel.index());
         }
     }
     fn revoke_ports(&mut self, client: ClientRef) {
@@ -1830,13 +1693,13 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             .retiring = true;
         self.revoke_ports(client.reference);
         for slot in 0..self.channels.len() {
-            if let Some(record) = self.channels[slot].record
+            if let Some(record) = self.channels.record(slot)
                 && record.client == client.reference
                 && !record.draining
             {
                 let channel = Self::channel_ref(slot, record);
                 if record.phase == Phase::Closing {
-                    self.close_one(channel, false);
+                    self.close_one(channel, false)?;
                 } else {
                     self.close_channel(channel, false)?;
                 }
@@ -1850,24 +1713,17 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// close/cancel effects remain explicit. No old output reaches a new epoch.
     pub fn detach(&mut self, client: Client<'id>) -> Result<Loss<'id>, Error> {
         let original = *self.client_record(client)?;
+        let channels = self.channels.members(original.channels).count();
         self.clients[client.reference.slot].record = None;
         self.revoke_ports(client.reference);
-        let channels = self
-            .channels
-            .iter()
-            .filter(|slot| {
-                slot.record
-                    .is_some_and(|record| record.client == client.reference)
-            })
-            .count();
         for slot in 0..self.channels.len() {
-            if let Some(record) = self.channels[slot].record
+            if let Some(record) = self.channels.record(slot)
                 && record.client == client.reference
             {
                 let channel = Self::channel_ref(slot, record);
                 if record.phase == Phase::Closing {
                     // Old destroy output has stopped with this exact MQ too.
-                    self.close_one(channel, false);
+                    self.close_one(channel, false)?;
                 } else {
                     self.close_channel(channel, false)?;
                 }
@@ -1884,30 +1740,16 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// Dispatch one actual remote-open intent. It grants no local credit; only a
     /// correctly bound actual peer owner's OPEN proof can finish it.
     pub fn next_open(&mut self) -> Option<Open<'id>> {
-        for slot in 0..self.channels.len() {
-            if let Some(record) = self.channels[slot].record
-                && record.phase == Phase::Opening
-                && matches!(
-                    record.side,
-                    Side::Remote {
-                        started: false,
-                        binding: 0,
-                        ..
-                    }
-                )
-            {
-                let channel = self.channel(Self::channel_ref(slot, record));
-                if let Some(record) = self.channels[slot].record.as_mut() {
-                    record.side = Side::Remote {
-                        started: true,
-                        binding: 0,
-                        close_started: false,
-                    };
-                }
-                return Some(Open { channel });
-            }
-        }
-        None
+        let (slot, record) = self.channels.first(Signal::PeerOpen)?;
+        let channel = Self::channel_ref(slot, record);
+        self.channels
+            .edit(channel, |record| {
+                record.side = Side::Remote(Remote::Opening)
+            })
+            .ok()?;
+        Some(Open {
+            channel: self.channel(channel),
+        })
     }
     fn peer_check<'peer>(
         &self,
@@ -1915,7 +1757,7 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         owner: &peer::ChannelOwner<'peer, '_, '_>,
     ) -> Result<&ChannelRecord, Error> {
         let record = self.channel_record(binding.channel)?;
-        if !matches!(record.side, Side::Remote { binding: serial, .. } if serial == binding.serial && serial != 0)
+        if record.side.binding() != Some(binding.serial)
             || !owner.application_matches(binding.application)
         {
             return Err(Error::StaleGeneration);
@@ -1936,17 +1778,8 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         open: Open<'id>,
         owner: &mut peer::ChannelOwner<'peer, '_, '_>,
     ) -> Result<Binding<'id, 'peer>, Error> {
-        let record = *self.channel_record(open.channel)?;
-        if record.phase != Phase::Opening
-            || !matches!(
-                record.side,
-                Side::Remote {
-                    started: true,
-                    binding: 0,
-                    ..
-                }
-            )
-        {
+        let record = self.channel_record(open.channel)?;
+        if record.phase != Phase::Opening || !matches!(record.side, Side::Remote(Remote::Opening)) {
             return Err(Error::StaleGeneration);
         }
         let address = owner.address();
@@ -1964,21 +1797,14 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         if limit < 4 || owner.receive_capacity() < 4 {
             return Err(Error::TooLarge);
         }
-        let serial = self.next_binding.checked_add(1).ok_or(Error::Overflow)?;
+        let serial = self.new_binding()?;
         let application = owner.claim_application()?;
-        let active = self.channels[open.channel.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?;
-        active.phase = Phase::Ready;
-        active.side = Side::Remote {
-            started: false,
-            binding: serial,
-            close_started: false,
-        };
-        active.credit_due = self.limits.window;
-        active.payload_limit = limit;
-        self.next_binding = serial;
+        self.channels.edit(open.channel.reference, |record| {
+            record.phase = Phase::Ready;
+            record.side = Side::Remote(Remote::Bound(serial));
+            record.payload_limit = limit;
+        })?;
+        self.next_binding = serial.get();
         Ok(Binding {
             channel: open.channel,
             serial,
@@ -1999,39 +1825,30 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             return Err(Error::Authentication);
         }
         let port = self.listener(address.port).ok_or(Error::NotFound)?;
-        let slot = self
-            .channels
-            .iter()
-            .position(|slot| slot.record.is_none())
-            .ok_or(Error::Capacity)?;
+        let slot = self.channels.vacant().ok_or(Error::Capacity)?;
         let wire = self
             .client_record(self.client(port.client))?
             .next_incoming
             .ok_or(Error::Capacity)?;
         let serial = self.next_channel.checked_add(1).ok_or(Error::Overflow)?;
-        let binding = self.next_binding.checked_add(1).ok_or(Error::Overflow)?;
+        let binding = self.new_binding()?;
         let limit = self.limits.remote_payload_bytes.min(owner.send_capacity());
         if limit < 4 || owner.receive_capacity() < 4 {
             return Err(Error::TooLarge);
         }
         let application = owner.claim_application()?;
-        let record = self.new_channel(
+        let record = Self::new_channel(
             serial,
             port.client,
             wire,
             address.remote_peer,
             address.port,
-            Side::Remote {
-                started: false,
-                binding,
-                close_started: false,
-            },
+            Side::Remote(Remote::Bound(binding)),
             Phase::Ready,
             true,
             limit,
         );
-        let channel = self.channel(Self::channel_ref(slot, record));
-        self.channels[slot].record = Some(record);
+        let channel = self.insert_channel(slot, record)?;
         self.clients[port.client.slot]
             .record
             .as_mut()
@@ -2040,10 +1857,10 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             .checked_add(1)
             .filter(|next| *next < CLIENT_CHANNEL_BOUNDARY);
         self.next_channel = serial;
-        self.next_binding = binding;
+        self.next_binding = binding.get();
         self.statistics.add(crate::statistics::Metric::Channels, 1);
         Ok(Binding {
-            channel,
+            channel: self.channel(channel),
             serial: binding,
             application,
         })
@@ -2053,65 +1870,27 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// open_failed; repeated observation is the same original cancellation intent.
     #[must_use]
     pub fn canceling_open(&self) -> Option<Open<'id>> {
-        self.channels
-            .iter()
-            .enumerate()
-            .find_map(|(slot, channel)| {
-                channel
-                    .record
-                    .filter(|record| {
-                        record.phase == Phase::Closing
-                            && matches!(
-                                record.side,
-                                Side::Remote {
-                                    started: true,
-                                    binding: 0,
-                                    ..
-                                }
-                            )
-                    })
-                    .map(|record| Open {
-                        channel: self.channel(Self::channel_ref(slot, record)),
-                    })
-            })
+        let (slot, record) = self.channels.first(Signal::CancelOpen)?;
+        Some(Open {
+            channel: self.channel(Self::channel_ref(slot, record)),
+        })
     }
     /// Actual failed/canceled external open has stopped its original peer work.
     /// This produces a real local destroy intent, never synthetic initial credits.
     pub fn open_failed(&mut self, open: Open<'id>) -> Result<(), Error> {
-        let record = *self.channel_record(open.channel)?;
-        if !matches!(
-            record.side,
-            Side::Remote {
-                started: true,
-                binding: 0,
-                ..
-            }
-        ) {
+        let record = self.channel_record(open.channel)?;
+        if !matches!(record.side, Side::Remote(Remote::Opening)) {
             return Err(Error::StaleGeneration);
         }
-        self.channels[open.channel.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .side = Side::Remote {
-            started: false,
-            binding: 0,
-            close_started: false,
-        };
-        if record.phase != Phase::Closing {
+        let closing = record.phase == Phase::Closing;
+        self.channels.edit(open.channel.reference, |record| {
+            record.side = Side::Remote(Remote::Retired)
+        })?;
+        if !closing {
             self.close_channel(open.channel.reference, true)?;
         }
         self.cleanup(open.channel.reference);
         Ok(())
-    }
-    fn queued_remote_head(channel: &ChannelRecord) -> Option<u64> {
-        channel
-            .tx
-            .iter()
-            .flatten()
-            .filter(|pending| matches!(pending.state, TxState::RemoteQueued))
-            .map(|pending| pending.serial)
-            .min()
     }
     /// One original retained remote payload, without changing peer ownership.
     #[must_use]
@@ -2121,95 +1900,66 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// Select among each ready channel's oldest unadmitted payload. Eligibility
     /// cannot bypass an earlier queued payload on the SAME channel. A blocked
     /// channel need not hold unrelated channels; accepted candidates retain the
-    /// original global order. The four existing TX slots supply the head check,
-    /// with no new queue, cursor, allocation or peer-admission authority.
+    /// original global order. Each send window supplies its oldest queued work.
     #[must_use]
     pub fn next_send_where(
         &self,
         mut eligible: impl FnMut(&Sending<'id, '_>) -> bool,
     ) -> Option<Sending<'id, '_>> {
-        self.messages
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, message)| {
-                let record = message.record?;
-                let MessageKind::Remote { source, tx, work } = record.kind else {
-                    return None;
-                };
-                let channel = self.channel_ref_record(source).ok()?;
-                if channel.phase != Phase::Ready || Self::queued_remote_head(channel) != Some(work)
-                {
-                    return None;
-                }
-                Some((
-                    record.order,
-                    Sending {
-                        effect: Send {
-                            channel: self.channel(source),
-                            message: MessageRef {
-                                slot,
-                                serial: record.serial,
-                            },
-                            tx,
-                            work,
-                        },
-                        payload: &message.bytes[..record.length],
-                        priority: record.priority,
-                    },
-                ))
-            })
-            .filter(|(_, sending)| eligible(sending))
-            .min_by_key(|(order, _)| *order)
-            .map(|(_, sending)| sending)
+        let mut selected = None::<Sending<'id, '_>>;
+        self.channels.visit(Signal::PeerSend, |slot, record| {
+            let Some((ticket, queued)) = record.send.head() else {
+                return;
+            };
+            let sending = Sending {
+                effect: Send {
+                    channel: self.channel(Self::channel_ref(slot, record)),
+                    ticket,
+                },
+                payload: self.messages.source(queued.slot),
+                priority: queued.priority,
+            };
+            if eligible(&sending)
+                && selected
+                    .as_ref()
+                    .is_none_or(|current| ticket.work < current.effect.ticket.work)
+            {
+                selected = Some(sending);
+            }
+        });
+        selected
     }
-    /// Commit only a new actual peer Send whose original stored payload matches
-    /// byte-for-byte. Shared service storage frees only after that real copy owns it.
-    pub fn send_admitted<'peer>(
+    /// Transfer the original queued head to its bound peer channel. Owned
+    /// backing moves without a copy; a refusal leaves the original service
+    /// payload queued with its send credit still consumed.
+    pub fn admit_send<'peer>(
         &mut self,
         effect: Send<'id>,
         binding: Binding<'id, 'peer>,
-        owner: &peer::ChannelOwner<'peer, '_, '_>,
-        send: peer::Send<'peer>,
+        owner: &mut peer::ChannelOwner<'peer, '_, '_>,
+        now: MonoInstant,
     ) -> Result<Admitted<'id, 'peer>, Error> {
-        let channel = *self.peer_check(binding, owner)?;
-        if effect.channel != binding.channel
-            || channel.phase != Phase::Ready
-            || send.scope() != binding.application.scope()
-            || send.value() <= channel.peer_last_send
-            || Self::queued_remote_head(&channel) != Some(effect.work)
-        {
+        let channel = self.peer_check(binding, owner)?;
+        if effect.channel != binding.channel || channel.phase != Phase::Ready {
             return Err(Error::StaleGeneration);
         }
-        let pending = channel.tx[usize::from(effect.tx)]
-            .filter(|pending| {
-                pending.serial == effect.work && matches!(pending.state, TxState::RemoteQueued)
-            })
+        let (_, queued) = channel
+            .send
+            .head()
+            .filter(|(ticket, _)| *ticket == effect.ticket)
             .ok_or(Error::StaleGeneration)?;
-        let message = self.message_record(effect.message)?;
-        if !matches!(message.kind, MessageKind::Remote { source, tx, work } if source == effect.channel.reference && tx == effect.tx && work == effect.work)
-            || owner.send_payload(send)?
-                != &self.messages[effect.message.slot].bytes[..message.length]
-        {
-            return Err(Error::Authentication);
-        }
-        self.channels[effect.channel.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .tx[usize::from(effect.tx)] = Some(Tx {
-            serial: pending.serial,
-            state: TxState::RemoteAdmitted(send.value()),
-        });
-        self.channels[effect.channel.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .peer_last_send = send.value();
-        self.free_message(effect.message);
+        let send = owner.queue_retained(self.messages.source_mut(queued.slot), now)?;
+        self.replace_tx(
+            effect.channel.reference,
+            effect.ticket.index,
+            Tx::PeerAdmitted {
+                work: effect.ticket.work,
+                send: send.value(),
+            },
+        )?;
         Ok(Admitted {
             binding,
-            tx: effect.tx,
-            work: effect.work,
+            ticket: effect.ticket,
             send,
         })
     }
@@ -2220,37 +1970,37 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         admitted: Admitted<'id, 'peer>,
         owner: &peer::ChannelOwner<'peer, '_, '_>,
     ) -> Result<peer::Outcome, Error> {
-        let record = *self.peer_check(admitted.binding, owner)?;
-        if record.phase != Phase::Ready || record.tx[usize::from(admitted.tx)].is_none_or(|pending| pending.serial != admitted.work || !matches!(pending.state, TxState::RemoteAdmitted(value) if value == admitted.send.value())) { return Err(Error::StaleGeneration); }
+        let record = self.peer_check(admitted.binding, owner)?;
+        if record.phase != Phase::Ready
+            || !matches!(record.send.at(admitted.ticket.index), Tx::PeerAdmitted { work, send }
+                if work == admitted.ticket.work && send == admitted.send.value())
+        {
+            return Err(Error::StaleGeneration);
+        }
         let outcome = owner.completion_for(admitted.send)?.outcome;
         if outcome == peer::Outcome::PeerAccepted {
-            let record = self.channels[admitted.binding.channel.reference.slot]
-                .record
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?;
-            record.tx[usize::from(admitted.tx)] = None;
-            if !record.draining {
-                record.credit_due = record.credit_due.checked_add(1).ok_or(Error::Overflow)?;
-            }
-            self.finish_draining(admitted.binding.channel.reference)?;
+            let channel = admitted.binding.channel.reference;
+            self.replace_tx(channel, admitted.ticket.index, Tx::Vacant)?;
+            self.finish_draining(channel)?;
         } else {
             self.close_channel(admitted.binding.channel.reference, true)?;
         }
         Ok(outcome)
     }
-    /// Copy one actual peer-owned next in-order packet before committing that
-    /// peer owner's local handoff. The external port retains the returned delivery.
+    /// Transfer one original in-order packet to its application's ingress slot.
+    /// Its peer handoff stays live until the external owner returns the delivery.
     pub fn receive_peer<'peer>(
         &mut self,
         binding: Binding<'id, 'peer>,
         owner: &mut peer::ChannelOwner<'peer, '_, '_>,
     ) -> Result<PeerDelivery<'id, 'peer>, Error> {
-        let channel = *self.peer_check(binding, owner)?;
+        let channel = self.peer_check(binding, owner)?;
         if owner.phase() == peer::Phase::Closed {
             self.close_channel(binding.channel.reference, true)?;
             return Err(Error::Closed);
         }
-        if channel.phase != Phase::Ready || channel.draining || channel.peer_receive.is_some() {
+        if channel.phase != Phase::Ready || channel.draining || channel.receive != AppReceive::Ready
+        {
             return Err(Error::WouldBlock);
         }
         let incoming = owner.peek_delivery().ok_or(Error::WouldBlock)?;
@@ -2271,44 +2021,16 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
             return Err(Error::Malformed);
         }
         let slot = channel.client.slot;
-        if self.messages[slot].record.is_some() {
-            return Err(Error::Capacity);
-        }
-        if self.messages[slot].bytes.len() < payload.len() {
-            return Err(Error::TooLarge);
-        }
-        let serial = self.next_message.checked_add(1).ok_or(Error::Overflow)?;
-        let work = self.next_work.checked_add(1).ok_or(Error::Overflow)?;
-        let length = payload.len();
-        self.messages[slot].bytes[..length].copy_from_slice(payload);
+        let work = self.new_work()?;
         let received = incoming.received;
-        let delivery = match owner.deliver(received) {
-            Ok(delivery) => delivery,
-            Err(error) => {
-                self.messages[slot].bytes[..length].fill(0);
-                return Err(error);
-            }
-        };
-        self.messages[slot].record = Some(MessageRecord {
-            serial,
-            length,
-            order: work,
-            priority: 0,
-            kind: MessageKind::Peer {
-                target: binding.channel.reference,
-                work,
-            },
-        });
-        self.channels[binding.channel.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .peer_receive = Some(PeerReceive {
-            serial: work,
-            done_due: false,
-        });
-        self.next_message = serial;
-        self.next_work = work;
+        let delivery = self.channels.edit(binding.channel.reference, |record| {
+            let delivery = self
+                .messages
+                .store_ingress(slot, |payload| owner.deliver_to(received, payload))?;
+            record.receive = AppReceive::PeerQueued(work);
+            Ok::<_, Error>(delivery)
+        })??;
+        self.next_work = work.get();
         Ok(PeerDelivery {
             binding,
             work,
@@ -2318,21 +2040,15 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
     /// One real application's receive_done awaiting its original peer handoff.
     #[must_use]
     pub fn next_receive_done(&self) -> Option<ReceiveDone<'id>> {
-        self.channels
-            .iter()
-            .enumerate()
-            .find_map(|(slot, channel)| {
-                let record = channel.record?;
-                let received = record.peer_receive.filter(|received| received.done_due)?;
-                let Side::Remote { binding, .. } = record.side else {
-                    return None;
-                };
-                Some(ReceiveDone {
-                    channel: self.channel(Self::channel_ref(slot, record)),
-                    binding,
-                    work: received.serial,
-                })
-            })
+        let (slot, record) = self.channels.first(Signal::ReceiveDone)?;
+        let AppReceive::PeerDone(work) = record.receive else {
+            return None;
+        };
+        Some(ReceiveDone {
+            channel: self.channel(Self::channel_ref(slot, record)),
+            binding: record.side.binding()?,
+            work,
+        })
     }
     /// Release only the actual original peer delivery after actual local app ACK.
     pub fn peer_receive_done<'peer>(
@@ -2345,54 +2061,33 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         if effect.channel != delivery.binding.channel
             || effect.binding != delivery.binding.serial
             || effect.work != delivery.work
-            || record
-                .peer_receive
-                .is_none_or(|received| received.serial != effect.work || !received.done_due)
+            || record.receive != AppReceive::PeerDone(effect.work)
         {
             return Err(Error::StaleGeneration);
         }
         owner.receive_done(delivery.delivery)?;
-        self.channels[effect.channel.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .peer_receive = None;
+        self.channels.edit(effect.channel.reference, |record| {
+            record.receive = AppReceive::Ready
+        })?;
         Ok(())
     }
     /// Dispatch one actual remote-close intent. The original Binding remains
     /// outside service tables until its peer owner and physical attempts retire.
     pub fn next_close(&mut self) -> Option<Close<'id>> {
-        for slot in 0..self.channels.len() {
-            let Some(record) = self.channels[slot].record else {
-                continue;
-            };
-            if record.phase != Phase::Closing {
-                continue;
-            }
-            let Side::Remote {
-                started,
-                binding,
-                close_started: false,
-            } = record.side
-            else {
-                continue;
-            };
-            if binding == 0 {
-                continue;
-            }
-            if let Some(active) = self.channels[slot].record.as_mut() {
-                active.side = Side::Remote {
-                    started,
-                    binding,
-                    close_started: true,
-                };
-            }
-            return Some(Close {
-                channel: self.channel(Self::channel_ref(slot, record)),
-                binding,
-            });
-        }
-        None
+        let (slot, record) = self.channels.first(Signal::PeerClose)?;
+        let Side::Remote(Remote::Bound(binding)) = record.side else {
+            return None;
+        };
+        let channel = Self::channel_ref(slot, record);
+        self.channels
+            .edit(channel, |record| {
+                record.side = Side::Remote(Remote::Closing(binding))
+            })
+            .ok()?;
+        Some(Close {
+            channel: self.channel(channel),
+            binding,
+        })
     }
     /// Commit only actual original peer retirement, with no pending physical
     /// attempt and the same exclusive application claim/expected peer identity.
@@ -2406,28 +2101,16 @@ impl<'id, 'slots, 'bytes> Service<'id, 'slots, 'bytes> {
         if effect.channel != binding.channel
             || effect.binding != binding.serial
             || record.phase != Phase::Closing
-            || !matches!(
-                record.side,
-                Side::Remote {
-                    close_started: true,
-                    ..
-                }
-            )
+            || !matches!(record.side, Side::Remote(Remote::Closing(_)))
         {
             return Err(Error::StaleGeneration);
         }
         if owner.phase() != peer::Phase::Closed || owner.pending().is_some() {
             return Err(Error::NotReady);
         }
-        self.channels[effect.channel.reference.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .side = Side::Remote {
-            started: false,
-            binding: 0,
-            close_started: false,
-        };
+        self.channels.edit(effect.channel.reference, |record| {
+            record.side = Side::Remote(Remote::Retired);
+        })?;
         self.cleanup(effect.channel.reference);
         Ok(())
     }

@@ -159,7 +159,6 @@ impl Settings {
             Some(b"big" | b"BIG") => NativeEndian::Big,
             Some(_) => return Err("DHT BLOCK_NATIVE_BYTE_ORDER must be little or big".into()),
         };
-        native.network.group_profile = group_profile;
         let yes = |key: &[u8]| {
             c.get(b"dht", key)
                 .map(|_| c.get_yesno(b"dht", key))

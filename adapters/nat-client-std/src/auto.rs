@@ -66,7 +66,6 @@ pub enum AutoProgress<'id> {
 /// One query on one original MQ, with no replay/reconnect after attachment.
 pub struct AutoQuery<'id> {
     io: io::Io<'id>,
-    request: OwnedFrame,
     result: Option<AutoResult<'id>>,
     done: bool,
 }
@@ -82,26 +81,20 @@ impl<'id> AutoQuery<'id> {
     ) -> Result<Self, Error> {
         let wire = auto_ipc::Request { configuration };
         let n = wire.encoded_len()?;
-        if n > limits.frame_bytes || n > limits.source_bytes {
+        if n > limits.initial_frame_limit() {
             return Err(Fault::Capacity.into());
         }
-        let mut b = Zeroizing::new(Vec::new());
-        b.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
-        b.resize(n, 0);
-        wire.encode(&mut b)?;
-        let request = OwnedFrame::copy_from(&b)?;
-        let first = OwnedFrame::copy_from(&b)?;
+        let mut frame = FrameBuffer::zeroed(n, 0)?;
+        wire.encode(frame.bytes_mut())?;
         let io = io::Io::new(
             instance,
             source,
-            first,
-            Command::AutoQuery,
+            io::InitialFrame::AutoQuery(frame.freeze()),
             deadlines,
             limits,
         )?;
         Ok(Self {
             io,
-            request,
             result: None,
             done: false,
         })
@@ -150,7 +143,7 @@ impl<'id> AutoQuery<'id> {
     }
     /// Exact original configuration request bytes, erased on drop.
     pub fn request_bytes(&self) -> &[u8] {
-        self.request.bytes()
+        self.io.initial_bytes()
     }
     /// Original RuntimeClock.
     pub fn clock(&self) -> Arc<dyn gnunet_service_runtime::clock::RuntimeClock> {
@@ -220,7 +213,7 @@ impl<'id> AutoQuery<'id> {
             io::Step::Input => {
                 let result = (|| -> Result<OwnedFrame, Error> {
                     auto_ipc::Response::decode(self.io.frame().ok_or(Fault::Stale)?)?;
-                    Ok(self.io.copy_input()?)
+                    Ok(self.io.take_input()?)
                 })();
                 match result {
                     Ok(frame) => {

@@ -3,26 +3,27 @@
 //! a successful send is only the actual local datagram syscall result.
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::core::PeerId as PeerIdentity;
+use receive::ReceiveLease;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     fmt, io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    rc::Rc,
     sync::Arc,
-    task::Waker,
 };
 use tokio::time::Instant;
 mod addresses;
 mod client;
+mod receive;
 pub use client::Client;
+pub(crate) const DATAGRAM_PREFIX_LEN: usize = size_of::<[u8; 32]>();
 /// Largest standard IPv6 UDP payload without jumbograms, including our envelope.
 pub const MAX_DATAGRAM_BYTES: usize = 65_527;
 /// Largest single IPv6 DHT frame after the official 32-byte identity.
-pub const MAX_FRAME_BYTES: usize = MAX_DATAGRAM_BYTES - 32;
+pub const MAX_FRAME_BYTES: usize = MAX_DATAGRAM_BYTES - DATAGRAM_PREFIX_LEN;
 /// Largest standard IPv4 UDP payload, including our identity envelope.
 pub const V4_MAX_DATAGRAM_BYTES: usize = 65_507;
 /// Largest single IPv4 DHT frame after the official 32-byte identity.
-pub const V4_MAX_FRAME_BYTES: usize = V4_MAX_DATAGRAM_BYTES - 32;
+pub const V4_MAX_FRAME_BYTES: usize = V4_MAX_DATAGRAM_BYTES - DATAGRAM_PREFIX_LEN;
 fn datagram_limit(endpoint: SocketAddr) -> usize {
     match endpoint {
         SocketAddr::V4(_) => V4_MAX_DATAGRAM_BYTES,
@@ -46,7 +47,7 @@ pub struct Config {
     pub sends: usize,
     /// Maximum aggregate actual queued datagram buffer capacities.
     pub send_bytes: usize,
-    /// Maximum simultaneously owned incoming packet buffers, including callers.
+    /// Maximum simultaneous receive leases, including packets held by callers.
     pub packets: usize,
     /// Complete actual getifaddrs snapshot bounds.
     pub interfaces: gnunet_native::interfaces::Limits,
@@ -112,7 +113,7 @@ impl Peer<'_> {
     /// addresses obey IPv4's smaller limit, independently of enabled sockets.
     #[must_use]
     pub fn frame_limit(self) -> usize {
-        datagram_limit(self.endpoint) - 32
+        datagram_limit(self.endpoint) - DATAGRAM_PREFIX_LEN
     }
     /// Local diagnostic generation, never wire authority.
     #[must_use]
@@ -153,17 +154,11 @@ impl Address {
         self.url.as_bytes()
     }
 }
-#[derive(Debug)]
-struct Stamp {
-    buffers: RefCell<Vec<Vec<u8>>>,
-    waker: RefCell<Option<Waker>>,
-}
 /// One actual complete received datagram. Return it to its original client with
-/// release; dropping it also returns the exact original buffer credit.
+/// release; dropping it also returns its original receive credit.
 pub struct Packet<'id> {
-    owner: Rc<Stamp>,
     peer: Peer<'id>,
-    bytes: Vec<u8>,
+    lease: ReceiveLease,
     length: usize,
 }
 impl<'id> Packet<'id> {
@@ -175,25 +170,14 @@ impl<'id> Packet<'id> {
     /// Exactly one validated DHT frame, without its identity envelope.
     #[must_use]
     pub fn frame(&self) -> &[u8] {
-        &self.bytes[32..self.length]
-    }
-}
-impl Drop for Packet<'_> {
-    fn drop(&mut self) {
-        // The fixed initialized buffer stays whole; only length is public.
-        // Recycling a tiny packet need not clear or resize 64 KiB of storage.
-        let bytes = std::mem::take(&mut self.bytes);
-        self.owner.buffers.borrow_mut().push(bytes);
-        if let Some(waker) = self.owner.waker.borrow().as_ref() {
-            waker.wake_by_ref();
-        }
+        &self.lease.bytes()[DATAGRAM_PREFIX_LEN..self.length]
     }
 }
 impl fmt::Debug for Packet<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IpPacket")
             .field("peer", &self.peer)
-            .field("frame_bytes", &(self.length - 32))
+            .field("frame_bytes", &(self.length - DATAGRAM_PREFIX_LEN))
             .finish()
     }
 }

@@ -61,7 +61,8 @@ fn replacing_tun_never_replays_a_leased_old_packet() -> Result<(), Error> {
         Limits::default(),
     )?;
     let source = engine.attached()?;
-    let old = engine.tun_attached()?;
+    const PREFIX: usize = 4;
+    let old = engine.tun_attached(PREFIX)?;
     let flow = engine.accept(
         &source,
         [7; 32],
@@ -80,16 +81,25 @@ fn replacing_tun_never_replays_a_leased_old_packet() -> Result<(), Error> {
         MonoInstant(2),
         &mut entropy,
     )?;
-    let write = engine.tun_output().ok_or(Error::NotReady)?.write;
-    engine.tun_lost(&old, None)?;
-    let new = engine.tun_attached()?;
+    let output = engine.tun_output().ok_or(Error::NotReady)?;
+    let write = output.write;
+    let capacity = output.bytes.len() + PREFIX;
+    let original = engine.submit_tun(&old, &write, |mut packet| {
+        packet
+            .take_buffer_with_prefix(PREFIX, capacity)
+            .ok_or(Error::Capacity)
+    })?;
+    assert!(engine.tun_output().is_none());
+    drop(original);
+    engine.tun_lost(&old, Some(&write))?;
+    let new = engine.tun_attached(0)?;
     assert_ne!(old, new);
     assert!(engine.tun_output().is_none());
     assert_eq!(engine.tun_written(&old, &write), Err(Error::Stale));
     assert_eq!(engine.tun_written(&new, &write), Err(Error::Stale));
-    assert_eq!(engine.tun_attached().err(), Some(Error::Conflict));
+    assert_eq!(engine.tun_attached(0).err(), Some(Error::Conflict));
     engine.tun_lost(&new, None)?;
-    let third = engine.tun_attached()?;
+    let third = engine.tun_attached(PREFIX)?;
     assert_ne!(new, third);
     Ok(())
 }
@@ -119,7 +129,7 @@ fn ipv6_replies_use_the_original_channels_admitted_af() -> Result<(), Error> {
         Limits::default(),
     )?;
     let source = engine.attached()?;
-    let tun = engine.tun_attached()?;
+    let tun = engine.tun_attached(0)?;
     let darwin = engine.accept(
         &source,
         [7; 32],
@@ -222,7 +232,7 @@ fn named_ipv6_errors_follow_the_configured_original_peer_identity() -> Result<()
         Limits::default(),
     )?;
     let source = engine.attached()?;
-    let tun = engine.tun_attached()?;
+    let tun = engine.tun_attached(0)?;
     let first = engine.accept(&source, peers[0].0, Target::Service(port), MonoInstant(1))?;
     let second = engine.accept(&source, peers[1].0, Target::Service(port), MonoInstant(1))?;
     let request = message(PeerMessage::UdpService {
@@ -302,7 +312,7 @@ fn udp_tcp_icmp_dns_and_original_packet_retirement() -> Result<(), Error> {
     };
     let mut engine = Engine::new(config, Limits::default())?;
     let source = engine.attached()?;
-    let tun = engine.tun_attached()?;
+    let tun = engine.tun_attached(0)?;
     let mut entropy = ModelEntropy(1);
     let udp = engine.accept(
         &source,
@@ -469,6 +479,7 @@ fn udp_tcp_icmp_dns_and_original_packet_retirement() -> Result<(), Error> {
         return Err(Error::NotReady);
     };
     let mut response = packet.to_vec();
+    assert_eq!(engine.dns_query(&job), Ok(response.as_slice()));
     response[2] |= 0x80;
     engine.dns_admitted(&job)?;
     assert!(engine.effect().is_none());
@@ -479,6 +490,7 @@ fn udp_tcp_icmp_dns_and_original_packet_retirement() -> Result<(), Error> {
     assert_eq!(input, receipt);
     engine.acknowledged(&input)?;
     assert_eq!(engine.dns_reply(&job, &response, MonoInstant(10))?, dns);
+    assert_eq!(engine.dns_query(&job), Err(Error::Stale));
     let output = engine.peer_output().ok_or(Error::NotReady)?;
     assert!(
         matches!(PeerMessage::decode_with_profile(output.bytes,AfProfile::LINUX)?,PeerMessage::Dns{reply:true,packet}if packet[..2]==[0x12,0x34])

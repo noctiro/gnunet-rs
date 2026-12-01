@@ -66,106 +66,6 @@ impl<'id> Bridge<'id> {
             engine: server.dv_transfer_diagnostic(&send.native),
         })
     }
-    /// Install/update only actual current bidirectional-send-eligible Actor
-    /// routes. Signed inverse paths keep Passive freshness and unknown RTT;
-    /// eligibility is not a local nonce/probe confirmation. Returns true only
-    /// after an actual original path installation or withdrawal, so native
-    /// callers continue driving newly created CORE/control work without a lost
-    /// local wakeup. Readonly target enumeration grants no route authenticity.
-    pub fn sync_paths<const N: usize>(
-        &mut self,
-        server: &mut Server,
-        actor: &mut Actor<'id, '_, '_, '_, '_, N>,
-        times: Times,
-    ) -> Result<bool, Error> {
-        if !self.active || self.closing {
-            return Err(Protocol::Closed.into());
-        }
-        server.engine().validate_times(times)?;
-        let mut changed = false;
-        self.targets.clear();
-        for peer in actor.route_targets() {
-            if self.targets.contains(&peer) {
-                continue;
-            }
-            if self.targets.len() == self.limits.paths {
-                return Err(Protocol::Capacity.into());
-            }
-            self.targets.push(peer);
-        }
-        let mut i = 0;
-        while i < self.paths.len() {
-            let peer = self.paths[i].target;
-            if actor
-                .send_path_with_policy(peer, runtime::SendPolicy::Bidirectional)?
-                .is_some()
-            {
-                i += 1;
-                continue;
-            }
-            server.dv_withdraw_path(&self.paths[i].id)?;
-            self.paths.swap_remove(i);
-            changed = true;
-        }
-        for i in 0..self.targets.len() {
-            let target = self.targets[i];
-            let Some(actual) =
-                actor.send_path_with_policy(target, runtime::SendPolicy::Bidirectional)?
-            else {
-                continue;
-            };
-            if self.paths.iter().any(|p| {
-                p.target == target
-                    && p.route == actual.life.route
-                    && p.hard == actual.life.hard
-                    && p.mtu == actual.max_plaintext
-                    && p.policy == actual.policy
-            }) {
-                continue;
-            }
-            let previous = self.paths.iter().position(|p| p.target == target);
-            if previous.is_none() && self.paths.len() == self.limits.paths {
-                return Err(Protocol::Capacity.into());
-            }
-            let remaining = match actual.life.remaining() {
-                Ok(left) => left,
-                Err(Protocol::Deadline) => {
-                    if let Some(i) = previous {
-                        server.dv_withdraw_path(&self.paths[i].id)?;
-                        self.paths.swap_remove(i);
-                        changed = true;
-                    }
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            // Install the replacement before changing this bridge's ledger.
-            // The replacement fences unadmitted staging. Admitted outputs
-            // keep their original Actor leases and native completion paths.
-            let id = server.dv_install_path(
-                &self.source,
-                target,
-                actual.max_plaintext,
-                remaining,
-                times,
-            )?;
-            let path = Path {
-                target,
-                id,
-                route: actual.life.route,
-                hard: actual.life.hard,
-                mtu: actual.max_plaintext,
-                policy: actual.policy,
-            };
-            if let Some(i) = previous {
-                self.paths[i] = path;
-            } else {
-                self.paths.push(path);
-            }
-            changed = true;
-        }
-        Ok(changed)
-    }
     /// Exact parent Job mono deadline uses Owner Clock's ORIGINAL mono0 native
     /// epoch. No new now/UTC offset is invented when a packet waits for range IO.
     pub fn prepare_virtual<const N: usize>(
@@ -181,10 +81,11 @@ impl<'id> Bridge<'id> {
         else {
             return Ok(None);
         };
+        let generation = packet.path();
         let path = self
             .paths
-            .iter()
-            .find(|p| p.id == packet.path && p.target == packet.target)
+            .get(&packet.target)
+            .filter(|p| p.id == generation)
             .ok_or(Protocol::Stale)?;
         let hard = self
             .native_epoch
@@ -195,8 +96,8 @@ impl<'id> Bridge<'id> {
             return Err(Protocol::Deadline.into());
         }
         Ok(Some(VirtualIntent {
-            id: packet.id,
-            path: packet.path,
+            id: packet.id(),
+            path: generation,
             route: path.route,
             target: packet.target,
             bypass: packet.without_fc,
@@ -223,11 +124,8 @@ impl<'id> Bridge<'id> {
         }
         original.budget.check_native()?;
         if server.dv_virtual_canceled(&original.id)
-            || !self.paths.iter().any(|p| {
-                p.id == original.path
-                    && p.route == original.route
-                    && p.target == original.target
-                    && p.policy == original.policy
+            || !self.paths.get(&original.target).is_some_and(|p| {
+                p.id == original.path && p.route == original.route && p.policy == original.policy
             })
         {
             return Err(Protocol::Stale.into());
@@ -240,8 +138,8 @@ impl<'id> Bridge<'id> {
             route: Some(original.route),
             policy: original.policy,
         };
-        let result = server.dv_try_virtual_generic(&original.id, |lease, bytes| {
-            actor.send_with_options(options, Origin::Outbound(lease), bytes, entropy)
+        let result = server.dv_try_virtual(&original.id, |lease, frame| {
+            actor.send_with_options(options, Origin::Outbound(lease), frame, entropy)
         })?;
         Ok(match result {
             Ok(id) => SendVirtual::Submitted(id),
@@ -270,25 +168,27 @@ impl<'id> Bridge<'id> {
         if self.sends.iter().any(|s| s.actor == token) {
             return Ok(Queued::AlreadyStaged);
         }
-        if self.sends.len() == self.limits.outputs {
-            return Err(TaskFailure::deferred(Protocol::Capacity.into()));
-        }
-        let output = actor.output(token).map_err(task_failure::actor)?;
-        let binding = self
-            .bindings
-            .iter()
-            .find(|b| &b.neighbour == output.neighbour)
-            .ok_or_else(|| TaskFailure::task(Protocol::Stale.into()))?;
-        let native = server
-            .dv_enqueue_output(
-                &self.source,
-                &binding.queue,
-                output.bytes,
-                output.without_fc,
-                output.hard,
-                times,
-            )
-            .map_err(task_failure::enqueue)?;
+        try_reserve_bounded(&mut self.sends, self.limits.outputs, 1)
+            .map_err(|error| TaskFailure::deferred(error.into()))?;
+        let (native, budget) = actor
+            .try_stage_output(token, |output| {
+                let queue = self
+                    .neighbours
+                    .queue_for(output.neighbour)
+                    .ok_or_else(|| TaskFailure::task(Protocol::Stale.into()))?;
+                let native = server
+                    .dv_enqueue_output(
+                        &self.source,
+                        queue,
+                        output.frame,
+                        output.without_fc,
+                        output.budget.hard,
+                        times,
+                    )
+                    .map_err(task_failure::enqueue)?;
+                Ok::<_, TaskFailure>((native, output.budget))
+            })
+            .map_err(task_failure::actor)??;
         self.sends.push(Send {
             actor: token,
             native,
@@ -297,10 +197,7 @@ impl<'id> Bridge<'id> {
             notified: false,
             written: false,
             actor_finished: false,
-            budget: runtime::Budget {
-                until: output.until,
-                hard: output.hard,
-            },
+            budget,
         });
         Ok(Queued::Staged)
     }
@@ -692,61 +589,11 @@ impl<const N: usize> native::NativeObserver for Observer<'_, '_, '_, '_, '_, '_,
         {
             return Err(Protocol::StaleGeneration);
         }
-        self.bridge.targets.clear();
-        for target in self.actor.route_targets() {
-            if selector.0 != [0; 32] && selector != target {
-                continue;
-            }
-            if self.bridge.targets.contains(&target) {
-                continue;
-            }
-            if self.bridge.targets.len() >= self.bridge.limits.paths
-                || self.bridge.targets.len() >= original.monitor_link_limit()
-            {
-                return Err(Protocol::Capacity);
-            }
-            self.bridge.targets.push(target);
-        }
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(self.bridge.targets.len())
-            .map_err(|_| Protocol::Capacity)?;
-        for target in &self.bridge.targets {
-            let route = match self.actor.route(*target, false) {
-                Ok(Some(route)) if route.path.len() >= 2 => (
-                    route.id,
-                    route.path[0],
-                    u32::try_from(route.path.len() - 2).map_err(|_| Protocol::Overflow)?,
-                ),
-                Ok(_) => continue,
-                Err(e) => {
-                    self.failure.get_or_insert(e);
-                    return Err(Protocol::Io);
-                }
-            };
-            let life = match self.actor.route_life(*target, false) {
-                Ok(Some(life)) if life.route == route.0 && Instant::now() < life.hard => life,
-                Ok(_) => continue,
-                Err(e) => {
-                    self.failure.get_or_insert(e);
-                    return Err(Protocol::Io);
-                }
-            };
-            rows.push(gnunet_transport::monitor::DvLink {
-                target: *target,
-                first_hop: route.1,
-                distance: route.2,
-                confirmed: self.bridge.paths.iter().any(|p| {
-                    p.target == *target
-                        && p.route == route.0
-                        && p.hard == life.hard
-                        && Instant::now() < p.hard
-                }),
-            });
-        }
-        Ok(gnunet_transport::monitor::Links {
-            source: Some(self.bridge.source.clone()),
-            rows,
-        })
+        let routing = self.actor.routing().map_err(|error| {
+            self.failure.get_or_insert(error);
+            Protocol::Io
+        })?;
+        self.bridge.project_links(original, &routing, selector)
     }
 
     fn ready(
@@ -783,19 +630,13 @@ impl<const N: usize> native::NativeObserver for Observer<'_, '_, '_, '_, '_, '_,
             }
             return Err(Protocol::Deadline);
         }
-        if let Err(e) = self.actor.check_budget(r.budget) {
+        let ready = if r.actor_finished || r.written {
+            self.actor.check_budget(r.budget)
+        } else {
+            self.actor.check_staged_output(r.actor)
+        };
+        if let Err(e) = ready {
             if matches!(&e, runtime::Error::TaskBudgetExpired) && !r.actor_finished {
-                self.retire = Some(r.actor);
-                return Ok(native::NativeAdmission::Retiring);
-            }
-            self.failure.get_or_insert(e);
-            return Err(Protocol::Io);
-        }
-        if r.actor_finished || r.written {
-            return Ok(native::NativeAdmission::Admit);
-        }
-        if let Err(e) = self.actor.output(r.actor) {
-            if matches!(&e, runtime::Error::TaskBudgetExpired) {
                 self.retire = Some(r.actor);
                 return Ok(native::NativeAdmission::Retiring);
             }
@@ -889,12 +730,10 @@ impl Bridge<'_> {
             && !self.closing
             && Instant::now() < intent.budget.hard
             && !server.dv_virtual_canceled(&intent.id)
-            && self.paths.iter().any(|p| p.id == intent.path)
-    }
-    /// A common direct Job already owns this actual Actor immutable output.
-    /// Does not claim that native queue admission or write has happened.
-    pub fn output_staged(&self, token: Token<'_>) -> bool {
-        self.sends.iter().any(|r| r.actor == token)
+            && self
+                .paths
+                .get(&intent.target)
+                .is_some_and(|p| p.id == intent.path)
     }
 }
 impl Bridge<'_> {

@@ -71,7 +71,7 @@ impl Representation {
             Self::Label(base, names) => label(entry, base, names)?,
             Self::Exposure => rational(entry, Kind::Rational)?.exposure()?.into(),
             Self::Aperture => rational(entry, Kind::Rational)?.aperture()?.into(),
-            Self::ExposureBias => exposure_bias(rational(entry, Kind::SRational)?).into(),
+            Self::ExposureBias => rational(entry, Kind::SRational)?.exposure_bias().into(),
             Self::Metering => metering(entry)?,
             Self::Flash => flash(entry)?,
             Self::FocalLength => rational(entry, Kind::Rational)?.focal_length()?.into(),
@@ -139,13 +139,13 @@ pub(super) fn photo_field(tag: u16, encoding: UnicodeComment) -> Option<(u32, Re
         0x829d => (camera::APERTURE, Aperture),
         0x8822 => (105, Label(0, EXPOSURE_PROGRAM)),
         0x9003 => (58, Date), // DateTimeOriginal
-        0x9204 => (99, ExposureBias),
+        0x9204 => (camera::EXPOSURE_BIAS, ExposureBias),
         0x9207 => (106, Metering),
         0x9209 => (100, Flash),
         0x920a => (camera::FOCAL_LENGTH, FocalLength),
         0x9286 => (3, Comment(encoding)),
         0xa403 => (109, Label(0, &["Auto", "Manual"])),
-        0xa405 => (103, FocalLength35mm),
+        0xa405 => (camera::FOCAL_LENGTH_35MM, FocalLength35mm),
         0xa436 => (4, Text),  // ImageTitle
         0xa437 => (13, Text), // Photographer
         _ => return None,
@@ -298,25 +298,6 @@ fn short(entry: Entry<'_>) -> Option<u32> {
 
 fn rational(entry: Entry<'_>, kind: Kind) -> Option<Rational> {
     (entry.kind() == kind && entry.count() == 1).then(|| entry.rational(0))?
-}
-
-fn exposure_bias(value: Rational) -> String {
-    let numerator = value.numerator.unsigned_abs();
-    let denominator = value.denominator.get().unsigned_abs();
-    let (mut a, mut b) = (numerator, denominator);
-    while b != 0 {
-        (a, b) = (b, a % b);
-    }
-    let sign = if numerator != 0 && (value.numerator < 0) != (value.denominator.get() < 0) {
-        "-"
-    } else {
-        ""
-    };
-    if denominator == a {
-        format!("{sign}{} EV", numerator / a)
-    } else {
-        format!("{sign}{}/{} EV", numerator / a, denominator / a)
-    }
 }
 
 fn label<'a>(entry: Entry<'_>, base: u32, labels: &[&'a str]) -> Option<Cow<'a, str>> {

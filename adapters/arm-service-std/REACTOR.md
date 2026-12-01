@@ -35,7 +35,8 @@ original native registry. Dropping local I/O does not prove child death.
 ## Admission, startup and stopping
 
 Native creation is distinct from executable initialization and service readiness.
-Every admitted child is mapped before a fallible clock/core acknowledgment.
+Child mapping space is reserved before creation and every admitted child is
+mapped before a fallible clock/core acknowledgment.
 Windows post-admission preparation failures retain the original child and provider
 failure until consuming retirement; cleanup requests termination through its
 original handle. A no-child refusal never reports admission.
@@ -67,15 +68,18 @@ its queued streams. Each readiness lease is delivered once to the core and is
 parked while its child runs. The child receives the original endpoint and backlog;
 recipient registration grants no creator-path cleanup authority. Windows transfer
 uses the [native provider contract](../native-std/SOCKET-ACTIVATION.md). It
-publishes private source descriptors retained in the child's control owner until
-qualified readiness or consuming retirement. Closing the managed listener does
-not discard a publisher still required by a starting child. Terminal SERVICE
-failure transfers these owners into `Recovery` with the original registry.
+publishes the original sockets with their pre-listen access evidence. The
+child's control owner retains those sockets and any creator path guards until
+qualified readiness or consuming retirement, even if managed readiness closes
+first. Terminal SERVICE failure transfers these owners into `Recovery` with
+the original registry.
 
 Accepted control streams are separate owners. Partial RX/TX cursors and FIFO
 admission survive cancellation. Active and persisted sockets share one physical
-capacity bound. An ARM self-stop requester can retire logically while its original
-socket remains in external `State`; EOF follows physical owner retirement.
+capacity bound. Admission reserves enough space for each active session to
+retire without allocating. An ARM self-stop requester can retire logically while
+its original socket remains in external `State`; EOF follows physical owner
+retirement.
 
 ## Scheduling and bounded progress
 

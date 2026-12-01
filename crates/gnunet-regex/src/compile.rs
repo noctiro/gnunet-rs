@@ -31,7 +31,7 @@ pub enum Limit {
     SubsetWords,
     /// DFA and compressed transition counts.
     Transitions,
-    /// Dense proof matrix cells, per one of two matrices.
+    /// Path matrix cells in the proof workspace.
     MatrixCells,
     /// Shared finite proof expression DAG nodes.
     ProofNodes,
@@ -84,7 +84,7 @@ pub struct Limits {
     pub subset_words: usize,
     /// Total raw or compressed edges.
     pub transitions: usize,
-    /// Maximum one proof matrix's cells.
+    /// Maximum cells in the proof path matrix.
     pub matrix_cells: usize,
     /// Proof expression DAG nodes.
     pub proof_nodes: usize,

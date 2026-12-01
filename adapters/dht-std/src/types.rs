@@ -274,6 +274,11 @@ impl From<Fault> for Error {
         Self(Arc::new(Cause::Protocol(e)))
     }
 }
+impl From<gnunet_hello::WorkspaceError> for Error {
+    fn from(error: gnunet_hello::WorkspaceError) -> Self {
+        Self::from(Fault::from(error))
+    }
+}
 impl From<gnunet_client_host::ConnectError> for Error {
     fn from(e: gnunet_client_host::ConnectError) -> Self {
         Self(Arc::new(Cause::Port(e)))

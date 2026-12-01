@@ -1,5 +1,8 @@
 //! Client decisions and exact resolver completion for one original request.
-use super::{Client, Decision, Destination, Error, OutputPhase, Owner, Phase, Request, Resolve};
+use super::{
+    Client, Decision, Delivery, Destination, Effect, Error, OutputPhase, Owner, Phase, Request,
+    Resolve,
+};
 use crate::correlation::questions_match;
 impl<'id, const C: usize, const R: usize> Owner<'id, '_, C, R> {
     pub(super) fn replace(&mut self, r: Request<'id>, bytes: &[u8]) -> Result<(), Error> {
@@ -9,37 +12,41 @@ impl<'id, const C: usize, const R: usize> Owner<'id, '_, C, R> {
         gnunet_dns::Header::decode(bytes)?;
         let free = self.free_bytes();
         let old = self.row(r)?.payload.charge();
-        let payload = &mut self.rows[r.row].as_mut().ok_or(Error::Conflict)?.payload;
+        let payload = &mut self.rows[r.row]
+            .owner
+            .as_mut()
+            .ok_or(Error::Conflict)?
+            .payload;
         self.payloads.replace(r.row, payload, free, bytes)?;
         self.used = self.used - old + payload.charge();
         Ok(())
     }
-    /// Actual original client REPLY. Unknown stale RID is ignored; wrong client or
-    /// premature callback retirement is refused, never retagged onto another query.
+    /// Settle the original written effect and return it to the host for cleanup.
+    /// Unknown or expired IDs return `None`; a wrong client or premature reply
+    /// is refused before applying the decision.
     pub fn reply(
         &mut self,
         client: Client<'id>,
         id: [u8; 8],
         decision: Decision<'_>,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<Effect<'id>>, Error> {
         self.app(client)?;
-        let Some(index) = self
-            .rows
-            .iter()
-            .position(|row| row.as_ref().is_some_and(|r| r.id == id))
+        let serial = u64::from_be_bytes(id);
+        let index = (serial & self.request_slot_mask) as usize;
+        let Some(r) = self
+            .request_at(index)
+            .filter(|request| request.serial == serial)
         else {
-            return Ok(false);
+            return Ok(None);
         };
-        let r = self.handle(index)?;
         let row = self.row(r)?;
         if row.expired {
-            return Ok(false);
+            return Ok(None);
         }
-        let output = row.output.ok_or(Error::PermissionDenied)?;
-        if row.current != Some(client)
-            || output.effect.destination != Destination::Client(client)
-            || output.phase != OutputPhase::Written
-        {
+        let Some((effect, OutputPhase::Written)) = row.delivery.effect(r, row.source) else {
+            return Err(Error::PermissionDenied);
+        };
+        if effect.destination() != Destination::Client(client) {
             return Err(Error::PermissionDenied);
         }
         let phase = row.phase;
@@ -51,8 +58,7 @@ impl<'id, const C: usize, const R: usize> Owner<'id, '_, C, R> {
         }
         let row = self.row_mut(r)?;
         row.eligible &= !(1u64 << client.row);
-        row.current = None;
-        row.output = None;
+        row.delivery = Delivery::Idle;
         match decision {
             Decision::Drop => row.phase = Phase::Dropped,
             Decision::Forward => {}
@@ -65,10 +71,12 @@ impl<'id, const C: usize, const R: usize> Owner<'id, '_, C, R> {
                     } else {
                         self.enter(r, Phase::Resolver)?
                     }
+                    return Ok(Some(effect));
                 }
             }
         }
-        Ok(true)
+        self.refresh(r.row);
+        Ok(Some(effect))
     }
     /// Original resolver operation is admitted only after actual native resolve()
     /// returned its real ID; native owner retains that exact mapping externally.
@@ -82,6 +90,7 @@ impl<'id, const C: usize, const R: usize> Owner<'id, '_, C, R> {
             serial: self.scope.domain.allocate()?,
         };
         self.row_mut(r)?.resolver = Some(job);
+        self.refresh(r.row);
         Ok(job)
     }
     /// Submit checked original actual resolver payload. No signature/DNSSEC or
@@ -107,6 +116,7 @@ impl<'id, const C: usize, const R: usize> Owner<'id, '_, C, R> {
         let row = self.row_mut(job.request)?;
         row.resolver = None;
         row.phase = Phase::Dropped;
+        self.refresh(job.request.row);
         Ok(())
     }
 }

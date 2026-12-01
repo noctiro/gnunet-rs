@@ -8,17 +8,16 @@ fn first_level_proposal_can_join_two_members_of_the_same_announcement() -> Resul
     let scope = setup(&mut core)?;
     let mut identifier = TARGET;
     identifier[0] = 0;
-    let partner = core
-        .contacts
-        .insert(ContactRow {
+    let partner = crate::model::insert_contact_fixture(
+        &mut core,
+        ContactRow {
             key: [11; 36],
             name: None,
             anonymous_context: None,
             local: false,
             canonical: true,
-            rooms: 1,
-        })
-        .map_err(|(e, _)| e)?;
+        },
+    )?;
     let mut announcement = node(core.instance, 4, 2, 1, 1, 3)?;
     announcement.origin = NodeOrigin::from_source(scope.source, SourceRole::Client);
     announcement.epoch = EPOCH;
@@ -42,7 +41,7 @@ fn first_level_proposal_can_join_two_members_of_the_same_announcement() -> Resul
     announcement.complete = true;
     announcement.semantic_applied = true;
     let room = core.rooms.get_mut(scope.room)?;
-    let original = room.nodes.get_mut(scope.announcement)?;
+    let original = room.history.get_mut(scope.announcement)?;
     original.complete = true;
     original.semantic_applied = true;
     original.frame = Some(
@@ -57,7 +56,11 @@ fn first_level_proposal_can_join_two_members_of_the_same_announcement() -> Resul
     );
     let partner_node = room.insert_node(announcement)?;
     let epoch = room.epochs.get_mut(scope.epoch)?;
-    epoch.members.add_contact(partner);
+    epoch
+        .members
+        .as_mut()
+        .ok_or(Fault::NotReady)?
+        .add_contact(partner);
     let group = epoch.groups.get_mut(scope.target)?;
     group.identifier = identifier;
     group.target = 2;
@@ -184,17 +187,16 @@ fn proposal_transfer_requires_next_level_and_the_original_senders_announcement()
         .get_mut(scope.target)?
         .proposal = Some([6; 64]);
 
-    let foreign = core
-        .contacts
-        .insert(ContactRow {
+    let foreign = crate::model::insert_contact_fixture(
+        &mut core,
+        ContactRow {
             key: [11; 36],
             name: None,
             anonymous_context: None,
             local: false,
             canonical: true,
-            rooms: 1,
-        })
-        .map_err(|(e, _)| e)?;
+        },
+    )?;
     assert!(matches!(
         core.authorization_target(scope.room, scope.epoch, WRAP, proposal, foreign),
         Err(Error::Permission)
@@ -209,7 +211,7 @@ fn proposal_transfer_requires_next_level_and_the_original_senders_announcement()
         .identifier = wrong_level;
     core.rooms
         .get_mut(scope.room)?
-        .nodes
+        .history
         .get_mut(proposal)?
         .frame = Some(
         encoded(Body::Group {
@@ -233,7 +235,7 @@ fn proposal_transfer_requires_next_level_and_the_original_senders_announcement()
         .identifier = target_id;
     core.rooms
         .get_mut(scope.room)?
-        .nodes
+        .history
         .get_mut(proposal)?
         .frame = Some(
         encoded(Body::Group {

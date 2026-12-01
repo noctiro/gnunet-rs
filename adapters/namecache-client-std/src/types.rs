@@ -1,13 +1,15 @@
-use crate::{AbsoluteTime, Epoch, Error, Operation};
+use crate::{AbsoluteTime, Epoch, Error, Operation, OwnedSignedFrame, ipc};
 use gnunet_service_runtime::framing::{Accounting, Budget, Limits as Framing};
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
 use std::{fmt, io, time::Duration};
 /// Explicit retained resources and finite physical retirement policy.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Live original operations plus undelivered completions.
     pub operations: usize,
-    /// Total immutable pending and physically queued outbound bytes.
+    /// Outbound capacity charged while requests are pending or physically queued.
+    /// Fixed requests reserve their wire length; CACHE charges retained storage.
     pub source_bytes: usize,
     /// Maximum returned or submitted complete encrypted block. This configurable
     /// budget can reach the official IPC wire bound, including crypto overhead;
@@ -27,9 +29,9 @@ impl Default for Limits {
         Self {
             operations: 32,
             source_bytes: 256 * 1024,
-            block_bytes: 63 * 1024,
-            frame_bytes: 65535,
-            io_slice_bytes: 65535,
+            block_bytes: ipc::MAX_VALUE_SIZE,
+            frame_bytes: MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             retirement_grace: Duration::from_secs(5),
             reconnect: true,
         }
@@ -38,11 +40,10 @@ impl Default for Limits {
 impl Limits {
     pub(crate) fn validate(self) -> Result<(), Fault> {
         if self.operations == 0
-            || self.source_bytes < 72
+            || self.source_bytes < ipc::QUERY_MESSAGE_LEN
             || self.block_bytes == 0
-            || self.block_bytes > crate::ipc::MAX_WIRE_BLOCK_BYTES
-            || self.frame_bytes < 72
-            || self.frame_bytes > 65535
+            || self.block_bytes > ipc::MAX_WIRE_BLOCK_BYTES
+            || !(ipc::QUERY_MESSAGE_LEN..=MAX_MESSAGE_SIZE).contains(&self.frame_bytes)
             || self.io_slice_bytes == 0
             || self.retirement_grace.is_zero()
             || std::time::Instant::now()
@@ -109,15 +110,14 @@ pub enum LocalReason {
 /// Actual lookup ciphertext validated against its original query, carried-key
 /// signature and inner/outer expiry. This is not decryption or zone ownership.
 pub struct Block {
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) signed: OwnedSignedFrame,
     pub(crate) query: [u8; 64],
-    pub(crate) expiration: AbsoluteTime,
 }
 impl Block {
     /// Exact signed encrypted block bytes, never decrypted by this client.
     #[must_use]
     pub fn bytes(&self) -> &[u8] {
-        &self.bytes
+        self.signed.bytes()
     }
     /// Exact original lookup query authenticated by the carried block key.
     #[must_use]
@@ -127,19 +127,24 @@ impl Block {
     /// Expiration from the actual response, equal to the verified signed block.
     #[must_use]
     pub const fn expiration(&self) -> AbsoluteTime {
-        self.expiration
+        AbsoluteTime::from_micros(self.signed.expiration())
     }
-    /// Transfer original ciphertext storage without a second copy.
+    /// Transfer the exact ciphertext and its signature proof together.
+    #[must_use]
+    pub fn into_signed(self) -> OwnedSignedFrame {
+        self.signed
+    }
+    /// Transfer the ciphertext allocation, moving bytes past any hidden header.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+        self.signed.into_frame().into_bytes()
     }
 }
 impl fmt::Debug for Block {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Block")
-            .field("encrypted_bytes", &self.bytes.len())
-            .field("expiration", &self.expiration)
+            .field("encrypted_bytes", &self.bytes().len())
+            .field("expiration", &self.expiration())
             .finish_non_exhaustive()
     }
 }

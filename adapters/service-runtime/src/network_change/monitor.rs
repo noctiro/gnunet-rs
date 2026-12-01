@@ -4,6 +4,10 @@ use std::{
     task::{Context, Poll},
 };
 
+#[path = "recovery.rs"]
+mod recovery;
+pub use recovery::{RouteEvent, RouteMonitor};
+
 #[cfg(any(target_os = "macos", target_os = "freebsd"))]
 #[path = "bsd.rs"]
 mod socket;
@@ -17,65 +21,46 @@ use socket::Source;
 #[cfg(windows)]
 use gnunet_native::network_change::RouteNotifications as Source;
 
-/// Caller-owned network change subscription. A notification requests a fresh
-/// native interface scan and conveys no authoritative address or DNS snapshot.
-pub struct RouteMonitor(Option<Source>);
-
-impl RouteMonitor {
-    /// Subscribe in the caller's network context. On Unix, enter an I/O-enabled
-    /// Tokio runtime. The platform must permit the native subscription.
-    ///
-    /// # Errors
-    /// Returns the original native source or reactor registration error.
-    pub fn subscribe() -> io::Result<Self> {
-        Source::subscribe().map(|source| Self(Some(source)))
-    }
-
-    /// Whether the platform lacks or refuses access to the notification source.
-    #[must_use]
-    pub fn is_unavailable(error: &io::Error) -> bool {
-        #[cfg(unix)]
-        if gnunet_native::network::socket_family_unavailable(error)
-            || matches!(
-                error.raw_os_error(),
-                Some(libc::EPFNOSUPPORT | libc::ESOCKTNOSUPPORT | libc::ENOSYS),
-            )
-        {
-            return true;
-        }
-        matches!(
-            error.kind(),
-            io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+pub(super) fn unavailable(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if gnunet_native::network::socket_family_unavailable(error)
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::EPFNOSUPPORT | libc::ESOCKTNOSUPPORT | libc::ENOSYS),
         )
+    {
+        return true;
     }
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::Unsupported
+    )
+}
 
-    /// Observe a coalesced hint. On a native receive failure, retire the
-    /// original subscription before opening another one.
-    pub fn poll_changed(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let Some(source) = &mut self.0 else {
-            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
-        };
+pub(super) fn retryable_subscription(error: &io::Error) -> bool {
+    // A Windows error wrapping partial registration and failed cancellation
+    // must not retry, since the original callback context might still be live.
+    error.kind() != io::ErrorKind::PermissionDenied
+        && (gnunet_native::network::is_fatal_family_probe(error)
+            || matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory
+            ))
+}
+
+impl recovery::Subscription for Source {
+    fn poll_changed(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         #[cfg(unix)]
-        {
-            poll_socket(source, cx)
-        }
+        return poll_socket(self, cx);
         #[cfg(windows)]
-        {
-            source.poll_changed(cx)
-        }
+        Source::poll_changed(self, cx)
     }
 
-    /// Retire this exact subscription. Calling again after success is harmless.
-    ///
-    /// # Errors
-    /// A native callback cancellation error leaves the owner available for retry.
-    pub fn close(&mut self) -> io::Result<()> {
+    fn close(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        return Ok(());
         #[cfg(windows)]
-        if let Some(source) = &mut self.0 {
-            source.close()?;
-        }
-        self.0 = None;
-        Ok(())
+        Source::close(self)
     }
 }
 

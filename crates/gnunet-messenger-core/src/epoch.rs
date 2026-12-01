@@ -2,7 +2,14 @@
 //! confirmations, bound key operations and safe successor-key invalidation.
 #[cfg(feature = "alloc")]
 use crate::slots::Slots;
-use crate::{engine::Core, state::*, *};
+use crate::{
+    archive::{ArchivedEpochs, CommittedRoomHistory},
+    engine::Core,
+    slots::bounded::{BoundedTable, SlotAdmission},
+    state::*,
+    storage::RetainedBudget,
+    *,
+};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use gnunet_types::Error as Fault;
@@ -26,9 +33,97 @@ pub(crate) use group::GroupProposalBinding;
 pub(crate) const GROUP_PROPOSAL_RETRY_MICROS: u64 = 60_000_000;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum EpochMutation {
-    Join(Slot),
-    Leave(Slot),
+    Join(ContactKey),
+    Leave(ContactKey),
     Merge,
+}
+
+pub(crate) struct EpochDraft {
+    hash: Hash,
+    parents: [Hash; 2],
+    mutation: EpochMutation,
+}
+
+pub(crate) struct EpochAdmission<'room, 'id> {
+    row: EpochRow,
+    slot: SlotAdmission<'room, 'id, EpochRow, EpochCell>,
+    members: Option<members::PreparedSnapshot<'room>>,
+    bytes: usize,
+}
+
+impl EpochAdmission<'_, '_> {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn insert(self) -> Slot {
+        let mut row = self.row;
+        row.members = self.members.map(members::PreparedSnapshot::commit);
+        self.slot.insert(row)
+    }
+}
+
+impl EpochDraft {
+    pub fn stage<'room, 'id>(
+        self,
+        epochs: &'room mut BoundedTable<'id, EpochRow, EpochCell>,
+        arena: &'room mut members::MemberArena<'id>,
+        mode: Mode,
+        limits: Limits,
+        budget: usize,
+        archived: ArchivedEpochs<'_>,
+    ) -> Result<EpochAdmission<'room, 'id>, Error> {
+        let Self {
+            hash,
+            parents,
+            mutation,
+        } = self;
+        let minimum = epochs.minimum_slot_bytes()?;
+        let row_budget = budget.checked_sub(minimum).ok_or(Fault::Capacity)?;
+        #[cfg(feature = "alloc")]
+        let (groups, nonces, members_budget) =
+            client::prepare_epoch_keys(mode, limits, row_budget)?;
+        #[cfg(not(feature = "alloc"))]
+        let members_budget = {
+            let _ = mode;
+            row_budget
+        };
+        let members = match epochs.completed_parents(parents, archived) {
+            Ok(parents) => {
+                Some(arena.prepare(parents, mutation, limits.sessions_per_room, members_budget)?)
+            }
+            Err(Error::Protocol(Fault::NotReady))
+                if !matches!(mutation, EpochMutation::Join(_)) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let payload = (row_budget - members_budget)
+            .checked_add(
+                members
+                    .as_ref()
+                    .map_or(Ok(0), members::PreparedSnapshot::bytes)?,
+            )
+            .ok_or(Fault::Overflow)?;
+        let row = EpochRow::hosted(hash, parents, mutation, None, 1);
+        #[cfg(feature = "alloc")]
+        let row = {
+            let mut row = row;
+            row.groups = groups;
+            row.nonces = nonces;
+            row
+        };
+        let table_budget = budget.checked_sub(payload).ok_or(Fault::Capacity)?;
+        let slot = epochs.prepare_admission(table_budget)?;
+        let bytes = payload.checked_add(slot.bytes()).ok_or(Fault::Overflow)?;
+        Ok(EpochAdmission {
+            row,
+            slot,
+            members,
+            bytes,
+        })
+    }
 }
 #[cfg(feature = "alloc")]
 #[derive(Clone, Copy)]
@@ -63,8 +158,9 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         r: Slot,
         node: Slot,
         body: Body<'_>,
+        archived: ArchivedEpochs<'_>,
     ) -> Result<(), Error> {
-        let n = self.rooms.get(r)?.nodes.get(node)?;
+        let n = self.rooms.get(r)?.history.get(node)?;
         let hash = n.hash;
         let source = n.origin.require_live(self.instance)?;
         let (parents, mutation) = match body {
@@ -88,110 +184,91 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             return Err(Fault::Malformed.into());
         }
         if self.rooms.get(r)?.find_epoch(&hash).is_none() {
-            self.rooms.get(r)?.epochs.next_key()?;
-            let (epoch, bytes) = self.prepare_epoch(r, hash, parents, mutation)?;
-            self.insert_epoch(r, epoch, bytes)?;
+            let admitted = self.admit_epoch(
+                r,
+                EpochDraft {
+                    hash,
+                    parents,
+                    mutation,
+                },
+                archived,
+            )?;
+            if self.rooms.get(r)?.epochs.get(admitted)?.is_complete() {
+                self.publish_epoch(r, hash)?;
+            }
         }
         for p in parents {
-            if p != [0; 64] && self.rooms.get(r)?.find_epoch(&p).is_none() {
+            if p != [0; 64]
+                && self.rooms.get(r)?.find_epoch(&p).is_none()
+                && archived.find(&p)?.is_none()
+            {
                 self.note_dependency(r, p, source)?;
             }
         }
-        self.refresh_epochs(r)?;
         Ok(())
     }
-    /// Stage the immutable snapshot before installing any live JOIN identity.
-    /// A complete restored snapshot can be reused only in the exact same scope.
-    pub(crate) fn prepare_join_epoch(
+    /// A complete restored snapshot can be reused only in the exact JOIN scope.
+    pub(crate) fn join_epoch_draft(
         &mut self,
         r: Slot,
         node: Slot,
         parent: Hash,
-        contact: Slot,
-    ) -> Result<bool, Error> {
+        contact: ContactKey,
+        archived: ArchivedEpochs<'_>,
+    ) -> Result<Option<EpochDraft>, Error> {
         let row = self.rooms.get(r)?;
-        let original = row.nodes.get(node)?;
+        let original = row.history.get(node)?;
         let source = original.origin.require_live(self.instance)?;
         let hash = original.hash;
         if hash == parent {
             return Err(Fault::Malformed.into());
         }
-        if parent != [0; 64] {
-            let Some(at) = row.find_epoch(&parent) else {
-                self.note_dependency(r, parent, source)?;
-                return Err(Fault::NotReady.into());
-            };
-            if !row.epochs.get(at)?.complete {
-                return Err(Fault::NotReady.into());
-            }
+        if parent != [0; 64]
+            && row.find_epoch(&parent).is_none()
+            && archived.find(&parent)?.is_none()
+        {
+            self.note_dependency(r, parent, source)?;
+            return Err(Fault::NotReady.into());
         }
+        row.epochs.member_parent(&parent, archived)?;
         let parents = [parent, [0; 64]];
         let mutation = EpochMutation::Join(contact);
         if let Some(at) = row.find_epoch(&hash) {
             let existing = row.epochs.get(at)?;
-            if existing.parents != parents || existing.mutation != mutation || !existing.complete {
+            if existing.parents != parents
+                || existing.mutation != mutation
+                || !existing.is_complete()
+            {
                 return Err(Fault::Conflict.into());
             }
-            return Ok(false);
+            return Ok(None);
         }
-        row.epochs.next_key()?;
-        let (mut epoch, bytes) = self.prepare_epoch(r, hash, parents, mutation)?;
-        self.rooms.get_mut(r)?.finish_epoch_snapshot(
+        Ok(Some(EpochDraft {
+            hash,
             parents,
             mutation,
-            &mut epoch.members,
-            self.limits.sessions_per_room,
-        )?;
-        epoch.complete = true;
-        self.insert_epoch(r, epoch, bytes)?;
-        Ok(true)
+        }))
     }
 
-    fn prepare_epoch(
-        &self,
+    fn admit_epoch(
+        &mut self,
         r: Slot,
-        hash: Hash,
-        parents: [Hash; 2],
-        mutation: EpochMutation,
-    ) -> Result<(EpochRow, usize), Error> {
-        let budget = self.remaining_bytes();
-        #[cfg(feature = "alloc")]
-        let (groups, nonces, budget) = self.prepare_epoch_keys(budget)?;
-        let members = self
-            .rooms
-            .get(r)?
-            .member_arena
-            .reserve(self.limits.sessions_per_room, budget)?;
-        let bytes = members.owned_bytes()?;
-        let epoch = EpochRow::hosted(hash, parents, mutation, members, false, 1);
-        #[cfg(feature = "alloc")]
-        let (epoch, bytes) = {
-            let group_bytes = groups.bytes()?;
-            let bytes = nonces
-                .capacity()
-                .checked_mul(core::mem::size_of::<Nonce>())
-                .and_then(|n| n.checked_add(group_bytes))
-                .and_then(|n| n.checked_add(bytes))
-                .ok_or(Fault::Overflow)?;
-            (
-                EpochRow {
-                    groups,
-                    nonces,
-                    ..epoch
-                },
-                bytes,
-            )
-        };
-        Ok((epoch, bytes))
-    }
-
-    fn insert_epoch(&mut self, r: Slot, epoch: EpochRow, bytes: usize) -> Result<(), Error> {
-        self.charge(bytes)?;
-        if let Err((error, _)) = self.rooms.get_mut(r)?.epochs.insert(epoch) {
-            self.release(bytes)?;
-            return Err(error);
-        }
-        Ok(())
+        draft: EpochDraft,
+        archived: ArchivedEpochs<'_>,
+    ) -> Result<Slot, Error> {
+        let limits = self.limits;
+        let mut budget = RetainedBudget::new(&mut self.used, limits.total_bytes);
+        let room = self.rooms.get_mut(r)?;
+        let admission = draft.stage(
+            &mut room.epochs,
+            &mut room.member_arena,
+            self.mode,
+            limits,
+            budget.remaining(),
+            archived,
+        )?;
+        budget.charge(admission.bytes())?;
+        Ok(admission.insert())
     }
 
     pub(crate) fn publish_epoch(&mut self, r: Slot, hash: Hash) -> Result<(), Error> {
@@ -201,65 +278,76 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         #[cfg(feature = "alloc")]
         if derives {
             room.derivation.arm();
+            room.history.wake_epoch_decryption(&hash);
         }
         room.queue_dependants(&hash)?;
         self.event(Event::EpochChanged(self.event_room(r), hash))
     }
 
-    pub(crate) fn refresh_epochs(&mut self, r: Slot) -> Result<(), Error> {
-        // Every pass either completes an actual immutable snapshot or stops.
-        // Iterative fixed slots avoid recursion on maliciously deep epoch DAGs.
-        for _ in 0..self.limits.work_per_turn {
-            if self.reserve_events(3).is_err() {
-                break;
-            }
-            let next = self.rooms.get(r)?.epochs.iter().find_map(|(s, e)| {
-                (!e.complete
-                    && e.parents.iter().all(|h| {
-                        *h == [0; 64]
-                            || self
-                                .rooms
-                                .get(r)
-                                .ok()
-                                .and_then(|row| {
-                                    row.find_epoch(h).and_then(|p| row.epochs.get(p).ok())
-                                })
-                                .is_some_and(|p| p.complete)
-                    }))
-                .then_some(s)
-            });
-            let Some(s) = next else {
-                break;
-            };
-            self.reserve_events(1)?;
-            let room = self.rooms.get_mut(r)?;
-            room.complete_epoch_members(s, self.limits.sessions_per_room)?;
-            let hash = room.epochs.get(s)?.hash;
-            if let Some(node) = room.find_node(&hash) {
-                room.queue_node(node)?;
-            }
-            self.publish_epoch(r, hash)?;
+    pub(crate) fn refresh_epoch(
+        &mut self,
+        r: Slot,
+        archived: ArchivedEpochs<'_>,
+    ) -> Result<bool, Error> {
+        let Some(s) = self.rooms.get(r)?.epochs.next_completable(archived)? else {
+            return Ok(false);
+        };
+        self.reserve_events(1)?;
+        let mut budget = RetainedBudget::new(&mut self.used, self.limits.total_bytes);
+        let room = self.rooms.get_mut(r)?;
+        room.complete_epoch_members(s, self.limits.sessions_per_room, &mut budget, archived)?;
+        let hash = room.epochs.get(s)?.hash;
+        if let Some(node) = room.find_node(&hash) {
+            room.history.enqueue(node)?;
         }
-        Ok(())
+        self.publish_epoch(r, hash)?;
+        Ok(true)
     }
-    /// Return the complete epoch's original contact generations as live handles.
+    /// Return the identities in the complete epoch, including retired contacts.
     /// Unknown or incomplete epochs cannot supply a membership snapshot.
     pub fn epoch_members(
         &self,
         room: Room<'id>,
         hash: &Hash,
-    ) -> Result<impl ExactSizeIterator<Item = Contact<'id>> + DoubleEndedIterator + '_, Error> {
+    ) -> Result<impl ExactSizeIterator<Item = ContactId<'id>> + DoubleEndedIterator + '_, Error> {
+        self.epoch_contacts(room, hash, ArchivedEpochs::Empty)
+    }
+
+    /// Read the exact authenticated membership at a working or archived epoch.
+    ///
+    /// # Errors
+    /// Refuses a foreign root, unknown epoch or incomplete snapshot.
+    pub fn epoch_members_with_history<'view>(
+        &'view self,
+        room: Room<'id>,
+        hash: &Hash,
+        history: &'view CommittedRoomHistory<'_, '_>,
+    ) -> Result<impl ExactSizeIterator<Item = ContactId<'id>> + DoubleEndedIterator + 'view, Error>
+    {
+        self.check_working_history(self.check_room(room)?, history)?;
+        self.epoch_contacts(room, hash, history.epochs())
+    }
+
+    fn epoch_contacts<'view>(
+        &'view self,
+        room: Room<'id>,
+        hash: &Hash,
+        archived: ArchivedEpochs<'view>,
+    ) -> Result<
+        impl ExactSizeIterator<Item = ContactId<'id>>
+        + DoubleEndedIterator
+        + 'view
+        + use<'id, 'view, ROOMS>,
+        Error,
+    > {
         let row = self.rooms.get(self.check_room(room)?)?;
-        let e = row
-            .epochs
-            .get(row.find_epoch(hash).ok_or(Fault::NotFound)?)?;
-        if !e.complete {
-            return Err(Fault::NotReady.into());
+        if *hash == [0; 64] || row.find_epoch(hash).is_none() && archived.find(hash)?.is_none() {
+            return Err(Fault::NotFound.into());
         }
-        let members = row.epoch_members(e);
-        for slot in members.clone() {
-            self.contacts.get(slot)?;
-        }
-        Ok(members.map(move |slot| self.contact_id(slot)))
+        let members = row.completed_member_set(hash, archived)?;
+        Ok(members.contacts().map(move |slot| self.contact_id(slot)))
     }
 }
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests;

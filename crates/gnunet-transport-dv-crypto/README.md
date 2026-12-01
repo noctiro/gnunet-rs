@@ -20,10 +20,14 @@ payload and encoding its BOX envelope.
 `Task::prepare_open` accepts a final-hop BOX. `RecipientKey::new` checks the
 X25519 scalar against the target's EdDSA identity. Local and trusted provider
 opening validate the AEAD tag, complete inner frame, nesting rules and sender
-signature before producing `Opened`. Its metadata is authenticated. Its
-plaintext loan stays tied to the original task and is erased on drop or
-recycle. Use the `open_recover` variants to recover an erased buffer after
-failure.
+signature before producing `Opened`. With `OpenBuffers::in_place`, the
+receipt exposes the inner frame in the same buffer used for decryption.
+`OpenBuffers::separate` accepts independent caller slices for scratch and
+output. The `open_recover` variants return the erased output after failure.
+With `alloc`, `ReceiveMaterial::open_frame` decrypts inside the original
+owned BOX frame and moves it into the receipt. Failure erases and drops the
+frame. Retiring a receipt returns either the erased caller slice or the
+released allocation's capacity.
 
 ## Reuse key material
 
@@ -32,6 +36,9 @@ fixed sender, target, encapsulation, signed stamp and expiry. Each packet
 gets its own task and nonce. The nonce combines a random 16-byte prefix with
 a checked 64-bit counter. Any attempt that starts encryption consumes its
 nonce. Expiration and message limits remain fixed during reuse.
+Use `seal_staged` when the inner frame is already at its final offset in a
+BOX buffer. It encrypts there without a scratch loan. Refusal preserves the
+inner frame and nonce counter; publish the envelope only after success.
 
 `ReceiveMaterial` binds the local source, target, encapsulation and expiry.
 Every packet gets a fresh AEAD check. Only a matching sender, stamp and

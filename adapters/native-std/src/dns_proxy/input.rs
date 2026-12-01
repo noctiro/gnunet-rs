@@ -9,6 +9,7 @@ use std::{
     fmt, io,
     num::NonZeroU64,
     sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
 };
 use zeroize::Zeroizing;
 
@@ -81,10 +82,19 @@ impl fmt::Debug for ReplyEndpoint {
 pub struct Datagram {
     bytes: Zeroizing<Vec<u8>>,
     endpoint: ReplyEndpoint,
+    received_at: Instant,
 }
 impl Datagram {
-    pub(super) fn reply(bytes: Zeroizing<Vec<u8>>, endpoint: ReplyEndpoint) -> Self {
-        Self { bytes, endpoint }
+    pub(super) fn reply(
+        bytes: Zeroizing<Vec<u8>>,
+        endpoint: ReplyEndpoint,
+        received_at: Instant,
+    ) -> Self {
+        Self {
+            bytes,
+            endpoint,
+            received_at,
+        }
     }
     /// Borrow the exact DNS datagram without an IP or helper envelope.
     pub fn bytes(&self) -> &[u8] {
@@ -93,6 +103,10 @@ impl Datagram {
     /// Original flow identity without consuming its reply authority.
     pub const fn flow_id(&self) -> FlowId {
         self.endpoint.flow
+    }
+    /// Monotonic observation from the original native receive callback.
+    pub const fn received_at(&self) -> Instant {
+        self.received_at
     }
     /// Transfer the allocation and native reply authority together.
     /// The caller assumes responsibility for wiping the returned DNS allocation.
@@ -173,9 +187,10 @@ impl Reservation {
         endpoints: *mut NSArray<AnyObject>,
         error: *mut NSError,
     ) -> io::Result<Read> {
+        let received_at = Instant::now();
         sdk::error_result(error)?;
         sdk::with_arrays(data, endpoints, |data, endpoints| {
-            self.copy_batch(flow, local, data, endpoints)
+            self.copy_batch(flow, local, data, endpoints, received_at)
         })
     }
     fn copy_batch(
@@ -184,6 +199,7 @@ impl Reservation {
         local: Option<&Endpoint>,
         data: &NSArray<NSData>,
         endpoints: &NSArray<AnyObject>,
+        received_at: Instant,
     ) -> io::Result<Read> {
         let count = data.count();
         if count != endpoints.count() {
@@ -201,7 +217,7 @@ impl Reservation {
         for index in 0..count.min(self.limits.datagrams) {
             let item = data.objectAtIndex(index);
             let endpoint = endpoints.objectAtIndex(index);
-            let admitted = self.admit(flow, local, &item, endpoint, &mut bytes);
+            let admitted = self.admit(flow, local, &item, endpoint, &mut bytes, received_at);
             match admitted {
                 Ok(datagram) => self.datagrams.push(datagram),
                 Err(error) => {
@@ -229,6 +245,7 @@ impl Reservation {
         data: &NSData,
         endpoint: Retained<AnyObject>,
         bytes: &mut usize,
+        received_at: Instant,
     ) -> io::Result<ReadDatagram> {
         let length = data.length();
         if length > self.limits.datagram_bytes {
@@ -268,12 +285,13 @@ impl Reservation {
                 group: endpoint,
                 bytes: output,
                 reply_limit: self.limits.datagram_bytes,
-                received_at: std::time::Instant::now(),
+                received_at,
             }))
         } else {
             Ok(ReadDatagram::Unicast(Datagram::reply(
                 output,
                 ReplyEndpoint { flow, endpoint },
+                received_at,
             )))
         }
     }

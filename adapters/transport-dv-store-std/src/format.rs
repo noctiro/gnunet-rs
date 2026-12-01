@@ -1,122 +1,141 @@
-//! Independent fixed public metadata image. This is not the T1 generation body.
-use super::{Error, Kind, PeerId, Protocol, Record, fault, key};
+//! Canonical public DV watermark image and its kind/peer ordering.
+
+use super::{Error, Kind, PeerId, Protocol, Record, fault};
+use gnunet_snapshot_host::{
+    backend::Body,
+    fixed_rows::{self, RowEdit},
+};
+use std::ops::Range;
 use zeroize::Zeroizing;
+
 const MAGIC: &[u8; 8] = b"GNDVM001";
 const HEADER: usize = 16;
-const RECORD: usize = 48;
+const ROW: usize = 48;
+const COUNT: Range<usize> = 8..12;
+const PEER: Range<usize> = 8..40;
+type Rows = fixed_rows::Image<HEADER, ROW>;
+pub(super) type Update = fixed_rows::Update<HEADER, ROW>;
+
 pub(super) fn limit(records: usize) -> Result<usize, Error> {
-    if records == 0 || records > u32::MAX as usize {
+    if records == 0 || u32::try_from(records).is_err() {
         return Err(fault("record-limits", Protocol::Capacity));
     }
-    let n = records
-        .checked_mul(RECORD)
-        .and_then(|n| n.checked_add(HEADER))
+    Rows::encoded_len(records)
         .filter(|n| *n <= 64 * 1024 * 1024)
-        .ok_or_else(|| fault("record-limits", Protocol::Capacity))?;
-    Ok(n)
+        .ok_or_else(|| fault("record-limits", Protocol::Capacity))
 }
-/// Canonical real genesis image: zero records with the same qualified format
-/// used by every later commit. Empty body is not a recovered inventory.
-pub(super) fn empty_image() -> Result<Zeroizing<Vec<u8>>, Error> {
-    let mut body = Zeroizing::new(Vec::new());
-    body.try_reserve_exact(HEADER)
-        .map_err(|_| fault("genesis-allocation", Protocol::Capacity))?;
-    body.resize(HEADER, 0);
-    body[..8].copy_from_slice(MAGIC);
-    Ok(body)
+
+pub(super) enum Location {
+    Present { index: usize, stamp: u64 },
+    Vacant(usize),
 }
-pub(super) fn decode(body: &[u8], generation: u64, capacity: usize) -> Result<Vec<Record>, Error> {
-    let _maximum = limit(capacity)?;
-    let mut records = Vec::new();
-    records
-        .try_reserve_exact(capacity)
-        .map_err(|_| fault("record-allocation", Protocol::Capacity))?;
-    if generation == 0 {
-        if !body.is_empty() {
-            return Err(fault("genesis-body", Protocol::Malformed));
+
+impl Location {
+    pub(super) const fn stamp(&self) -> Option<u64> {
+        match *self {
+            Self::Present { stamp, .. } => Some(stamp),
+            Self::Vacant(_) => None,
         }
-        return Ok(records);
     }
-    if body.len() < HEADER || &body[..8] != MAGIC || body[12..16] != [0; 4] {
-        return Err(fault("dv-image-profile", Protocol::Malformed));
+}
+
+pub(super) struct Image(Rows);
+
+impl Image {
+    pub(super) fn empty(limit: usize) -> Result<Self, Error> {
+        let mut header = [0; HEADER];
+        header[..8].copy_from_slice(MAGIC);
+        Rows::empty(header, limit)
+            .map(Self)
+            .map_err(|reason| fault("genesis-allocation", reason))
     }
-    let count = u32::from_be_bytes(
-        body[8..12]
-            .try_into()
-            .map_err(|_| fault("image-count", Protocol::Truncated))?,
-    ) as usize;
-    if count > capacity || body.len() != HEADER + count * RECORD {
-        return Err(fault("image-size", Protocol::Capacity));
-    }
-    for row in body[HEADER..].as_chunks::<RECORD>().0 {
-        let kind = match row[0] {
-            1 => Kind::Learn,
-            2 => Kind::Box,
-            _ => return Err(fault("image-kind", Protocol::Malformed)),
-        };
-        if row[1..8] != [0; 7] {
-            return Err(fault("image-reserved", Protocol::Malformed));
-        }
-        let peer = PeerId(
-            row[8..40]
+
+    pub(super) fn load(bytes: Zeroizing<Vec<u8>>, limit: usize) -> Result<Self, Error> {
+        let header = bytes
+            .first_chunk::<HEADER>()
+            .filter(|header| &header[..8] == MAGIC && header[12..] == [0; 4])
+            .ok_or_else(|| fault("dv-image-profile", Protocol::Malformed))?;
+        let count = u32::from_be_bytes(
+            header[COUNT]
                 .try_into()
-                .map_err(|_| fault("image-peer", Protocol::Truncated))?,
-        );
-        let stamp = u64::from_be_bytes(
-            row[40..48]
-                .try_into()
-                .map_err(|_| fault("image-stamp", Protocol::Truncated))?,
-        );
-        let record = Record { kind, peer, stamp };
-        if records
-            .last()
-            .is_some_and(|previous| key(previous) >= key(&record))
-        {
-            return Err(fault("image-duplicate-order", Protocol::Malformed));
+                .map_err(|_| fault("image-count", Protocol::Truncated))?,
+        ) as usize;
+        if bytes.len() > limit || Some(bytes.len()) != Rows::encoded_len(count) {
+            return Err(fault("image-size", Protocol::Capacity));
         }
-        records.push(record)
+        let mut previous = None;
+        for row in bytes[HEADER..].as_chunks::<ROW>().0 {
+            if !matches!(row[0], 1 | 2) {
+                return Err(fault("image-kind", Protocol::Malformed));
+            }
+            if row[1..PEER.start] != [0; 7] {
+                return Err(fault("image-reserved", Protocol::Malformed));
+            }
+            let key = &row[..PEER.end];
+            if previous.is_some_and(|before| before >= key) {
+                return Err(fault("image-duplicate-order", Protocol::Malformed));
+            }
+            previous = Some(key);
+        }
+        Rows::from_bytes(bytes, limit)
+            .map(Self)
+            .map_err(|reason| fault("image-size", reason))
     }
-    Ok(records)
-}
-fn write(record: Record, out: &mut [u8]) {
-    out[0] = record.kind as u8;
-    out[8..40].copy_from_slice(&record.peer.0);
-    out[40..48].copy_from_slice(&record.stamp.to_be_bytes())
-}
-pub(super) fn encode(
-    records: &[Record],
-    record: Record,
-    index: usize,
-    insert: bool,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
-    if index > records.len() || (!insert && index == records.len()) {
-        return Err(fault("stage-index", Protocol::Stale));
+
+    pub(super) fn can_insert(&self) -> bool {
+        self.0.can_insert()
     }
-    let count = records
-        .len()
-        .checked_add(usize::from(insert))
-        .ok_or_else(|| fault("image-count", Protocol::Overflow))?;
-    let size = limit(count)?;
-    let mut body = Zeroizing::new(Vec::new());
-    body.try_reserve_exact(size)
-        .map_err(|_| fault("image-allocation", Protocol::Capacity))?;
-    body.resize(size, 0);
-    body[..8].copy_from_slice(MAGIC);
-    body[8..12].copy_from_slice(&(count as u32).to_be_bytes());
-    for target in 0..count {
-        let item = if target == index {
-            record
-        } else {
-            records[if insert && target > index {
-                target - 1
-            } else {
-                target
-            }]
+
+    pub(super) fn locate(&self, kind: Kind, peer: PeerId) -> Location {
+        let rows = self.0.rows();
+        match rows.binary_search_by(|row| {
+            row[0]
+                .cmp(&(kind as u8))
+                .then_with(|| row[PEER].cmp(&peer.0))
+        }) {
+            Ok(index) => Location::Present {
+                index,
+                stamp: u64::from_be_bytes(std::array::from_fn(|offset| {
+                    rows[index][PEER.end + offset]
+                })),
+            },
+            Err(index) => Location::Vacant(index),
+        }
+    }
+
+    pub(super) fn initial_body(&mut self) -> Result<Body, Error> {
+        let (body, _unchanged) = self
+            .0
+            .prepare(*self.0.header(), None)
+            .map_err(|reason| fault("genesis-body", reason))?;
+        Ok(body)
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        record: Record,
+        location: Location,
+    ) -> Result<(Body, Update), Error> {
+        let mut header = *self.0.header();
+        let mut row = [0; ROW];
+        row[0] = record.kind as u8;
+        row[PEER].copy_from_slice(&record.peer.0);
+        row[PEER.end..].copy_from_slice(&record.stamp.to_be_bytes());
+        let edit = match location {
+            Location::Present { index, .. } => RowEdit::Replace { index, row },
+            Location::Vacant(index) => {
+                let count = u32::try_from(self.0.rows().len() + 1)
+                    .map_err(|_| fault("image-count", Protocol::Capacity))?;
+                header[COUNT].copy_from_slice(&count.to_be_bytes());
+                RowEdit::Insert { index, row }
+            }
         };
-        write(
-            item,
-            &mut body[HEADER + target * RECORD..HEADER + (target + 1) * RECORD],
-        )
+        self.0
+            .prepare(header, Some(edit))
+            .map_err(|reason| fault("prepare-image", reason))
     }
-    Ok(body)
+
+    pub(super) fn install(&mut self, update: Update) -> Result<(), Protocol> {
+        self.0.install(update)
+    }
 }

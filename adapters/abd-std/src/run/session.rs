@@ -103,11 +103,11 @@ impl Session {
     }
     fn storage_bytes(&self) -> Result<usize, Error> {
         // Frame payloads move between mailbox and TX under their original query
-        // reservation. Charge only RX+retained TX node storage here, avoiding
-        // silently treating queue wire length as actual heap capacity.
+        // reservation. Reserve the maximum receive allocation and charge
+        // current TX node storage; the receive cursor can grow between polls.
         let frames = self
             .io
-            .retained_storage_bytes()?
+            .storage_commitment_bytes()?
             .checked_sub(self.queued_capacity)
             .ok_or(Fault::Conflict)?;
         let rows = self

@@ -323,8 +323,8 @@ pub(super) fn run(
     tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
         let mut signals=super::stop::StopEvents::new()?;
         let stop=Cell::new(false);let mut signal_error=None;
-        let mut identity=gnunet::datastore_host::Instance::new();let mut wire=Vec::new();wire.try_reserve_exact(65535)?;wire.resize(65535,0);
-        let mut slots=[gnunet::datastore_host::Slot::new(&mut wire)];let mut reservations=[];
+        let mut identity=gnunet::datastore_host::Instance::new();
+        let mut slots=[gnunet::datastore_host::Slot::new()];let mut reservations=[];
         let store=datastore_client(&mut identity,&mut slots,&mut reservations,ds)?;let mut buffers=Buffers::new();
         let original={
             let mut actual=std::pin::pin!(task.run(&mut buffers,fs,store,deadline,hard,|_|if stop.get(){Control::Pause}else{Control::Continue}));

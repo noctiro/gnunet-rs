@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 default = []
 alloc = []
+shared-frame = ["gnunet-gnscrypto/shared-frame", "gnunet-wire/shared-frame"]
 std = ["alloc", "gnunet-types/std"]
 
 [dependencies]

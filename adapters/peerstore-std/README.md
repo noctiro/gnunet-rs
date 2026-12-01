@@ -4,7 +4,33 @@
 
 ## Journal and native storage
 
-Live rows retain only their record frames and stable positive UIDs. MULTIPLE appends a new UID; REPLACE removes the exact subsystem/peer/key tuple and gives the replacement a new UID. Explicit expiration removes only expiry < now. Appends are checksummed, fsynced and checked against the original file/directory/fence before success. Bounded checkpoints retain active rows and the durable UID high-water, so restart never reuses a committed UID. Reopen replays complete transactions and retires only an incomplete trailing entry; complete corrupt/unknown artifacts are preserved and refused. Any uncertain write/publication latches the owner and retains its original native failure; last-known rows/sequence are not presented as resolution of that uncertainty.
+The catalog keeps one encoded record per UID with its string offsets. A
+compact IPC frame with canonical string fields shares its allocation with
+the catalog. The WAL writes a canonical STORE prefix and the same record
+tail. Frames with padded strings are normalized before admission. The UID
+table and indexes grow within the record cap. Each index holds one fingerprint
+and UID per row. Reopen builds the peer index. The subsystem and key index
+is built on demand when a query needs it; allocation refusal falls back to
+the original UID scan. A selective lookup uses the smaller applicable range
+and checks the complete selector. Dense iteration can advance directly in UID
+order. MULTIPLE appends a new UID.
+REPLACE removes the exact subsystem, peer and key tuple and assigns a new UID.
+Expiration removes records whose expiry is strictly before the cutoff. A
+tracked lower bound skips maintenance when no record can have expired. If
+REPLACE removed the earliest expiry, the next relevant cutoff checks the
+surviving rows before writing an expiration transaction. The tables trim spare
+capacity after large removals.
+
+The catalog checks quotas and reserves space before the journal appends, then
+installs the change after the original file is synchronized and its writer
+fence is verified. Appends and checkpoints write transaction metadata, record
+slices and checksums without joining them in a temporary buffer. Checkpoints
+preserve live rows and the highest committed UID. Reopen replays complete
+transactions within the observed file length with bounded read-ahead. Record
+bodies are retained by the catalog; expiration entries use a fixed buffer.
+Reopen retires only an incomplete trailing entry. A corrupt complete entry is
+preserved and refused. An uncertain write closes admission and retains the
+original native failure.
 
 The namespace backend retains original native directory, lock and WAL handles,
 using complete platform file identities. Unix operations are descriptor-relative;
@@ -33,8 +59,10 @@ defaults to 1024. Disabled imports and missing directories are empty.
 `bootstrap::Import::open(directory.as_ref(), profile, now)` is a synchronous,
 caller-driven cursor. Each file is limited to 65535 bytes, checked under the
 selected signature profile and UTC observation, and encoded as an ordinary
-binary HELLO record. Oversized, malformed, invalidly signed and expired files
-produce `Event::Skipped`; native and traversal failures stop the cursor.
+binary HELLO record. Input and decoded address buffers grow on demand and are
+released when the cursor ends. Oversized, malformed, invalidly signed and expired
+files produce `Event::Skipped`; native, allocation and traversal failures stop
+the cursor.
 `Event::Included` retains immutable bytes for one `Wal::import_hello(&included)`
 operation. This returns `StoreOutcome::AlreadyPresent` for an exact committed
 ordinary public record, comparing peer, subsystem, key, value and expiry, and
@@ -45,12 +73,36 @@ records grant no managed local origin or stronger address authentication.
 
 ## Worker and framing
 
-The foreground explicitly calls `Worker::start(wal, capacity)` once for the whole service. Its command and result channels are both bounded (1..=4096). Only owned official bytes and a private worker Job enter the thread; pure MQ/operation tokens never cross threads. The original private completion returns the storage result. A poisoned WAL prevents new admission and already queued but unstarted commands receive known cancellation, never saved-success.
+The foreground explicitly calls `Worker::start(wal, capacity)` once for the whole service. The command and result queues grow on demand up to the configured limit (1..=4096), and return original results in submission order. The thread receives owned STORE frames, scan filters and maintenance commands under private worker jobs. MQ and operation tokens stay with the socket owner. A poisoned WAL cancels queued commands before they start.
 
 `server::Server::new(core, &mut worker, limits, options, access, clock)` borrows this independently owned worker. Construction performs no thread creation, so a constructor error leaves the original worker available for explicit drain/join. Every STORE, record scan, expiration and checkpoint syscall runs in that worker, outside socket poll. The socket owner retains one Framed RX/TX cursor and immutable output origin per source; waiting-future cancellation does not clear them. Input acceptance, worker admission, disk commit, local frame write and application consumption are separate facts.
 
-Fair classes independently poll source directions, original worker results, scans, accept and maintenance. An accepted monitor that requests no initial scan prepares its original SYNC before the next rotating business class, so a completed STORE cannot label a new live record as initial. SYNC uses the existing single response slot and consumes no record credit. If that source cannot pass its pending SYNC barrier, an entitled live update triggers the same explicit slow-monitor capacity failure and physical source retirement; no record crosses the barrier and no global worker completion is held indefinitely. Slow/over-budget monitors are explicitly closed instead of silently dropping an entitled update or blocking the global completion cursor. There is one original storage job per source plus maintenance capacity; the foreground reserves at least clients+1 jobs. Physical source loss does not cancel an admitted disk write. Shutdown independently closes local MQs, drains all admitted original jobs, then actually joins the original thread. Drop alone is not a join receipt. Original uncertainty survives in the terminal worker report.
+With growing core slots, a large STORE moves its receive allocation after
+the worker channel and job tracker have reserved space. The core and worker
+share that allocation until completion. An iteration shares one selector
+across its worker queries. A scan result shares the catalog's record
+allocation, including rows loaded from the WAL on restart. The core encodes
+the issuing operation's RECORD prefix and the send queue writes the prefix
+and original tail in order. Live monitors can also share the canonical STORE
+tail after commit. Pending replies keep their data through partial writes even
+if the catalog replaces or expires the original row.
+
+The reactor rotates between connections, worker results, scans, accept and
+maintenance. Core clients and native connections share a reserved slot.
+Readiness and logical events schedule only the affected connections, including
+replies prepared by a worker completion and inputs waiting for a worker slot.
+Retirement removes the original wake registration before the slot is reused.
+
+A monitor that skips the initial scan prepares SYNC before the next business
+class. SYNC occupies the single response slot without using record credit. If
+an entitled live update cannot pass that barrier or fit the source's budget,
+the reactor closes that source and continues retiring worker results.
+
+The foreground reserves at least one worker job per client plus maintenance
+capacity. Closing a connection does not cancel an admitted write. Shutdown
+closes local connections, drains admitted jobs and joins the original worker.
+The terminal worker report retains any original uncertainty.
 
 ## Resource bounds
 
-Defaults: 4096 live records, 8 MiB live record frames, 16 MiB WAL, 12 MiB checkpoint threshold; 16 MQs, 64 operation/filter rows, 1024 filter bytes each, 65535-byte response slabs, 17 worker jobs. Payload frames allocate only for rows/jobs/physical queues; no per-iterator database clone is kept. File/record/queue bounds are explicit and fallible. Header/transaction metadata is included in the WAL capacity validation. The existing transport-std managed replay/HELLO journal is deliberately unchanged and remains a separate owner.
+Defaults: 4096 live records, 8 MiB of live record frames, a 16 MiB WAL and a 12 MiB checkpoint threshold. The service allows 16 connections, 64 operations, 1024 filter bytes per operation, 65535 record bytes per connection and 17 worker jobs. The configured connection, operation and job limits do not allocate rows up front. The [service core](../../crates/gnunet-peerstore/README.md) defines record and filter lifetimes. WAL capacity includes header and transaction metadata.

@@ -10,10 +10,10 @@ use gnunet_identity::SecretKey;
 use gnunet_messenger_core::Mode;
 use gnunet_messenger_core::{
     Binding, BorrowedBytes, ByteSlot, CommittedArchive, ContactCell, Core, EpochAliasCell,
-    EpochCell, EpochMemberCell, Error, EventCell, Hash, HistoryCell, HistoryNodeCell,
-    HistorySlotCell, Instance, Limits, MissingCell, OperationCell, OperationPhase, OriginalLayout,
-    OriginalPool, OriginalPoolInstance, OriginalSigner, OriginalSlot, ReceiveMeta, Room,
-    RoomHistoryStorage, RoomPeerCell, RoomQueueStorage, RoomTableStorage, SensitiveBuffer,
+    EpochCell, EpochMemberCell, Error, EventCell, Hash, HistoryCell, HistoryMaintenanceCell,
+    HistoryNodeCell, HistorySlotCell, Instance, Limits, MissingCell, OperationCell, OperationPhase,
+    OriginalLayout, OriginalPool, OriginalPoolInstance, OriginalSigner, OriginalSlot, ReceiveMeta,
+    Room, RoomHistoryStorage, RoomPeerCell, RoomQueueStorage, RoomTableStorage, SensitiveBuffer,
     ServiceBuffers, ServiceRoomStorage, ServiceSignWork, ServiceTables, SessionCell, SourceCell,
     SourceRole, SubscriptionCell,
     archive::ArchiveGraphCell,
@@ -37,6 +37,7 @@ const ROOMS: usize = 2;
 const SOURCES: usize = 1;
 const SESSIONS: usize = 2;
 const MESSAGES: usize = 2;
+const MAINTENANCE: usize = ROOMS * HistoryMaintenanceCell::cells_per_room(MESSAGES);
 const COMPLETION_VERTICES: usize = 5;
 const EPOCHS: usize = 1;
 const SUBSCRIPTIONS: usize = 1;
@@ -77,6 +78,7 @@ struct Arena {
     nodes: [HistoryNodeCell; ROOMS * MESSAGES],
     index: [HistorySlotCell; ROOMS * MESSAGES],
     ready: [HistorySlotCell; ROOMS * MESSAGES],
+    maintenance: [HistoryMaintenanceCell; MAINTENANCE],
     sources: [SourceCell; ROOMS * SOURCES],
     sessions: [SessionCell; ROOMS * SESSIONS],
     epochs: [EpochCell; ROOMS * EPOCHS],
@@ -111,6 +113,7 @@ impl Arena {
             nodes: [const { HistoryNodeCell::empty() }; ROOMS * MESSAGES],
             index: [HistorySlotCell::empty(); ROOMS * MESSAGES],
             ready: [HistorySlotCell::empty(); ROOMS * MESSAGES],
+            maintenance: [HistoryMaintenanceCell::EMPTY; MAINTENANCE],
             sources: [const { SourceCell::empty() }; ROOMS * SOURCES],
             sessions: [const { SessionCell::empty() }; ROOMS * SESSIONS],
             epochs: [const { EpochCell::empty() }; ROOMS * EPOCHS],
@@ -147,8 +150,12 @@ impl Arena {
             &mut self.work_slots,
             &mut self.work_bytes,
         );
-        let history_rows =
-            RoomHistoryStorage::new(&mut self.nodes, &mut self.index, &mut self.ready);
+        let history_rows = RoomHistoryStorage::new(
+            &mut self.nodes,
+            &mut self.index,
+            &mut self.ready,
+            &mut self.maintenance,
+        );
         let room_tables = RoomTableStorage::new(
             &mut self.sources,
             &mut self.sessions,
@@ -485,8 +492,9 @@ fn signed_epoch_members_and_name_roundtrip() -> Result<(), Error> {
     .into_parts();
     let room = restored.room(room_key, None)?;
     let mut contacts = restored.epoch_members(room, &epoch)?;
-    let contact = contacts.next().ok_or(Fault::NotFound)?;
+    let identity = contacts.next().ok_or(Fault::NotFound)?;
     assert!(contacts.next().is_none());
+    let contact = restored.resolve_contact(identity)?.ok_or(Fault::NotFound)?;
     assert_eq!(restored.contact_public(contact)?, &key.public_key()?);
     assert_eq!(restored.contact_name(contact)?, Some(MEMBER_NAME));
     Ok(())

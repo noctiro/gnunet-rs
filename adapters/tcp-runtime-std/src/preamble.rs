@@ -212,6 +212,15 @@ impl Admission {
         if let Some(failure) = self.poll_native_guard(cx) {
             return Poll::Ready(Err(failure));
         }
+        self.poll_io(cx, now)
+    }
+
+    // The foreground driver provides the native wake for every queued socket.
+    pub(crate) fn poll_io(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: u64,
+    ) -> Poll<Result<ReadProgress, Failure>> {
         if self.closed {
             return Poll::Pending;
         }
@@ -269,6 +278,10 @@ impl Admission {
             retained: self.used,
             complete: self.preamble.is_some(),
         }))
+    }
+
+    pub(crate) fn expire(mut self) -> Failure {
+        self.fail(Cause::Deadline)
     }
     /// Move the same original connection and consumed prefix/probe into the
     /// caller's existing registry/Session flow. Recheck original targets at handoff;
@@ -459,6 +472,15 @@ impl ConnectBack {
         if let Some(failure) = self.poll_native_guard(cx) {
             return Poll::Ready(Err(failure));
         }
+        self.poll_io(cx, now)
+    }
+
+    // The foreground driver provides the native wake for every queued socket.
+    pub(crate) fn poll_io(
+        &mut self,
+        cx: &mut Context<'_>,
+        now: u64,
+    ) -> Poll<Result<ConnectProgress, Failure>> {
         if self.closed {
             return Poll::Pending;
         }
@@ -531,6 +553,10 @@ impl ConnectBack {
             total: self.written,
             complete: self.written == self.probe.len(),
         }))
+    }
+
+    pub(crate) fn expire(mut self) -> Failure {
+        self.fail(Cause::Deadline)
     }
     /// Move the same original socket only after its full local probe write,
     /// preserving the remaining original prototype bounds for the real Session.

@@ -20,6 +20,15 @@ export enum NodePhase {
   Failed
 }
 
+enum WorkerState {
+  Connecting,
+  Running,
+  Terminating,
+  Exited
+}
+
+const WORKER_CONNECT_TIMEOUT_MS: number = 10000;
+
 interface Pending {
   resolve: (reply: Reply) => void;
   reject: (error: Error) => void;
@@ -35,7 +44,7 @@ export class GnNode {
   private onWorkerExit?: () => void;
   private pending: Map<number, Pending> = new Map<number, Pending>();
   private next: number = 1;
-  private exited: boolean = false;
+  private workerState: WorkerState = WorkerState.Connecting;
   private exitError?: Error;
   private closing?: Promise<void>;
   private networkChange?: Promise<void>;
@@ -68,20 +77,23 @@ export class GnNode {
         original.resolve(reply);
       }
     };
-    this.thread.onerror = (event: ErrorEvent): void => {
+    this.thread.onAllErrors = (event: ErrorEvent): void => {
       this.terminate(new Error(event.message));
     };
     this.thread.onexit = (code: number): void => {
-      this.onWorkerExit?.();
-      if (!this.exited) {
-        this.exited = true;
-        const error = new Error(`GNUnet Worker exited with code ${code}`);
-        this.exitError = error;
-        this.rejectPending(error);
+      const unexpected = this.workerState === WorkerState.Connecting || this.workerState === WorkerState.Running;
+      this.workerState = WorkerState.Exited;
+      if ((unexpected || code !== 0) && this.exitError === undefined) {
+        this.exitError = new Error(`GNUnet Worker exited with code ${code}`);
+      }
+      if (unexpected) {
+        this.rejectPending(this.exitError ?? new Error('GNUnet Worker exited'));
         this.releaseDefaultNetwork().catch((error: Error): void => {
           if (this.exitError === undefined) this.exitError = error;
         });
       }
+      this.onWorkerExit?.();
+      this.onWorkerExit = undefined;
       this.retireVpn().catch((error: Error): void => {
         if (this.exitError === undefined) this.exitError = error;
       });
@@ -91,15 +103,39 @@ export class GnNode {
     };
   }
 
+  private static async connect(): Promise<GnNode> {
+    const owner = new GnNode();
+    let timer: number = -1;
+    // OpenHarmony can suppress onexit when runtime or loop creation fails.
+    // Prove the message handler is serving before sending a native start.
+    const deadline = new Promise<Reply>((_resolve, reject): void => {
+      timer = setTimeout((): void => reject(new Error('GNUnet Worker did not start')), WORKER_CONNECT_TIMEOUT_MS);
+    });
+    try {
+      await Promise.race([owner.exchange(Command.Probe), deadline]);
+      if (owner.workerState !== WorkerState.Connecting) {
+        throw owner.exitError ?? new Error('GNUnet Worker exited while starting');
+      }
+      owner.workerState = WorkerState.Running;
+      return owner;
+    } catch (error) {
+      owner.terminate(error as Error);
+      throw owner.exitError ?? error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // Launch resolves once the Rust owner exists. Poll snapshot for actual readiness.
   static async launch(options: NodeOptions): Promise<GnNode> {
-    const owner = new GnNode();
+    const owner = await GnNode.connect();
     try {
       await owner.exchange(Command.Start, options);
       return owner;
     } catch (error) {
       owner.terminate(error as Error);
-      throw error;
+      await owner.workerExited;
+      throw owner.exitError ?? error;
     }
   }
 
@@ -113,15 +149,15 @@ export class GnNode {
     let resources: VpnResources | undefined;
     let owner: GnNode | undefined;
     try {
+      const node = await GnNode.connect();
+      owner = node;
       const protectedResources = VpnResources.exclusiveProcess(context);
       resources = protectedResources;
-      const node = new GnNode();
-      owner = node;
       const vpn = new NodeVpn(protectedResources, vpnOptions,
         (command: Command, request?: VpnRequest): Promise<Reply> => {
           return node.exchange(command, undefined, undefined, request);
         },
-        (): Promise<void> => node.exited ? node.workerExited : Promise.resolve()
+        (): Promise<void> => node.workerState === WorkerState.Running ? Promise.resolve() : node.workerExited
       );
       node.vpn = vpn;
       const maximumPacket = vpnOptions.maximumPacket;
@@ -129,7 +165,7 @@ export class GnNode {
         stateDir: options.stateDir, ipcDir: options.ipcDir, configFile: options.configFile,
         bootstrapDataDir: options.bootstrapDataDir, tcpBind: options.tcpBind,
         udp4Bind: options.udp4Bind, udp6Bind: options.udp6Bind,
-        dnsServers: vpnOptions.upstreamNetwork?.allowUnencryptedDns === true ? [] : options.dnsServers,
+        dnsServers: vpnOptions.upstreamNetwork?.allowUnencryptedDns === true ? '' : options.dnsServers,
         startupTimeoutMs: options.startupTimeoutMs, drainTimeoutMs: options.drainTimeoutMs
       };
       await protectedResources.protectProcess();
@@ -147,6 +183,7 @@ export class GnNode {
           await owner.close();
         } else {
           owner?.terminate();
+          await owner?.workerExited;
           await resources?.close();
           nativeNode.releaseVpnProcess();
         }
@@ -178,7 +215,7 @@ export class GnNode {
   // The OS-qualified system default excludes VPN independently of process
   // protection. Raw DNS requires explicit host permission; false observes paths.
   async followDefaultNetwork(options: DefaultNetworkDnsOptions): Promise<void> {
-    if (this.exited || this.closing !== undefined || this.stopping !== undefined ||
+    if (this.workerState !== WorkerState.Running || this.closing !== undefined || this.stopping !== undefined ||
       this.defaultNetwork !== undefined) {
       throw new Error('GNUnet default network observer is already owned or node is closed');
     }
@@ -209,7 +246,7 @@ export class GnNode {
 
   // Forward an application network-change callback to the original Worker.
   notifyNetworkChange(): Promise<void> {
-    if (this.exited || this.closing !== undefined || this.stopping !== undefined) {
+    if (this.workerState !== WorkerState.Running || this.closing !== undefined || this.stopping !== undefined) {
       return Promise.resolve();
     }
     this.networkChangePending = true;
@@ -221,7 +258,7 @@ export class GnNode {
 
   private async forwardNetworkChanges(): Promise<void> {
     try {
-      while (this.networkChangePending && !this.exited && this.closing === undefined &&
+      while (this.networkChangePending && this.workerState === WorkerState.Running && this.closing === undefined &&
         this.stopping === undefined) {
         this.networkChangePending = false;
         await this.exchange(Command.NetworkChange);
@@ -242,7 +279,7 @@ export class GnNode {
   }
 
   private replaceDnsServers(servers: string[]): Promise<void> {
-    if (this.exited || this.closing !== undefined || this.stopping !== undefined) {
+    if (this.workerState !== WorkerState.Running || this.closing !== undefined || this.stopping !== undefined) {
       return Promise.resolve();
     }
     if (servers.length > 32 || servers.some((server: string): boolean => {
@@ -260,7 +297,7 @@ export class GnNode {
 
   private async forwardDnsServers(): Promise<void> {
     try {
-      while (this.dnsLatest !== undefined && !this.exited && this.closing === undefined &&
+      while (this.dnsLatest !== undefined && this.workerState === WorkerState.Running && this.closing === undefined &&
         this.stopping === undefined) {
         const servers = this.dnsLatest;
         this.dnsLatest = undefined;
@@ -285,7 +322,7 @@ export class GnNode {
       (error: Error): Error => error);
     let failure: Error | undefined = this.exitError ?? this.networkFailure;
     try {
-      if (!this.exited) {
+      if (this.workerState === WorkerState.Running) {
         if (this.vpnPump !== undefined) {
           await this.exchange(Command.Stop);
           const vpnFailure = await this.vpnPump;
@@ -306,6 +343,8 @@ export class GnNode {
     const unregisterError = await unregister;
     if (unregisterError !== undefined) failure = retainFailure(failure, unregisterError);
     this.terminate(failure);
+    await this.workerExited;
+    failure ??= this.exitError;
     if (failure !== undefined) throw failure;
   }
 
@@ -321,7 +360,8 @@ export class GnNode {
   private exchange(command: Command, options?: NodeOptions, dnsServers?: string, vpn?: VpnRequest): Promise<Reply> {
     const retirement = command === Command.Stop || command === Command.Close ||
       command === Command.VpnNext || command === Command.VpnComplete || command === Command.VpnRevoke;
-    if (this.exited || (this.closing !== undefined && !retirement)) {
+    const requiredState = command === Command.Probe ? WorkerState.Connecting : WorkerState.Running;
+    if (this.workerState !== requiredState || (this.closing !== undefined && !retirement)) {
       return Promise.reject(new Error('GNUnet node is closing or closed'));
     }
     if (this.pending.size >= 32 && !retirement && command !== Command.DnsServers) {
@@ -355,14 +395,18 @@ export class GnNode {
   }
 
   private terminate(error?: Error): void {
-    if (!this.exited) {
-      this.exited = true;
+    if (this.workerState === WorkerState.Connecting || this.workerState === WorkerState.Running) {
+      this.workerState = WorkerState.Terminating;
       this.exitError = error;
       this.rejectPending(error ?? new Error('GNUnet node is closed'));
       this.releaseDefaultNetwork().catch((error: Error): void => {
         if (this.exitError === undefined) this.exitError = error;
       });
-      this.thread.terminate();
+      try {
+        this.thread.terminate();
+      } catch (cause) {
+        this.exitError = retainFailure(this.exitError, cause as Error);
+      }
     }
   }
 }

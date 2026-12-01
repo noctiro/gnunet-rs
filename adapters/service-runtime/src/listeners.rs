@@ -83,14 +83,16 @@ impl BoundListeners {
     /// Borrow all live listeners for a service driver; the owner must outlive them.
     #[must_use]
     pub fn listeners(&self) -> Vec<Listener<'_>> {
-        self.sockets
-            .iter()
-            .map(|s| match s {
-                #[cfg(any(unix, windows))]
-                Owned::Unix(s) => Listener::Unix(s),
-                Owned::Tcp(s) => Listener::Tcp(s),
-            })
-            .collect()
+        self.iter().collect()
+    }
+
+    /// Visit live listeners in binding order without allocating a collection.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = Listener<'_>> {
+        self.sockets.iter().map(|s| match s {
+            #[cfg(any(unix, windows))]
+            Owned::Unix(s) => Listener::Unix(s),
+            Owned::Tcp(s) => Listener::Tcp(s),
+        })
     }
     /// Newly created Unix paths owned by this set; excludes inherited listeners.
     #[cfg(any(unix, windows))]

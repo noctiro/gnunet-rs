@@ -9,6 +9,16 @@ use gnunet_service_runtime::local::{Listener, Stream};
 
 type Failure = Box<dyn std::error::Error>;
 
+pub(super) fn fill_core_events(core: &mut Core<'_>) -> Result<(), core::Error> {
+    loop {
+        match core.room([0xfe; 64], None) {
+            Ok(temporary) => core.forget_room(temporary)?,
+            Err(core::Error::Protocol(Fault::WouldBlock)) => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(super) async fn write_frame(stream: &Stream, bytes: &[u8]) -> io::Result<()> {
     let mut cursor = 0;
     while cursor < bytes.len() {
@@ -136,41 +146,36 @@ async fn complete_control<'c, 'slots, 'p>(
         }
     }
     for stage in 0..3 {
+        if inject_admission_pressure && stage == 1 {
+            // Refuse the live reservation at the Core commit boundary.
+            let live = std::mem::replace(&mut server.live_messages, LiveMessages::new(0));
+            server.drain_events();
+            let blocked = server.apply_signature(&mut |_| {});
+            server.live_messages = live;
+            let retained = server.signs.iter().flatten().any(|sign| {
+                matches!(&sign.state, SignState::PreparedCore(actual)
+                    if actual.operation == original.operation && *sign.binding.message() == hash)
+            });
+            if blocked?
+                || !retained
+                || !matches!(
+                    server.core.message(room, &hash),
+                    Err(core::Error::Protocol(Fault::NotFound))
+                )
+            {
+                return Err("delivery pressure committed or lost the prepared signature".into());
+            }
+        }
         if !server.apply_signature(&mut |_| {})? {
             return Err("verified control failed to finish its original local stages".into());
         }
         if inject_admission_pressure && stage == 1 {
-            // Saturate only the fixed delivery metadata pool as a fault
-            // injection after the real signature/local commit. These markers
-            // are not new messages, packet receipts or remote delivery facts.
-            let old_hash = *server
+            let id = server
                 .core
-                .retained_messages(room)?
-                .next()
-                .ok_or(Fault::NotFound)??
-                .hash();
-            let markers = (0..server.messages.len())
-                .map(|_| {
-                    Some(MessageWork {
-                        room,
-                        hash: old_hash,
-                        exclude: None,
-                        recent: false,
-                        fanned: true,
-                    })
-                })
-                .collect();
-            let original_table = std::mem::replace(&mut server.messages, markers);
-            server.drain_events();
-            let blocked = server.apply_signature(&mut |_| {});
-            let retained = server.signs.iter().flatten().any(|sign| {
-                matches!(&sign.state, SignState::Crypto(Signing { phase:
-                SignPhase::Committed { original: actual, hash: actual_hash }, .. })
-                    if actual.operation == original.operation && *actual_hash == hash)
-            });
-            server.messages = original_table;
-            if blocked? || !retained {
-                return Err("post-commit pressure lost the original committed signature".into());
+                .retained_id(room, &hash)?
+                .ok_or(Fault::NotFound)?;
+            if !server.live_messages.contains(id) {
+                return Err("the committed original had no live delivery owner".into());
             }
         }
     }
@@ -285,8 +290,13 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
         if !server.signing_work()? || !server.apply_signature(&mut |_| {})? {
             return Err("original SIGN was not admitted".into());
         }
-        let original_sign = server.signs.iter().flatten().next().ok_or(Fault::NotFound)?;
+        let slot = server.signs.iter().position(Option::is_some).ok_or(Fault::NotFound)?;
+        let original_sign = server.signs[slot].as_ref().ok_or(Fault::Stale)?;
         let operation = original_sign.original().ok_or(Fault::NotReady)?.operation;
+        let SignState::Pending { frame, .. } = &original_sign.state else {
+            return Err("admitted SIGN did not retain its draft frame".into());
+        };
+        let draft_storage = frame.as_ptr();
         let binding = original_sign.binding;
         let hash = *binding.message();
         let original_until = original_sign.until;
@@ -347,12 +357,26 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
             server.signer_progress(progress, &mut |_| {})?;
             if completed { break }
         }
+        fill_core_events(&mut server.core)?;
+        for _ in 0..2 {
+            if server.apply_signature(&mut |_| {})?
+                || server.core.operation_phase(binding.operation())? != core::OperationPhase::Taken
+                || !matches!(&server.signs[slot], Some(Sign { state: SignState::Verified { frame, .. }, .. })
+                    if frame.expose().as_ptr() == draft_storage)
+            {
+                return Err("signature backpressure did not return the original allocation".into());
+            }
+        }
+        server.drain_events();
         for _ in 0..3 {
             if !server.apply_signature(&mut |_| {})? {
                 return Err("real original signature did not advance its retained phase".into());
             }
         }
-        if server.core.service_attribution(room, &hash)?.sender != gnunet_crypto::hash512(original.peer().as_bytes()) {
+        if server.core.message(room, &hash)?.original().map(<[u8]>::as_ptr) != Some(draft_storage) {
+            return Err("locally committed signature did not adopt the original allocation".into());
+        }
+        if server.core.service_attribution(room, &hash, server.room_history(room)?)?.sender != gnunet_crypto::hash512(original.peer().as_bytes()) {
             return Err("original signed message was relabelled as the new author".into());
         }
         if rotating && !server.identity_step()? {
@@ -374,7 +398,7 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
                 return Err("new identity did not start its PEER announcement".into());
             }
             let peer_hash = complete_control(&mut server, &mut service, &stream, now, false).await?;
-            if server.core.service_attribution(room, &peer_hash)?.sender != gnunet_crypto::hash512(latest.peer().as_bytes())
+            if server.core.service_attribution(room, &peer_hash, server.room_history(room)?)?.sender != gnunet_crypto::hash512(latest.peer().as_bytes())
                 || !server.core.peers(room)?.any(|(peer, announced, _, _)| peer == original.peer().as_bytes() && announced)
                 || !server.core.peers(room)?.any(|(peer, announced, _, _)| peer == latest.peer().as_bytes() && announced)
             {
@@ -430,7 +454,7 @@ async fn same_mq_rotation(profile: Profile) -> Result<(), Failure> {
                 return Err("restored PEER did not retain old own routing debt".into());
             }
             let miss_hash = complete_control(&mut server, &mut service, &stream, now, false).await?;
-            if server.core.service_attribution(room, &miss_hash)?.sender != gnunet_crypto::hash512(original.peer().as_bytes())
+            if server.core.service_attribution(room, &miss_hash, server.room_history(room)?)?.sender != gnunet_crypto::hash512(original.peer().as_bytes())
                 || server.core.peers(room)?.any(|(peer, announced, _, _)| peer == latest.peer().as_bytes() && announced)
                 || !server.core.peers(room)?.any(|(peer, announced, _, _)| peer == original.peer().as_bytes() && announced)
             {

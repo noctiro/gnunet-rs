@@ -24,6 +24,15 @@ const ABI: ipc::Abi = ipc::Abi {
     align64: 8,
 };
 const CONTEXT: [u8; 4] = [0, 4, 0, 1];
+const LARGE_CONTEXT: [u8; 8192] = {
+    let mut context = [0x5a; 8192];
+    let [high, low] = 8192_u16.to_be_bytes();
+    context[0] = high;
+    context[1] = low;
+    context[2] = 0;
+    context[3] = 1;
+    context
+};
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Result<Self, Failure> {
@@ -72,13 +81,13 @@ async fn failure(stream: &mut UnixStream, request_id: u32) -> Result<(), Failure
     )
     .await
 }
-async fn suggest(stream: &mut UnixStream, accept_id: u32) -> Result<(), Failure> {
+async fn suggest(stream: &mut UnixStream, accept_id: u32, context: &[u8]) -> Result<(), Failure> {
     response(
         stream,
         Response::Incoming {
             incoming: accept_id,
             peer: PEER,
-            context: Some(&CONTEXT),
+            context: Some(context),
         },
     )
     .await
@@ -137,12 +146,12 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
             app: APP
         }
     );
-    suggest(&mut monitor, 7).await?;
+    suggest(&mut monitor, 7, &LARGE_CONTEXT).await?;
+    suggest(&mut monitor, 8, &LARGE_CONTEXT).await?;
     assert_eq!(
         Request::decode(&frame(&mut monitor).await?, ABI)?,
         Request::Reject { incoming: 7 }
     );
-    suggest(&mut monitor, 8).await?;
     let third = match Request::decode(&frame(&mut set).await?, ABI)? {
         Request::Accept {
             incoming: 8,
@@ -154,7 +163,7 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
     assert_ne!(third, first);
     assert_ne!(third, second);
     failure(&mut set, third).await?;
-    suggest(&mut monitor, 9).await?;
+    suggest(&mut monitor, 9, &CONTEXT).await?;
     drop(monitor);
     let (mut replacement, _) = listener.accept().await?;
     assert_eq!(
@@ -164,12 +173,12 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
             app: APP
         }
     );
-    suggest(&mut replacement, 9).await?; // same raw id; distinct actual MQ epoch
+    suggest(&mut replacement, 9, &CONTEXT).await?; // same raw id; distinct actual MQ epoch
     assert_eq!(
         Request::decode(&frame(&mut replacement).await?, ABI)?,
         Request::Reject { incoming: 9 }
     );
-    suggest(&mut replacement, 10).await?;
+    suggest(&mut replacement, 10, &CONTEXT).await?;
     assert_eq!(
         Request::decode(&frame(&mut replacement).await?, ABI)?,
         Request::Reject { incoming: 10 }
@@ -212,8 +221,10 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
             let source = || EndpointSource::unix_with_clock(socket.clone(), clock.clone());
             let until = source().clock().sample()?.now.as_micros().checked_add(10_000_000).ok_or("deadline overflow")?;
             let end = Instant::now() + Duration::from_secs(6);
+            let incoming_bytes = Response::Incoming {incoming:7, peer:PEER, context:Some(&LARGE_CONTEXT)}
+                .encoded_len(ABI)?;
             let limits = Limits { operations:2, incoming:2, incoming_lifetime_micros:2_000_000, abi:ABI,
-                io_slice_bytes:3, ..Limits::default() };
+                incoming_bytes, io_slice_bytes:3, ..Limits::default() };
             let set_instance = Instance::new();
             let listener_instance = Instance::new();
             let mut set = Client::new_set(&set_instance, source(), limits, until)?;
@@ -245,10 +256,31 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
             let mut listener = Client::new_listener(&listener_instance, source(), limits, APP, until)?;
             written(&mut listener, Command::Listen, end).await?;
             let abandoned = incoming(&mut listener, end).await?;
-            assert!(abandoned.pending()); drop(abandoned);
-            written(&mut listener, Command::Reject, end).await?;
-            let mut accepted = incoming(&mut listener, end).await?;
-            assert_eq!(accepted.request()?,Response::Incoming {incoming:8,peer:PEER,context:Some(&CONTEXT)});
+            assert!(abandoned.pending());
+            loop {
+                match listener.drive(Some(end)).await? {
+                    Step::Capacity => break,
+                    Step::Incoming(_) | Step::WaitDeadline | Step::Lost(..) => {
+                        return Err("the second suggestion did not remain behind the byte bound".into());
+                    }
+                    _ => {}
+                }
+            }
+            drop(abandoned);
+            let mut accepted = None;
+            let mut rejected = false;
+            while accepted.is_none() || !rejected {
+                match listener.drive(Some(end)).await? {
+                    Step::Incoming(original) if accepted.is_none() => accepted = Some(original),
+                    Step::Written(_, _, Command::Reject) => rejected = true,
+                    Step::Incoming(_) | Step::WaitDeadline | Step::Lost(..) => {
+                        return Err("the original REJECT and retained suggestion did not both arrive".into());
+                    }
+                    _ => {}
+                }
+            }
+            let mut accepted = accepted.ok_or("retained suggestion missing")?;
+            assert_eq!(accepted.request()?,Response::Incoming {incoming:8,peer:PEER,context:Some(&LARGE_CONTEXT)});
             let third = set.accept(&mut accepted, ipc::Options::default(), until)?;
             assert!(!accepted.pending()); drop(accepted);
             loop {

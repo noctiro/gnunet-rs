@@ -11,8 +11,9 @@ adds a resolver with fallible allocation and explicit external dependency ports.
 
 Use `fixed::Resolver` for caller-owned query slots, one reusable plaintext
 workspace and a reply body supplied by the caller. Each authority requires its
-own revocation receipt before NAMECACHE and DHT lookup. The resolver handles
-PKEY and EDKEY delegation and GNS-local aliases and returns the serialized
+own revocation receipt before NAMECACHE and DHT lookup. A cleared authority
+reuses its canonical label and derived signer for later block checks. The
+resolver handles PKEY and EDKEY delegation and GNS-local aliases and returns the serialized
 record count and body length. The embedding keeps the reply until its native
 writer settles and retires the exact dependency on cancellation. External DNS
 and system lookup use explicit providers. BOX and SBOX share the same original
@@ -37,21 +38,46 @@ For each admitted query, retain `QueryId`, read its original `Effect`, and retur
 the matching typed receipt. Effect IDs are instance-branded and never reused. Cancellation invalidates all authority and nameserver children immediately. Transport retries may reread an effect but must retain its original identity. `failed` supplies dependency exhaustion/deadline; no operation succeeds merely
 because an action was issued. Completed results are owned records or
 explicit `Failure` values and remain admitted until `take_result`.
+Query storage grows on admission up to `Limits::queries` and reclaims sparse
+storage as results are taken. A reused slot accepts only the new query and
+its current effect.
 
-The core authenticates original encrypted bytes with the requested zone and NFC
-label before decrypting them. Every authority first requests a revocation check. Invalid remote candidates retain their original GET while consuming finite work. Cached corruption obeys the same remote policy as a cache miss. Delayed cache
-store receipts re-open the block using current UTC, including shadow selection.
+The core authenticates encrypted bytes before decrypting them. Each authority
+frame owns its normalized label and derives its signer once after revocation.
+Storage reads receive only the derived query key. A cache miss moves that key
+to the next DHT effect.
+Frames grow with nesting and are released when the query settles. Every authority
+first requests a revocation check. Invalid remote candidates retain their
+original GET while consuming finite work. Cached corruption obeys the same
+remote policy as a cache miss. When a DHT candidate needs a cache store,
+`remote_block_owned` can move its bounded ciphertext allocation into a
+`CachePut` effect as a `SignedFrame`. The cache provider can retain that
+allocation and use its signature proof until the original write settles.
+The resolver copies borrowed candidates only if it needs to retain them.
+Store success and failure both re-open the same signed bytes using the receipt's
+UTC for expiry and shadow selection.
+`cached_signed` accepts an `OwnedSignedFrame` from an authenticated cache reply.
+The resolver checks the lookup's zone, label and current time before using it.
 
 Dependency ports cover revocation, encrypted cache read/write, encrypted remote
 storage, protocol and service mappings, recursive DNS, and default-system name
 resolution. GNS nameserver dependencies use internal frames and the original
-query's shared budgets. External DNS/system adapters must charge recursive work
+query's shared budgets. GNS2DNS server attempts share one immutable
+`DnsQuestion` containing the full question, delegated namespace and authenticated
+trust records. Each `DnsAttempt` identifies one server and its work allowance.
+External DNS/system adapters must charge recursive work
 using `spent` and obey the effect's allowance. DNS effects are DNS-only and must
-validate the DNS transaction/server/question before returning records. Their records carry a DNS origin; they never become GNS-authenticated records. No concrete port implementation or network interoperability is claimed here.
+validate the DNS transaction/server/question before returning records.
+Use `resolved_owned` to transfer an owned reply. The resolver validates the
+receipt, assigns the original effect's origin and retains only bounded
+allocations. DNS replies carry a DNS origin.
 
 `lookup_name` NFC-normalizes application input and configurable suffix mappings;
-the no-allocation `select_start_zone` helper accepts already-canonical names. Configured resource ceilings are local policy, not DNS/GNS global length rules. `Policy::from_local_options` bridges the public IPC enum without adding a client
-or generic wire dependency to this domain crate. The external service layer can
+the no-allocation `select_start_zone` helper accepts already-canonical names.
+Configured resource ceilings are local policy, not DNS/GNS global length rules.
+`Policy::from_local_options` bridges the public IPC enum. The allocating
+resolver uses shared frame storage from `gnunet-wire`; it owns no IPC client.
+The external service layer can
 translate `gnunet-client::gns::Lookup` parameters to `Lookup` and serialize
 returned `Record::as_data()` with the existing official result codec.
 

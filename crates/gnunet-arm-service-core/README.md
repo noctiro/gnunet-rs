@@ -4,11 +4,17 @@ This package implements pure ARM server state. The
 [native host](../../adapters/arm-service-std/README.md) supplies configuration,
 listeners, child processes and the daemon reactor.
 
-The production graph remains no_std/noalloc/forbid unsafe: only existing ARM wire/types dependencies, caller-owned service/client/listener slots and distinct exclusive frame buffers. No libgnunet FFI, sockets, spawn, DNS, global random source, AtomicU64, global ID allocation or invented protocol is present.
+The default build is `no_std` and does not allocate. Callers supply the service,
+client, listener and output slots. The optional `alloc` feature lets an output
+slot allocate its frame bytes on admission. Both profiles use the same owner and
+wire codec.
 
 ## Construction and identity
 
 Create caller `OwnerScope`, immutable host-prepared `ServiceSpec` registry in official enumeration/head-insertion order, metadata arrays and independent `FrameSlot` slices. `Owner::new(&mut scope,specs,services,clients,listeners,frames,abi)` preflights the complete representable LIST before resetting metadata.
+
+A native host can validate `ServiceInventory` before binding and then construct
+the owner with `Owner::with_inventory` and one slot per successfully bound listener.
 
 All public client/service/child/native/frame/listener/readiness/timer/final-shutdown tokens borrow the original nonzero-sized scope. Scope equality and hashing use reference identity (`ptr::eq`/`ptr::hash`), never identical marker field values; Debug output is no permission proof. Runtime foreign-scope tokens reject before mutation. A retained old token prevents safe reborrowing the same scope for another constructor: E0499 negative and positive reinitialization controls execute in `tools/ui.py`. This applies even when constructor resets the same backing slot generations; no stale token can be used against that reset in safe Rust. Metadata internally stores unbranded private keys so no stale scope borrow is hidden in reusable caller storage.
 
@@ -28,7 +34,12 @@ Single global IDLE restart scheduling uses leased `TimerEffect` Arm/Cancel, actu
 
 Valid `reaped` is an owned-child wait result. It always retains/retires child authority regardless of ordinary output/operation counters; failed output becomes explicit recipient resource closure, with queued/reserved buffers revoked. Required reservations include their own generation to prevent reused buffers receiving an old completion. An consumed `demand` event is also irreversible: generation/epoch exhaustion records that registration consumed, pauses siblings, reports Exhausted, and creates no Starting/child/native lease. These actual-input paths do not falsely promise atomic rollback of OS events.
 
-Client requests without host effects preflight native counters/storage before admission. Encoded LIST is a byte snapshot. Required and optional frames are per-client FIFO; a leased earlier frame blocks only that same MQ. Caller must copy into persistent bounded TX before release, preserve partial writes across drive cancellation, and report logical MQ length via `set_mq_length` (kernel ACK is unrelated).
+Client requests preflight counters and space for the original reply before
+admission. An encoded LIST is a byte snapshot. Each client can have one leased
+output; queued frames preserve FIFO order within that client. The host either
+retains the bytes before `release_frame` or uses `take_frame` to move an owned
+buffer after reserving TX space. It preserves partial writes across cancellation
+and reports the logical queue length via `set_mq_length`.
 
 ## Cleanup and resource exhaustion
 

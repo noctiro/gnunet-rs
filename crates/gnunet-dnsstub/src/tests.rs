@@ -13,6 +13,78 @@ fn configured() -> Result<DnsStub<2, 16, 2>, Error> {
 fn admit(c: &mut DnsStub<2, 16, 2>, slot: u32) -> Result<Admission, Error> {
     c.resolve(b"original", MonoInstant(0), |_| Ok(slot))
 }
+
+#[test]
+fn vacant_admission_uses_ranks_of_only_reusable_empty_slots() -> Result<(), Error> {
+    let mut core = DnsStub::<4, 16, 1>::new()?;
+    core.add_dns_sa(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5300)))?;
+
+    core.slots[0].next_generation = Some(u32::MAX);
+    let last = core
+        .resolve(b"retiring", MonoInstant(0), |_| Ok(0))?
+        .request;
+    core.resolve_cancel(last)?;
+    let original = core
+        .resolve(b"original", MonoInstant(1), |_| Ok(2))?
+        .request;
+
+    let selected = core.resolve_vacant(b"selected", MonoInstant(2), |vacancies| {
+        assert_eq!(vacancies, 2);
+        Ok(1)
+    })?;
+    assert_eq!(selected.resource_id().index, 3);
+
+    assert_eq!(
+        core.resolve_vacant(b"invalid rank", MonoInstant(3), Ok),
+        Err(Error::InvalidInput)
+    );
+    let remaining = core.resolve_vacant(b"remaining", MonoInstant(3), |_| Ok(0))?;
+    assert_eq!(remaining.resource_id().index, 1);
+    assert!(core.vacant_admission_blocked());
+    assert_eq!(
+        core.resolve_vacant(b"waiting", MonoInstant(4), |_| Err(Error::Io)),
+        Err(Error::WouldBlock)
+    );
+    assert_eq!(core.query(original)?, b"original");
+    assert_eq!(core.next_wakeup(), Some(MonoInstant(1)));
+    Ok(())
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn heap_payloads_follow_requests_independently_of_cached_sockets() -> Result<(), Error> {
+    const LIMIT: usize = 2048;
+    let mut owner = DnsStub::<2, LIMIT, 2>::start_heap(2)?;
+    let server = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 5300));
+    owner.add_dns_sa(server)?;
+    assert!(owner.slots.iter().all(|slot| slot.query.is_empty()));
+
+    let large = [0xa5; LIMIT];
+    let original = owner.resolve(&large, MonoInstant(0), |_| Ok(0))?.request;
+    let Some(Action::OpenSocket { socket }) = owner.next_action(MonoInstant(0))? else {
+        return Err(Error::Conflict);
+    };
+    owner.socket_opened(socket, true)?;
+    assert_eq!(owner.query(original)?, large);
+
+    let next = owner.resolve(b"replacement", MonoInstant(1), |_| Ok(0))?;
+    assert_eq!(next.evicted, Some(original));
+    assert_eq!(owner.query(original), Err(Error::StaleGeneration));
+    assert_eq!(owner.query(next.request)?, b"replacement");
+    assert!(owner.slots[0].query.len() < LIMIT);
+    assert!(owner.owns_socket(socket));
+
+    let other = owner.resolve(&large, MonoInstant(1), |_| Ok(1))?.request;
+    owner.resolve_cancel(other)?;
+    assert!(owner.slots[1].query.is_empty());
+    assert_eq!(owner.query(next.request)?, b"replacement");
+
+    owner.replace_servers(&[server])?;
+    assert!(!owner.owns_socket(socket));
+    assert!(owner.slots.iter().all(|slot| slot.query.is_empty()));
+    Ok(())
+}
+
 #[test]
 fn pending_destination_tracks_only_the_original_active_open_attempt() -> Result<(), Error> {
     let mut core = configured()?;
@@ -83,7 +155,7 @@ fn response_must_match_configured_ipv6_zone_but_ignores_flow_label() -> Result<(
 #[test]
 fn last_request_generation_remains_live_but_is_never_reassigned() -> Result<(), Error> {
     let mut c = configured()?;
-    c.slots[0].next_generation = u32::MAX;
+    c.slots[0].next_generation = Some(u32::MAX);
     let last = admit(&mut c, 0)?.request;
     assert_eq!(last.resource_id().generation, u32::MAX);
     assert_eq!(c.query(last)?, b"original");
@@ -99,9 +171,16 @@ fn last_request_generation_remains_live_but_is_never_reassigned() -> Result<(), 
     assert!(c.owns_request(last));
     c.resolve_cancel(last)?;
     assert_eq!(admit(&mut c, 0), Err(Error::Capacity));
+    c.slots[1].next_generation = Some(u32::MAX);
     let second = admit(&mut c, 1)?.request;
     assert_ne!(last, second);
     assert_eq!(c.pending_requests(), 1);
+    assert!(!c.vacant_admission_blocked());
+    assert_eq!(
+        c.resolve_vacant(b"exhausted", MonoInstant(1), |_| Err(Error::Io)),
+        Err(Error::Capacity)
+    );
+    assert!(c.owns_request(second));
     Ok(())
 }
 #[test]
@@ -110,22 +189,42 @@ fn exhausted_scheduler_or_socket_identity_refuses_before_retry_cursor_changes() 
     let mut c = configured()?;
     let id = admit(&mut c, 0)?.request;
     let due = c.next_wakeup();
-    let cursor = c.slots[0].next_server;
+    let cursor = c.slots[0]
+        .request
+        .as_ref()
+        .map(|request| request.next_server);
     let generation = c.slots[0].next_generation;
     c.order = u64::MAX;
     assert_eq!(admit(&mut c, 0), Err(Error::Overflow));
     assert_eq!(c.next_action(MonoInstant(0)), Err(Error::Overflow));
     assert_eq!(c.slots[0].next_generation, generation);
-    assert_eq!(c.slots[0].next_server, cursor);
+    assert_eq!(
+        c.slots[0]
+            .request
+            .as_ref()
+            .map(|request| request.next_server),
+        cursor
+    );
     assert_eq!(c.next_wakeup(), due);
     assert_eq!(c.query(id)?, b"original");
     c.order = 1;
     c.slots[0].sockets[0].generation = u64::MAX;
     assert_eq!(c.next_action(MonoInstant(0)), Err(Error::Overflow));
     assert_eq!(c.order, 1);
-    assert_eq!(c.slots[0].next_server, cursor);
+    assert_eq!(
+        c.slots[0]
+            .request
+            .as_ref()
+            .map(|request| request.next_server),
+        cursor
+    );
     assert_eq!(c.next_wakeup(), due);
-    assert!(c.slots[0].pending.is_none());
+    assert!(
+        c.slots[0]
+            .request
+            .as_ref()
+            .is_some_and(|request| request.pending.is_none())
+    );
     assert!(c.readable_sockets().next().is_none());
     Ok(())
 }

@@ -4,7 +4,7 @@ use crate::{
     fixed::{Effect, EffectKind, Instance, Resolver},
 };
 use gnunet_crypto::gns::EdkeySecret;
-use gnunet_gnscrypto::{Label, ZoneSecret};
+use gnunet_gnscrypto::{Block, Label, ZoneSecret};
 
 fn record(record_type: RecordType, data: &[u8]) -> RecordData<'_> {
     RecordData {
@@ -175,8 +175,8 @@ fn nested_target_capacity_is_preserved_when_the_parent_has_no_fallback() -> Resu
     for (label, records) in [("outer", outer.as_slice()), ("inner", inner.as_slice())] {
         resolver.revoked(resolver.effect(query)?.ok_or(Error::NotReady)?.id, false)?;
         let Effect { id, kind, .. } = resolver.effect(query)?.ok_or(Error::NotReady)?;
-        assert!(matches!(kind, EffectKind::Cache { label: actual, .. } if actual == label));
         let block = encrypted(&secret, label, records, &mut cipher)?;
+        assert!(matches!(kind, EffectKind::Cache { key } if key == Block::decode(block)?.query()?));
         resolver.cached(id, Some(block), 100, &mut plain, &mut output)?;
     }
     assert!(resolver.effect(query)?.is_none());
@@ -366,13 +366,13 @@ fn deep_dns_nesting_uses_the_original_query_and_shared_arena_budgets() -> Result
     for (label, target) in chain {
         resolver.revoked(resolver.effect(query)?.ok_or(Error::NotReady)?.id, false)?;
         let Effect { id, kind, .. } = resolver.effect(query)?.ok_or(Error::NotReady)?;
-        assert!(matches!(kind, EffectKind::Cache { label: actual, .. } if actual == label));
         let block = encrypted(
             &secret,
             label,
             &[record(RecordType::GNS2DNS, target)],
             &mut cipher,
         )?;
+        assert!(matches!(kind, EffectKind::Cache { key } if key == Block::decode(block)?.query()?));
         resolver.cached(id, Some(block), 100, &mut plain, &mut output)?;
     }
     let Effect { id, kind, .. } = resolver.effect(query)?.ok_or(Error::NotReady)?;
@@ -428,13 +428,13 @@ fn signed_bridge_preserves_security_and_consumes_actual_attempts() -> Result<(),
     assert!(matches!(kind, EffectKind::Revocation { zone: child } if child == zone));
     resolver.revoked(id, false)?;
     let Effect { id, kind, .. } = resolver.effect(query)?.ok_or(Error::NotReady)?;
-    assert!(matches!(kind, EffectKind::Cache { label: "ns", .. }));
     let block = encrypted(
         &secret,
         "ns",
         &[record(RecordType::A, &[192, 0, 2, 53])],
         &mut cipher,
     )?;
+    assert!(matches!(kind, EffectKind::Cache { key } if key == Block::decode(block)?.query()?));
     resolver.cached(id, Some(block), 100, &mut plain, &mut output)?;
     let Effect { id, kind, .. } = resolver.effect(query)?.ok_or(Error::NotReady)?;
     let EffectKind::Dns {
@@ -642,7 +642,6 @@ fn nested_signed_bridge_uses_both_families_and_resumes_original_question() -> Re
         let id = resolver.effect(query)?.ok_or(Error::NotReady)?.id;
         resolver.revoked(id, false)?;
         let Effect { id, kind, .. } = resolver.effect(query)?.ok_or(Error::NotReady)?;
-        assert!(matches!(kind, EffectKind::Cache { label: "inner", .. }));
         let block = encrypted(
             &secret,
             "inner",
@@ -652,6 +651,7 @@ fn nested_signed_bridge_uses_both_families_and_resumes_original_question() -> Re
             }],
             &mut cipher,
         )?;
+        assert!(matches!(kind, EffectKind::Cache { key } if key == Block::decode(block)?.query()?));
         resolver.cached(id, Some(block), 100, &mut plaintext, &mut output)?;
 
         let Effect {

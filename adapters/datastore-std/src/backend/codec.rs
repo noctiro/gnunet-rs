@@ -4,30 +4,34 @@
 //! these records. SHA-256 covers the exact header and every fixed-width row/op;
 //! a digest and distinct final footer seal each record. Only an incomplete last
 //! WAL record is recoverable as Torn. A complete bad record is corruption.
-use super::{Limits, Op, Stored};
+use super::{Limits, Stored, rows::Rows};
 use gnunet_crypto::Hash256State;
-use gnunet_datastore::backend::Meta;
+use gnunet_datastore::backend::{Meta, Usage};
 use gnunet_wire::official::AbsoluteTime;
 use std::{
     fmt,
     io::{self, Read, Write},
 };
 
+#[cfg(test)]
+mod tests;
+mod wal;
+
+pub(super) use wal::{
+    MIN_TRANSACTION_BYTES, Scratch as WalScratch, TxRead, read_tx, transaction_size, write_tx,
+};
+
 /// Fixed metadata row width. No value bytes or host-layout padding are stored.
 pub const STORED_BYTES: usize = 136;
-/// One operation tag plus a canonical fixed metadata-sized body.
-pub const OP_BYTES: usize = 144;
 /// Header width common to checkpoints and WAL transactions.
 pub const HEADER_BYTES: usize = 40;
 /// Digest plus final record footer width.
 pub const TRAILER_BYTES: usize = 40;
-/// Largest value representable by the official DATASTORE_DATA IPC message.
-pub const MAX_VALUE_BYTES: u64 = 65_423;
 
 const SNAP_MAGIC: [u8; 8] = *b"GDSNP001";
 const SNAP_FOOTER: [u8; 8] = *b"GDSNEND1";
-const WAL_MAGIC: [u8; 8] = *b"GDWAL001";
-const WAL_FOOTER: [u8; 8] = *b"GDWLEND1";
+const IO_BLOCK_BYTES: usize = 8 * 1024;
+const SNAPSHOT_BATCH_ROWS: usize = IO_BLOCK_BYTES / STORED_BYTES;
 
 /// Disk codec failure, kept separate from the host's commit/recovery policy.
 #[derive(Debug)]
@@ -68,49 +72,43 @@ impl From<io::Error> for CodecError {
     }
 }
 
-/// Result of reading exactly one transaction at the reader's current position.
-pub(super) enum TxRead {
-    /// EOF before any next-record byte.
-    End,
-    /// EOF before this record's final footer. The host may truncate only this
-    /// uncommitted trailing prefix, after preserving prior complete records.
-    Torn {
-        /// Actual prefix bytes consumed, excluding preceding transactions.
-        bytes_read: u64,
-    },
-    /// One complete checksummed transaction, with no following bytes consumed.
-    Complete {
-        /// Host transaction sequence; cross-record monotonicity is host policy.
-        seq: u64,
-        /// Highest UID ever allocated, including removed records.
-        hwm: u64,
-        /// Ordered metadata mutations; value payloads are never collected here.
-        ops: Vec<Op>,
-        /// Exact complete transaction width, for aggregate WAL accounting.
-        bytes: u64,
-    },
+/// One exact, sealed checkpoint. The rows are ordered by unique, nonzero UID;
+/// usage is checked against the complete image before ownership can transfer.
+pub(super) struct Snapshot {
+    sequence: u64,
+    highwater: u64,
+    rows: Rows,
+    usage: Usage,
+}
+impl Snapshot {
+    pub(super) fn into_parts(self) -> (u64, u64, Rows, Usage) {
+        (self.sequence, self.highwater, self.rows, self.usage)
+    }
 }
 
-/// Write one complete checkpoint without materializing its encoded rows.
+/// Write one complete checkpoint in bounded groups of encoded rows.
 /// All metadata and arithmetic are validated before the first output byte.
 /// The caller owns atomic rename, synchronization and uncertain-I/O handling.
-pub(super) fn write_snapshot<W: Write>(
+pub(super) fn write_snapshot<'rows, W: Write>(
     mut writer: W,
-    rows: &[Stored],
+    rows: impl IntoIterator<Item = &'rows Stored> + Clone,
     seq: u64,
     hwm: u64,
 ) -> Result<u64, CodecError> {
-    let count = u64::try_from(rows.len()).map_err(|_| CodecError::Overflow)?;
-    let bytes = total(count, STORED_BYTES).ok_or(CodecError::Overflow)?;
+    let mut count = 0_u64;
     let mut value_bytes = 0_u64;
-    for row in rows {
-        if !valid_stored(row, hwm) {
+    let mut last_uid = 0;
+    for row in rows.clone() {
+        if !row.valid_for(hwm) || row.meta.uid <= last_uid {
             return Err(CodecError::InvalidInput);
         }
+        last_uid = row.meta.uid;
+        count = count.checked_add(1).ok_or(CodecError::Overflow)?;
         value_bytes = value_bytes
             .checked_add(row.len)
             .ok_or(CodecError::Overflow)?;
     }
+    let bytes = total(count, STORED_BYTES).ok_or(CodecError::Overflow)?;
     let mut header = [0; HEADER_BYTES];
     header[..8].copy_from_slice(&SNAP_MAGIC);
     put64(&mut header, 8, seq);
@@ -119,21 +117,31 @@ pub(super) fn write_snapshot<W: Write>(
     put64(&mut header, 32, value_bytes);
     let mut hash = Hash256State::new();
     hashed_write(&mut writer, &mut hash, &header)?;
+    let mut raw = [[0; STORED_BYTES]; SNAPSHOT_BATCH_ROWS];
+    let mut filled = 0;
     for row in rows {
-        hashed_write(&mut writer, &mut hash, &encode_stored(*row))?;
+        raw[filled] = encode_stored(row);
+        filled += 1;
+        if filled == raw.len() {
+            hashed_write(&mut writer, &mut hash, raw.as_flattened())?;
+            filled = 0;
+        }
+    }
+    if filled != 0 {
+        hashed_write(&mut writer, &mut hash, raw[..filled].as_flattened())?;
     }
     writer.write_all(&hash.finish())?;
     writer.write_all(&SNAP_FOOTER)?;
     Ok(bytes)
 }
 
-/// Read one exact checkpoint. Count and checked width bound allocation before
-/// its metadata vector. Truncation or any trailing byte is corruption.
-/// UID uniqueness and cross-file sequence monotonicity belong to recovery.
+/// Read one exact checkpoint. Count and checked width bound the metadata
+/// allocation. A partial image or any trailing byte is corruption. Cross-file
+/// sequence monotonicity belongs to recovery.
 pub(super) fn read_snapshot<R: Read>(
     mut reader: R,
     limits: Limits,
-) -> Result<(u64, u64, Vec<Stored>), CodecError> {
+) -> Result<Snapshot, CodecError> {
     let mut consumed = 0_u64;
     let mut header = [0; HEADER_BYTES];
     if !read_full(&mut reader, &mut header, &mut consumed)? {
@@ -142,32 +150,41 @@ pub(super) fn read_snapshot<R: Read>(
     if header[..8] != SNAP_MAGIC {
         return Err(CodecError::Corrupt);
     }
-    let seq = get64(&header, 8);
-    let hwm = get64(&header, 16);
-    let count = get64(&header, 24);
+    let sequence = get64(&header, 8);
+    let highwater = get64(&header, 16);
+    let entries = get64(&header, 24);
     let expected_values = get64(&header, 32);
-    let bytes = total(count, STORED_BYTES).ok_or(CodecError::Corrupt)?;
-    let count = usize::try_from(count).map_err(|_| CodecError::Limit)?;
+    let bytes = total(entries, STORED_BYTES).ok_or(CodecError::Corrupt)?;
+    let count = usize::try_from(entries).map_err(|_| CodecError::Limit)?;
     if count > limits.max_records {
         return Err(CodecError::Limit);
     }
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(count)
-        .map_err(|_| CodecError::Limit)?;
+    let mut rows = Rows::default();
     let mut hash = Hash256State::new();
     hash.update(&header);
     let mut value_bytes = 0_u64;
-    for _ in 0..count {
-        let mut raw = [0; STORED_BYTES];
-        if !read_full(&mut reader, &mut raw, &mut consumed)? {
+    let mut last_uid = 0;
+    let mut raw = [[0; STORED_BYTES]; SNAPSHOT_BATCH_ROWS];
+    while rows.len() < count {
+        let group = &mut raw[..(count - rows.len()).min(SNAPSHOT_BATCH_ROWS)];
+        let encoded = group.as_flattened_mut();
+        if !read_full(&mut reader, encoded, &mut consumed)? {
             return Err(CodecError::Corrupt);
         }
-        hash.update(&raw);
-        let row = decode_stored(&raw, hwm)?;
-        value_bytes = value_bytes
-            .checked_add(row.len)
-            .ok_or(CodecError::Corrupt)?;
-        rows.push(row);
+        hash.update(encoded);
+        for slot in group {
+            let row = decode_stored(slot, highwater)?;
+            if row.meta.uid <= last_uid {
+                return Err(CodecError::Corrupt);
+            }
+            last_uid = row.meta.uid;
+            value_bytes = value_bytes
+                .checked_add(row.len)
+                .ok_or(CodecError::Corrupt)?;
+            rows.prepare_append(row)
+                .map_err(|_| CodecError::Limit)?
+                .publish();
+        }
     }
     let mut digest = [0; 32];
     let mut footer = [0; 8];
@@ -187,115 +204,18 @@ pub(super) fn read_snapshot<R: Read>(
     if read_full(&mut reader, &mut trailing, &mut consumed)? {
         return Err(CodecError::Corrupt);
     }
-    Ok((seq, hwm, rows))
-}
-
-/// Write one sealed transaction. Input validation precedes all writes; a later
-/// I/O error may leave a trailing prefix and must be handled by the host.
-pub(super) fn write_tx<W: Write>(
-    mut writer: W,
-    seq: u64,
-    hwm: u64,
-    ops: &[Op],
-) -> Result<u64, CodecError> {
-    let count = u32::try_from(ops.len()).map_err(|_| CodecError::Overflow)?;
-    let bytes = total(u64::from(count), OP_BYTES).ok_or(CodecError::Overflow)?;
-    for op in ops {
-        if !valid_op(op, hwm) {
-            return Err(CodecError::InvalidInput);
-        }
-    }
-    let mut header = [0; HEADER_BYTES];
-    header[..8].copy_from_slice(&WAL_MAGIC);
-    put64(&mut header, 8, bytes);
-    put64(&mut header, 16, seq);
-    put64(&mut header, 24, hwm);
-    header[32..36].copy_from_slice(&count.to_be_bytes());
-    let mut hash = Hash256State::new();
-    hashed_write(&mut writer, &mut hash, &header)?;
-    for op in ops {
-        hashed_write(&mut writer, &mut hash, &encode_op(*op))?;
-    }
-    writer.write_all(&hash.finish())?;
-    writer.write_all(&WAL_FOOTER)?;
-    Ok(bytes)
-}
-
-/// Read one WAL transaction, leaving any following transaction untouched.
-/// Only actual EOF in an unfinished trailing record yields Torn. Format,
-/// checksum and footer failures in complete records never become a clean EOF.
-pub(super) fn read_tx<R: Read>(mut reader: R, limits: Limits) -> Result<TxRead, CodecError> {
-    let mut consumed = 0_u64;
-    let mut header = [0; HEADER_BYTES];
-    if !read_full(&mut reader, &mut header, &mut consumed)? {
-        return Ok(if consumed == 0 {
-            TxRead::End
-        } else {
-            TxRead::Torn {
-                bytes_read: consumed,
-            }
-        });
-    }
-    if header[..8] != WAL_MAGIC || get32(&header, 36) != 0 {
-        return Err(CodecError::Corrupt);
-    }
-    let bytes = get64(&header, 8);
-    let seq = get64(&header, 16);
-    let hwm = get64(&header, 24);
-    let count = get32(&header, 32);
-    if total(u64::from(count), OP_BYTES) != Some(bytes) {
-        return Err(CodecError::Corrupt);
-    }
-    let count = usize::try_from(count).map_err(|_| CodecError::Limit)?;
-    if count > limits.max_transaction_ops || bytes > limits.max_wal_bytes {
-        return Err(CodecError::Limit);
-    }
-    let mut ops = Vec::new();
-    ops.try_reserve_exact(count)
-        .map_err(|_| CodecError::Limit)?;
-    let mut hash = Hash256State::new();
-    hash.update(&header);
-    for _ in 0..count {
-        let mut raw = [0; OP_BYTES];
-        if !read_full(&mut reader, &mut raw, &mut consumed)? {
-            return Ok(TxRead::Torn {
-                bytes_read: consumed,
-            });
-        }
-        hash.update(&raw);
-        ops.push(decode_op(&raw, hwm)?);
-    }
-    let mut digest = [0; 32];
-    let mut footer = [0; 8];
-    if !read_full(&mut reader, &mut digest, &mut consumed)?
-        || !read_full(&mut reader, &mut footer, &mut consumed)?
-    {
-        return Ok(TxRead::Torn {
-            bytes_read: consumed,
-        });
-    }
-    if digest != hash.finish() || footer != WAL_FOOTER || consumed != bytes {
-        return Err(CodecError::Corrupt);
-    }
-    Ok(TxRead::Complete {
-        seq,
-        hwm,
-        ops,
-        bytes,
+    Ok(Snapshot {
+        sequence,
+        highwater,
+        rows,
+        usage: Usage {
+            entries,
+            value_bytes,
+        },
     })
 }
 
-fn valid_stored(row: &Stored, hwm: u64) -> bool {
-    row.meta.uid != 0 && row.meta.uid <= hwm && row.len <= MAX_VALUE_BYTES
-}
-fn valid_op(op: &Op, hwm: u64) -> bool {
-    match op {
-        Op::Upsert(row) => valid_stored(row, hwm),
-        Op::Delete(uid) => *uid != 0 && *uid <= hwm,
-        Op::Clear => true,
-    }
-}
-fn encode_stored(row: Stored) -> [u8; STORED_BYTES] {
+fn encode_stored(row: &Stored) -> [u8; STORED_BYTES] {
     let mut raw = [0; STORED_BYTES];
     put64(&mut raw, 0, row.meta.uid);
     raw[8..72].copy_from_slice(&row.meta.key);
@@ -326,42 +246,10 @@ fn decode_stored(raw: &[u8; STORED_BYTES], hwm: u64) -> Result<Stored, CodecErro
         len: get64(raw, 96),
         digest,
     };
-    if !valid_stored(&row, hwm) {
+    if !row.valid_for(hwm) {
         return Err(CodecError::Corrupt);
     }
     Ok(row)
-}
-fn encode_op(op: Op) -> [u8; OP_BYTES] {
-    let mut raw = [0; OP_BYTES];
-    match op {
-        Op::Clear => {}
-        Op::Upsert(row) => {
-            put64(&mut raw, 0, 1);
-            raw[8..].copy_from_slice(&encode_stored(row));
-        }
-        Op::Delete(uid) => {
-            put64(&mut raw, 0, 2);
-            put64(&mut raw, 8, uid);
-        }
-    }
-    raw
-}
-fn decode_op(raw: &[u8; OP_BYTES], hwm: u64) -> Result<Op, CodecError> {
-    match get64(raw, 0) {
-        0 if raw[8..].iter().all(|byte| *byte == 0) => Ok(Op::Clear),
-        1 => {
-            let body: &[u8; STORED_BYTES] = raw[8..].try_into().map_err(|_| CodecError::Corrupt)?;
-            Ok(Op::Upsert(decode_stored(body, hwm)?))
-        }
-        2 if raw[16..].iter().all(|byte| *byte == 0) => {
-            let uid = get64(raw, 8);
-            if uid == 0 || uid > hwm {
-                return Err(CodecError::Corrupt);
-            }
-            Ok(Op::Delete(uid))
-        }
-        _ => Err(CodecError::Corrupt),
-    }
 }
 fn total(count: u64, row_bytes: usize) -> Option<u64> {
     count

@@ -38,31 +38,26 @@ pub(crate) const fn session_bound(kind: Kind) -> bool {
 pub(crate) fn owner(session: &SessionRow) -> Owner {
     Owner {
         contact: session.contact,
-        lineage: session.lineage,
-        generation: session.generation,
+        session: session.key,
     }
 }
 pub(crate) fn owns(session: &SessionRow, node: &Node) -> bool {
     owns_author(session, node.auth.and_then(|auth| auth.owner))
 }
 pub(crate) fn owns_author(session: &SessionRow, author: Option<Owner>) -> bool {
-    author.is_some_and(|o| {
-        o.contact == session.contact
-            && o.lineage == session.lineage
-            && o.generation <= session.generation
-    })
+    author.is_some_and(|author| owner(session).covers(author))
 }
 pub(crate) fn known(session: &SessionRow, node: &Node) -> bool {
     node.auth.is_some() && knows_sequence(session, node.sequence)
 }
 pub(crate) fn knows_sequence(session: &SessionRow, sequence: u64) -> bool {
-    sequence >= session.known_from && session.completed_at.is_none_or(|until| sequence <= until)
+    session.read_bounds().contains(sequence)
 }
 
 impl<'id> RoomRow<'id> {
     /// Actual update frontier observation or bounded operation.
     pub fn update_frontier(&mut self, slot: Slot, mode: Mode) -> Result<(), Error> {
-        let n = self.nodes.get(slot)?;
+        let n = self.history.get(slot)?;
         let exclude = match mode {
             Mode::Service => n.requested,
             #[cfg(feature = "alloc")]
@@ -77,16 +72,12 @@ impl<'id> RoomRow<'id> {
         {
             return Ok(());
         }
-        let (parents, hash, epoch) = (n.parents, n.hash, n.epoch);
+        let (hash, epoch) = (n.hash, n.epoch);
         let version = self
             .frontier_version
             .checked_add(1)
             .ok_or(Fault::Overflow)?;
-        self.queues
-            .frontier
-            .retain(|h| *h != parents[0] && *h != parents[1] && *h != hash);
-
-        self.queues.frontier.push(hash)?;
+        self.history.advance_frontier(slot)?;
         // The outgoing predecessor and its carried epoch are one observation.
         // The first surviving frontier may be an older concurrent branch with
         // a different epoch; combining that predecessor with the latest key
@@ -94,7 +85,7 @@ impl<'id> RoomRow<'id> {
         self.last_message = hash;
         self.current_epoch = epoch;
         self.frontier_version = version;
-        self.nodes.get_mut(slot)?.frontier_applied = true;
+        self.history.get_mut(slot)?.frontier_applied = true;
         Ok(())
     }
     /// Check the exact signed links. Any working observation shadows the page,
@@ -104,7 +95,7 @@ impl<'id> RoomRow<'id> {
         slot: Slot,
         history: Option<&CommittedRoomHistory<'_, '_>>,
     ) -> Result<bool, Error> {
-        let n = self.nodes.get(slot)?;
+        let n = self.history.get(slot)?;
         if n.auth.is_none() {
             return Ok(false);
         }
@@ -113,7 +104,7 @@ impl<'id> RoomRow<'id> {
                 return Err(Fault::Malformed.into());
             }
             let complete = if let Some(parent) = self.find_node(hash) {
-                let parent = self.nodes.get(parent)?;
+                let parent = self.history.get(parent)?;
                 parent.auth.is_some() && parent.complete
             } else if let Some(history) = history {
                 history.detached_parent(hash)?.is_some_and(|p| p.complete)
@@ -126,48 +117,10 @@ impl<'id> RoomRow<'id> {
         }
         Ok(true)
     }
-    /// Actual queue node observation or bounded operation.
-    pub fn queue_node(&mut self, slot: Slot) -> Result<(), Error> {
-        let n = self.nodes.get_mut(slot)?;
-        if n.queued
-            // Settled archived nodes retain all graph facts. An epoch or
-            // dependency observation cannot reopen their body application.
-            || n.original_is_archived()
-            || matches!(n.phase, MessagePhase::Rejected | MessagePhase::Deleted) && n.complete
-        {
-            return Ok(());
-        }
-        self.ready.push_back(slot)?;
-        n.queued = true;
-        Ok(())
-    }
-    /// Release the queue membership only when the exact slot is popped.
-    pub fn take_ready(&mut self) -> Result<Option<Slot>, Error> {
-        let Some(slot) = self.ready.pop_front() else {
-            return Ok(None);
-        };
-        self.nodes.get_mut(slot)?.queued = false;
-        Ok(Some(slot))
-    }
-    /// Actual queue dependants observation or bounded operation.
-    pub fn queue_dependants(&mut self, hash: &Hash) -> Result<(), Error> {
-        // Fixed slot scan, no recursive task chain or payload clone. Every row is
-        // queued at most once; per-turn drain is independently bounded by Core.
-        for index in 0..self.index.len() {
-            let slot = self.index[index];
-            let n = self.nodes.get(slot)?;
-            if n.parents.contains(hash) || n.references.contains(hash) || n.epoch == *hash {
-                self.queue_node(slot)?;
-            }
-        }
-        for i in 0..self.sessions.limit() {
-            if let Some(s) = self.sessions.slot_at(i)
-                && self.sessions.get(s)?.needs_completion()
-            {
-                self.schedule_completion(s)?;
-            }
-        }
-        Ok(())
+    /// Publish a dependency to deferred graph, body and completion work.
+    pub(crate) fn queue_dependants(&mut self, hash: &Hash) -> Result<(), Error> {
+        self.history.wake_dependants(hash)?;
+        self.wake_completions()
     }
     /// Actual erase message observation or bounded operation.
     pub fn erase_message(
@@ -176,7 +129,7 @@ impl<'id> RoomRow<'id> {
         slot: Slot,
         by: Option<Hash>,
     ) -> Result<usize, Error> {
-        let n = self.nodes.get(slot)?;
+        let n = self.history.get(slot)?;
         if n.auth.is_none() {
             return Err(Fault::Authentication.into());
         }
@@ -188,7 +141,7 @@ impl<'id> RoomRow<'id> {
         if transient {
             self.remove_alias(&hash)?;
         }
-        let n = self.nodes.get_mut(slot)?;
+        let n = self.history.get_mut(slot)?;
         let bytes = n.payload_bytes();
         #[cfg(feature = "alloc")]
         {
@@ -209,8 +162,6 @@ impl<'id> RoomRow<'id> {
             n.meta.sender_hash = None;
             n.meta.context = None;
             n.discourse = None;
-            n.delete_at = None;
-            n.deleted_by = None;
             n.transcript = None;
             n.private_recipient = None;
             n.local_sent = false;
@@ -226,13 +177,7 @@ impl<'id> RoomRow<'id> {
         {
             n.plaintext = None;
         }
-        n.phase = MessagePhase::Deleted;
-        if !transient {
-            n.deleted_by = by;
-        }
-        // Preserve original author/hash/parents/order for historical ancestry,
-        // never payload or a live source reconstructed from an archive.
-        n.semantic_applied = true;
+        self.history.finish_erasure(slot, by)?;
         Ok(bytes)
     }
     /// Actual subscription covers observation or bounded operation.
@@ -246,10 +191,16 @@ impl<'id> RoomRow<'id> {
     }
     /// Actual discourse cutoff observation or bounded operation.
     pub fn discourse_cutoff(&self, discourse: &ShortHash) -> u64 {
-        self.subscriptions
-            .iter()
-            .filter(|(_, s)| s.discourse == *discourse)
-            .map(|(_, s)| s.start)
+        Self::retention_cutoff(self.subscriptions.iter().map(|(_, s)| s), discourse)
+    }
+
+    pub(crate) fn retention_cutoff<'a>(
+        subscriptions: impl Iterator<Item = &'a crate::state::Subscription>,
+        discourse: &ShortHash,
+    ) -> u64 {
+        subscriptions
+            .filter(|s| s.discourse == *discourse)
+            .map(|s| s.start)
             .min()
             .unwrap_or(u64::MAX)
     }
@@ -422,7 +373,7 @@ impl<'a, 'id> MessageRef<'a, 'id> {
         self.row.meta.flags
     }
     /// Actual signature-attributed contact, when member authentication succeeded.
-    pub fn sender(&self) -> Option<Contact<'id>> {
+    pub fn sender(&self) -> Option<ContactId<'id>> {
         self.row
             .auth
             .and_then(|a| a.owner)
@@ -453,7 +404,7 @@ impl<'a, 'id> MessageRef<'a, 'id> {
     /// signing key has since changed. No contact is synthesized for unresolved
     /// zone records, ambiguous anonymous identities, deleted or incomplete data.
     #[cfg(feature = "alloc")]
-    pub fn recipient(&self) -> Option<Contact<'id>> {
+    pub fn recipient(&self) -> Option<ContactId<'id>> {
         if !self.row.complete
             || !self.row.semantic_applied
             || matches!(
@@ -466,7 +417,7 @@ impl<'a, 'id> MessageRef<'a, 'id> {
         self.row
             .recipient
             .as_ref()
-            .and_then(|recipient| recipient.contact_slot(self.room))
+            .and_then(|recipient| recipient.contact_key(self.room))
             .map(|slot| self.brand.contact_id(slot))
     }
     /// Actual original recipient identity from successful PRIVATE decryption,

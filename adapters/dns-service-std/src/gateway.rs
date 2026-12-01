@@ -2,13 +2,15 @@
 //! before core application. Pure phase/effect declarations never become success.
 use crate::{
     UPSTREAM_SOCKETS, Upstream,
-    core::{Request, Resolve, Source},
-    packet_source::{OriginalInput, PacketSource, ReplyPermit, Retirement},
-    server::{Error, Event, Progress, Report, Server},
+    core::{Request, Source},
+    packet_source::{OriginalInput, PacketSource, Retirement},
+    server::{Error, Event, Report, Server},
 };
 use gnunet_dnsstub_host::RequestId;
-use gnunet_service_runtime::{framing::OwnedFrame, service::Listener};
+use gnunet_service_runtime::service::Listener;
 use gnunet_types::Error as Fault;
+use requests::Requests;
+use resolver::ResolverJobs;
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
@@ -19,14 +21,18 @@ use tokio::time::{Instant, Sleep};
 mod construction;
 mod input;
 mod lifecycle;
+mod requests;
+mod resolver;
+#[cfg(all(test, any(target_os = "macos", target_os = "ios")))]
+mod tests;
 mod work;
 
 /// Original request policy, independent from per-MQ IO and caller waits.
 #[derive(Clone, Copy, Debug)]
 pub struct GatewayLimits {
-    /// Captured helper packet through all phases, finite.
+    /// Canonical request lifetime from engine admission.
     pub request_lifetime: Duration,
-    /// Native output and request hard-stop, finite; never extended by rewrites.
+    /// Native hard-stop from the first host receive observation, including output.
     pub request_hard_lifetime: Duration,
     /// Actual DNSSTUB cache count1..16.
     pub resolver_sockets: usize,
@@ -45,7 +51,7 @@ impl Default for GatewayLimits {
 pub enum GatewayProgress<'id> {
     /// One actual local source/output event.
     Activity,
-    /// Actual bounded helper packet could not be admitted/parsed.
+    /// Original source input was malformed, refused, or expired before admission.
     PacketDropped(Fault),
     /// Exact original real resolver operation admitted.
     ResolverQueued {
@@ -125,8 +131,6 @@ pub struct GatewayReport {
     pub resolver_refusals: u64,
     /// Original valid source-bound resolver datagrams applied.
     pub resolver_answers: u64,
-    /// Original DNSSTUB callback-authority evictions.
-    pub resolver_evictions: u64,
     /// Original process exit or device-close observation.
     pub source_retirement: Option<Retirement>,
     /// Original source generations revoked before a fresh native attachment.
@@ -144,31 +148,6 @@ pub struct GatewayReport {
     /// Total independent cleanup faults attempted.
     pub cleanup_count: usize,
 }
-struct ResolveMap<'id> {
-    job: Resolve<'id>,
-    native: RequestId,
-}
-struct Span<'id> {
-    request: Request<'id>,
-    hard: Instant,
-    permit: Option<ReplyPermit<'id>>,
-    #[cfg(target_os = "linux")]
-    ingress: Option<gnunet_native::transparent_dns::exclusion::IngressObservation>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    flow: Option<gnunet_native::dns_proxy::FlowId>,
-}
-enum Captured {
-    Datagram {
-        request: RequestId,
-        frame: OwnedFrame,
-    },
-    Refused {
-        request: RequestId,
-        reason: Fault,
-    },
-    SocketFailure,
-    Activity,
-}
 /// Shared native SERVICE with one original packet source and one DNSSTUB
 /// owner. Configured DNS exits are numeric addresses, with no hidden resolver.
 pub struct Gateway<'id> {
@@ -176,11 +155,10 @@ pub struct Gateway<'id> {
     packets: PacketSource<'id>,
     source: Source<'id>,
     stub: Upstream,
-    maps: Vec<Option<ResolveMap<'id>>>,
-    spans: Vec<Option<Span<'id>>>,
+    jobs: ResolverJobs<'id>,
+    requests: Requests<'id>,
     limits: GatewayLimits,
     held_input: Option<(OriginalInput, Instant)>,
-    cursor: usize,
     class: usize,
     closing: bool,
     source_done: bool,
@@ -211,6 +189,29 @@ impl std::fmt::Debug for RejectedGateway<'_> {
     }
 }
 impl<'id> Gateway<'id> {
+    fn poll_wake(&mut self, cx: &mut Context<'_>, at: Option<Instant>) {
+        if let Some(at) = at {
+            if self.timer.deadline() != at {
+                self.timer.as_mut().reset(at);
+            }
+            if self.timer.as_mut().poll(cx).is_ready() {
+                cx.waker().wake_by_ref();
+            }
+        }
+    }
+
+    fn expire_held_input(&mut self, now: Instant) -> bool {
+        if self
+            .held_input
+            .as_ref()
+            .is_some_and(|(_, hard)| now >= *hard)
+        {
+            self.held_input = None;
+            return true;
+        }
+        false
+    }
+
     /// One caller-driven fair SERVICE/helper/resolver step, no detached worker.
     /// Native hard bounds precede canonical clock coherency or any provider wait.
     pub fn poll(
@@ -241,22 +242,18 @@ impl<'id> Gateway<'id> {
                     return Poll::Ready(Ok(GatewayProgress::Stopped));
                 }
             }
-            if let Some(until) = until {
-                if Instant::now() >= until {
-                    return Poll::Ready(Ok(GatewayProgress::WaitDeadline));
-                }
-                self.timer.as_mut().reset(until);
-                if self.timer.as_mut().poll(cx).is_ready() {
-                    cx.waker().wake_by_ref();
-                }
+            if until.is_some_and(|until| Instant::now() >= until) {
+                return Poll::Ready(Ok(GatewayProgress::WaitDeadline));
             }
+            self.poll_wake(cx, until);
             return Poll::Pending;
         }
         let result = (|| {
             if !self.packets.matches_upstream(&self.stub) {
                 return Poll::Ready(Err(Fault::StaleGeneration.into()));
             }
-            self.hard_expire()?;
+            self.requests
+                .expire(self.server.engine_mut(), Instant::now())?;
             if let Poll::Ready(event) = self.packets.poll_guard(cx) {
                 return Poll::Ready(self.source_event(event, observe));
             }
@@ -266,85 +263,80 @@ impl<'id> Gateway<'id> {
             if let Poll::Ready(progress) = self.server.poll_native_guard(cx, until, observe) {
                 return Poll::Ready(progress.map(|_| GatewayProgress::Activity));
             }
-            if let Some(at) = self
-                .spans
-                .iter()
-                .flatten()
-                .map(|s| s.hard)
+            let wake = self
+                .requests
+                .next_hard()
+                .into_iter()
                 .chain(self.held_input.as_ref().map(|(_, h)| *h))
                 .chain(until)
-                .min()
-            {
-                self.timer.as_mut().reset(at);
-                if self.timer.as_mut().poll(cx).is_ready() {
-                    cx.waker().wake_by_ref();
-                }
-            }
-            if self
-                .held_input
-                .as_ref()
-                .is_some_and(|(_, h)| Instant::now() >= *h)
-            {
-                self.held_input = None;
+                .min();
+            self.poll_wake(cx, wake);
+            if self.expire_held_input(Instant::now()) {
                 return Poll::Ready(Ok(GatewayProgress::PacketDropped(Fault::Deadline)));
             }
             if let Some(progress) = self.core_work(observe, false)? {
                 return Poll::Ready(Ok(progress));
             }
-            let now = match self.server.now(cx) {
-                Ok(now) => now,
-                Err(Error::Protocol(Fault::NotReady)) => return Poll::Pending,
+            let clock = self.server.now(cx);
+            let native_now = Instant::now();
+            self.requests.expire(self.server.engine_mut(), native_now)?;
+            let now = match clock {
+                Ok(now) => {
+                    self.server.engine_mut().expire(now);
+                    Some(now)
+                }
+                Err(Error::Protocol(Fault::NotReady)) => None,
                 Err(error) => return Poll::Ready(Err(error)),
             };
-            self.server.engine_mut().expire(now);
+            if self.server.close_due_clients(native_now, observe)? {
+                return Poll::Ready(Ok(GatewayProgress::Activity));
+            }
+            if self.expire_held_input(native_now) {
+                return Poll::Ready(Ok(GatewayProgress::PacketDropped(Fault::Deadline)));
+            }
+            if until.is_some_and(|d| Instant::now() >= d) {
+                return Poll::Ready(Ok(GatewayProgress::WaitDeadline));
+            }
+            let Some(now) = now else {
+                if let Some(progress) = self.core_work(observe, false)? {
+                    return Poll::Ready(Ok(progress));
+                }
+                return Poll::Pending;
+            };
             if !self.source_suspended
                 && let Some(progress) = self.admit_input(now)?
             {
                 return Poll::Ready(Ok(progress));
             }
 
-            if until.is_some_and(|d| Instant::now() >= d) {
-                return Poll::Ready(Ok(GatewayProgress::WaitDeadline));
-            }
+            self.server.advance_phases(cx)?;
             if let Some(work) = self.core_work(observe, !self.source_suspended)? {
                 return Poll::Ready(Ok(work));
+            }
+            if until.is_some_and(|d| Instant::now() >= d) {
+                return Poll::Ready(Ok(GatewayProgress::WaitDeadline));
             }
             for n in 0..3 {
                 let class = (self.class + n) % 3;
                 let progress = match class {
-                    0 => match self.server.poll(cx, listeners, until, observe) {
-                        Poll::Pending => Poll::Pending,
-                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                        Poll::Ready(Ok(Progress::WaitDeadline)) => {
-                            Poll::Ready(Ok(GatewayProgress::WaitDeadline))
-                        }
-                        Poll::Ready(Ok(_)) => Poll::Ready(Ok(GatewayProgress::Activity)),
-                    },
-                    1 => match self
-                        .packets
-                        .poll(cx, self.spans.iter().any(Option::is_none))
-                    {
+                    0 => self
+                        .server
+                        .poll_io(cx, listeners, observe)
+                        .map(|result| result.map(|_| GatewayProgress::Activity)),
+                    1 => match self.packets.poll(cx, !self.requests.is_full()) {
                         Poll::Pending => Poll::Pending,
                         Poll::Ready(e) => Poll::Ready(self.source_event(e, observe)),
                     },
-                    _ => self.poll_stub(cx),
+                    _ => self.jobs.poll(
+                        &mut self.stub,
+                        self.server.engine_mut(),
+                        cx,
+                        &mut self.report,
+                    ),
                 };
                 if progress.is_ready() {
                     self.class = (class + 1) % 3;
                     return progress;
-                }
-            }
-            let wake = self
-                .spans
-                .iter()
-                .flatten()
-                .map(|s| s.hard)
-                .chain(until)
-                .min();
-            if let Some(wake) = wake {
-                self.timer.as_mut().reset(wake);
-                if self.timer.as_mut().poll(cx).is_ready() {
-                    cx.waker().wake_by_ref();
                 }
             }
             Poll::Pending

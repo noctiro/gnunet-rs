@@ -320,6 +320,7 @@ impl<'id> Wfp<'id> {
                 return Poll::Ready(SourceEvent::Failed(report::device_error(error)));
             }
         };
+        let received_at = Instant::now();
         let request = query.request;
         if self
             .slots
@@ -343,6 +344,7 @@ impl<'id> Wfp<'id> {
                     frame,
                     0..bytes,
                     input::ReplyOwner::Wfp(endpoint),
+                    received_at,
                 ))
             }
             Err(error) => {

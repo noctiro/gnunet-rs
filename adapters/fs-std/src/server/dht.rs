@@ -5,21 +5,24 @@
 //! No DHT/FS negative reply, search END or network completion is fabricated.
 /// Service-owned actual zero-anonymity UBLOCK advertisements.
 pub mod publication;
+mod routes;
 use super::{PeerProgress, PeerRouter, PeerShutdown, ProviderFailure, RouteAdmission};
 use gnunet_dht_client_host::{
-    Action, Cancel, Client, EndpointSource, Epoch, Event, Get, GetId, Instance,
-    Limits as NativeLimits, LossCause, Progress, Received, Snapshot,
+    Action, Client, EndpointSource, Epoch, Event, Get, Instance, Limits as NativeLimits, LossCause,
+    Progress, Received, Snapshot,
 };
 use gnunet_service_runtime::{
-    clock::{Deadline, RuntimeClock},
+    clock::{Bounds, BoundsError, Deadline, RuntimeClock},
     framing::OwnedFrame,
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 use gnunet_wire::official::{
+    MAX_MESSAGE_SIZE,
     dht::{RouteOptions, ipc},
-    fs::{BlockType, CLIENT_PUT_PREFIX, ClientPut, Response, SEARCH_LOOPBACK_ONLY, Search},
+    fs::{BlockType, CLIENT_PUT_PREFIX, ClientPut, SEARCH_LOOPBACK_ONLY, Search},
 };
 use publication::Publisher;
+use routes::{RouteId, Routes};
 use std::{
     error::Error as StdError,
     fmt,
@@ -66,6 +69,15 @@ impl From<gnunet_dht_client_host::Error> for Error {
 impl From<ProtocolError> for Error {
     fn from(cause: ProtocolError) -> Self {
         Self::Protocol(cause)
+    }
+}
+impl From<BoundsError> for Error {
+    fn from(cause: BoundsError) -> Self {
+        match cause {
+            BoundsError::Deadline => Self::NativeDeadline,
+            BoundsError::Overflow => Self::Protocol(ProtocolError::Overflow),
+            BoundsError::Clock(cause) => Self::Protocol(cause),
+        }
     }
 }
 impl fmt::Display for Error {
@@ -135,17 +147,8 @@ pub struct Report<'id> {
     /// Original private client usage at explicit close entry, before cancellations.
     pub close_snapshot: Option<Snapshot>,
 }
-struct Route<'id> {
-    serial: u64,
-    get: Option<GetId<'id>>,
-    key: [u8; 64],
-    until: u64,
-    hard: Instant,
-    active: bool,
-    end_pending: bool,
-}
 struct Held<'id> {
-    route: u64,
+    route: RouteId,
     original: Received<'id>,
 }
 /// One explicit native DHT source and bounded original FS-to-GET associations.
@@ -153,21 +156,20 @@ pub struct Router<'id> {
     client: Client<'id>,
     clock: Arc<dyn RuntimeClock>,
     limits: Limits,
-    timeout_us: u64,
-    routes: Vec<Route<'id>>,
+    routes: Routes<'id>,
     held: Option<Held<'id>>,
     publisher: Option<Publisher<'id>>,
     canonical: Option<(u64, Deadline)>,
     native: Option<Pin<Box<Sleep>>>,
-    last_route: u64,
     stopping: bool,
     closed: bool,
     pending_error: Option<Error>,
     report: Report<'id>,
 }
 impl<'id> Router<'id> {
-    /// Reserve metadata and the actual DHT client before polling any IO. The
-    /// source supplies the same explicit clock/Resolver used by normal FS.
+    /// Validate metadata bounds and create the actual DHT client before any IO.
+    /// Route storage grows on admission. The source supplies the same explicit
+    /// clock and Resolver used by normal FS.
     pub fn new(
         instance: &'id mut Instance,
         source: EndpointSource,
@@ -190,8 +192,7 @@ impl<'id> Router<'id> {
             .checked_mul(64)
             .and_then(|n| n.checked_add(ipc::GET_FIXED_LEN))
             .and_then(|n| n.checked_mul(limits.routes))
-            .and_then(|n| n.checked_add(limits.block_bytes))
-            .and_then(|n| n.checked_add(ipc::PUT_FIXED_LEN))
+            .and_then(|n| n.checked_add(publication::retained_selection_bytes(limits.block_bytes)))
             .ok_or(ProtocolError::Overflow)?;
         let NativeLimits {
             mut protocol,
@@ -212,23 +213,18 @@ impl<'id> Router<'id> {
             hello,
             io_slice_bytes: limits.io_slice_bytes,
         };
+        let routes = Routes::new(limits.routes)?;
         let clock = source.clock();
         let client = Client::new(instance, source, native)?;
-        let mut routes = Vec::new();
-        routes
-            .try_reserve_exact(limits.routes)
-            .map_err(|_| ProtocolError::Capacity)?;
         Ok(Self {
             client,
             clock,
             limits,
-            timeout_us,
             routes,
             held: None,
             publisher: None,
             canonical: None,
             native: None,
-            last_route: 0,
             stopping: false,
             closed: false,
             pending_error: None,
@@ -288,8 +284,8 @@ impl<'id> Router<'id> {
         let now = Instant::now();
         let get = self
             .routes
-            .iter()
-            .any(|r| !r.active && r.get.is_some() && now >= r.hard);
+            .next_fence()
+            .is_some_and(|(_, hard)| now >= hard);
         let publication = self
             .publisher
             .as_ref()
@@ -333,27 +329,17 @@ impl<'id> Router<'id> {
             return Ok(RouteAdmission::Idle);
         }
         search.validate()?;
-        if serial <= self.last_route {
-            return Err(ProtocolError::StaleGeneration.into());
-        }
-        if self.routes.len() == self.limits.routes {
+        if !self.routes.can_admit(serial)? {
             return Ok(RouteAdmission::Idle);
         }
         if seen.len() > self.limits.known_hashes {
             return Err(ProtocolError::Capacity.into());
         }
-        let hard = Instant::now()
-            .checked_add(self.limits.timeout)
-            .ok_or(ProtocolError::Overflow)?;
-        let until = self
-            .clock
-            .sample()?
-            .now
-            .as_micros()
-            .checked_add(self.timeout_us)
-            .filter(|n| *n != u64::MAX)
-            .ok_or(ProtocolError::Overflow)?;
-        // All fallible timer preparation precedes the new original GET.
+        let bounds = Bounds::after(self.clock.as_ref(), self.limits.timeout)?;
+        let slot = self.routes.reserve(serial)?;
+        let until = bounds.expires();
+        let hard = bounds.hard();
+        // All fallible route and timer preparation precedes the original GET.
         let canonical = if self.canonical.as_ref().is_none_or(|(old, _)| until < *old) {
             Some((
                 until,
@@ -366,9 +352,7 @@ impl<'id> Router<'id> {
             .native
             .is_none()
             .then(|| Box::pin(tokio::time::sleep_until(hard)));
-        if Instant::now() >= hard {
-            return Err(Error::NativeDeadline);
-        }
+        bounds.check_native()?;
         let get = self.client.get(Get {
             key: &search.query,
             block_type: BlockType::UBLOCK.value(),
@@ -380,37 +364,22 @@ impl<'id> Router<'id> {
             let cleanup = self.client.stop(get).err();
             return Err(Error::Admission { cause, cleanup });
         }
-        self.routes.push(Route {
-            serial,
-            get: Some(get),
-            key: search.query,
-            until,
-            hard,
-            active: true,
-            end_pending: false,
-        });
+        slot.commit(get, bounds);
         if let Some(canonical) = canonical {
             self.canonical = Some(canonical);
         }
         if let Some(native) = native {
             self.native = Some(native);
         }
-        self.last_route = serial;
         Ok(RouteAdmission::Queued)
     }
-    fn stop(&mut self, index: usize, notify: bool) -> Result<(), Error> {
-        let route = &mut self.routes[index];
-        if !route.active {
+    fn stop(&mut self, route: RouteId, notify: bool) -> Result<(), Error> {
+        let Some((get, _)) = self.routes.active(route) else {
             return Ok(());
-        }
-        let get = route.get.ok_or(ProtocolError::Stale)?;
+        };
         let result = self.client.stop(get)?;
-        route.active = false;
-        route.end_pending = notify;
-        if result == Cancel::BeforeIssue {
-            route.get = None;
-        }
-        if self.held.as_ref().is_some_and(|h| h.route == route.serial) {
+        self.routes.stopped(route, result, notify);
+        if self.held.as_ref().is_some_and(|h| h.route == route) {
             self.held = None;
         }
         Ok(())
@@ -419,12 +388,10 @@ impl<'id> Router<'id> {
         // Actual terminal notices are clock-free and must survive a late bound.
         let mut changed = self.take_completion()?;
         let now = Instant::now();
-        for i in 0..self.routes.len() {
-            if self.routes[i].active && now >= self.routes[i].hard {
-                self.stop(i, true)?;
-                self.report.timeouts = self.report.timeouts.saturating_add(1);
-                changed = true;
-            }
+        while let Some((route, _)) = self.routes.next_native().filter(|(_, hard)| now >= *hard) {
+            self.stop(route, true)?;
+            self.report.timeouts = self.report.timeouts.saturating_add(1);
+            changed = true;
         }
         changed |= self.publication_guard(None)?;
         changed |= self.retire_expired()?;
@@ -432,7 +399,7 @@ impl<'id> Router<'id> {
     }
     fn expire(&mut self) -> Result<bool, Error> {
         let mut changed = self.native_expiry()?;
-        if self.routes.iter().any(|r| r.active)
+        if self.routes.next_logical().is_some()
             || self
                 .publisher
                 .as_ref()
@@ -440,12 +407,14 @@ impl<'id> Router<'id> {
         {
             let now = self.clock.sample()?.now.as_micros();
             changed |= self.native_expiry()?;
-            for i in 0..self.routes.len() {
-                if self.routes[i].active && now >= self.routes[i].until {
-                    self.stop(i, true)?;
-                    self.report.timeouts = self.report.timeouts.saturating_add(1);
-                    changed = true;
-                }
+            while let Some((route, _)) = self
+                .routes
+                .next_logical()
+                .filter(|(_, until)| now >= *until)
+            {
+                self.stop(route, true)?;
+                self.report.timeouts = self.report.timeouts.saturating_add(1);
+                changed = true;
             }
             changed |= self.publication_guard(Some(now))?;
             changed |= self.retire_expired()?;
@@ -455,9 +424,9 @@ impl<'id> Router<'id> {
     fn poll_timers(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
         let until = self
             .routes
-            .iter()
-            .filter(|r| r.active)
-            .map(|r| r.until)
+            .next_logical()
+            .map(|(_, until)| until)
+            .into_iter()
             .chain(
                 self.publisher
                     .as_ref()
@@ -476,14 +445,7 @@ impl<'id> Router<'id> {
         {
             result?;
         }
-        if let Some(hard) = self
-            .routes
-            .iter()
-            .filter(|r| r.get.is_some())
-            .map(|r| r.hard)
-            .chain(self.publisher.as_ref().and_then(Publisher::native_target))
-            .min()
-        {
+        if let Some(hard) = self.native_target() {
             let native = self
                 .native
                 .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(hard)));
@@ -496,16 +458,15 @@ impl<'id> Router<'id> {
         }
         Ok(())
     }
-    fn release_canceled(&mut self) {
+    fn native_target(&self) -> Option<Instant> {
         self.routes
-            .retain(|r| r.active || r.get.is_some() || r.end_pending);
+            .native_target()
+            .into_iter()
+            .chain(self.publisher.as_ref().and_then(Publisher::native_target))
+            .min()
     }
     fn ended(&mut self) -> Option<PeerProgress> {
-        let index = self
-            .routes
-            .iter()
-            .position(|r| !r.active && r.get.is_none() && r.end_pending)?;
-        Some(PeerProgress::Ended(self.routes.swap_remove(index).serial))
+        self.routes.ended().map(PeerProgress::Ended)
     }
     fn deliver(&mut self, allowed: bool) -> Result<Option<PeerProgress>, Error> {
         if !allowed {
@@ -514,24 +475,22 @@ impl<'id> Router<'id> {
         let Some(held) = &self.held else {
             return Ok(None);
         };
-        let Some(route) = self
-            .routes
-            .iter()
-            .find(|r| r.serial == held.route && r.active)
-        else {
+        let route = held.route;
+        let Some((_, bounds)) = self.routes.active(route) else {
             self.held = None;
             return Ok(Some(PeerProgress::Activity));
         };
         let result = held.original.result()?;
         if result.block_type != BlockType::UBLOCK.value()
-            || *result.key != route.key
             || result.payload.len() > self.limits.block_bytes
         {
             self.held = None;
             self.report.rejected = self.report.rejected.saturating_add(1);
             return Ok(Some(PeerProgress::Activity));
         }
-        match gnunet_fs::ublock::verify_envelope(result.payload, &route.key) {
+        // The retained Result already matched this exact live GET's key in the
+        // DHT client. Authenticate the block independently against that key.
+        match gnunet_fs::ublock::verify_envelope(result.payload, result.key) {
             Ok(()) => {}
             Err(ProtocolError::Malformed | ProtocolError::Authentication) => {
                 self.held = None;
@@ -540,46 +499,51 @@ impl<'id> Router<'id> {
             }
             Err(cause) => return Err(cause.into()),
         }
-        let put = Response::Put(ClientPut {
+        let put = ClientPut {
             block_type: BlockType::UBLOCK,
             expiration: result.expiration,
             last_transmission: AbsoluteTime::NEVER,
             num_transmissions: 0,
             respect_offered: 0,
             block: result.payload,
-        });
-        let size = put.encoded_len()?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|_| ProtocolError::Capacity)?;
-        bytes.resize(size, 0);
-        put.encode(&mut bytes)?;
-        let serial = route.serial;
-        let hard = route.hard;
-        let until = route.until;
+        };
+        let mut prefix = [0; CLIENT_PUT_PREFIX];
+        put.encode_prefix(&mut prefix)?;
+        let payload_offset = held.original.bytes().len() - put.block.len();
+        // Keep at most the fixed DHT result overhead; a long route trace must
+        // not stay allocated for a small block in the local output queue.
+        let capacity = (ipc::RESULT_FIXED_LEN + put.block.len()).min(MAX_MESSAGE_SIZE);
+        let compact = if held.original.retained_bytes() > capacity {
+            let frame = OwnedFrame::copy_from_parts(&prefix, put.block)?;
+            if frame.retained_bytes() > capacity {
+                return Err(ProtocolError::Capacity.into());
+            }
+            Some(frame)
+        } else {
+            None
+        };
         // Authentication/allocation spent work under these same original bounds.
         // A result prepared before expiry is not permission to publish it late.
-        let elapsed = if Instant::now() >= hard {
-            true
-        } else {
-            let now = self.clock.sample()?.now.as_micros();
-            Instant::now() >= hard || now >= until
-        };
-        if elapsed {
-            let index = self
-                .routes
-                .iter()
-                .position(|r| r.serial == serial)
-                .ok_or(ProtocolError::Stale)?;
-            self.stop(index, true)?;
-            self.report.timeouts = self.report.timeouts.saturating_add(1);
-            return Ok(Some(PeerProgress::Activity));
+        match bounds.check(self.clock.as_ref()) {
+            Ok(_) => {}
+            Err(BoundsError::Deadline) => {
+                self.stop(route, true)?;
+                self.report.timeouts = self.report.timeouts.saturating_add(1);
+                return Ok(Some(PeerProgress::Activity));
+            }
+            Err(cause) => return Err(cause.into()),
         }
-        self.held = None;
+        let original = self.held.take().ok_or(ProtocolError::NotReady)?.original;
+        let frame = if let Some(frame) = compact {
+            frame
+        } else {
+            let mut frame = original.into_frame();
+            frame.replace_prefix(payload_offset, &prefix, capacity)?;
+            frame
+        };
         Ok(Some(PeerProgress::Reply {
-            route: serial,
-            frame: OwnedFrame::new(bytes),
+            route: route.serial,
+            frame,
         }))
     }
     fn source_progress(&mut self, progress: Progress<'id>) -> Result<(), Error> {
@@ -587,13 +551,10 @@ impl<'id> Router<'id> {
             Progress::Inbound(original) => {
                 if let Event::Result { get, duplicate, .. } = original.event() {
                     if !*duplicate
-                        && let Some(route) =
-                            self.routes.iter().find(|r| r.active && r.get == Some(*get))
+                        && let Some(route) = self.routes.by_get(*get)
+                        && self.routes.active(route).is_some()
                     {
-                        self.held = Some(Held {
-                            route: route.serial,
-                            original,
-                        });
+                        self.held = Some(Held { route, original });
                     } else {
                         self.report.rejected = self.report.rejected.saturating_add(1);
                     }
@@ -603,12 +564,8 @@ impl<'id> Router<'id> {
                 action: Action::Stop(get),
                 ..
             } => {
-                if let Some(route) = self
-                    .routes
-                    .iter_mut()
-                    .find(|r| r.get == Some(get) && !r.active)
-                {
-                    route.get = None;
+                if let Some(route) = self.routes.by_get(get) {
+                    self.routes.settle(route);
                 }
             }
             Progress::Lost {
@@ -616,11 +573,7 @@ impl<'id> Router<'id> {
                 cause,
                 retained,
             } => {
-                for route in &mut self.routes {
-                    if !route.active {
-                        route.get = None;
-                    }
-                }
+                self.routes.settle_draining();
                 self.report.losses = self.report.losses.saturating_add(1);
                 self.report.last_retirement = Some(Retirement {
                     epoch,
@@ -657,7 +610,6 @@ impl<'id> Router<'id> {
             return Poll::Pending;
         }
         let mut changed = self.expire()?;
-        self.release_canceled();
         self.poll_timers(cx)?;
         changed |= self.expire()?;
         if let Some(publisher) = &mut self.publisher {
@@ -676,16 +628,10 @@ impl<'id> Router<'id> {
         if let Some(output) = self.deliver(allowed)? {
             return Poll::Ready(Ok(output));
         }
-        if self.routes.iter().any(|r| r.get.is_some())
+        if self.routes.native_target().is_some()
             || self.publisher.as_ref().is_some_and(Publisher::needs_client)
         {
-            let hard = self
-                .routes
-                .iter()
-                .filter(|r| r.get.is_some())
-                .map(|r| r.hard)
-                .chain(self.publisher.as_ref().and_then(Publisher::native_target))
-                .min();
+            let hard = self.native_target();
             match self.client.poll_with_input(cx, hard, self.held.is_none()) {
                 Poll::Pending => {}
                 Poll::Ready(Err(cause)) => return Poll::Ready(Err(cause.into())),
@@ -693,7 +639,6 @@ impl<'id> Router<'id> {
                     self.source_progress(progress)?;
                     changed = true;
                     changed |= self.expire()?;
-                    self.release_canceled();
                     if let Some(output) = self.deliver(allowed)? {
                         return Poll::Ready(Ok(output));
                     }
@@ -723,10 +668,9 @@ impl PeerRouter for Router<'_> {
         self.poll_owner(cx, deliver).map_err(Failure::operation)
     }
     fn cancel(&mut self, serial: u64) -> Result<(), Failure> {
-        if let Some(index) = self.routes.iter().position(|r| r.serial == serial) {
-            self.stop(index, false).map_err(Failure::operation)?;
-            self.routes[index].end_pending = false;
-            self.release_canceled();
+        if let Some(route) = self.routes.by_serial(serial) {
+            self.stop(route, false).map_err(Failure::operation)?;
+            self.routes.suppress_end(route);
         }
         Ok(())
     }
@@ -745,8 +689,10 @@ impl PeerRouter for Router<'_> {
         {
             self.remember(Error::Publication(cause));
         }
-        for i in 0..self.routes.len() {
-            if let Err(cause) = self.stop(i, true) {
+        for i in 0..self.routes.extent() {
+            if let Some(route) = self.routes.active_at(i)
+                && let Err(cause) = self.stop(route, true)
+            {
                 self.remember(cause);
             }
         }
@@ -758,7 +704,7 @@ impl PeerRouter for Router<'_> {
             PeerShutdown::Immediate
         } else if self.pending_error.is_some()
             || self.held.is_some()
-            || self.routes.iter().any(|r| r.get.is_some())
+            || self.routes.native_target().is_some()
             || self.client.snapshot().attempts != 0
             || self.publisher.as_ref().is_some_and(|p| !p.quiesced())
         {

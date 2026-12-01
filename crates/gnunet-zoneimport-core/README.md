@@ -3,10 +3,8 @@
 This crate supplies bounded DNS-to-NAMESTORE scheduling and public DNS record
 conversion. The default `no_std` profile exposes coordinate/policy types and the
 allocation-free converter. The explicit `alloc` feature adds `Core` with bounded
-fallible metadata pools. Initial name/zone reservations are at most 1024/64
-rows; inserting a row grows its pool fallibly within the configured hard cap. Reservation precedes string-byte accounting and row insertion, so failed growth
-does not spend the name-byte quota or create a partial row. The job pool remains
-fixed. It has no OS, executor, socket, IDENTITY client,
+name, zone and job storage. Name and zone rows grow on demand within their
+independent limits; the job pool is fixed. The core has no OS, executor, socket, IDENTITY client,
 NAMESTORE client, storage worker, secret-key or facade dependency.
 
 ## Public interface
@@ -14,11 +12,11 @@ NAMESTORE client, storage worker, secret-key or facade dependency.
 Internal `BTreeMap` indexes provide logarithmic name/zone deduplication and
 exact cache-name lookup. Rows and their index keys share the same `Arc<str>`;
 the name-byte quota counts each retained string once. Cache lookup constructs
-only a bounded stack FQDN, with unrelated/non-DNS labels remaining non-matches. Fallible quota/String/row reservation is completed before committing indexes,
-rows or byte counts. `Arc` and standard B-tree node allocations retain Rust
-`alloc`'s global OOM boundary; this is not a claim that every allocation failure
-can be returned or cancelled. There are no new dependencies or public capacity
-APIs, and row/name-byte hard caps remain independent of input reserve hints.
+only a bounded stack FQDN, with unrelated and non-DNS labels remaining non-matches.
+Already lowercase input is borrowed. Suffix discovery walks slices of the
+canonical name without temporary heap storage. Row reservation and quota checks
+precede index, row and byte-accounting updates. `Arc` and standard B-tree node
+allocations retain Rust's global out-of-memory behavior.
 
 The caller supplies initial EGO observations, their public keys and the
 inventory END, then adds canonical IDNA ASCII FQDNs and seals input

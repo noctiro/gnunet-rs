@@ -5,12 +5,12 @@ use std::{
     error::Error,
     future::poll_fn,
     io::{self, Write},
-    net::SocketAddr,
     process::ExitCode,
     sync::Arc,
     task::{Context, Poll},
 };
 
+mod lifecycle_output;
 mod network;
 mod options;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
@@ -22,7 +22,7 @@ use options::Options;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const USAGE: &str = "Usage: gnunet-node --state-directory PATH --ipc-directory PATH \
-[--config FILE] [--bootstrap-data-directory PATH] [--system-dns | [--dns-server ADDR]...] \
+[--config FILE] [--bootstrap-data-directory PATH] [--system-dns | --no-dns | --dns-server ADDR ...] \
 [--nat-helpers-directory PATH] \
 [--startup-timeout-ms N] [--drain-timeout-ms N] \
 (--outbound-tcp | (--tcp-bind ADDR | --tcp-dual-stack PORT) --udp4-bind ADDR [--udp6-bind ADDR])";
@@ -47,7 +47,16 @@ fn run() -> Result<()> {
         Some("--systemd") => {
             let options = Options::parse(argv)?;
             let notify = systemd::Notify::from_environment()?;
-            run_signalled(options, |_| notify.ready(), || notify.stopping())?;
+            let exit = run_signalled(
+                options,
+                |ready| {
+                    notify.ready()?;
+                    let _reported = lifecycle_output::write(lifecycle_output::ReadyLine(ready));
+                    Ok(())
+                },
+                || notify.stopping(),
+            )?;
+            let _reported = lifecycle_output::write(lifecycle_output::stopped(&exit));
             return Ok(());
         }
         #[cfg(windows)]
@@ -62,6 +71,10 @@ fn run() -> Result<()> {
                 Some("-h" | "--help")
             ) {
                 writeln!(output, "{USAGE}")?;
+                writeln!(
+                    output,
+                    "  Resolver: default to system DNS where supported; --no-dns disables upstream lookups"
+                )?;
                 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
                 writeln!(
                     output,
@@ -85,13 +98,12 @@ fn run() -> Result<()> {
         _ => {}
     }
     let options = Options::parse(first.into_iter().chain(argv))?;
-    let exit = run_signalled(options, write_ready, || Ok(()))?;
-    let mut output = io::stdout().lock();
-    match exit {
-        Exit::BeforeReady => writeln!(output, "STOPPED before-ready")?,
-        Exit::AfterReady(_) => writeln!(output, "STOPPED")?,
-    }
-    output.flush()?;
+    let exit = run_signalled(
+        options,
+        |ready| lifecycle_output::write(lifecycle_output::ReadyLine(ready)),
+        || Ok(()),
+    )?;
+    lifecycle_output::write(lifecycle_output::stopped(&exit))?;
     Ok(())
 }
 
@@ -159,44 +171,6 @@ async fn run_node(
             Err(error.into())
         }
     }
-}
-
-fn write_ready(ready: &Ready) -> io::Result<()> {
-    let mut output = io::stdout().lock();
-    write!(output, "READY ")?;
-    for byte in ready.peer {
-        write!(output, "{byte:02x}")?;
-    }
-    write_endpoints(&mut output, "tcp", &ready.tcp_addresses)?;
-    write_endpoints(&mut output, "udp", &ready.udp_addresses)?;
-    if let Some(address) = ready.quic_address {
-        write!(output, " quic={address}")?;
-    }
-    if let Some(address) = ready.http3_address {
-        write!(output, " http3={address}")?;
-    }
-    if let Some(mtu) = ready.unix_mtu {
-        write!(output, " unix_mtu={mtu}")?;
-    }
-    writeln!(output)?;
-    output.flush()
-}
-
-fn write_endpoints(
-    output: &mut impl Write,
-    owner: &str,
-    endpoints: &[SocketAddr],
-) -> io::Result<()> {
-    write!(output, " {owner}=")?;
-    if let Some((first, others)) = endpoints.split_first() {
-        write!(output, "{first}")?;
-        for address in others {
-            write!(output, ",{address}")?;
-        }
-    } else {
-        write!(output, "none")?;
-    }
-    Ok(())
 }
 
 fn main() -> ExitCode {

@@ -1,6 +1,7 @@
 //! Bounded logical-clock subscriptions, for scheduler/broker revision wakeups.
 //! No detached task, OS clock mutation or hidden timer is created by this owner.
 use crate::clock::{Advanced, Clock, Start, Ticket};
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_types::{AbsoluteTime, Error};
 use std::{
     sync::{Arc, Mutex},
@@ -42,15 +43,24 @@ pub struct Sample {
     /// Incremented on every effective logical adjustment.
     pub revision: u64,
 }
-struct Watch {
-    generation: u64,
-    waker: Option<Waker>,
-}
 struct State {
     clock: Clock,
     revision: u64,
-    generation: u64,
-    slots: Vec<Option<Watch>>,
+    slots: PackedSlots<Option<Waker>>,
+    armed: usize,
+}
+impl State {
+    fn take_wakes(&mut self) -> Result<Vec<Waker>, Error> {
+        let mut wakes = Vec::new();
+        if self.armed != 0 {
+            wakes
+                .try_reserve_exact(self.armed)
+                .map_err(|_| Error::Capacity)?;
+            wakes.extend(self.slots.values_mut().filter_map(Option::take));
+            self.armed = 0;
+        }
+        Ok(wakes)
+    }
 }
 struct Inner {
     state: Mutex<State>,
@@ -66,25 +76,20 @@ pub struct SharedClock {
 /// each independently polled driver or timer. Arc-cloning cannot fork a waiter.
 pub struct Subscription {
     inner: Arc<Inner>,
-    slot: usize,
-    generation: u64,
+    // Only this non-Clone lease can release the slot.
+    slot: PackedSlot,
 }
 impl SharedClock {
-    /// Allocate caller-selected listener metadata. A zero-listener clock remains
-    /// usable but cannot silently pretend to subscribe a driver.
+    /// Set the listener limit. Metadata is allocated as subscriptions are admitted.
     pub fn new(max_listeners: usize, wall: Arc<dyn WallClock>) -> Result<Self, Error> {
-        let mut slots = Vec::new();
-        slots
-            .try_reserve_exact(max_listeners)
-            .map_err(|_| Error::Capacity)?;
-        slots.resize_with(max_listeners, || None);
+        let slots = PackedSlots::new(max_listeners)?;
         Ok(Self {
             inner: Arc::new(Inner {
                 state: Mutex::new(State {
                     clock: Clock::new()?,
                     revision: 0,
-                    generation: 0,
                     slots,
+                    armed: 0,
                 }),
                 wall,
             }),
@@ -97,21 +102,14 @@ impl SharedClock {
     /// Reserve one original listener slot before a driver is constructed.
     pub fn subscribe(&self) -> Result<Subscription, Error> {
         let mut state = self.inner.state.lock().map_err(|_| Error::Io)?;
+        state.slots.reserve_slot()?;
         let slot = state
             .slots
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
-        let generation = state.generation.checked_add(1).ok_or(Error::Overflow)?;
-        state.slots[slot] = Some(Watch {
-            generation,
-            waker: None,
-        });
-        state.generation = generation;
+            .insert_reserved(None)
+            .map_err(|rejected| rejected.reason)?;
         Ok(Subscription {
             inner: Arc::clone(&self.inner),
             slot,
-            generation,
         })
     }
     /// Copy current logical value/revision after sampling the underlying wall clock.
@@ -136,10 +134,9 @@ impl SharedClock {
             return Ok(());
         }
         let revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
-        let mut wakes = reserve_wakes(&state)?;
+        let wakes = state.take_wakes()?;
         state.clock.set_offset(value);
         state.revision = revision;
-        take_wakes(&mut state, &mut wakes);
         drop(state);
         wake(wakes);
         Ok(())
@@ -248,13 +245,14 @@ impl SharedClock {
         } else {
             state.revision
         };
-        let mut wakes = reserve_wakes(&state)?;
+        let wakes = if changed {
+            state.take_wakes()?
+        } else {
+            Vec::new()
+        };
         let delta = state.clock.settings().1;
         let advanced = state.clock.commit_tick(plan);
         state.revision = revision;
-        if changed {
-            take_wakes(&mut state, &mut wakes);
-        }
         drop(state);
         wake(wakes);
         speedup_notice(
@@ -315,15 +313,7 @@ impl SharedClock {
     }
     /// Observe finite listener credits for a host's resource diagnostics.
     pub fn listeners(&self) -> Result<usize, Error> {
-        Ok(self
-            .inner
-            .state
-            .lock()
-            .map_err(|_| Error::Io)?
-            .slots
-            .iter()
-            .flatten()
-            .count())
+        Ok(self.inner.state.lock().map_err(|_| Error::Io)?.slots.len())
     }
 }
 fn speedup_notice(
@@ -361,20 +351,6 @@ fn speedup_notice(
         arguments,
     });
 }
-fn reserve_wakes(state: &State) -> Result<Vec<Waker>, Error> {
-    let mut wakes = Vec::new();
-    wakes
-        .try_reserve_exact(state.slots.len())
-        .map_err(|_| Error::Capacity)?;
-    Ok(wakes)
-}
-fn take_wakes(state: &mut State, wakes: &mut Vec<Waker>) {
-    for slot in state.slots.iter_mut().flatten() {
-        if let Some(waker) = slot.waker.take() {
-            wakes.push(waker);
-        }
-    }
-}
 fn wake(wakes: Vec<Waker>) {
     for waker in wakes {
         waker.wake();
@@ -400,28 +376,36 @@ impl Subscription {
         cx: &mut Context<'_>,
         observed_revision: u64,
     ) -> Poll<Result<Sample, Error>> {
-        let next = cx.waker().clone();
-        let mut state = match self.inner.state.lock() {
-            Ok(state) => state,
-            Err(_) => return Poll::Ready(Err(Error::Io)),
-        };
-        let Some(slot) = state
-            .slots
-            .get_mut(self.slot)
-            .and_then(Option::as_mut)
-            .filter(|slot| slot.generation == self.generation)
-        else {
-            return Poll::Ready(Err(Error::StaleGeneration));
-        };
-        let old = slot.waker.replace(next);
-        let changed = state.revision != observed_revision;
-        drop(state);
-        drop(old);
-        if changed {
+        if self.register(cx.waker(), observed_revision)? {
             Poll::Ready(self.sample())
         } else {
             Poll::Pending
         }
+    }
+
+    fn register(&self, waker: &Waker, observed_revision: u64) -> Result<bool, Error> {
+        let state = self.inner.state.lock().map_err(|_| Error::Io)?;
+        let slot = state.slots.get(self.slot).ok_or(Error::StaleGeneration)?;
+        if slot.as_ref().is_some_and(|old| old.will_wake(waker)) {
+            return Ok(state.revision != observed_revision);
+        }
+        // A custom Waker may run user code on clone or drop. A revision that
+        // arrives while cloning is detected under the second lock.
+        drop(state);
+        let next = waker.clone();
+        let mut state = self.inner.state.lock().map_err(|_| Error::Io)?;
+        let old = state
+            .slots
+            .get_mut(self.slot)
+            .ok_or(Error::StaleGeneration)?
+            .replace(next);
+        if old.is_none() {
+            state.armed += 1;
+        }
+        let changed = state.revision != observed_revision;
+        drop(state);
+        drop(old);
+        Ok(changed)
     }
 }
 impl Drop for Subscription {
@@ -431,16 +415,12 @@ impl Drop for Subscription {
                 Ok(state) => state,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if state
+            let old = state
                 .slots
-                .get(self.slot)
-                .and_then(Option::as_ref)
-                .is_some_and(|slot| slot.generation == self.generation)
-            {
-                state.slots[self.slot].take()
-            } else {
-                None
-            }
+                .remove_retaining_initial_capacity(self.slot)
+                .flatten();
+            state.armed -= usize::from(old.is_some());
+            old
         };
         drop(old);
     }

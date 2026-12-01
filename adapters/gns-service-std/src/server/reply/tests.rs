@@ -1,12 +1,10 @@
 //! Reply preparation, backpressure and exact FIFO transfer regressions.
 use super::*;
-use crate::server::PeerId;
+use crate::server::{Limits, PeerId};
 use gnunet_gns::Origin;
 use gnunet_gnsrecord::{RecordFlags, RecordType};
-use gnunet_service_runtime::{
-    connection::Connection,
-    framing::{Accounting, Budget, Limits},
-};
+use gnunet_resources::PackedSlot;
+use gnunet_service_runtime::{connection::Connection, framing::Budget};
 use std::{
     future::poll_fn,
     io::{Read, Result as IoResult},
@@ -51,61 +49,59 @@ fn blocked_output_retains_result_and_transfers_it_exactly_once()
         .build()?;
     runtime.block_on(async {
         let (connection, mut remote) = connection()?;
-        let mut io = Framed::new(
+        let owner = 1;
+        let mut peer = Peer::new(
+            PeerId {
+                owner: &owner,
+                serial: 1,
+                slot: PackedSlot::from_offset(0).ok_or(Fault::Capacity)?,
+            },
             connection,
             Limits {
-                frame_bytes: 65535,
-                ordinary: Budget {
+                output: Budget {
                     frames: 1,
                     bytes: 128,
                 },
-                reserved: Budget::default(),
-                accounting: Accounting::Retained,
-                io_slice_bytes: 65535,
+                ..Limits::default()
             },
         )?;
-        let owner = 1;
         let origin = Reply {
-            peer: PeerId {
-                owner: &owner,
-                serial: 1,
-            },
             wire: gns::WireId([9, 8, 7, 6]),
-            serial: 2,
             hard: Instant::now() + Duration::from_secs(2),
+            call: None,
         };
-        let placeholder = vec![0, 12, 1, 245, 0, 0, 0, 0, 0, 0, 0, 0];
-        io.enqueue_owned(OwnedFrame::new(placeholder), origin, Class::Ordinary)
-            .map_err(|rejected| rejected.reason)?;
+        assert!(peer.try_queue(origin, gns::RESULT_HEADER_LEN, |out| {
+            gns::encode_result(gns::WireId([0; 4]), &[], out)
+        })?);
         let mut state = CallState::Ready(ReplyPlan::new(Ok(vec![address()])));
         let CallState::Ready(plan) = &state else {
             return Err(Fault::Conflict.into());
         };
         let original = plan.records[0].data.as_ptr();
         for _ in 0..32 {
-            assert!(state.try_queue(&mut io, origin)?.is_none());
+            assert!(state.try_queue(&mut peer, origin)?.is_none());
             let CallState::Ready(plan) = &state else {
                 return Err(Fault::Conflict.into());
             };
             assert_eq!(plan.records[0].data.as_ptr(), original);
             assert_eq!(plan.encoded_len, 44);
-            assert_eq!(io.queued_frames(), 1);
-            assert_eq!(io.remaining_bytes(), 12);
+            assert_eq!(peer.io.queued_frames(), 1);
+            assert_eq!(peer.io.remaining_bytes(), 12);
         }
-        assert!(poll_fn(|cx| io.poll_write(cx)).await?.complete);
+        assert!(poll_fn(|cx| peer.poll_output(cx)).await?.complete);
         let mut discarded = [0; 12];
         remote.read_exact(&mut discarded)?;
-        let queued = state.try_queue(&mut io, origin)?.ok_or(Fault::NotReady)?;
+        let queued = state.try_queue(&mut peer, origin)?.ok_or(Fault::NotReady)?;
         assert_eq!(queued.records, 1);
         assert_eq!(queued.failure, None);
         assert!(matches!(state, CallState::Queued));
-        assert!(state.try_queue(&mut io, origin)?.is_none());
+        assert!(state.try_queue(&mut peer, origin)?.is_none());
         assert_eq!(
-            io.queued_frames(),
+            peer.io.queued_frames(),
             1,
             "repeated polls cannot enqueue another reply"
         );
-        assert!(poll_fn(|cx| io.poll_write(cx)).await?.complete);
+        assert!(poll_fn(|cx| peer.poll_output(cx)).await?.complete);
         let mut received = [0; 44];
         remote.read_exact(&mut received)?;
         let expected = [

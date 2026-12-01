@@ -1,23 +1,23 @@
 //! Original byte cursors and independent TCP half-close propagation.
-use super::{Chunk, TcpRelay};
+use super::{ApplicationWrite, Chunk, TcpRelay};
 use gnunet_native::dns_proxy::TcpRead;
 use std::{
     io,
+    num::NonZeroUsize,
     task::{Context, Poll},
 };
-use tokio::{io::ReadBuf, time::Instant};
+use tokio::time::Instant;
 
 impl TcpRelay {
     pub(super) fn step(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
         if self.closing {
             let _open = self.flow.poll_open(cx);
             let _read = self.flow.poll_read(cx);
-            if let Poll::Ready(Some(Ok(()))) = self.flow.poll_write(cx) {
-                self.report.late_application_write_accepted = true;
-                self.report.upstream_to_application = self
-                    .report
-                    .upstream_to_application
-                    .saturating_add(self.to_flow_len as u64);
+            if let Poll::Ready(Some(result)) = self.flow.poll_write(cx)
+                && let Some(write) = self.application_write.take()
+                && result.is_ok()
+            {
+                self.record_application_write(write, true);
             }
             if !self.flow_retired
                 && let Poll::Ready(retirement) = self.flow.poll_retirement(cx)
@@ -62,23 +62,14 @@ impl TcpRelay {
             return Ok(false);
         }
         // Completion polling always precedes new work and deadline refusal.
-        if self.writing_flow
+        if let Some(write) = self.application_write
             && let Poll::Ready(Some(result)) = self.flow.poll_write(cx)
         {
-            self.writing_flow = false;
-            let expired = self
-                .write_until
-                .take()
-                .is_some_and(|until| Instant::now() >= until);
+            self.application_write = None;
+            let expired = Instant::now() >= write.until;
             result?;
-            self.report.upstream_to_application = self
-                .report
-                .upstream_to_application
-                .saturating_add(self.to_flow_len as u64);
-            self.to_flow.fill(0);
-            self.to_flow_len = 0;
+            self.record_application_write(write, expired);
             if expired {
-                self.report.late_application_write_accepted = true;
                 return Err(timeout("native TCP write completed after deadline"));
             }
             self.activity();
@@ -86,7 +77,9 @@ impl TcpRelay {
         }
         let now = Instant::now();
         if now >= self.idle_until
-            || self.write_until.is_some_and(|until| now >= until)
+            || self
+                .application_write
+                .is_some_and(|write| now >= write.until)
             || self.shutdown_until.is_some_and(|until| now >= until)
             || self
                 .from_flow
@@ -98,7 +91,7 @@ impl TcpRelay {
         if self.report.application_eof
             && self.report.upstream_eof
             && self.upstream_half_closed
-            && !self.writing_flow
+            && self.application_write.is_none()
             && self.from_flow.is_none()
         {
             self.close();
@@ -189,28 +182,42 @@ impl TcpRelay {
         }
     }
     fn upstream_to_application(&mut self, cx: &mut Context<'_>) -> io::Result<bool> {
-        if self.writing_flow || self.report.upstream_eof {
+        if self.application_write.is_some() || self.report.upstream_eof {
             return Ok(false);
         }
-        let stream = &mut self.upstream;
-        let mut buffer = ReadBuf::new(&mut self.to_flow);
-        match stream.poll_read(cx, &mut buffer) {
-            Poll::Pending => Ok(false),
-            Poll::Ready(Err(error)) => Err(error),
-            Poll::Ready(Ok(())) => {
-                self.to_flow_len = buffer.filled().len();
-                if self.to_flow_len == 0 {
-                    self.report.upstream_eof = true;
-                    self.flow.close_write();
-                } else {
-                    self.flow.begin_write(&self.to_flow[..self.to_flow_len])?;
-                    self.writing_flow = true;
-                    self.write_until = Some(Instant::now() + self.limits.write_timeout);
-                }
-                self.activity();
-                Ok(true)
-            }
+        let flow = &mut self.flow;
+        let write_timeout = self.limits.write_timeout;
+        let result = self
+            .upstream
+            .poll_chunk(cx, self.limits.buffer_bytes, |chunk| {
+                let Some(bytes) = NonZeroUsize::new(chunk.len()) else {
+                    return Ok(None);
+                };
+                // The native write owns its copy before returning from admission.
+                flow.begin_write(chunk)?;
+                Ok(Some(ApplicationWrite {
+                    bytes,
+                    until: Instant::now() + write_timeout,
+                }))
+            });
+        let Poll::Ready(write) = result else {
+            return Ok(false);
+        };
+        if let Some(write) = write? {
+            self.application_write = Some(write);
+        } else {
+            self.report.upstream_eof = true;
+            self.flow.close_write();
         }
+        self.activity();
+        Ok(true)
+    }
+    fn record_application_write(&mut self, write: ApplicationWrite, late: bool) {
+        self.report.upstream_to_application = self
+            .report
+            .upstream_to_application
+            .saturating_add(write.bytes.get() as u64);
+        self.report.late_application_write_accepted |= late;
     }
 }
 fn timeout(message: &'static str) -> io::Error {

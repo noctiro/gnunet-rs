@@ -27,22 +27,21 @@ zero lengths, interior NUL ambiguities and C out-of-bounds cases are rejected. C
 whole-write, preparation, and worker admission are never persistence receipts.
 
 `SecretKey` owns zeroizing fixed storage, has redacted Debug, and provides no
-ordinary Clone, Hash, equality, or implicit raw export. Sensitive copies for a
-new snapshot are explicit; equality uses the existing constant-time primitive. Production generation consumes the caller's entropy port and applies the official
+ordinary Clone, Hash, equality, or implicit raw export. Creating a separate key
+owner is explicit; equality uses the constant-time primitive. Production
+generation consumes the caller's entropy port and applies the official
 ECDSA clamping or unclamped EdDSA seed rule. Public derivation uses existing pure
 cryptographic primitives. The anonymous EdDSA seed is the official published
 constant (little-endian1); it does not import a private file. A borrowed wire view
 cannot erase its owner's frame: native owners must use zeroizing receive/transmit
 storage and omit raw frames and keys from diagnostics.
 
-With the explicit `alloc` feature, `Core` owns one immutable committed snapshot
-and at most one staged mutation. `Snapshot::clone` only retains an Rc reference;
-it never duplicates key storage. Preparing a complete after-image copies secrets
-only into separately zeroizing owners. All live historical snapshots share one
-aggregate byte budget, including vector capacities, names and fixed key owners. The limit covers accounted snapshot allocations, not allocator metadata or public
-normalization scratch. Native owners separately bound peer/output cursor counts. Name normalization scratch is bounded by configured maximum name bytes. Vec
-admission is fallible; as with the rest of this workspace, small Rc control-block
-allocation follows the process allocator's out-of-memory policy.
+With the `alloc` feature, `Core` owns one immutable committed snapshot and at
+most one staged mutation. A new revision reserves an ordered index and shares
+unchanged ego rows with earlier revisions. Each row owns its name and one
+zeroizing key; it releases them when the last revision containing it is dropped.
+The snapshot budget counts each live index and each distinct row once.
+Normalization scratch and native output cursors have separate bounds.
 
 The `fixed` feature provides a caller-owned `Inventory<R, N>` and
 `NameScratch<N>` without a heap. Preparing a mutation keeps the committed

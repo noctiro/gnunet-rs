@@ -143,6 +143,68 @@ fn shared_import_checks_original_urls_before_durable_multiple_store()
 }
 
 #[test]
+fn import_limits_apply_to_the_complete_file_and_to_decoded_addresses()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = Temporary::new()?;
+    let original = url(900, false)?;
+    let maximum = usize::from(u16::MAX);
+    let mut padded = original.clone();
+    padded.push(0);
+    padded.resize(maximum, b'!');
+    fs::write(root.0.join("exact"), &padded)?;
+    padded.push(b'!');
+    fs::write(root.0.join("oversized"), &padded)?;
+
+    let bare = original
+        .split(|byte| *byte == b'?')
+        .next()
+        .ok_or("missing HELLO metadata")?;
+    let mut many_addresses = bare.to_vec();
+    for index in 0..8192 {
+        use std::io::Write as _;
+        let sep = if index == 0 { '?' } else { '&' };
+        write!(many_addresses, "{sep}x={index}")?;
+    }
+    assert!(many_addresses.len() < maximum);
+    fs::write(root.0.join("address-budget"), many_addresses)?;
+
+    let directory = Directory::new(root.0.clone(), 3)?;
+    let mut import = Import::open(
+        Some(&directory),
+        SignatureProfile::Gnunet029,
+        AbsoluteTime::from_micros(100),
+    )?;
+    let mut included = 0;
+    let mut oversized = 0;
+    let mut over_budget = 0;
+    for event in import.by_ref() {
+        match event? {
+            Event::Included(value) => {
+                assert!(value.path().ends_with("exact"));
+                let expiry = gnunet_hello::message_expiration(value.record().value)?;
+                assert_eq!(expiry.as_micros(), 900);
+                included += 1;
+            }
+            Event::Skipped {
+                path,
+                reason: SkipReason::Oversized,
+            } => {
+                assert!(path.ends_with("oversized"));
+                oversized += 1;
+            }
+            Event::Skipped { path, reason } => {
+                assert!(path.ends_with("address-budget"));
+                assert_eq!(reason, SkipReason::Invalid(Error::Capacity));
+                over_budget += 1;
+            }
+        }
+    }
+    assert_eq!((included, oversized, over_budget), (1, 1, 1));
+    assert!(import.next().is_none());
+    Ok(())
+}
+
+#[test]
 fn optional_configuration_and_traversal_are_finite() -> Result<(), Box<dyn std::error::Error>> {
     let root = Temporary::new()?;
     let resources = root.0.join("sdk-resources");

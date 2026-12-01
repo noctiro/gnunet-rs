@@ -15,11 +15,29 @@ impl Engine {
         signer: &mut impl Signer,
         entropy: &mut impl Entropy,
     ) -> Result<Option<ReceiveOutcome>, Error> {
+        self.receive_maintenance_from_at(owner, bytes.into(), times, signer, entropy)
+    }
+
+    /// Offer owned receive storage on the same bounded maintenance path.
+    /// A deferred original keeps its bytes and source on the native stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns time, role, framing or resource errors from maintenance dispatch.
+    pub fn receive_maintenance_from_at(
+        &mut self,
+        owner: &ClientId,
+        frame: FrameInput<'_>,
+        times: Times,
+        signer: &mut impl Signer,
+        entropy: &mut impl Entropy,
+    ) -> Result<Option<ReceiveOutcome>, Error> {
         self.validate_times(times)?;
         let client = self.client(owner)?;
         if self.clients[client].role != Role::Communicator {
             return Ok(None);
         }
+        let bytes = frame.bytes();
         let kind = Frame::decode(bytes)?.header().message_type().value();
         if !matches!(
             kind,
@@ -41,7 +59,7 @@ impl Engine {
         }
         self.receive_inner(
             owner,
-            bytes,
+            frame,
             times,
             signer,
             entropy,
@@ -64,18 +82,18 @@ impl Engine {
         if self.clients[client].role != Role::Communicator {
             return Ok(None);
         }
-        self.check_native_input(&input, times)?;
-        let request = communicator::Request::decode(input.bytes)?;
+        let request = self.check_native_input(&input, times)?;
         if !self.maintenance_fits(input.owner, request, times)? {
             return Ok(None);
         }
+        let original = input.origin();
         self.receive_inner(
             input.owner,
-            input.bytes,
+            input.frame,
             times,
             signer,
             entropy,
-            ReceiveMode::Maintenance(Some(input)),
+            ReceiveMode::Maintenance(Some(original)),
         )
         .map(Some)
     }
@@ -92,12 +110,11 @@ impl Engine {
             }
             communicator::Request::QueueSetup { queue, .. } => {
                 if self.routes.len() == self.limits.queues
-                    || self.routes.iter().any(|q| {
-                        q.owner == *owner
-                            && q.description.peer == queue.peer
-                            && q.description.id == queue.id
-                    })
-                    || (!self.peers.iter().any(|p| p.id == queue.peer)
+                    || self
+                        .routes
+                        .queue_index(owner, queue.peer, queue.id)
+                        .is_some()
+                    || (self.peers.position(queue.peer).is_none()
                         && self.peers.len() == self.limits.peers)
                     || (queue.mtu >= 48 && queue.length > 0 && !self.control_room(48))
                 {
@@ -115,12 +132,8 @@ impl Engine {
                 message_id,
                 status,
             } if status != 1
-                && self.attempts.iter().any(|a| {
-                    a.owner == *owner
-                        && a.peer == peer
-                        && a.queue == queue
-                        && a.message_id == message_id
-                        && !a.retired
+                && self.callbacks.active(message_id).is_some_and(|a| {
+                    a.key.matches_queue(&self.peers, owner, peer, queue) && !a.retired
                 }) =>
             {
                 (
@@ -202,26 +215,20 @@ impl Engine {
         queue: u32,
         now: u64,
     ) -> Result<usize, Error> {
-        let remaining = |q: &Route| {
-            q.description.peer == peer && !(q.owner == *owner && q.description.id == queue)
+        let Some(slot) = self.peers.position(peer) else {
+            return Ok(0);
         };
-        let virtual_live = self.dv_bridge.has_peer(peer, now);
-        let routes = virtual_live || self.routes.iter().any(remaining);
-        let live = virtual_live
-            || self
-                .routes
-                .iter()
-                .any(|q| remaining(q) && q.valid_until > now);
-        self.refresh_outputs(peer, routes, live)
-    }
-
-    // Liveness expiry revokes route authority before this check. Keep the CORE
-    // notification and existing FC/credit debts together until they all fit.
-    pub(super) fn refresh_fits(&self, peer: PeerId) -> Result<bool, Error> {
-        let virtual_live = self.dv_bridge.has_peer(peer, self.last_monotonic);
-        let routes = virtual_live || self.routes.iter().any(|q| q.description.peer == peer);
-        let live = self.payload_route_live(peer, self.last_monotonic);
-        Ok(self.output_room(self.refresh_outputs(peer, routes, live)?))
+        let paths = if self.peers[slot].virtual_mtu(now).is_some() {
+            PathState::Reachable
+        } else {
+            PathState::direct(
+                self.routes
+                    .for_peer(peer)
+                    .filter(|q| !(q.owner == *owner && q.description.id == queue)),
+                now,
+            )
+        };
+        self.refresh_outputs(slot, paths)
     }
 }
 

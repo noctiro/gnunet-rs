@@ -4,11 +4,11 @@ use gnunet_client_host::EndpointSource;
 use gnunet_core_client_host as core;
 use gnunet_peerstore_client_host as ps;
 use gnunet_pils_host::client as pils;
+use gnunet_resources::try_reserve_bounded;
 use gnunet_service_runtime::clock::{ClockSubscription, Deadline, RuntimeClock};
-use gnunet_topology::{Control, Engine, Gossip, Node, VerifiedFrame};
+use gnunet_topology::{Control, Engine, Gossip, Node};
 use gnunet_types::Error as Fault;
 use std::{
-    collections::VecDeque,
     future::{Future, poll_fn},
     io,
     pin::Pin,
@@ -264,12 +264,6 @@ struct Link<'id> {
     peer: core::Peer<'id>,
     node: Node,
 }
-struct Incoming<'id> {
-    bytes: Vec<u8>,
-    epoch: core::ConnectionEpoch<'id>,
-    sender: [u8; 32],
-    bound: Bound,
-}
 /// Real caller-driven composition; exactly zero background tasks/threads.
 pub struct Runtime<'id> {
     statistics: Statistics,
@@ -290,8 +284,6 @@ pub struct Runtime<'id> {
     source_at: Instant,
     links: Vec<Link<'id>>,
     sends: Vec<Sending<'id>>,
-    incoming: VecDeque<Incoming<'id>>,
-    scratch: Vec<u8>,
     turn: u8,
     ready: Option<Instant>,
     core_local: Option<[u8; 32]>,
@@ -365,18 +357,6 @@ impl<'id> Runtime<'id> {
         )?;
         let peerstore = peerstore::Port::new(instances.peerstore, instances.monitor, pss, limits)?;
         let app = application::Application::new(ts, limits.io_slice)?;
-        let mut links = Vec::new();
-        links
-            .try_reserve_exact(limits.core.peers)
-            .map_err(|_| Fault::Capacity)?;
-        let mut sends = Vec::new();
-        sends
-            .try_reserve_exact(limits.core.peers)
-            .map_err(|_| Fault::Capacity)?;
-        let mut incoming = VecDeque::new();
-        incoming
-            .try_reserve_exact(limits.incoming)
-            .map_err(|_| Fault::Capacity)?;
         let tick = Instant::now()
             .checked_add(limits.tick)
             .ok_or(Fault::Overflow)?;
@@ -400,10 +380,8 @@ impl<'id> Runtime<'id> {
             tick,
             intent,
             source_at,
-            links,
-            sends,
-            incoming,
-            scratch: alloc(limits.hello.maximum_address_bytes)?,
+            links: Vec::new(),
+            sends: Vec::new(),
             turn: 0,
             ready: None,
             core_local: None,
@@ -578,40 +556,8 @@ impl<'id> Runtime<'id> {
         {
             return Ok(true);
         }
-        if self.peerstore.idle()
-            && let Some(input) = self.incoming.pop_front()
-        {
-            if now < input.bound.until && Instant::now() < input.bound.hard {
-                let frame = match VerifiedFrame::verify(
-                    &input.bytes,
-                    &mut self.scratch,
-                    self.limits.hello,
-                    self.limits.profile,
-                    now,
-                ) {
-                    Ok(frame) => frame,
-                    Err(_) => return Ok(true),
-                };
-                let peer = *frame.verified().hello().peer().as_bytes();
-                let expiry = frame.verified().hello().expiration().as_micros();
-                if expiry <= now {
-                    return Ok(true);
-                }
-                match self.peerstore.start(input, peer, expiry) {
-                    Ok(()) => return Ok(true),
-                    Err(rejected) => match *rejected {
-                        (
-                            Error::Native(gnunet_client_host::ConnectError::Protocol(
-                                Fault::WouldBlock | Fault::Capacity | Fault::NotReady,
-                            )),
-                            input,
-                        ) => self.incoming.push_front(input),
-                        (e, _) => return Err(e),
-                    },
-                }
-            } else {
-                return Ok(true);
-            }
+        if self.peerstore.admit_incoming(now)? {
+            return Ok(true);
         }
         if self.app.ready()
             && let Some(control) = self.engine.control(now)?
@@ -640,6 +586,8 @@ impl<'id> Runtime<'id> {
                 .core
                 .request_available(target, advert.bytes.len(), advert.bytes.len())?
             {
+                try_reserve_bounded(&mut self.sends, self.limits.core.peers, 1)?;
+                let epoch = self.core.epoch().ok_or(Fault::Stale)?;
                 let message = core::Message::copy_from(advert.bytes)?;
                 let target_bound = bound(now, self.limits.operation)?;
                 let id = self
@@ -651,7 +599,7 @@ impl<'id> Runtime<'id> {
                 self.engine.gossip_queued(&job)?;
                 self.sends.push(Sending {
                     id,
-                    epoch: self.core.epoch().ok_or(Fault::Stale)?,
+                    epoch,
                     peer: target,
                     job: job.clone(),
                     bound: target_bound,
@@ -699,16 +647,21 @@ impl<'id> Runtime<'id> {
                 event: core::Inbound::Connected(peer),
                 ..
             } => {
-                if Some(peer.identity().0) != self.core_local {
-                    if self.links.len() == self.limits.core.peers {
+                let identity = peer.identity().0;
+                if Some(identity) != self.core_local {
+                    if let Some(link) = self
+                        .links
+                        .iter_mut()
+                        .find(|link| link.peer.identity().0 == identity)
+                    {
+                        link.node = self.engine.connected(identity, now)?;
+                        link.peer = peer;
+                    } else if self.links.len() == self.limits.core.peers {
                         observe(Event::Capacity("CORE peer rows"))
                     } else {
-                        let node = self.engine.connected(peer.identity().0, now)?;
-                        if let Some(link) = self.links.iter_mut().find(|l| l.node == node) {
-                            link.peer = peer
-                        } else {
-                            self.links.push(Link { peer, node });
-                        }
+                        try_reserve_bounded(&mut self.links, self.limits.core.peers, 1)?;
+                        let node = self.engine.connected(identity, now)?;
+                        self.links.push(Link { peer, node });
                     }
                 }
             }
@@ -718,7 +671,7 @@ impl<'id> Runtime<'id> {
             }
             | core::Progress::PeerLost { peer, .. } => {
                 if let Some(i) = self.links.iter().position(|l| l.peer == peer) {
-                    let old = self.links.remove(i);
+                    let old = self.links.swap_remove(i);
                     self.engine.disconnected(&old.node, now)?;
                 }
             }
@@ -733,36 +686,8 @@ impl<'id> Runtime<'id> {
                     },
             } => {
                 self.statistics.hellos_received = self.statistics.hellos_received.saturating_add(1);
-                if self.incoming.len() == self.limits.incoming {
-                    observe(Event::Capacity("incoming HELLO add"));
-                } else {
-                    let bytes = message.as_ref();
-                    match VerifiedFrame::verify(
-                        bytes,
-                        &mut self.scratch,
-                        self.limits.hello,
-                        self.limits.profile,
-                        now,
-                    ) {
-                        Ok(frame) => {
-                            let coverage = frame.verified().coverage();
-                            let subject = *frame.verified().hello().peer().as_bytes();
-                            let mut owned = Vec::new();
-                            owned
-                                .try_reserve_exact(bytes.len())
-                                .map_err(|_| Fault::Capacity)?;
-                            owned.extend_from_slice(bytes);
-                            self.incoming.push_back(Incoming {
-                                bytes: owned,
-                                epoch,
-                                sender: peer.0,
-                                bound: bound(now, self.limits.operation)?,
-                            });
-                            observe(Event::Hello(subject, coverage));
-                        }
-                        Err(_) => observe(Event::Lost("rejected unverified/expired CORE HELLO")),
-                    }
-                }
+                self.peerstore
+                    .receive(message, epoch, peer.0, now, observe)?;
             }
             core::Progress::Finished {
                 epoch,
@@ -994,7 +919,6 @@ impl<'id> Runtime<'id> {
             job: old.job,
             bytes: old.bytes,
         });
-        self.incoming.clear();
         self.links.clear();
         self.alarm = None;
         self.engine.controls_retired();

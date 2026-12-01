@@ -4,6 +4,9 @@ use super::{
     Directory, ISO_SPEED, Kind, Row, Selection, Tiff,
     reader::{ByteOrder, DirectoryTail, Entry},
 };
+use crate::extraction::formats::camera::{
+    APERTURE, EXPOSURE, EXPOSURE_BIAS, FOCAL_LENGTH, FOCAL_LENGTH_35MM,
+};
 use std::borrow::Cow;
 
 pub(super) mod canon;
@@ -19,8 +22,6 @@ mod samsung;
 mod sanyo;
 pub(super) mod sony;
 
-pub(super) use kodak::CaptureFields;
-
 #[cfg(test)]
 mod tests;
 
@@ -28,7 +29,6 @@ pub(super) const TAG: u16 = 0x927c;
 pub(super) const MAKE: u16 = 0x010f;
 pub(super) const MODEL: u16 = 0x0110;
 const FLASH: u32 = 100;
-const FOCAL_LENGTH_35MM: u32 = 103;
 const EXPOSURE_PROGRAM: u32 = 105;
 const METERING_MODE: u32 = 106;
 const MACRO_MODE: u32 = 107;
@@ -39,6 +39,31 @@ const MAKE_PREFIX_BYTES: usize = b"Konica Minolta".len();
 const HEADER_BYTES: usize = 16;
 const FUJI_HEADER_BYTES: u64 = 12;
 const OLYMPUS_CAMERA_SETTINGS: u16 = 0x2020;
+
+/// Capture fields already supplied by a higher-priority metadata source.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CaptureFields {
+    aperture: bool,
+    exposure: bool,
+    iso: bool,
+    exposure_bias: bool,
+    focal_length: bool,
+    focal_length_35mm: bool,
+}
+
+impl CaptureFields {
+    pub(super) fn observe(&mut self, kind: u32) {
+        match kind {
+            APERTURE => self.aperture = true,
+            EXPOSURE => self.exposure = true,
+            ISO_SPEED => self.iso = true,
+            EXPOSURE_BIAS => self.exposure_bias = true,
+            FOCAL_LENGTH => self.focal_length = true,
+            FOCAL_LENGTH_35MM => self.focal_length_35mm = true,
+            _ => {}
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Vendor {
@@ -80,7 +105,8 @@ impl Vendor {
         };
         let model_limit = match vendor {
             Self::Kodak => kodak::MAX_MODEL_BYTES,
-            Self::Minolta(_) | Self::Samsung(_) => minolta::Model::MAX_BYTES,
+            Self::Minolta(_) => minolta::Model::MAX_BYTES,
+            Self::Samsung(_) => samsung::Model::MAX_BYTES,
             Self::Sony(_) => sony::Model::MAX_BYTES,
             _ => return Ok(Some(vendor)),
         };
@@ -264,7 +290,6 @@ enum Fields {
     Panasonic,
     Pentax,
     Ricoh,
-    Samsung(Option<samsung::FocalLengthScale>),
     Sanyo,
     Sony,
 }
@@ -292,7 +317,6 @@ impl Fields {
             (Self::Panasonic, tag) => return panasonic::field(tag),
             (Self::Pentax, tag) => return pentax::field(tag),
             (Self::Ricoh, tag) => return ricoh::field(tag),
-            (Self::Samsung(scale), tag) => return samsung::field(tag, scale),
             (Self::Sanyo, tag) => return sanyo::field(tag),
             (Self::Sony, tag) => return sony::field(tag),
             _ => return None,
@@ -347,7 +371,7 @@ pub(super) fn visit<E>(
                 minolta::visit_directory(tiff, directory, model, limit, emit)?;
             }
         }
-        NoteLayout::Samsung(note) => note.visit(tiff, row, limit, emit)?,
+        NoteLayout::Samsung(note) => note.visit(tiff, row, observed, limit, emit)?,
         NoteLayout::SonySrf => sony::visit_srf(tiff, row, limit, emit)?,
         NoteLayout::Parent {
             order,
@@ -378,11 +402,7 @@ pub(super) fn visit<E>(
             }
         }
         NoteLayout::NikonEmbedded => {
-            if let Some(mut maker) = nikon::open_embedded(tiff, row)?
-                && let Some(directory) = maker.directory(maker.first_offset())?
-            {
-                emit_fields(&mut maker, directory, Fields::NikonAscii, limit, emit)?;
-            }
+            nikon::visit_embedded(tiff, row, observed, limit, emit)?;
         }
     }
     Ok(())
@@ -454,12 +474,7 @@ fn emit_selection<E>(
     limit: usize,
     emit: &mut impl FnMut(u32, &[u8]) -> Result<(), E>,
 ) -> Result<(), E> {
-    for selected in selection
-        .rows
-        .iter()
-        .flatten()
-        .filter(|field| !field.duplicate)
-    {
+    for selected in selection.entries().filter(|field| !field.duplicate) {
         if let Some((kind, field)) = fields.field(selected.row.tag()) {
             emit_field(maker, selected.row, kind, field, limit, emit)?;
         }
@@ -497,7 +512,6 @@ enum Field {
     CodedIso,
     PentaxIso,
     IntegerIso(Kind),
-    LongFocalLength35mm(samsung::FocalLengthScale),
 }
 
 impl Field {
@@ -510,7 +524,6 @@ impl Field {
             }
             Self::NikonIso => row.kind() == Kind::Short && row.count() == 2,
             Self::PentaxIso => matches!(row.kind(), Kind::Short | Kind::Long) && row.count() == 1,
-            Self::LongFocalLength35mm(_) => row.kind() == Kind::Long && row.count() == 1,
         }
     }
 
@@ -538,7 +551,11 @@ impl Field {
                         .find_map(|&(code, label)| (code == value).then_some(label))?,
                 )
             }
-            Self::NikonIso => Cow::Owned(entry.unsigned(1)?.to_string()),
+            Self::NikonIso => {
+                let value = entry.unsigned(1)?;
+                (value != 0 && value != u64::from(u16::MAX))
+                    .then(|| Cow::Owned(value.to_string()))?
+            }
             Self::CodedIso => Cow::Borrowed(match entry.unsigned(0)? {
                 0 => "80",
                 2 => "160",
@@ -551,15 +568,6 @@ impl Field {
                 let value = entry.unsigned(0)?;
                 (value != 0).then(|| Cow::Owned(value.to_string()))?
             }
-            Self::LongFocalLength35mm(scale) => match (entry.unsigned(0)?, scale) {
-                (0, _) => Cow::Borrowed("Unknown"),
-                (value, samsung::FocalLengthScale::Decimillimetre) => {
-                    Cow::Owned(format!("{}.{} mm", value / 10, value % 10))
-                }
-                (value, samsung::FocalLengthScale::Millimetre) => {
-                    Cow::Owned(format!("{value}.0 mm"))
-                }
-            },
         })
     }
 }

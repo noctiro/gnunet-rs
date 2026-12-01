@@ -13,7 +13,9 @@ use gnunet_fs::{
 };
 use gnunet_service_runtime::{
     clock::{Deadline, RuntimeClock},
-    framing::{Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{
+        Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame, ReadStep, ReceiveStorage,
+    },
 };
 use gnunet_types::{AbsoluteTime, Error as ProtocolError};
 use gnunet_wire::official::fs::SEARCH_PREFIX;
@@ -101,8 +103,8 @@ impl Kind {
     }
 }
 
-/// One accepted service event with its bounded owned original frame. Allocation
-/// occurs before protocol acceptance, so an allocation refusal loses no result.
+/// One accepted service event with its bounded owned original frame. The client
+/// reserves any needed backing before protocol acceptance.
 /// A D/I event authenticates the encrypted block's query, not a whole file tree.
 pub struct Received {
     frame: OwnedFrame,
@@ -484,15 +486,14 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
             framed.release_frame();
             return Ok(None);
         }
-        // Allocate before receive: receive may irreversibly remember a result or
-        // accept a terminal reply. Capacity refusal retains the original frame.
-        let frame = OwnedFrame::copy_from(bytes)?;
-        let kind = Kind::from_event(self.core.receive(
-            self.epoch.ok_or(ProtocolError::NotReady)?,
-            self.now,
-            frame.bytes(),
-        )?);
-        framed.release_frame();
+        let epoch = self.epoch.ok_or(ProtocolError::NotReady)?;
+        let core = &mut self.core;
+        // Reserve storage before accepting a terminal reply or updating the seen set.
+        let (frame, kind) = framed
+            .try_retain_frame(bytes.len(), |wire| {
+                Ok(Kind::from_event(core.receive(epoch, self.now, wire)?))
+            })?
+            .ok_or(ProtocolError::NotReady)?;
         if matches!(kind, Some(Kind::Block { .. })) {
             self.channel.reset_backoff();
         }
@@ -557,7 +558,10 @@ impl<'id, 'request, const KNOWN: usize> Client<'id, 'request, KNOWN> {
             }
         }
         if self.core.connection_needed() {
-            match self.channel.poll_connect(cx) {
+            match self
+                .channel
+                .poll_connect_with_receive_storage(cx, ReceiveStorage::TransferLarge)
+            {
                 Poll::Pending => return self.wait(cx, observation_deadline),
                 Poll::Ready(Err(cause)) => {
                     self.stop(ProtocolError::Io)?;

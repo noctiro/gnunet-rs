@@ -1,13 +1,13 @@
 //! Native AF_UNIX lifecycle and validation using published ciphertext/query vectors.
 use gnunet_namecache_client_host::{
     Cancellation, Client, EndpointSource, Instance, Limits, LocalReason, LossCause, Outcome,
-    Progress, Submission,
+    Progress, SignedFrame, Submission,
     clock::{RuntimeClock, SystemClock},
     ipc::{Request, Response},
 };
 use gnunet_service_runtime::local::{Listener, Stream};
 use gnunet_types::{AbsoluteTime, Error as Fault};
-use gnunet_wire::official::MessageHeader;
+use gnunet_wire::official::{FrameBuffer, MessageHeader, SharedFrame};
 use std::{error::Error, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -119,12 +119,18 @@ async fn actor(listener: Listener) -> Result<(), Failure> {
     )
     .await?;
     let bytes = frame(&mut stream).await?;
-    let Request::Delete { rid: cancelled, .. } = Request::decode(&bytes)? else {
+    let Request::Cache {
+        rid: cancelled,
+        block,
+        ..
+    } = Request::decode(&bytes)?
+    else {
         return Err(Fault::Malformed.into());
     };
+    assert_eq!(block, CIPHER);
     send(
         &mut stream,
-        Response::Delete {
+        Response::Cache {
             rid: cancelled,
             result: -1,
         },
@@ -236,6 +242,8 @@ async fn model() -> Result<(), Failure> {
                 assert_eq!(block.bytes(), CIPHER);
                 assert_eq!(block.query(), QUERY);
                 assert_eq!(block.expiration(), EXPIRATION);
+                let original = block.bytes().as_ptr();
+                assert_eq!(block.into_signed().bytes().as_ptr(), original);
                 got_lookup = true;
             } else {
                 assert_eq!(c.operation, delete);
@@ -244,7 +252,31 @@ async fn model() -> Result<(), Failure> {
             }
         }
     }
-    let cache = client.cache(CIPHER, until)?;
+    let block = SharedFrame::try_new(FrameBuffer::copy_from(CIPHER, 32)?.freeze())
+        .map_err(|rejected| rejected.reason)?;
+    let unwritten = client.cache_shared(&block, until)?;
+    loop {
+        if let Progress::Queued { operation, .. } = client.drive(budget).await? {
+            assert_eq!(operation, unwritten);
+            break;
+        }
+    }
+    assert_eq!(client.cancel(unwritten)?, Cancellation::Unsent);
+    loop {
+        if let Progress::Completed(c) = client.drive(budget).await? {
+            assert_eq!(c.operation, unwritten);
+            assert!(matches!(
+                c.outcome,
+                Outcome::Local {
+                    reason: LocalReason::Cancelled,
+                    submission: Submission::Unsent
+                }
+            ));
+            break;
+        }
+    }
+    let signed = SignedFrame::verify(block)?;
+    let cache = client.cache_signed(&signed, until)?;
     loop {
         if let Progress::Completed(c) = client.drive(budget).await? {
             assert_eq!(c.operation, cache);
@@ -260,7 +292,8 @@ async fn model() -> Result<(), Failure> {
             break;
         }
     }
-    let cancelled = client.delete(QUERY, until)?;
+    let cancelled = client.cache_signed(&signed, until)?;
+    drop(signed);
     let cancelled_rid = client.request_id(cancelled)?;
     loop {
         if matches!(

@@ -406,6 +406,7 @@ dependencies = [
  "gnunet-tcp-communicator-core",
  "gnunet-transport",
  "gnunet-types",
+ "gnunet-wire",
  "zeroize",
 ]
 

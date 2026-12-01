@@ -159,7 +159,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         // A known contact may have first appeared remotely in another room.
         // Local configuration records an owner selection, not verification;
         // exact source/member IDs and real signatures still grant all rights.
-        for (_, contact) in self.contacts.iter_mut() {
+        for contact in self.contacts.iter_mut() {
             if contact.key == public {
                 contact.local = true;
             }

@@ -1,6 +1,7 @@
 //! One original shared PILS MQ. Only its exact consumed Signature receipt can
 //! finish the retained purpose12 draft; no seed or C private key is obtained.
 use super::*;
+use std::mem;
 #[cfg(test)]
 mod profile_tests;
 #[cfg(test)]
@@ -41,10 +42,10 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             {
                 return Err(Fault::PermissionDenied.into());
             }
-            let mut signature = [0; 68];
+            let mut signature = [0; wire::envelope::SIGNATURE_LEN];
             signature[..4].copy_from_slice(&wire::KeyType::Eddsa.value().to_be_bytes());
             let mut bytes = Zeroizing::new(vector(
-                176usize
+                wire::envelope::HEADER_LEN
                     .checked_add(body.expose().len())
                     .ok_or(Fault::Overflow)?,
             )?);
@@ -86,11 +87,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 room,
                 kind,
                 binding,
-                state: SignState::Crypto(Signing {
-                    peer,
-                    frame: OwnedBytes::new(bytes),
-                    phase: SignPhase::Draft,
-                }),
+                state: SignState::Draft { peer, frame: bytes },
                 until,
                 hard,
             });
@@ -103,25 +100,25 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         &mut self,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Error> {
+        let active_identity = self.active_identity();
         for i in 0..self.signs.len() {
-            let Some(s) = self.signs[i].as_ref() else {
+            let Some(sign) = self.signs[i].as_mut() else {
                 continue;
             };
-            if matches!(s.state, SignState::Retiring { .. }) {
-                if self.apply_retired_signature(i, observe)? {
-                    return Ok(true);
+            let (binding, room) = (sign.binding, sign.room);
+            match &mut sign.state {
+                SignState::Retiring { .. } => {
+                    if self.apply_retired_signature(i, observe)? {
+                        return Ok(true);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let signing = s.crypto()?;
-            let (binding, room, phase) = (s.binding, s.room, signing.phase);
-            match phase {
-                SignPhase::Pending(_) | SignPhase::Cancelling(_) => continue,
-                SignPhase::Draft => {
-                    let Some(identity) = self.active_identity() else {
+                SignState::Pending { .. } | SignState::Cancelling(_) => continue,
+                SignState::Draft { peer, frame } => {
+                    let Some(identity) = active_identity else {
                         continue;
                     };
-                    if identity.peer().as_bytes() != &signing.peer
+                    if identity.peer().as_bytes() != peer
                         || self.pils.identity().is_none_or(|actual| {
                             actual.epoch() != identity.epoch() || actual.peer() != identity.peer()
                         })
@@ -131,57 +128,48 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                     let payload = core::crypto::signature::signing_payload(binding.message())
                         .map_err(core::Error::from)?;
                     let operation = self.pils.sign(&payload, pc::KeyTarget::Exact(identity))?;
-                    self.signs[i]
-                        .as_mut()
-                        .ok_or(Fault::Stale)?
-                        .crypto_mut()?
-                        .phase = SignPhase::Pending(OriginalSign {
-                        operation,
-                        identity,
-                    });
+                    sign.state = SignState::Pending {
+                        original: OriginalSign {
+                            operation,
+                            identity,
+                        },
+                        frame: mem::take(frame),
+                    };
                     observe(Event::SignAdmitted {
                         operation: operation.value(),
                     });
                 }
-                SignPhase::Verified(original) => {
-                    let input = match OwnedBytes::copy_from(signing.frame.expose()) {
-                        Ok(input) => input,
-                        Err(error) => {
-                            let error = Error::from(error);
-                            if busy(&error) {
-                                return Ok(false);
-                            }
-                            return Err(error);
-                        }
-                    };
-                    match self.core.complete_signature(
+                SignState::Verified { original, frame } => {
+                    let input = mem::replace(frame, OwnedBytes::new(Zeroizing::default()));
+                    if let Err(rejected) = self.core.complete_signature(
                         binding,
                         input,
                         padding::Decode::Absent,
                         self.last_now,
                     ) {
-                        Ok(()) => {
-                            self.signs[i]
-                                .as_mut()
-                                .ok_or(Fault::Stale)?
-                                .crypto_mut()?
-                                .phase = SignPhase::PreparedCore(original)
+                        *frame = rejected.input;
+                        let error = Error::Core(rejected.error);
+                        if busy(&error) {
+                            return Ok(false);
                         }
-                        Err(rejected) => {
-                            let error = Error::Core(rejected.error);
-                            if busy(&error) {
-                                return Ok(false);
-                            }
-                            return Err(error);
-                        }
+                        return Err(error);
                     }
+                    sign.state = SignState::PreparedCore(*original);
                 }
-                SignPhase::PreparedCore(original) => {
-                    if self.messages.iter().all(Option::is_some) {
-                        return Ok(false);
-                    }
-                    let hash = match self.core.service_commit_signature(binding, self.last_now) {
-                        Ok(hash) => hash,
+                SignState::PreparedCore(original) => {
+                    let pending = match self.live_messages.reserve(
+                        self.core.retained_id(room, binding.message())?,
+                        LiveRoute {
+                            exclude: None,
+                            recent: true,
+                        },
+                    ) {
+                        Ok(pending) => pending,
+                        Err(Fault::Capacity) => return Ok(false),
+                        Err(error) => return Err(error.into()),
+                    };
+                    match self.core.service_commit_signature(binding, self.last_now) {
+                        Ok(_) => {}
                         Err(error) => {
                             let error = Error::Core(error);
                             if busy(&error) {
@@ -189,30 +177,31 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                             }
                             return Err(error);
                         }
-                    };
-                    // Commit is a real fact before any later hook, graph
-                    // advancement or delivery admission can fail or block.
-                    self.signs[i]
-                        .as_mut()
-                        .ok_or(Fault::Stale)?
-                        .crypto_mut()?
-                        .phase = SignPhase::Committed { original, hash };
+                    }
+                    // Publish the reserved work before a history cursor can
+                    // observe this original.
+                    if let Some(pending) = pending {
+                        let id = self
+                            .core
+                            .retained_id(room, binding.message())?
+                            .ok_or(Fault::Conflict)?;
+                        pending.commit(id);
+                    }
+                    sign.state = SignState::Committed(*original);
                     self.room_control_finished(binding.operation(), true)?;
                 }
-                SignPhase::Committed { original, hash } => {
-                    if let Err(error) = self.core.advance(room, self.last_now) {
-                        let error = Error::Core(error);
-                        if busy(&error) {
-                            return Ok(false);
-                        }
-                        return Err(error);
-                    }
-                    if let Err(error) = self.track(room, hash, None, true) {
-                        let error = Error::Protocol(error);
-                        if busy(&error) {
-                            return Ok(false);
-                        }
-                        return Err(error);
+                SignState::Committed(original) => {
+                    let original = *original;
+                    let turn = persistence::advance_room(
+                        &mut self.core,
+                        &mut self.history,
+                        room,
+                        self.last_now,
+                    )?;
+                    if let Some(message) = self.core.retained_id(room, binding.message())?
+                        && self.core.retained_needs_turn(message)?
+                    {
+                        return Ok(matches!(turn, crate::history::RoomTurn::Progress));
                     }
                     self.core.retire_operation(binding.operation())?;
                     observe(Event::SignApplied {
@@ -234,27 +223,22 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             if now >= s.hard {
                 return Err(self.identity_timeout());
             }
-            if matches!(s.state, SignState::Retiring { .. }) {
-                continue;
-            }
             let locally_finished = if now >= s.until {
-                match s.crypto()?.phase {
-                    SignPhase::PreparedCore(_) | SignPhase::Committed { .. } => {
+                match s.state {
+                    SignState::PreparedCore(_) | SignState::Committed(_) => {
                         return Err(Fault::Deadline.into());
                     }
-                    SignPhase::Pending(original) => {
+                    SignState::Pending { original, .. } => {
                         self.pils.cancel(original.operation)?;
-                        self.signs[i]
-                            .as_mut()
-                            .ok_or(Fault::Stale)?
-                            .crypto_mut()?
-                            .phase = SignPhase::Cancelling(original);
+                        self.signs[i].as_mut().ok_or(Fault::Stale)?.state =
+                            SignState::Cancelling(original);
                         return Ok(true);
                     }
-                    SignPhase::Draft | SignPhase::Verified(_) => true,
-                    SignPhase::Cancelling(original) => {
+                    SignState::Draft { .. } | SignState::Verified { .. } => true,
+                    SignState::Cancelling(original) => {
                         self.pils.operation_quiescent(original.operation)?
                     }
+                    SignState::Retiring { .. } => false,
                 }
             } else {
                 false
@@ -322,12 +306,12 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 }) else {
                     return Ok(());
                 };
-                let sign = self.signs[i].as_mut().ok_or(Fault::Stale)?.crypto_mut()?;
-                if matches!(sign.phase, SignPhase::Cancelling(_)) {
-                    return Ok(());
-                }
-                let SignPhase::Pending(original) = sign.phase else {
-                    return Err(Fault::Replay.into());
+                let sign = self.signs[i].as_mut().ok_or(Fault::Stale)?;
+                let (original, frame) = match &mut sign.state {
+                    SignState::Cancelling(_) => return Ok(()),
+                    SignState::Retiring { .. } => return Err(Fault::Conflict.into()),
+                    SignState::Pending { original, frame } => (*original, frame),
+                    _ => return Err(Fault::Replay.into()),
                 };
                 match completion {
                     pc::Completion::Signature {
@@ -341,7 +325,6 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                         // may no longer expose that old announcement as current.
                         if Some(original.identity.epoch()) != self.pils.epoch()
                             || peer != original.identity.peer()
-                            || peer.as_bytes() != &sign.peer
                             || announced.is_some_and(|id| {
                                 id.epoch() != original.identity.epoch()
                                     || id.peer() != original.identity.peer()
@@ -349,18 +332,19 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                         {
                             return Err(Fault::Authentication.into());
                         }
-                        let mut bytes = Zeroizing::new(vector(sign.frame.expose().len())?);
-                        bytes.copy_from_slice(sign.frame.expose());
-                        bytes[4..68].copy_from_slice(signature.as_bytes());
-                        sign.frame = OwnedBytes::new(bytes);
-                        sign.phase = SignPhase::Verified(original);
+                        frame[4..wire::envelope::SIGNATURE_LEN]
+                            .copy_from_slice(signature.as_bytes());
+                        sign.state = SignState::Verified {
+                            original,
+                            frame: OwnedBytes::new(mem::take(frame)),
+                        };
                     }
                     pc::Completion::Failed { reason, .. } => {
                         observe(Event::SignRejected {
                             operation: operation.value(),
                             reason,
                         });
-                        self.signs[i].as_mut().ok_or(Fault::Stale)?.state = SignState::Retiring {
+                        sign.state = SignState::Retiring {
                             original: Some(original),
                             reason: Fault::Authentication,
                             stage: SignRetirement::Core,

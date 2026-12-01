@@ -1,0 +1,262 @@
+//! Live UID directory and its compact secondary index.
+
+mod keys;
+mod selection;
+
+use super::{Error, Limits, Mutation, Stored, codec, rows::Rows};
+use gnunet_datastore::backend::Usage;
+use gnunet_types::Error as ProtocolError;
+use keys::{Keys, Member};
+
+pub(super) struct Index {
+    pub(super) sequence: u64,
+    pub(super) highwater: u64,
+    pub(super) usage: Usage,
+    rows: Rows,
+    keys: Keys,
+}
+
+pub(super) struct Change<'ops> {
+    highwater: u64,
+    kind: Kind<'ops>,
+}
+
+pub(super) enum Published<'row> {
+    Clear,
+    Upsert,
+    Remove(&'row Stored),
+}
+
+enum Kind<'ops> {
+    Clear,
+    Batch {
+        upsert: Option<Upsert<'ops>>,
+        deletes: &'ops [u64],
+    },
+}
+
+enum Upsert<'ops> {
+    Insert(&'ops Stored),
+    Replace(&'ops Stored),
+}
+
+impl<'ops> Change<'ops> {
+    pub(super) fn upsert(&self) -> Option<&'ops Stored> {
+        match &self.kind {
+            Kind::Batch {
+                upsert: Some(Upsert::Insert(row) | Upsert::Replace(row)),
+                ..
+            } => Some(row),
+            _ => None,
+        }
+    }
+
+    pub(super) fn new_row(&self) -> Option<&'ops Stored> {
+        match &self.kind {
+            Kind::Batch {
+                upsert: Some(Upsert::Insert(row)),
+                ..
+            } => Some(row),
+            _ => None,
+        }
+    }
+}
+
+impl Index {
+    pub(super) fn empty() -> Self {
+        Self {
+            sequence: 0,
+            highwater: 0,
+            usage: Usage::default(),
+            rows: Rows::default(),
+            keys: Keys::default(),
+        }
+    }
+
+    pub(super) fn from_snapshot(snapshot: codec::Snapshot) -> Result<Self, Error> {
+        let (sequence, highwater, rows, usage) = snapshot.into_parts();
+        let mut keys = Keys::default();
+        for row in rows.iter() {
+            keys.prepare_insert(&rows, row)?.publish();
+        }
+        Ok(Self {
+            sequence,
+            highwater,
+            usage,
+            rows,
+            keys,
+        })
+    }
+
+    pub(super) fn rows(&self) -> &Rows {
+        &self.rows
+    }
+
+    pub(super) fn key_rows<'a>(&'a self, key: &[u8; 64]) -> impl Iterator<Item = &'a Stored> {
+        self.keys
+            .candidates(key)
+            .map_or(&[][..], keys::Bucket::uids)
+            .iter()
+            .filter_map(|uid| self.rows.get(*uid))
+            .filter(move |row| row.meta.key == *key)
+    }
+
+    pub(super) fn validate<'ops>(
+        &self,
+        mutation: Mutation<'ops>,
+        highwater: u64,
+        limits: Limits,
+    ) -> Result<Change<'ops>, Error> {
+        if highwater < self.highwater {
+            return Err(malformed("uid-regression"));
+        }
+        let Mutation::Batch { upsert, deletes } = mutation else {
+            return Ok(Change {
+                highwater,
+                kind: Kind::Clear,
+            });
+        };
+        if mutation.operation_count() > limits.max_transaction_ops {
+            return Err(Error::protocol(
+                "transaction-capacity",
+                ProtocolError::Capacity,
+            ));
+        }
+        let upsert = if let Some(row) = upsert {
+            if !row.valid_for(highwater) {
+                return Err(malformed("row-shape"));
+            }
+            let upsert = match self.rows.get(row.meta.uid) {
+                Some(old) => {
+                    if old.len != row.len
+                        || old.digest != row.digest
+                        || old.meta.key != row.meta.key
+                        || old.meta.kind != row.meta.kind
+                        || old.meta.anonymity != row.meta.anonymity
+                    {
+                        return Err(malformed("uid-identity"));
+                    }
+                    Upsert::Replace(row)
+                }
+                None if row.meta.uid > self.highwater => Upsert::Insert(row),
+                None => return Err(malformed("uid-reuse")),
+            };
+            Some(upsert)
+        } else {
+            None
+        };
+        let mut last = 0;
+        for &uid in deletes {
+            if uid <= last || uid > highwater {
+                return Err(malformed("transaction-order"));
+            }
+            last = uid;
+        }
+        Ok(Change {
+            highwater,
+            kind: Kind::Batch { upsert, deletes },
+        })
+    }
+
+    /// Reserve the exact index insertion before persistence. While persistence
+    /// runs, the insertion owns its slot. Success installs the changes without
+    /// allocating; failure drops the reservation without changing live rows.
+    pub(super) fn transact(
+        &mut self,
+        change: Change<'_>,
+        sequence: u64,
+        limits: Limits,
+        mut publish: impl FnMut(Published<'_>),
+        persist: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        match change.kind {
+            Kind::Clear => {
+                persist()?;
+                self.rows = Rows::default();
+                self.keys = Keys::default();
+                self.usage = Usage::default();
+                publish(Published::Clear);
+            }
+            Kind::Batch { upsert, deletes } => {
+                let mut removed = Vec::new();
+                if deletes.len() > 1 {
+                    removed.try_reserve_exact(deletes.len()).map_err(|_| {
+                        Error::protocol("index-delete-allocation", ProtocolError::Capacity)
+                    })?;
+                }
+                match upsert {
+                    Some(Upsert::Insert(row)) => {
+                        // A put may temporarily append one row before applying
+                        // the deletions in the same transaction.
+                        if self.rows.len() > limits.max_records {
+                            return Err(Error::protocol("index-capacity", ProtocolError::Capacity));
+                        }
+                        let entries = self
+                            .usage
+                            .entries
+                            .checked_add(1)
+                            .ok_or_else(usage_overflow)?;
+                        let value_bytes = self
+                            .usage
+                            .value_bytes
+                            .checked_add(row.len)
+                            .ok_or_else(usage_overflow)?;
+                        let entry = self.keys.prepare_insert(&self.rows, row)?;
+                        let append = self.rows.prepare_append(*row).map_err(|_| {
+                            Error::protocol("index-allocation", ProtocolError::Capacity)
+                        })?;
+                        persist()?;
+                        entry.publish();
+                        append.publish();
+                        self.usage = Usage {
+                            entries,
+                            value_bytes,
+                        };
+                        publish(Published::Upsert);
+                    }
+                    Some(Upsert::Replace(row)) => {
+                        let replacement = self.rows.prepare_replace(*row).ok_or_else(|| {
+                            Error::protocol("index-replacement", ProtocolError::Conflict)
+                        })?;
+                        persist()?;
+                        replacement.publish();
+                        publish(Published::Upsert);
+                    }
+                    None => persist()?,
+                }
+                self.delete(deletes, &mut removed, |row| publish(Published::Remove(row)));
+            }
+        }
+        self.sequence = sequence;
+        self.highwater = change.highwater;
+        Ok(())
+    }
+
+    fn delete(
+        &mut self,
+        deletes: &[u64],
+        removed: &mut Vec<Member>,
+        mut publish: impl FnMut(&Stored),
+    ) {
+        self.rows.delete_sorted(deletes.iter().copied(), |row| {
+            publish(row);
+            self.usage.entries -= 1;
+            self.usage.value_bytes -= row.len;
+            let member = self.keys.member(row);
+            if deletes.len() == 1 {
+                self.keys.remove(member);
+            } else {
+                removed.push(member);
+            }
+        });
+        self.keys.remove_all(removed);
+    }
+}
+
+fn malformed(stage: &'static str) -> Error {
+    Error::protocol(stage, ProtocolError::Malformed)
+}
+
+fn usage_overflow() -> Error {
+    Error::protocol("index-usage", ProtocolError::Overflow)
+}

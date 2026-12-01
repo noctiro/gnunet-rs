@@ -21,10 +21,17 @@ not depend on domain clients. The [dependency guard](tools/xtask/src/checks.rs)
 checks direct, transitive, optional and platform-specific production edges.
 
 A crate represents a reusable ownership or deployment boundary. Modules divide
-concerns within that boundary. Share mechanisms when their contracts match;
-keep protocol policy in its domain. Library default features are empty so
-allocation, storage and runtime tiers remain explicit. Executables may select
-their normal command features locally.
+concerns within that boundary. Keep protocol policy in its domain. Library
+default features are empty so allocation, storage and runtime tiers remain
+explicit. Executables may select their normal command features locally.
+
+Reuse workspace, standard library or native primitives where they satisfy the
+contract. Prefer a maintained Rust dependency whose public API supports the
+required behavior on the feature's supported targets. Compare release
+and issue history, license, minimum Rust version, transitive dependencies and
+build and runtime costs. Replace an existing dependency when the candidate offers
+a concrete improvement and preserves required behavior and resource bounds.
+Keep backend-specific types and errors in the owning layer.
 
 ## Lifetimes
 
@@ -39,13 +46,20 @@ Use data-bearing states for mutually exclusive phases. Keep independent facts
 separate: an exposed write, source loss and cleanup failure can coexist.
 Private instance and generation tokens bind callbacks to their original owner;
 a copied peer ID, request number or pathname cannot recreate that authority.
+Packed connection tables grow with admission and visit only live owners. A
+reusable slot locates a row; delayed deliveries also check its source identity.
 
-Validate required context where an operation or resource is created. Group
-the validated fields into one value and keep construction private to that
-boundary. States that can submit a native operation carry its original owner
-and deadline. A state that observes an interface or socket identifier only
-can report it or reject a mismatch. Atomic delivery requires a native
-capability that selects and validates the original object.
+Validate stable input invariants at the boundary that owns them. Keep
+construction of checked values private to that boundary and pass those values
+to lower layers. When callers repeatedly rebuild context or patch the same state
+transition, model it in the owning type. Share the mechanism only where
+ownership, cancellation and failure rules match.
+
+Check live authority at the point of effect. States that can submit a native
+operation carry its original owner and deadline. A state that observes an
+interface or socket identifier only can report it or reject a mismatch.
+Atomic delivery requires a native capability that selects and validates the
+original object.
 
 A healthy identity update differs from physical observer replacement. Check the
 observer identity, revision and freshness before admitting new work. An admitted
@@ -109,6 +123,11 @@ failure have different scope and must be reported accordingly.
   Backpressure retains the same input or output rather than copying it per poll.
 - Charge shared bodies at their owner, including indexes, spare capacity and
   additional encodings. Idle owners wait for I/O, capacity or timers.
+- Reuse buffers and batch work on hot paths where ordering, flow control and
+  deadlines allow it. Base data layout, contention and allocation changes on
+  the workload and the owner of the resource. Use comparable measurements to
+  establish a performance gain when the change adds complexity. See
+  [performance acceptance](spec/gnunet/external/RELEASE.md#performance-acceptance).
 - Recovery checks held storage identity and authenticated content. Unknown
   commits remain unknown. Replay history needs a safe retention or refusal
   policy; cache eviction cannot erase security history.
@@ -138,6 +157,11 @@ services on the caller's runtime. It owns a bounded readiness and stop graph.
 CORE, NSE, DHT and CADET start along their dependency chain and retire in
 reverse. CORE and the communicators retire before TRANSPORT drains on the
 original PILS connection.
+
+[PILS](crates/gnunet-pils/README.md) owns verification and retains the exact
+announcement frame. DHT and TRANSPORT borrow it with its verified identity and
+enforce their own publication limits and expiration checks.
+
 TRANSPORT owns the aggregate sent to PILS. Communicators supply address changes
 on their original IPC streams. The embedded readiness barrier holds publication
 while local services establish their initial identity and listener ownership.
@@ -148,6 +172,12 @@ namespace. Each enabled communicator joins the readiness barrier.
 On the same physical PILS connection, a peer change fences local signing while
 TRANSPORT withdraws the old managed records. Communicator streams and address
 leases retain their owners. CORE reattaches under the replacement identity.
+
+Authenticated DV ingress keeps its original buffer in the actor until
+TRANSPORT admits it. CORE can reuse that allocation; its receive budget
+charges the retained capacity beyond the fixed receive prefix, while network
+flow control still counts the inner frame's wire length.
+
 The operating system and ABI determine which native interfaces can be built.
 Device capabilities and permissions determine which providers can run. The
 deployment supplies lifecycle ownership. Apps and extensions use SDK callbacks
@@ -171,6 +201,9 @@ supervisor recipe. The Linux small-system image requires the original state
 and IPC directories to belong to the selected mount before the node starts.
 [Desktop prefix staging](tools/xtask/node/README.md#deploy-as-an-operating-system-service)
 selects a systemd, launchd, FreeBSD rc.d or Windows SCM service recipe.
+The foreground command selects the DNS authority before starting the service
+graph. Desktop profiles default to system DNS. System image recipes supply
+numeric upstreams or explicitly disable upstream queries.
 The process publishes systemd readiness and SCM running state from the
 same node readiness callback. Unix signals and SCM stop requests enter
 the same bounded retirement path. Process state under launchd and rc.d

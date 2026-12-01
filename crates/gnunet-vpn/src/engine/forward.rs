@@ -177,41 +177,35 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
             source_port,
             destination_port,
         };
-        let existing = self.store.flows.iter().enumerate().find_map(|(row, slot)| {
-            slot.state
-                .as_ref()
-                .filter(|f| f.tuple == tuple)
-                .map(|f| (row, f))
-        });
-        let (route, first) = if let Some((_, f)) = existing {
+        let (route, existing) = if let Some((row, f)) = self.store.flows.find(&tuple) {
             if f.peer_ended {
                 return Err(Error::Closed);
             }
             if f.phase == Phase::Closing {
                 return Err(Error::WouldBlock);
             }
-            (f.route, !f.start_encoded)
+            (
+                f.route,
+                Some(Reference {
+                    row,
+                    serial: f.serial,
+                }),
+            )
         } else {
             let lease = self
                 .store
                 .leases
-                .iter()
-                .filter_map(|l| l.state)
-                .find(|l| l.address == tuple.destination && l.routable(absolute))
+                .matching(|address| address.cmp(&tuple.destination))
+                .find_map(|(_, l)| l.state.routable(absolute).then_some(&l.state))
                 .ok_or(Error::NotFound)?;
-            (FlowRoute::from_lease(lease.target, &tuple)?, true)
+            (FlowRoute::from_lease(lease.target(), &tuple)?, None)
         };
         admit(p, &tuple, route.target())?;
-        let row = match existing {
-            Some((row, _)) => row,
-            None => self
-                .store
-                .flows
-                .iter()
-                .position(|f| f.state.is_none())
-                .ok_or(Error::Capacity)?,
-        };
-        let message = outgoing(p, &tuple, route, first)?;
+        let new_flow = existing.is_none();
+        if new_flow && self.store.flows.vacant().is_none() {
+            return Err(Error::Capacity);
+        }
+        let message = outgoing(p, &tuple, route, new_flow)?;
         let wire_family = match message {
             PeerMessage::TcpInternet { destination, .. }
             | PeerMessage::IcmpInternet { destination, .. } => Some(destination.family()),
@@ -223,65 +217,67 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         if len > MAX_APPLICATION_MESSAGE_SIZE {
             return Err(Error::TooLarge);
         }
-        let slot = self.packet_slot(len)?;
-        let new_flow = existing.is_none();
         self.preflight(if new_flow { 2 } else { 1 })?;
         // The provisional AF word is private. Preparation writes the bound
         // endpoint's representation before any caller can read these bytes.
-        message.encode_with_profile(self.store.packets[slot].bytes, AfProfile::LINUX)?;
-        let serial = match existing {
-            Some((_, f)) => f.serial,
-            None => self.serial()?,
-        };
-        let flow = Reference { row, serial };
-        if new_flow {
+        let packet = self.store.packets.encode(len, |bytes| {
+            message.encode_with_profile(bytes, AfProfile::LINUX)
+        })?;
+        let flow = if let Some(flow) = existing {
+            let f = self
+                .store
+                .flows
+                .get_mut(flow.row)
+                .ok_or(Error::StaleGeneration)?;
+            f.used = activity;
+            flow
+        } else {
+            let serial = self.serial()?;
             let (peer, phase) = match route {
                 FlowRoute::Service { peer, .. } => (FlowPeer::Selected(peer), Phase::NeedOpen),
                 FlowRoute::Internet(_) => (FlowPeer::Unselected, Phase::Discovering),
             };
-            self.store.flows[row].state = Some(FlowState {
-                serial,
+            let row = self.store.flows.insert(
                 tuple,
-                route,
-                phase,
-                peer,
-                peer_ended: false,
-                discovery: None,
-                open: None,
-                start_encoded: true,
-                pending: None,
-                receive: None,
-                used: activity,
-                failure: None,
-            });
-        } else {
-            let f = self.store.flows[row]
-                .state
-                .as_mut()
-                .ok_or(Error::StaleGeneration)?;
-            f.used = activity;
-            f.start_encoded = true;
-        }
-        for l in &mut *self.store.leases {
-            if let Some(l) = l.state.as_mut()
-                && l.address == tuple.destination
-            {
-                l.used = absolute;
-            }
-        }
+                FlowState {
+                    serial,
+                    route,
+                    phase,
+                    peer,
+                    peer_ended: false,
+                    discovery: None,
+                    open: None,
+                    pending: None,
+                    receive: None,
+                    packets: Default::default(),
+                    used: activity,
+                    failure: None,
+                    close_notice: CloseLinks::default(),
+                },
+            )?;
+            self.expiry.note_flow(activity);
+            Reference { row, serial }
+        };
+        self.store.leases.for_matching_mut(
+            |address| address.cmp(&tuple.destination),
+            |lease| lease.used = absolute,
+        );
         let serial = self.serial()?;
-        self.store.packets[slot].state = Some(PacketState {
+        let flow_state = self
+            .store
+            .flows
+            .get_mut(flow.row)
+            .ok_or(Error::StaleGeneration)?;
+        let buffer = self.store.packets.retain(
+            packet,
             serial,
             flow,
-            kind: PacketKind::Peer { wire_family },
-            len,
-            status: Outcome::Buffered,
-            attempt: None,
-            bound: None,
-        });
+            PacketKind::Peer(PeerFrame::Unbound { wire_family }),
+            &mut flow_state.packets,
+        );
         Ok(Ingress {
             flow: self.flow(flow),
-            buffer: Buffer(self.handle(Reference { row: slot, serial })),
+            buffer: Buffer(self.handle(buffer)),
             new_flow,
         })
     }
@@ -289,9 +285,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// perform actual policy discovery; this function invents no eligible peer.
     pub fn discovery_request(&mut self, flow: Flow<'id>) -> Result<DiscoveryRequest<'id>, Error> {
         let r = self.flow_ref(flow)?;
-        let f = self.store.flows[r.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
+        let f = self.store.flows.get(r.row).ok_or(Error::StaleGeneration)?;
         if f.phase != Phase::Discovering {
             return Err(Error::Conflict);
         }
@@ -309,9 +303,9 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
                 queued: false,
                 revoked: false,
             };
-            self.store.flows[r.row]
-                .state
-                .as_mut()
+            self.store
+                .flows
+                .get_mut(r.row)
                 .ok_or(Error::StaleGeneration)?
                 .discovery = Some(w);
             w
@@ -329,8 +323,10 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     }
     fn discovery_ref(&self, d: Discovery<'id>) -> Result<Reference, Error> {
         let r = self.flow_ref(d.flow)?;
-        if self.store.flows[r.row]
-            .state
+        if self
+            .store
+            .flows
+            .get(r.row)
             .and_then(|f| f.discovery)
             .is_none_or(|w| w.serial != d.serial)
         {
@@ -341,9 +337,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// Preflight original actual-discovery admission before invoking a provider.
     pub fn can_queue_discovery(&self, discovery: Discovery<'id>) -> Result<(), Error> {
         let r = self.discovery_ref(discovery)?;
-        let f = self.store.flows[r.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
+        let f = self.store.flows.get(r.row).ok_or(Error::StaleGeneration)?;
         let w = f.discovery.ok_or(Error::StaleGeneration)?;
         if w.queued || w.revoked || f.phase != Phase::Discovering {
             return Err(Error::Closed);
@@ -353,9 +347,10 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// Actual original discovery job admitted; copies cannot submit it twice.
     pub fn discovery_queued(&mut self, d: Discovery<'id>) -> Result<(), Error> {
         let r = self.discovery_ref(d)?;
-        let f = self.store.flows[r.row]
-            .state
-            .as_mut()
+        let f = self
+            .store
+            .flows
+            .get_mut(r.row)
             .ok_or(Error::StaleGeneration)?;
         let w = f.discovery.as_mut().ok_or(Error::StaleGeneration)?;
         if w.queued || w.revoked || f.phase != Phase::Discovering {
@@ -369,9 +364,10 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// Selecting it does not mean the original discovery job physically quiesced.
     pub fn select_exit(&mut self, d: Discovery<'id>, peer: [u8; 32]) -> Result<(), Error> {
         let r = self.discovery_ref(d)?;
-        let f = self.store.flows[r.row]
-            .state
-            .as_mut()
+        let f = self
+            .store
+            .flows
+            .get_mut(r.row)
             .ok_or(Error::StaleGeneration)?;
         let w = f.discovery.ok_or(Error::StaleGeneration)?;
         if !w.queued || w.revoked || f.phase != Phase::Discovering {
@@ -390,9 +386,9 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// Original discovery job actually settled, even after local cancellation.
     pub fn retire_discovery(&mut self, d: Discovery<'id>) -> Result<(), Error> {
         let r = self.discovery_ref(d)?;
-        self.store.flows[r.row]
-            .state
-            .as_mut()
+        self.store
+            .flows
+            .get_mut(r.row)
             .ok_or(Error::StaleGeneration)?
             .discovery = None;
         Ok(())
@@ -401,9 +397,12 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// no raw CID, queue admission or local write is treated as endpoint binding.
     pub fn open_request(&mut self, flow: Flow<'id>) -> Result<OpenRequest<'id>, Error> {
         let r = self.flow_ref(flow)?;
-        let f = self.store.flows[r.row]
-            .state
+        let entry = self
+            .store
+            .flows
+            .entry(r.row)
             .ok_or(Error::StaleGeneration)?;
+        let f = &entry.state;
         if f.peer_ended {
             return Err(Error::Closed);
         }
@@ -413,6 +412,8 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         let FlowPeer::Selected(peer) = f.peer else {
             return Err(Error::NotReady);
         };
+        let route = f.route;
+        let destination_port = entry.key.destination_port;
         let w = if let Some(w) = f.open {
             if w.queued || w.revoked {
                 return Err(Error::WouldBlock);
@@ -424,18 +425,17 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
                 queued: false,
                 revoked: false,
             };
-            let f = self.store.flows[r.row]
-                .state
-                .as_mut()
+            let f = self
+                .store
+                .flows
+                .get_mut(r.row)
                 .ok_or(Error::StaleGeneration)?;
             f.open = Some(w);
             f.phase = Phase::Opening;
             w
         };
-        let port = match f.route {
-            FlowRoute::Service { descriptor, .. } => {
-                service_port(descriptor, f.tuple.destination_port)
-            }
+        let port = match route {
+            FlowRoute::Service { descriptor, .. } => service_port(descriptor, destination_port),
             FlowRoute::Internet(route) => gateway_port(route.destination.family()),
         };
         Ok(OpenRequest {
@@ -449,8 +449,10 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     }
     fn open_ref(&self, open: Open<'id>) -> Result<Reference, Error> {
         let r = self.flow_ref(open.flow)?;
-        if self.store.flows[r.row]
-            .state
+        if self
+            .store
+            .flows
+            .get(r.row)
             .and_then(|f| f.open)
             .is_none_or(|w| w.serial != open.serial)
         {
@@ -461,9 +463,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// Preflight the exact original open before real native CADET admission.
     pub fn can_queue_open(&self, open: Open<'id>) -> Result<(), Error> {
         let r = self.open_ref(open)?;
-        let f = self.store.flows[r.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
+        let f = self.store.flows.get(r.row).ok_or(Error::StaleGeneration)?;
         let w = f.open.ok_or(Error::StaleGeneration)?;
         if f.peer_ended || w.queued || w.revoked || f.phase != Phase::Opening {
             return Err(Error::Closed);
@@ -473,9 +473,10 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// Actual original native CADET create/open admitted, not remote connection.
     pub fn open_queued(&mut self, open: Open<'id>) -> Result<(), Error> {
         let r = self.open_ref(open)?;
-        let f = self.store.flows[r.row]
-            .state
-            .as_mut()
+        let f = self
+            .store
+            .flows
+            .get_mut(r.row)
             .ok_or(Error::StaleGeneration)?;
         let w = f.open.as_mut().ok_or(Error::StaleGeneration)?;
         if f.peer_ended || w.queued || w.revoked || f.phase != Phase::Opening {
@@ -488,9 +489,10 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// is reset; a canceled waiting future is not evidence of native nonadmission.
     pub fn reject_open(&mut self, open: Open<'id>) -> Result<(), Error> {
         let r = self.open_ref(open)?;
-        let f = self.store.flows[r.row]
-            .state
-            .as_mut()
+        let f = self
+            .store
+            .flows
+            .get_mut(r.row)
             .ok_or(Error::StaleGeneration)?;
         if f.open.is_some_and(|w| w.queued) {
             return Err(Error::WouldBlock);
@@ -505,9 +507,9 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// retire canceled work and does not silently establish another generation.
     pub fn open_failed(&mut self, open: Open<'id>, reason: Error) -> Result<(), Error> {
         let r = self.open_ref(open)?;
-        self.store.flows[r.row]
-            .state
-            .as_mut()
+        self.store
+            .flows
+            .get_mut(r.row)
             .ok_or(Error::StaleGeneration)?
             .open = None;
         self.close_flow(self.flow(r), reason)
@@ -523,9 +525,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     ) -> Result<Peer<'id>, Error> {
         transmit_af.validate()?;
         let r = self.open_ref(open)?;
-        let f = self.store.flows[r.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
+        let f = self.store.flows.get(r.row).ok_or(Error::StaleGeneration)?;
         let w = f.open.ok_or(Error::StaleGeneration)?;
         if f.peer_ended || f.phase != Phase::Opening || w.revoked || !w.queued {
             return Err(Error::Closed);
@@ -534,9 +534,10 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
             return Err(Error::Authentication);
         }
         let serial = self.serial()?;
-        let f = self.store.flows[r.row]
-            .state
-            .as_mut()
+        let f = self
+            .store
+            .flows
+            .get_mut(r.row)
             .ok_or(Error::StaleGeneration)?;
         f.open = None;
         let source = PeerSource {
@@ -560,9 +561,12 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         activity: MonoInstant,
         admit: impl FnOnce(PeerMessage<'_>, &Tuple) -> Result<(), Error>,
     ) -> Result<Delivery<'id>, Error> {
-        let f = self.store.flows[r.row]
-            .state
+        let entry = self
+            .store
+            .flows
+            .entry(r.row)
             .ok_or(Error::StaleGeneration)?;
+        let (tuple, f) = (&entry.key, &entry.state);
         if f.phase != Phase::Ready {
             return Err(Error::Closed);
         }
@@ -575,16 +579,16 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         }
         // The accepted reply frames have no variable-length IP address field.
         let message = PeerMessage::decode_with_profile(bytes, AfProfile::LINUX)?;
-        admit(message, &f.tuple)?;
-        let ip = if f.tuple.source.family() == Family::V4 {
+        admit(message, tuple)?;
+        let ip = if tuple.source.family() == Family::V4 {
             20
         } else {
             40
         };
         // Original reverse addresses/ports come from the bound flow, never from
         // an untrusted raw message/channel number or a newly reused lease row.
-        let source = f.tuple.destination;
-        let destination = f.tuple.source;
+        let source = tuple.destination;
+        let destination = tuple.source;
         let mut header = [0u8; 20];
         let mut quotation = [0u8; 48];
         let (protocol, head, tail) = match message {
@@ -593,16 +597,16 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
                 destination: destination_port,
                 payload,
             } => {
-                if f.tuple.protocol != UDP {
+                if tuple.protocol != UDP {
                     return Err(Error::Malformed);
                 }
                 let a = if source_port == 0 {
-                    f.tuple.destination_port
+                    tuple.destination_port
                 } else {
                     source_port
                 };
                 let b = if destination_port == 0 {
-                    f.tuple.source_port
+                    tuple.source_port
                 } else {
                     destination_port
                 };
@@ -616,12 +620,12 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
                 tail,
                 ..
             } => {
-                if f.tuple.protocol != TCP {
+                if tuple.protocol != TCP {
                     return Err(Error::Malformed);
                 }
                 header = tcp;
-                header[..2].copy_from_slice(&f.tuple.destination_port.to_be_bytes());
-                header[2..4].copy_from_slice(&f.tuple.source_port.to_be_bytes());
+                header[..2].copy_from_slice(&tuple.destination_port.to_be_bytes());
+                header[2..4].copy_from_slice(&tuple.source_port.to_be_bytes());
                 (TCP, &header[..20], tail)
             }
             PeerMessage::IcmpReply {
@@ -642,18 +646,18 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
                 if error && !payload.is_empty() {
                     return Err(Error::Malformed);
                 }
-                if !error && !matches!(f.tuple.protocol, ICMP | ICMPV6) {
+                if !error && !matches!(tuple.protocol, ICMP | ICMPV6) {
                     return Err(Error::Malformed);
                 }
                 let translated = packet::translate_icmp_header(family, source.family(), icmp)?;
                 header[..8].copy_from_slice(&translated);
                 let tail = if error {
-                    let ports = matches!(f.tuple.protocol, TCP | UDP)
-                        .then_some((f.tuple.source_port, f.tuple.destination_port));
+                    let ports = matches!(tuple.protocol, TCP | UDP)
+                        .then_some((tuple.source_port, tuple.destination_port));
                     let n = packet::quote(
-                        f.tuple.source,
-                        f.tuple.destination,
-                        f.tuple.protocol,
+                        tuple.source,
+                        tuple.destination,
+                        tuple.protocol,
                         ports,
                         &mut quotation,
                     )?;
@@ -677,36 +681,28 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
         if length > self.limits.packet_bytes {
             return Err(Error::TooLarge);
         }
-        let row = self.packet_slot(length)?;
         self.preflight(2)?;
-        let len = packet::build_parts(
-            source,
-            destination,
-            protocol,
-            head,
-            tail,
-            self.store.packets[row].bytes,
-        )?;
+        let packet = self.store.packets.encode(length, |bytes| {
+            packet::build_parts(source, destination, protocol, head, tail, bytes)
+        })?;
         let serial = self.serial()?;
         let delivery = self.serial()?;
-        let reference = Reference { row, serial };
-        self.store.packets[row].state = Some(PacketState {
+        let f = self
+            .store
+            .flows
+            .get_mut(r.row)
+            .ok_or(Error::StaleGeneration)?;
+        let reference = self.store.packets.retain(
+            packet,
             serial,
-            flow: r,
-            kind: PacketKind::Tun {
+            r,
+            PacketKind::Tun {
                 tun: tun.serial,
                 delivery,
                 credited: false,
             },
-            len,
-            status: Outcome::Buffered,
-            attempt: None,
-            bound: Some(peer.serial),
-        });
-        let f = self.store.flows[r.row]
-            .state
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?;
+            &mut f.packets,
+        );
         f.receive = Some((delivery, reference));
         f.used = activity;
         Ok(Delivery {
@@ -755,13 +751,13 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     pub fn delivery_ready(&self, delivery: Delivery<'id>) -> Result<bool, Error> {
         let r = self.peer_ref(delivery.peer)?;
         let b = self.buffer_ref(delivery.buffer)?;
-        let f = self.store.flows[r.row]
-            .state
+        let f = self.store.flows.get(r.row).ok_or(Error::StaleGeneration)?;
+        let p = self
+            .store
+            .packets
+            .state(b.row)
             .ok_or(Error::StaleGeneration)?;
-        let p = self.store.packets[b.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
-        if f.receive != Some((delivery.serial, b)) || p.flow != r {
+        if f.receive != Some((delivery.serial, b)) || p.flow() != r {
             return Err(Error::StaleGeneration);
         }
         Ok(p.status == Outcome::Written
@@ -770,9 +766,7 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     /// Original processing permission eligible after real TUN writing.
     pub fn receive_ready(&self, peer: Peer<'id>) -> Result<Option<Delivery<'id>>, Error> {
         let r = self.peer_ref(peer)?;
-        let f = self.store.flows[r.row]
-            .state
-            .ok_or(Error::StaleGeneration)?;
+        let f = self.store.flows.get(r.row).ok_or(Error::StaleGeneration)?;
         let Some((serial, b)) = f.receive else {
             return Ok(None);
         };
@@ -785,13 +779,14 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     }
     /// Fairly offer one actual discovery job without hidden resolver/network work.
     pub fn next_discovery(&mut self) -> Result<Option<DiscoveryRequest<'id>>, Error> {
-        for n in 0..self.store.flows.len() {
-            let row = (self.flow_cursor + n) % self.store.flows.len();
-            if let Some(f) = self.store.flows[row].state
+        let span = self.store.flows.span();
+        let start = self.flow_cursor.min(span);
+        for row in (start..span).chain(0..start) {
+            if let Some(f) = self.store.flows.get(row)
                 && f.phase == Phase::Discovering
                 && f.discovery.is_none_or(|w| !w.queued && !w.revoked)
             {
-                self.flow_cursor = (row + 1) % self.store.flows.len();
+                self.flow_cursor = row + 1;
                 return self
                     .discovery_request(self.flow(Reference {
                         row,
@@ -804,14 +799,15 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     }
     /// Fairly offer one original native CADET open after real policy selection.
     pub fn next_open(&mut self) -> Result<Option<OpenRequest<'id>>, Error> {
-        for n in 0..self.store.flows.len() {
-            let row = (self.flow_cursor + n) % self.store.flows.len();
-            if let Some(f) = self.store.flows[row].state
+        let span = self.store.flows.span();
+        let start = self.flow_cursor.min(span);
+        for row in (start..span).chain(0..start) {
+            if let Some(f) = self.store.flows.get(row)
                 && !f.peer_ended
                 && matches!(f.phase, Phase::NeedOpen | Phase::Opening)
                 && f.open.is_none_or(|w| !w.queued && !w.revoked)
             {
-                self.flow_cursor = (row + 1) % self.store.flows.len();
+                self.flow_cursor = row + 1;
                 return self
                     .open_request(self.flow(Reference {
                         row,
@@ -824,8 +820,8 @@ impl<'id, 'store, 'bytes> Engine<'id, 'store, 'bytes> {
     }
     /// Retained actual end-to-end sources, including original close/drain debt.
     pub fn peers(&self) -> impl Iterator<Item = Peer<'id>> + '_ {
-        self.store.flows.iter().enumerate().filter_map(|(row, f)| {
-            let f = f.state.as_ref()?;
+        self.store.flows.iter().filter_map(|(row, entry)| {
+            let f = &entry.state;
             let source = f.peer.bound()?;
             Some(self.peer(
                 Reference {

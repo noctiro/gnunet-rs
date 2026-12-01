@@ -39,7 +39,8 @@ Select `peer_mode: "listening"` to enable listeners. Set either a numeric
 `tcp_bind` or a nonzero `tcp_dual_stack` port and set a numeric `udp4_bind`
 address. You can also set `udp6_bind`, explicit `dns_servers` endpoints and
 immutable `config_file` and `bootstrap_data_directory` paths below `/etc/`.
-Install configuration and trusted bootstrap assets in the product image.
+Omitting `dns_servers` or leaving it empty disables upstream DNS. Install
+configuration and trusted bootstrap assets in the product image.
 
 ## Integrate with the product
 

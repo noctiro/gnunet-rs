@@ -119,6 +119,12 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
 #[test]
 fn signal_shutdown_persists_only_official_persistent_records_and_restarts() -> Result<()> {
     let directory = Directory::new()?;
+    let configuration = directory.file("service.conf");
+    let mut config = fs::read_to_string(&configuration)?;
+    config.push_str(
+        "[statistics-rust]\nMAX_FRAME_BYTES = 128\nMAX_PENDING_BYTES = 128\nMAX_RETAINED_BYTES = 49152\n",
+    );
+    fs::write(configuration, config)?;
     let mut child = directory.spawn(1)?;
     child.ready()?;
     let mut stream = connect(&directory.file("statistics.sock"))?;

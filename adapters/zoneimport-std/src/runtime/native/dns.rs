@@ -68,6 +68,7 @@ impl<'id> Runtime<'id> {
             let driving = self.dns.drive(None, |event, _context| {
                 *notice = Some(match event {
                     gnunet_dnsstub_host::Event::Datagram(packet) => {
+                        let packet = packet.as_unverified();
                         incoming.bytes.clear();
                         // DnsStub delivered a nontruncated packet no longer than
                         // its configured bound, which this loan pre-reserved.

@@ -1,4 +1,11 @@
 use super::*;
+
+#[cfg(test)]
+mod tests;
+mod turns;
+mod wake;
+pub(super) use turns::RoomSchedule;
+
 impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
     pub(super) fn close_app(
         &mut self,
@@ -18,22 +25,17 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                     exposed: Some(out.sent > 0),
                 });
                 if let Some(task) = out.task {
-                    self.finish_task(task)
+                    self.tasks.discard(task)
                 }
             }
-            if let Some(input) = app.entry_input.take() {
-                observe(Event::EntryFailed {
-                    client: app.client.clone(),
-                    key: input.key,
-                    door: input.door,
-                    reason: Fault::Closed.into(),
-                });
+            if let Some(input) = app.room_input.take() {
+                observe(input.failed(app.client.clone(), Fault::Closed.into()));
             }
-            if let Some(input) = app.open_input.take() {
-                observe(Event::OpenFailed {
-                    client: app.client.clone(),
-                    key: input.key,
-                    reason: Fault::Closed.into(),
+            self.tasks.discard_lane(Lane::App(row));
+            if !app.rooms.is_empty() {
+                self.tasks.discard_where(|task| {
+                    task.pending_requester()
+                        .is_some_and(|source| app.rooms.iter().any(|lease| lease.source == source))
                 });
             }
             for l in app.rooms {
@@ -58,9 +60,6 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                     Ok(()) if l.counted => self.statistics.closed_room(),
                     Ok(()) => {}
                 }
-            }
-            for task in &mut self.tasks {
-                if task.as_ref().is_some_and(|t|matches!(t.destination,Destination::App{client,..} if client==app.client.serial)){*task=None}
             }
             self.accept.client_closed();
             self.report.closed = self.report.closed.saturating_add(1);
@@ -88,23 +87,6 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             });
         }
     }
-    pub(super) fn fail_entry_input(
-        &mut self,
-        row: usize,
-        reason: Error,
-        observe: &mut impl FnMut(Event),
-    ) {
-        if let Some(app) = self.apps[row].as_mut()
-            && let Some(input) = app.entry_input.take()
-        {
-            observe(Event::EntryFailed {
-                client: app.client.clone(),
-                key: input.key,
-                door: input.door,
-                reason,
-            });
-        }
-    }
     pub(super) fn fail_open(
         &mut self,
         row: usize,
@@ -122,78 +104,58 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             });
         }
     }
-    pub(super) fn fail_open_input(
+    pub(super) fn fail_room_input(
         &mut self,
         row: usize,
         reason: Error,
         observe: &mut impl FnMut(Event),
     ) {
         if let Some(app) = self.apps[row].as_mut()
-            && let Some(input) = app.open_input.take()
+            && let Some(input) = app.room_input.take()
         {
-            observe(Event::OpenFailed {
-                client: app.client.clone(),
-                key: input.key,
-                reason,
-            });
+            observe(input.failed(app.client.clone(), reason));
         }
     }
-    fn complete_open_input(&self, app: &App<'c>) -> Option<OpenInput> {
-        let input_until = app.input_until?;
-        let core::LocalRequest::AdmitRoom(core::LocalRoomAdmission::Open { room, .. }) =
+    fn is_additional_input(&self, app: &App<'c>, input: &RoomInput) -> bool {
+        let key = match input {
+            RoomInput::Open(input) => &input.key,
+            RoomInput::Entry(input) => &input.key,
+        };
+        app.rooms.iter().any(|lease| {
+            let eligible = match input {
+                RoomInput::Open(_) => !lease.phase.is_closing(),
+                RoomInput::Entry(_) => lease.phase.is_active(),
+            };
+            eligible
+                && self
+                    .core
+                    .room_key(lease.room)
+                    .is_ok_and(|actual| actual == key)
+        })
+    }
+    fn complete_additional_input(&self, app: &App<'c>) -> Option<RoomInput> {
+        if app.room_input.is_some() || app.rooms.is_empty() {
+            return None;
+        }
+        let until = app.input_until?;
+        let core::LocalRequest::AdmitRoom(request) =
             core::LocalRequest::decode(app.io.frame()?).ok()?
         else {
             return None;
         };
-        if !app.rooms.iter().any(|lease| {
-            !lease.phase.is_closing()
-                && self
-                    .core
-                    .room_key(lease.room)
-                    .is_ok_and(|key| key == room.key)
-        }) {
-            return None;
-        }
-        let until = match app.open_input {
-            Some(input) if input.key == *room.key => input.until.min(input_until),
-            Some(_) => return None,
-            None => input_until,
+        let input = match request {
+            core::LocalRoomAdmission::Open { room, .. } => RoomInput::Open(OpenInput {
+                key: *room.key,
+                until,
+            }),
+            core::LocalRoomAdmission::Entry(entry) => RoomInput::Entry(EntryInput {
+                key: *entry.room().key,
+                door: *entry.room().door,
+                target: None,
+                until,
+            }),
         };
-        Some(OpenInput {
-            key: *room.key,
-            until,
-        })
-    }
-    fn complete_active_entry(&self, app: &App<'c>) -> Option<EntryInput> {
-        let input_until = app.input_until?;
-        let core::LocalRequest::AdmitRoom(core::LocalRoomAdmission::Entry(entry)) =
-            core::LocalRequest::decode(app.io.frame()?).ok()?
-        else {
-            return None;
-        };
-        let room = entry.room();
-        if !app.rooms.iter().any(|lease| {
-            lease.phase.is_active()
-                && self
-                    .core
-                    .room_key(lease.room)
-                    .is_ok_and(|key| key == room.key)
-        }) {
-            return None;
-        }
-        let until = match app.entry_input {
-            Some(input) if input.key == *room.key && input.door == *room.door => {
-                input.until.min(input_until)
-            }
-            Some(_) => return None,
-            None => input_until,
-        };
-        Some(EntryInput {
-            key: *room.key,
-            door: *room.door,
-            target: app.entry_input.and_then(|input| input.target),
-            until,
-        })
+        self.is_additional_input(app, &input).then_some(input)
     }
     // Only the additional room request is refused. Complete backpressured input is
     // retained until this original bound; incomplete input keeps its old MQ rule.
@@ -205,48 +167,22 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             // prevents a later expiry check in this turn from closing its MQ.
             let captured = self.apps[row]
                 .as_ref()
-                .and_then(|app| self.complete_active_entry(app));
+                .and_then(|app| self.complete_additional_input(app));
             if let Some(input) = captured
                 && let Some(app) = self.apps[row].as_mut()
             {
-                app.entry_input = Some(input);
-            }
-            let captured_open = self.apps[row]
-                .as_ref()
-                .and_then(|app| self.complete_open_input(app));
-            if let Some(input) = captured_open
-                && let Some(app) = self.apps[row].as_mut()
-            {
-                app.open_input = Some(input);
+                app.room_input = Some(input);
             }
             let Some(app) = self.apps[row].as_ref() else {
                 continue;
             };
-            if let Some(input) = app.open_input
-                && (now >= input.until || app.input_until.is_some_and(|until| now >= until))
-                && self.complete_open_input(app).is_some()
+            if let Some(input) = &app.room_input
+                && (now >= input.until() || app.input_until.is_some_and(|until| now >= until))
+                && self.is_additional_input(app, input)
             {
-                self.fail_open_input(row, Fault::Deadline.into(), observe);
+                self.fail_room_input(row, Fault::Deadline.into(), observe);
                 if let Some(app) = self.apps[row].as_mut() {
-                    app.io.release_frame();
-                    app.input_until = None;
-                }
-                return true;
-            }
-            if let Some(input) = app.entry_input
-                && (now >= input.until || app.input_until.is_some_and(|until| now >= until))
-                && app.rooms.iter().any(|lease| {
-                    lease.phase.is_active()
-                        && self
-                            .core
-                            .room_key(lease.room)
-                            .is_ok_and(|key| *key == input.key)
-                })
-            {
-                self.fail_entry_input(row, Fault::Deadline.into(), observe);
-                if let Some(app) = self.apps[row].as_mut() {
-                    app.io.release_frame();
-                    app.input_until = None;
+                    app.release_input();
                 }
                 return true;
             }
@@ -310,6 +246,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             return self.report;
         }
         self.closed = true;
+        self.timer = None;
         self.shutdown = Some(ShutdownMode::Immediate);
         for row in 0..self.apps.len() {
             self.close_app(row, CloseCause::Shutdown, observe)
@@ -339,9 +276,8 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         for r in &mut self.received {
             *r = None
         }
-        for t in &mut self.tasks {
-            *t = None
-        }
+        self.tasks.clear();
+        self.live_messages.clear();
         for s in &mut self.signs {
             *s = None
         }
@@ -382,13 +318,21 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 *r = None
             }
         }
+        for tunnel in self.tunnels.iter_mut().flatten() {
+            if tunnel
+                .history_reply
+                .as_ref()
+                .is_some_and(|reply| now >= reply.until || tunnel.closing || tunnel.remote_closed)
+            {
+                tunnel.history_reply = None;
+            }
+        }
         for row in 0..self.apps.len() {
             if let Some(app) = self.apps[row].as_ref() {
-                let complete_request = self.complete_active_entry(app).is_some()
-                    || self.complete_open_input(app).is_some();
                 let expired = (!app.has_request && now >= app.until)
-                    || (!complete_request && app.input_until.is_some_and(|u| now >= u))
+                    || app.input_deadline().is_some_and(|u| now >= u)
                     || app.output.as_ref().is_some_and(|o| now >= o.until)
+                    || app.history_reply.as_ref().is_some_and(|reply| now >= reply.until)
                     || app.rooms.iter().any(|l| {
                         l.proposal_until.is_some_and(|u| now >= u)
                             || l.sync_until.is_some_and(|u| now >= u)
@@ -450,53 +394,26 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                 return Ok(true);
             }
         }
-        for i in 0..self.tasks.len() {
-            if self.tasks[i].as_ref().is_some_and(|t| now >= t.until) {
-                let task = self.tasks[i].take().ok_or(Fault::Stale)?;
-                match task.destination {
-                    Destination::App { client, .. } => {
-                        if let Some(row) = self
-                            .apps
-                            .iter()
-                            .position(|a| a.as_ref().is_some_and(|a| a.client.serial == client))
-                        {
-                            self.close_app(row, CloseCause::Deadline, observe)
-                        }
-                    }
-                    Destination::Peer(channel) => {
-                        if let Some(t) = self
-                            .tunnels
-                            .iter_mut()
-                            .flatten()
-                            .find(|t| t.channel == channel)
-                        {
-                            t.closing = true
-                        }
-                        self.discard_tunnel_input(channel);
+        if let Some(task) = self.tasks.pop_expired(now) {
+            match task.destination {
+                Destination::App { row, source } => {
+                    if self.apps[row]
+                        .as_ref()
+                        .is_some_and(|app| app.can_deliver(source))
+                    {
+                        self.close_app(row, CloseCause::Deadline, observe)
                     }
                 }
-                return Ok(true);
+                Destination::Peer { row, channel } => {
+                    if let Some(tunnel) =
+                        self.tunnels[row].as_mut().filter(|t| t.channel == channel)
+                    {
+                        tunnel.closing = true;
+                    }
+                    self.discard_tunnel_input(channel);
+                }
             }
-        }
-        Ok(false)
-    }
-    fn core_step(&mut self) -> Result<bool, Error> {
-        if self.history_frozen() {
-            return Ok(false);
-        }
-        self.drain_events();
-        for n in 0..self.rooms.len() {
-            let i = (self.room_cursor + n) % self.rooms.len();
-            let Some(r) = self.rooms[i].as_ref() else {
-                continue;
-            };
-            let room = r.room;
-            let n = self.core.advance(room, self.last_now)?;
-            self.drain_events();
-            if n > 0 {
-                self.room_cursor = (i + 1) % self.rooms.len();
-                return Ok(true);
-            }
+            return Ok(true);
         }
         Ok(false)
     }
@@ -528,6 +445,7 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
         }
         Poll::Pending
     }
+
     fn poll_inner(
         &mut self,
         cx: &mut Context<'_>,
@@ -542,26 +460,41 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
             self.close_all(observe);
             return Poll::Ready(Ok(Progress::Closed));
         }
+        let poll_started = Instant::now();
         if self
             .identity_deadline()
-            .is_some_and(|hard| Instant::now() >= hard)
+            .is_some_and(|hard| poll_started >= hard)
         {
             return Poll::Ready(Err(self.identity_timeout()));
         }
-        if self.expire_requests(Instant::now(), observe) {
+        if self.expire_requests(poll_started, observe) {
             return Poll::Ready(Ok(Progress::Activity));
         }
-        if let Poll::Ready(sample) = self.subscription.poll_changed(cx, self.revision) {
-            let sample = sample?;
-            self.revision = sample.revision;
-        }
+        let clock_changed = match self.subscription.poll_changed(cx, self.revision) {
+            Poll::Ready(sample) => {
+                sample?;
+                true
+            }
+            Poll::Pending => false,
+        };
         self.drain_events();
+        let sampled_at = Instant::now();
         let sample = self.ports.clock.sample()?;
         self.last_now = sample.now.as_micros();
         self.revision = sample.revision;
+        if let Some(history) = &mut self.history {
+            history.expire_deletion(&self.core, self.last_now)?;
+        }
         if self.expired(observe)? {
             return Poll::Ready(Ok(Progress::Activity));
         }
+        if let Some(history) = &mut self.history
+            && let Poll::Ready(result) = history.poll_read(cx)
+        {
+            result?;
+            return Poll::Ready(Ok(Progress::Activity));
+        }
+        let mut history_wake = None;
         for n in 0..7 {
             let class = (self.class + n) % 7;
             let result = match class {
@@ -597,58 +530,42 @@ impl<'c, 'slots, 'p, E: Entropy, const O: usize> Server<'c, 'slots, 'p, E, O> {
                     Ok(false) => Poll::Pending,
                     Err(e) => Poll::Ready(Err(e)),
                 },
-                _ => self.history_poll(cx, observe),
+                _ => self.history_poll(cx, &mut history_wake, observe),
             };
             if result.is_ready() {
                 self.class = (class + 1) % 7;
                 return result;
             }
         }
+        if self.drain_events() {
+            return Poll::Ready(Ok(Progress::Activity));
+        }
+        // A delivery class may have started a read after the first poll.
+        // Observe its task waker before returning to sleep.
+        if let Some(history) = &mut self.history
+            && let Poll::Ready(result) = history.poll_read(cx)
+        {
+            result?;
+            return Poll::Ready(Ok(Progress::Activity));
+        }
+        // The writer and every other work class have had a chance to free
+        // resources. Report the room-local refusal before waiting for a wake.
+        if self.can_advance_rooms() {
+            self.room_schedule.report_blocked(observe);
+        }
         let now = Instant::now();
         if until.is_some_and(|u| now >= u) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        // Fixed finite scheduler tick also checks original dependency/input deadlines
-        // when an inactive service/source has no current FD readiness notification.
-        let wake = until.map_or(now + Duration::from_millis(20), |u| {
-            u.min(now + Duration::from_millis(20))
-        });
-        let wake = self
-            .history
-            .as_ref()
-            .and_then(crate::history::History::deadline)
-            .filter(|deadline| *deadline > now)
-            .map_or(wake, |deadline| wake.min(deadline));
-        let wake = self
-            .identity_deadline()
-            .map_or(wake, |deadline| wake.min(deadline));
-        let wake = self
-            .apps
-            .iter()
-            .flatten()
-            .flat_map(|app| {
-                app.entry_input
-                    .map(|input| input.until)
-                    .into_iter()
-                    .chain(app.open_input.map(|input| input.until))
-                    .chain(app.rooms.iter().flat_map(|lease| {
-                        lease
-                            .pending_entry
-                            .map(|pending| pending.until)
-                            .into_iter()
-                            .chain(lease.pending_open.map(|pending| pending.request.until))
-                            .chain(match lease.phase {
-                                LeasePhase::Admitting(request) => Some(request.until),
-                                LeasePhase::Active | LeasePhase::Closing => None,
-                            })
-                    }))
-            })
-            .min()
-            .map_or(wake, |deadline| wake.min(deadline));
-        self.timer.as_mut().reset(wake);
-        if self.timer.as_mut().poll(cx).is_ready() {
+        // A ready notification need not register the next wait. Re-register
+        // when sleeping would otherwise lose later clock changes.
+        if clock_changed
+            && let Poll::Ready(sample) = self.subscription.poll_changed(cx, self.revision)
+        {
+            sample?;
             cx.waker().wake_by_ref();
         }
+        self.poll_wake(cx, self.next_wake(sampled_at, now, until, history_wake)?);
         Poll::Pending
     }
     /// Fair bounded caller polling. Future cancellation leaves every original

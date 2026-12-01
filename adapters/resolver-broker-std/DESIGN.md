@@ -5,11 +5,12 @@ and reference source anchors.
 
 ## Contract
 
-One `broker::<R,N>` returns cloned `Context` admissions and a unique `Driver`. All clones share the gnunet-client ResolverHandle, remote FIFO, counter,
-backoff and timer state. One driver owns the MQ stream, original connect
-future and RX cursor. Shared State owns preallocated immutable MQ envelopes,
-so source-synchronous Context admission commits them before returning even if
-no later driver poll occurs. The unique driver alone advances their TX cursors. Nothing starts a background task. The wire remains official type4/type5 with the caller's explicit AF profile.
+One `broker::<R,N>` returns a shareable `Context` and a unique `Driver`. All
+clones share the ResolverHandle, remote FIFO, counter, backoff and timer state.
+The driver owns the connection attempt and receive cursor. When a connection
+is already active, synchronous admission can queue the next original frame
+before the driver polls again. Only the driver advances write cursors. The
+wire uses official type 4 and 5 messages with the caller's native AF profile.
 
 `connect(Configuration)` owns a new selected cfg identity; `connect_live` retains
 an explicitly mutable store. Selection resets backoff1ms without wake/I/O or
@@ -18,22 +19,21 @@ resetting backoff, using the core's dedicated admissibility port. New MQ creatio
 validates current selection and caches TCP; its later Unix attempts retain that
 MQ's original live store even if selection changes elsewhere.
 
-MQ resources differ from operation slots: an expired head's already-copied
-message survives in the MQ even when the next head is submitted. Shared State has
-an immutable bounded envelope queue, and Context reserves a remote MQ credit
-before acceptance. A credit survives as long as the original remote core slot
-or its orphan envelope exists. It is never released merely because a callback
-slot was freed. Frames are preallocated; all fallible buffer construction occurs
-before use. Failed capacity admission consumes no new core ID. Queue pressure
-cannot block draining the very frame needed to regain progress.
+Admission reserves a remote MQ credit and allocates exactly the request's
+encoded length before assigning a core ID. Each credit owns its frame. The
+driver writes bounded slices of that allocation. The credit remains while the
+core request may retry or its original queued bytes still need to drain, even
+if the request times out. External requests cannot consume the credit reserved
+for the driver's own lookup.
 
-Queries expose one callback-duration `Delivery` lease. It owns copied raw name
-bytes in a preallocated reusable scratch and borrows its Query until returned. While a lease is held, the driver's next core callback/timer effect is blocked,
-so cancellation/reconfiguration during an address/name callback happens before
-the next buffered value or END. Dropping only a waiting future preserves the
-query; dropping Query cancels its original authority. Dropping Driver really
-closes sockets and reports OwnerLost, never a successful DNS END. Explicit
-Driver.disconnect retains native preconditions and closes synchronously.
+The shared frame reader allocates response bodies after validating their header
+against the configured limit. A reverse-name `Delivery` owns the response
+buffer and exposes only the validated C-string prefix. While a lease is held,
+the next core callback or timer effect waits. Dropping a waiting future
+preserves the query; dropping the `Query` cancels its original subscription.
+Dropping the driver closes the socket and reports `OwnerLost`. Explicit
+`Driver::disconnect` closes synchronously once remote operations are canceled
+or complete.
 
 PROGRAM can call `Context::connect(config.duplicate()?)` before main. It does not
 need driver authority just to select cfg. The independent RuntimeClock has
@@ -46,9 +46,4 @@ service endpoint in one process domain must reuse the same broker context. TCP
 success retains the original DNS drain lease inside Connection; subsequent
 addresses are ignored, DNS END retires only that lease, and the service
 stream stays usable. No `getaddrinfo` fallback substitutes for ordinary DNS. Configured CLIENT, ARM, monitor and STATISTICS constructors require this shared
-context, as recorded in INTEGRATION.json. The former per-query ResolverQuery
-implementation has been removed; its review snapshot remains under audits.
-
-C source-defined limitations and unsafe cases remain explicit in inventory.json. The exact reconnect/check_disconnect original-body component observes the orphan
-retry schedules without executing shim callbacks or inventing a network success. Normal public C/R literal peers, normal C daemon profiles, Rust host tests and
-PROGRAM composition are separate scopes. No test count replaces full completion.
+context, as recorded in [INTEGRATION.json](INTEGRATION.json).

@@ -98,7 +98,7 @@ def main():
                   'source_functions': extracted, 'source_sha256': sha(source / SOURCE),
                   'generated_header_sha256': sha(header), 'profiles': profiles, 'commands': cmd.rows,
                   'artifacts': cmd.artifacts, 'actual_c_header_inputs':cmd.headers, 'actual_daemon_or_peer_interoperation': False,
-                  'scope': 'Three actual integrated Root packages; finite exact-source functions plus normal util/gcrypt. '
+                  'scope': 'Integrated TCP and crypto packages; finite exact-source functions plus normal util/gcrypt. '
                            'No whole TCP communicator or CORE promotion; all61 source obligations retained.'}
         (out / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
         print(json.dumps({'status': result['status'], 'receipt': str(out / 'result.json')}))

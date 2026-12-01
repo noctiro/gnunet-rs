@@ -1,5 +1,6 @@
 use crate::native::{self, Address, OwnedDatagram};
 use gnunet_client_host::{EndpointSource, channel::Channel};
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     clock::{ClockSubscription, RuntimeClock},
     framing::{Accounting, Budget, Class, Limits as FrameLimits, OwnedFrame},
@@ -553,16 +554,26 @@ impl Bound {
     }
 }
 #[derive(Clone, Copy)]
+struct QueueKey {
+    slot: PackedSlot,
+    id: u32,
+}
+#[derive(Clone, Copy)]
+struct IncomingKey {
+    slot: PackedSlot,
+    flow: [u8; 8],
+}
+#[derive(Clone, Copy)]
 enum Role {
     Register,
     Address,
     Control,
-    QueueSetup(u32),
+    QueueSetup(QueueKey),
     QueueDown,
-    Incoming([u8; 8]),
-    SendAck(u32),
-    SendResult(u32),
-    SendDown(u32),
+    Incoming(IncomingKey),
+    SendCredit(QueueKey),
+    SendResult(QueueKey),
+    SendDown(QueueKey),
 }
 struct Output<'id> {
     id: Write<'id>,
@@ -698,8 +709,8 @@ pub struct Runtime<'id> {
     next_queue: u32,
     next_flow: u64,
     outputs: VecDeque<Output<'id>>,
-    queues: Vec<Option<Queue>>,
-    debts: Vec<Option<Debt>>,
+    queues: PackedSlots<Queue>,
+    debts: PackedSlots<Debt>,
     buffer: Zeroizing<Vec<u8>>,
     input: Option<Input>,
     rx: Option<Bound>,
@@ -721,7 +732,7 @@ pub struct Runtime<'id> {
     statistics: Statistics,
 }
 impl<'id> Runtime<'id> {
-    /// Construct actual bound socket after reserving all bounded metadata. No
+    /// Bind the native socket after validating limits and preparing fixed I/O storage. No
     /// key material, private file, task, default resolver or peer authentication.
     pub fn bind(
         instance: &'id Instance,
@@ -789,16 +800,8 @@ impl<'id> Runtime<'id> {
         let view = gnunet_unix_communicator::Address::from_path(path)?;
         let mut uri = bytes(view.encoded_len()?)?;
         view.encode(&mut uri)?;
-        let mut queues = Vec::new();
-        queues
-            .try_reserve_exact(limits.queues)
-            .map_err(|_| Protocol::Capacity)?;
-        queues.resize_with(limits.queues, || None);
-        let mut debts = Vec::new();
-        debts
-            .try_reserve_exact(limits.incoming)
-            .map_err(|_| Protocol::Capacity)?;
-        debts.resize_with(limits.incoming, || None);
+        let queues = PackedSlots::new(limits.queues)?;
+        let debts = PackedSlots::new(limits.incoming)?;
         let mut outputs = VecDeque::new();
         outputs
             .try_reserve_exact(limits.output_frames)
@@ -893,7 +896,10 @@ impl<'id> Runtime<'id> {
     }
     /// Snapshot local counts; no remote success/durability is implied.
     pub fn statistics(&self) -> Statistics {
-        self.statistics
+        Statistics {
+            queues: self.queues.len() as u64,
+            ..self.statistics
+        }
     }
     /// Actual bound-source token, unchanged for its entire ownership.
     pub fn socket_epoch(&self) -> SocketEpoch<'id> {
@@ -976,6 +982,11 @@ impl<'id> Runtime<'id> {
             status: u32::from(q.inbound),
         }
     }
+    fn find_queue(&self, address: &Address, peer: [u8; 32]) -> Option<(PackedSlot, &Queue)> {
+        self.queues
+            .iter()
+            .find(|(_, queue)| queue.peer == peer && queue.address == *address)
+    }
     fn queue_new(
         &mut self,
         address: Address,
@@ -983,12 +994,7 @@ impl<'id> Runtime<'id> {
         inbound: bool,
         now: u64,
         observe: &mut impl FnMut(Event<'id>),
-    ) -> Result<usize, Fault> {
-        let index = self
-            .queues
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Protocol::Capacity)?;
+    ) -> Result<(), Fault> {
         let id = self.next_queue.checked_add(1).ok_or(Protocol::Overflow)?;
         let idle = Bound::new(now, self.limits.idle, self.parent)?;
         let q = Queue {
@@ -1007,21 +1013,25 @@ impl<'id> Runtime<'id> {
         view.encode(&mut uri)?;
         let output = encode(Request::QueueSetup(self.queue_wire(&q, 1), &uri))?;
         let bound = self.operation(now)?;
-        self.enqueue(output, Role::QueueSetup(id), bound, observe)?;
+        self.queues.reserve_slot()?;
+        let slot = self.queues.insert_reserved(q).map_err(|r| r.reason)?;
+        let key = QueueKey { slot, id };
+        if let Err(error) = self.enqueue(output, Role::QueueSetup(key), bound, observe) {
+            let _removed = self.queues.remove_retaining_initial_capacity(slot);
+            return Err(error);
+        }
         self.next_queue = id;
-        self.queues[index] = Some(q);
-        self.statistics.queues += 1;
         observe(Event::Queue { id, peer, inbound });
-        Ok(index)
+        Ok(())
     }
     fn announce_queue(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         now: u64,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Fault> {
         let epoch = self.epoch.ok_or(Protocol::NotReady)?;
-        let q = self.queues[index].as_ref().ok_or(Protocol::Stale)?;
+        let q = self.queues.get(slot).ok_or(Protocol::Stale)?;
         if !self.registered || q.source == epoch.serial || q.idle.expired(Some(now)) {
             return Ok(false);
         }
@@ -1041,11 +1051,11 @@ impl<'id> Runtime<'id> {
         let (peer, inbound) = (q.peer, q.inbound);
         self.enqueue(
             encode(request)?,
-            Role::QueueSetup(id),
+            Role::QueueSetup(QueueKey { slot, id }),
             self.operation(now)?,
             observe,
         )?;
-        let q = self.queues[index].as_mut().ok_or(Protocol::Stale)?;
+        let q = self.queues.get_mut(slot).ok_or(Protocol::Stale)?;
         q.id = id;
         q.source = epoch.serial;
         q.announced = false;
@@ -1059,26 +1069,26 @@ impl<'id> Runtime<'id> {
         now: u64,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Fault> {
-        let Some(epoch) = self.epoch.filter(|_| self.registered) else {
+        let Some(epoch) = self.epoch.filter(|_| self.restoring && self.registered) else {
             return Ok(false);
         };
-        if let Some(index) = self
+        let slot = self
             .queues
             .iter()
-            .position(|q| q.as_ref().is_some_and(|q| q.source != epoch.serial))
-        {
-            return self.announce_queue(index, now, observe);
+            .find(|(_, q)| q.source != epoch.serial)
+            .map(|(slot, _)| slot);
+        if let Some(slot) = slot {
+            return self.announce_queue(slot, now, observe);
         }
-        if self.restoring
-            && self.ready()
-            && self.queues.iter().flatten().all(|q| q.announced)
+        if self.ready()
+            && self.queues.values().all(|q| q.announced)
             && self.restore_fence != 0
             && self.whole_write >= self.restore_fence
         {
             self.restoring = false;
             observe(Event::Restored {
                 epoch,
-                queues: self.queues.iter().flatten().count(),
+                queues: self.queues.len(),
             });
             return Ok(true);
         }
@@ -1114,7 +1124,7 @@ impl<'id> Runtime<'id> {
         for out in &self.outputs {
             target = target.min(out.bound.hard)
         }
-        for q in self.queues.iter().flatten() {
+        for q in self.queues.values() {
             if q.send.is_none() && q.idle.hard > now {
                 target = target.min(q.idle.hard);
             }
@@ -1137,7 +1147,7 @@ impl<'id> Runtime<'id> {
         if let Some(rx) = self.rx {
             target = target.min(rx.hard);
         }
-        for d in self.debts.iter().flatten() {
+        for d in self.debts.values() {
             target = target.min(d.bound.hard)
         }
         if let Some(i) = &self.input {
@@ -1165,11 +1175,10 @@ impl<'id> Runtime<'id> {
             .outputs
             .iter()
             .map(|output| output.bound)
-            .chain(self.debts.iter().flatten().map(|debt| debt.bound))
+            .chain(self.debts.values().map(|debt| debt.bound))
             .chain(
                 self.queues
-                    .iter()
-                    .flatten()
+                    .values()
                     .filter_map(|queue| queue.send.as_ref().map(|send| send.bound)),
             )
             .chain(self.input.as_ref().map(|input| input.bound))
@@ -1190,10 +1199,8 @@ impl<'id> Runtime<'id> {
         if self.work_bound().expired(now) {
             return Err(Fault::Deadline);
         }
-        for index in 0..self.queues.len() {
-            let Some(q) = &self.queues[index] else {
-                continue;
-            };
+        for position in 0..self.queues.len() {
+            let (slot, q) = self.queues.at(position).ok_or(Protocol::Stale)?;
             if q.send.is_some() || !q.idle.expired(now) {
                 continue;
             }
@@ -1211,8 +1218,7 @@ impl<'id> Runtime<'id> {
                     observe,
                 )?;
             }
-            self.queues[index] = None;
-            self.statistics.queues -= 1;
+            let _removed = self.queues.remove_retaining_initial_capacity(slot);
             observe(Event::QueueExpired(id));
             return Ok(true);
         }
@@ -1348,12 +1354,8 @@ impl<'id> Runtime<'id> {
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Fault> {
         let epoch = self.epoch.map(|epoch| epoch.serial);
-        let queue_count = self.queues.len();
-        for step in 0..queue_count {
-            let index = (self.send_cursor + step) % queue_count;
-            let Some(q) = &mut self.queues[index] else {
-                continue;
-            };
+        for position in self.queues.positions_from(self.send_cursor) {
+            let (_, q) = self.queues.at_mut(position).ok_or(Protocol::Stale)?;
             if !q.announced || Some(q.source) != epoch {
                 continue;
             }
@@ -1374,7 +1376,8 @@ impl<'id> Runtime<'id> {
                 .as_ref()
                 .ok_or(Protocol::Closed)?
                 .try_send(&q.address, &send.packet);
-            self.send_cursor = (index + 1) % queue_count;
+            // This cursor is a scheduling hint. In-flight output uses stable slots.
+            self.send_cursor = position + 1;
             match result {
                 Ok(n) => {
                     send.retry = None;
@@ -1430,29 +1433,18 @@ impl<'id> Runtime<'id> {
         }
         Ok(false)
     }
-    fn send_results(
-        &mut self,
-        now: u64,
-        observe: &mut impl FnMut(Event<'id>),
-    ) -> Result<bool, Fault> {
-        let Some(index) = self.queues.iter().position(|q| {
-            q.as_ref()
-                .is_some_and(|q| q.send.as_ref().is_some_and(|s| s.status.is_some()))
-        }) else {
-            return Ok(false);
-        };
+    fn send_results(&mut self, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Fault> {
         if !self.room(2, 116) {
             return Ok(false);
         }
-        let q = self.queues[index].as_ref().ok_or(Protocol::Stale)?;
-        let s = q.send.as_ref().ok_or(Protocol::Stale)?;
-        let (id, peer, mid, status, bound) = (
-            q.id,
-            q.peer,
-            s.message,
-            s.status.ok_or(Protocol::Stale)?,
-            s.bound,
-        );
+        let Some((slot, q, s, status)) = self.queues.iter().find_map(|(slot, q)| {
+            let send = q.send.as_ref()?;
+            Some((slot, q, send, send.status?))
+        }) else {
+            return Ok(false);
+        };
+        let (id, peer, mid, bound) = (q.id, q.peer, s.message, s.bound);
+        let key = QueueKey { slot, id };
         // Both normal services discard a queue after a negative SEND result.
         // Return credit only for success. Failure keeps the original send and
         // its exposure facts until DOWN is wholly written; no old payload or
@@ -1460,10 +1452,10 @@ impl<'id> Runtime<'id> {
         let (update, role) = if status == 1 {
             (
                 encode(Request::QueueUpdate(self.queue_wire(q, 1)))?,
-                Role::SendAck(id),
+                Role::SendCredit(key),
             )
         } else {
-            (encode(Request::QueueDown(id, peer))?, Role::SendDown(id))
+            (encode(Request::QueueDown(id, peer))?, Role::SendDown(key))
         };
         let ack = encode(Request::Sent {
             message_id: mid,
@@ -1471,12 +1463,11 @@ impl<'id> Runtime<'id> {
             peer,
             status,
         })?;
-        self.enqueue(ack, Role::SendResult(id), bound, observe)?;
+        self.enqueue(ack, Role::SendResult(key), bound, observe)?;
         self.enqueue(update, role, bound, observe)?;
         // Mark as pending immutable result, avoiding duplicate ACK enqueue.
-        let q = self.queues[index].as_mut().ok_or(Protocol::Stale)?;
+        let q = self.queues.get_mut(slot).ok_or(Protocol::Stale)?;
         q.send.as_mut().ok_or(Protocol::Stale)?.status = None;
-        let _original_now = now;
         Ok(true)
     }
     fn poll_network(
@@ -1485,7 +1476,7 @@ impl<'id> Runtime<'id> {
         now: u64,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<(), Fault>> {
-        if !self.ready() || self.input.is_some() || !self.debts.iter().any(Option::is_none) {
+        if !self.ready() || self.input.is_some() || self.debts.is_full() {
             return Poll::Pending;
         }
         match self
@@ -1540,12 +1531,8 @@ impl<'id> Runtime<'id> {
         let input = self.input.as_ref().ok_or(Protocol::Stale)?;
         let data = gnunet_unix_communicator::Datagram::decode(&input.packet, self.mtu)?;
         let peer = data.claimed_sender;
-        let found = self.queues.iter().position(|q| {
-            q.as_ref()
-                .is_some_and(|q| q.peer == peer && q.address == input.source)
-        });
-        let Some(index) = found else {
-            if !self.queues.iter().any(Option::is_none) {
+        let Some((slot, queue)) = self.find_queue(&input.source, peer) else {
+            if self.queues.is_full() {
                 let input = self.input.take().ok_or(Protocol::Stale)?;
                 self.statistics.invalid_inputs = self.statistics.invalid_inputs.saturating_add(1);
                 observe(Event::RejectedInput {
@@ -1558,25 +1545,21 @@ impl<'id> Runtime<'id> {
             self.queue_new(address, peer, true, now, observe)?;
             return Ok(true);
         };
-        let queue = self.queues[index].as_ref().ok_or(Protocol::Stale)?;
         if queue.failed_send() {
             // Keep the original received datagram while the failed outgoing
             // queue retires; the next turn can advertise a fresh queue.
             return Ok(false);
         }
         if queue.source != self.epoch.ok_or(Protocol::NotReady)?.serial {
-            return self.announce_queue(index, now, observe);
+            return self.announce_queue(slot, now, observe);
         }
         if !queue.announced {
             return Ok(false);
         }
-        let debt = self
-            .debts
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Protocol::Capacity)?;
         let seq = self.next_flow.checked_add(1).ok_or(Protocol::Overflow)?;
         let flow = seq.to_be_bytes();
+        let bound = input.bound;
+        let idle = Bound::new(now, self.limits.idle, self.parent)?;
         let frame = encode(Request::Incoming {
             flow_control: true,
             flow_id: flow,
@@ -1585,17 +1568,27 @@ impl<'id> Runtime<'id> {
             neighbour: [0; 32],
             message: data.message,
         })?;
-        let input = self.input.take().ok_or(Protocol::Stale)?;
-        self.enqueue(frame, Role::Incoming(flow), input.bound, observe)?;
-        self.next_flow = seq;
-        self.debts[debt] = Some(Debt {
+        self.debts.reserve_slot()?;
+        let debt_slot = self
+            .debts
+            .insert_reserved(Debt {
+                flow,
+                peer,
+                bound,
+                written: false,
+            })
+            .map_err(|r| r.reason)?;
+        let key = IncomingKey {
+            slot: debt_slot,
             flow,
-            peer,
-            bound: input.bound,
-            written: false,
-        });
-        self.queues[index].as_mut().ok_or(Protocol::Stale)?.idle =
-            Bound::new(now, self.limits.idle, self.parent)?;
+        };
+        if let Err(error) = self.enqueue(frame, Role::Incoming(key), bound, observe) {
+            let _removed = self.debts.remove_retaining_initial_capacity(debt_slot);
+            return Err(error);
+        }
+        self.input = None;
+        self.next_flow = seq;
+        self.queues.get_mut(slot).ok_or(Protocol::Stale)?.idle = idle;
         Ok(true)
     }
     fn step(
@@ -1649,7 +1642,7 @@ impl<'id> Runtime<'id> {
         if !paused
             && (self.setup(now, observe)?
                 || self.incoming(now, observe)?
-                || self.send_results(now, observe)?
+                || self.send_results(observe)?
                 || self.dispatch(now, observe)?)
         {
             return Poll::Ready(Ok(Progress::Activity));
@@ -1750,16 +1743,13 @@ impl<'id> Runtime<'id> {
         let _canceled = self.pils.close();
         let datagram = self.socket.take().map(|mut socket| socket.close());
         let (outputs, exposed, incoming, sends) = self.retire_transport(observe);
-        for row in &mut self.queues {
-            *row = None;
-        }
+        self.queues.clear();
         self.pils_rx = None;
         self.subscription = None;
         self.alarm = None;
         self.wait = None;
         self.epoch = None;
         self.identity.close();
-        self.statistics.queues = 0;
         self.closed = true;
         observe(Event::Closed {
             outputs,

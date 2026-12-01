@@ -18,13 +18,15 @@ adds no PUT acknowledgement: official message152 remains a TODO, and client
 whole writing, service-local acceptance, native FIFO admission, whole writing
 and remote storage/replication remain distinct facts.
 
-The queue defaults to1024 intents and8MiB of retained payload Vec
-capacities. Metadata and each payload are reserved before local acceptance;
-payloads are allocated on demand, not as1024 maximum blocks. The one original
-copy survives independent volatile-cache expiry/replacement and is borrowed
-without another full copy on retry. The original canonical retention is at
-most5minutes and never exceeds the block's original expiration; retry spacing
-is at most5seconds. Count/bytes and shorter finite lifetimes are explicit
+The queue defaults to 1024 intents and 8 MiB of charged payload capacity.
+Validation and output admission precede payload retention. A large IPC PUT
+can move its receive allocation to the intent, cache and pending peer sends.
+Each retention budget charges the full allocation, including the hidden IPC
+header. A tight budget falls back to an exact payload copy. On backpressure,
+the original frame remains ready for retry. Cache eviction leaves the intent
+and queued sends valid. The original canonical retention is at most five
+minutes and never exceeds the block's original expiration; retry spacing is
+at most five seconds. Count/bytes and shorter finite lifetimes are explicit
 `network::Limits::unrouted_put*` policies. The native owner binds each PutId to
 its first pre-admission native anchor once; all later frame/signature targets
 also stay within that original hard, including after clock rollback. Known
@@ -34,35 +36,30 @@ bound; allocation/provider failures are not silently reclassified as pressure.
 Each genuinely new unsubmitted attempt rechecks the installed BLOCK verifier. A semantic rejection retains its original intent/source/time metadata and
 category separately; it does not become an empty result, successful routing or
 a new request. Existing signature callbacks, CORE completions, source epochs,
-positive prefixes and Unknown retirement remain with their original owners. `PutStats.submitted` means original FIFO admission only. Ordered original
-PUT tokens use binary membership and native-bound lookup; pruning uses
-O(n log n) membership work instead of repeated quadratic scans. Stable removals
-remain O(n), with no extra payload copy or auxiliary allocation.
-
-No product, model,
-native, storage, crypto or official peer interoperability execution was performed;
-the complexity improvement has not been benchmarked.
+positive prefixes and Unknown retirement remain with their original owners.
+`NetworkOwner::admitted` returns the original `PutId` on its first FIFO
+admission. The host removes that intent's native deadline directly. Other
+frames, including siblings of a submitted PUT, keep their captured bounds.
+`PutStats.submitted` counts those first FIFO admissions.
 
 ## P2P monitor last-hop classification
 
-Received peer GET/PUT monitor notifications retain their original options and
-add `LAST_HOP` only if no original forwarding job actually enters a CORE FIFO. A prepared frame, pending signature or cache RESULT reply does not establish
-forwarding. The first admission settles non-last-hop classification;
-otherwise every original child must actually retire before last-hop output. Issued signature tombstones remain attached until their original callback. Local client command notifications and RESULT monitoring keep their existing
-semantics. The P2P wire frame is not rewritten for this monitor-only decision.
+Received peer GET/PUT observations retain their original options and add
+`LAST_HOP` only when all original forwarding jobs retire without native FIFO
+admission. The first admission settles the observation immediately. Pending
+signatures and their issued tombstones remain attached until their actual
+terminal event. The decision changes only the local monitor notification.
 
-Each original observation retains one bounded frame per monitor client,
-independently of the number of forwarding peers. Separate `monitor_fanouts`,
-`monitor_frames` and allocation-capacity `monitor_bytes` policies default
-to 256 groups, 128 recipient frames and 1 MiB. Preflight precedes the business
-commit. Ready frames alternate fairly with ordinary local results; native queue
-pressure retains the same original frame. Disconnect and monitor-stop prune only
-original matching ClientIds/selectors. Close abandons notifications when their
-local owners close, without claiming physical MQ quiescence, delivery or
-signature retirement.
-
-No monitor, product, model, peer,
-signing, storage or official interoperability execution was performed.
+Each peer GET/PUT observation stores one encoded frame and its original monitor recipients.
+`monitor_fanouts`, `monitor_frames` and `monitor_bytes` default to 256 groups,
+128 recipient frames and 1 MiB. The last two limits charge each recipient's
+frame independently. The host holds at most one handed-off output per lane
+and alternates peer monitor and ordinary local admissions per recipient.
+For ordinary local output, query replies and the monitor notice from one
+block share the payload. Matching monitors also share the notice prefix.
+Each native FIFO keeps its own credit and write cursor. GET STOP and
+MONITOR_STOP prune their own pending deliveries; disconnect prunes both.
+A new subscription cannot restore a pruned recipient.
 
 ## PUT path-size truncation
 
@@ -98,9 +95,8 @@ A received peer PUT whose concrete type has no installed handler follows opaque
 transit: original type/key/payload/expiration and normal routing, path validation,
 size fitting, signing and MONITOR ownership are preserved. `Outcome::OpaquePut`
 asserts no payload validity, cache admission, local query match, FIFO admission
-or remote replication. It does not build an owned cache Entry or make an extra
-whole-payload copy just for monitoring. Real recipient frames retain their
-existing bounded allocations. ANY=0 is rejected before capability selection.
+or remote replication. A matching monitor observes one encoded notice shared
+by its original recipients. ANY=0 is rejected before capability selection.
 
 For an installed type, invalid blocks, unsupported algorithms/operations,
 provider errors and resource failures retain their original rejection. None is
@@ -155,7 +151,9 @@ this implementation is Irrelevant; the original wildcard request survives unchan
 
 Pending constructors retain a typed Get/Put/Result class. A borrowed bounded
 iterator prefers RESULT while preserving order within classes. Native selection
-skips genuinely busy resources without copying unselected payloads. Original
+skips busy resources without copying their payloads. When the original carrier
+has credit, the borrowed prefix and payload go directly into the final CORE
+message or UDP datagram. Original
 retirement requests are issued idempotently and do not block an independently
 ready send; they retain their tombstones until terminal/physical closure. Already issued signatures and admitted CORE requests are not preempted. The
 existing CORE priority field uses URGENT2 for RESULT and BEST_EFFORT1 for other
@@ -165,10 +163,17 @@ Full current mixed-node acceptance remains open.
 
 ## Recent reverse routes and terminal replies
 
-Reverse routes use a private preallocated deque in original admission order. Once every fallible query/filter/XQUERY/output/monitor preparation succeeds, a
-new accepted GET at the configured route cap evicts only the oldest route and
-appends its replacement. Front eviction does not shift the entire table. A
-repeated live request merges in place and retains its original age and until. The configured recent-window size and TTL remain Rust resource policies.
+Reverse routes occupy a deque that grows on demand in original admission order.
+A new GET stages its filter, query and outputs before reserving a route. At
+the configured cap, it replaces only the oldest admission. Repeated requests
+merge in place and keep their original expiry. The table releases its storage
+when empty.
+
+When deadlines follow admission order, the front supplies the next expiry
+and only the expired prefix is removed. A backward clock observation can put
+an earlier expiry later in the deque. The table then caches the earliest
+deadline without changing eviction order. A clock tick before the earliest
+deadline does not scan the routes in either case.
 
 A cache FILTER_LAST response removes an existing matching reverse route or
 avoids creating a new one. A genuinely terminal forwarded RESULT removes that
@@ -183,6 +188,11 @@ CORE work. Those physical debts keep their original Job/Peer and bounds.
 
 ## Forwarded fields and received blocks
 
+The peer table grows on admission and releases its allocation when empty. Each
+live source keeps its routing key beside its authenticated identity. GET and PUT
+planning borrows those keys in admission order and reserves output slots for the
+selected destinations.
+
 Received P2P GET/PUT replication levels pass unchanged through private u16
 forwarding interfaces. The routing planner bounds fanout independently. A new
 local origination or retry applies the existing maximum16 profile explicitly;
@@ -194,13 +204,13 @@ query. An unmatched RESULT retains bounded independent monitor observation,
 without allocating a trusted cache entry, delivering a query reply or creating
 forward work. Duplicate/irrelevant replies do not imply an absent query.
 
-Only installed and validated HELLO blocks enter discovery. Valid HELLO PUT now
-uses the same existing all-address TRANSPORT hint path as valid RESULT; a valid
-unmatched HELLO RESULT still reaches discovery, which precedes the pending-query
-gate in the protocol. Opaque outcomes grant no such authority. Existing
-try_connect, address bounds and physical owners apply. A hint is not a successful
-connection. Affected macOS/Linux strict core/native/SERVICE and M0 alloc static
-checks pass; no runtime acceptance is claimed.
+Only installed and validated HELLO blocks enter discovery. HELLO PUT and RESULT
+feed the same TRANSPORT hint path, including valid RESULTs without a pending
+query. The `try_connect` setting, address bounds and physical owners apply. A
+hint does not establish a connection. A PEERSTORE observation retains one
+canonical HELLO_URI frame.
+The cache uses its block slice, and the dial cursor advances only after the
+original address is settled. Backpressure keeps that address available.
 
 A local PUT for a nonzero block type whose handler is absent follows the
 same original bounded network PUT intent and retry path as a validated local
@@ -225,15 +235,31 @@ remain unverified for this revision.
 not a CORE authenticated connection. Original native endpoints and pending
 sends retain their source generation and truthful completion/retirement facts.
 
+`ip::Config::packets` caps concurrent receive leases, including packets held by
+the caller. The owner allocates a buffer only when a socket reports readability
+and retains at most one idle buffer. At the cap it waits until the original
+owner regains a lease. Closing the socket releases the idle buffer; held
+packets keep their original bytes until released.
+
 The local DHT HELLO combines addresses from the latest PILS announcement
 with the IP owner's current local interface URLs. Its original PILS expiration
 is preserved. A purpose7 request under that exact PILS identity must
 complete and its copied frame must retire before the new set is installed. An
 address change during signing retains the original snapshot until that result
 retires, then signs the new snapshot; an old signature never authorizes a new
-local address revision. The standard HELLO block and DHT message encodings are
+local address revision. A prepared snapshot owns its canonical block buffer;
+completion verifies the retained signing region and fills the block header in
+that buffer. A successfully prepared replacement withdraws the previous block.
+The standard HELLO block and DHT message encodings are
 used without a new wire field. Selected official signature coverage remains
 explicit; the normal profile does not authenticate address bytes.
+
+With CORE alone, DHT serves the current verified PILS observation. Peer sends
+write the DHT prefix and canonical block body into the selected carrier's
+queue after checking expiration, carrier identity and frame width. Refusal for
+queue capacity leaves the peer pending. Cache ingress validates the canonical
+block and local peer key independently. Local HELLO URL replies write into
+the output frame; an absent or expired announcement yields an empty reply.
 
 This owner never calls PILS FEED: FEED replaces the global address set and can
 change the node identity. It never reads a private key or manufactures a

@@ -44,7 +44,7 @@ extraction = [
 ]
 service = ["dep:gnunet-client-host", "dep:gnunet-service-runtime", "dep:gnunet-wire", "dep:tokio", "tokio/io-util", "tokio/fs"]
 network = ["service", "extraction", "dep:gnunet-datastore-host"]
-server = ["network", "gnunet-fs/alloc", "gnunet-datastore-host/server", "dep:gnunet-datastore", "dep:gnunet-config", "dep:gnunet-pils", "dep:gnunet-pils-host", "dep:gnunet-cadet-host", "dep:gnunet-core-client-host", "dep:gnunet-dht-client-host", "dep:gnunet-peerstore-client-host", "tokio/sync"]
+server = ["network", "gnunet-fs/alloc", "gnunet-datastore-host/server", "dep:gnunet-datastore", "dep:gnunet-config", "dep:gnunet-pils", "dep:gnunet-pils-host", "dep:gnunet-cadet-host", "dep:gnunet-core-client-host", "dep:gnunet-dht-client-host", "dep:gnunet-peerstore-client-host", "dep:gnunet-resources", "tokio/sync"]
 
 [dependencies]
 gnunet-native.workspace = true
@@ -61,6 +61,7 @@ gnunet-pils = { workspace = true, optional = true }
 gnunet-pils-host = { workspace = true, optional = true, features = ["client"] }
 gnunet-fs.workspace = true
 gnunet-fs-codec = { workspace = true, features = ["alloc"] }
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-types.workspace = true
 gnunet-crypto.workspace = true
 gnunet-datastore-host = { workspace = true, optional = true }

@@ -188,8 +188,7 @@ fn original_native_store_put_replication_and_exposed_loss_are_not_replayed() -> 
                 cleaned=cleanup_rx=>{cleaned?;Ok::<(),Failure>(())},
             }
         });
-        let mut datastore_buffer = [0; 1024];
-        let mut datastore_slots = [ds::Slot::new(&mut datastore_buffer)];
+        let mut datastore_slots = [ds::Slot::new()];
         let mut reservations = [];
         let protocol = ds::ProtocolClient::new(
             &mut datastore_instance,

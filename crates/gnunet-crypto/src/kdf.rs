@@ -1,71 +1,61 @@
-//! GNUnet's historical HMAC-SHA512 extract / HMAC-SHA256 expand construction.
+//! Standard HKDF-SHA256 and the GNUnet SHA-512 extract variant.
+
+use crate::hmac::{PreparedHmac, hmac512_parts};
+use core::{iter::once, slice};
 use gnunet_types::Error;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
-// Standard HMAC orchestration over RustCrypto SHA-2. Keep the padded key in an
-// explicitly erased owner: hmac 0.13's get_der_key temporary has no drop erasure.
-// SHA-2's enabled zeroize feature also erases the hash state and block buffers.
-macro_rules! hmac {
-    ($name:ident, $hash:ty, $block:literal, $digest:literal) => {
-        fn $name<'a>(
-            key: &[u8],
-            parts: impl IntoIterator<Item = &'a [u8]>,
-        ) -> Zeroizing<[u8; $digest]> {
-            let mut pad = Zeroizing::new([0_u8; $block]);
-            if key.len() > pad.len() {
-                let mut hashed = <$hash>::digest(key);
-                pad[..$digest].copy_from_slice(&hashed);
-                hashed.zeroize();
-            } else {
-                pad[..key.len()].copy_from_slice(key);
-            }
-            for byte in pad.iter_mut() {
-                *byte ^= 0x36;
-            }
-            let mut inner = <$hash>::new();
-            inner.update(pad.as_ref());
-            for part in parts {
-                inner.update(part);
-            }
-            let mut inner_digest = inner.finalize();
-            for byte in pad.iter_mut() {
-                *byte ^= 0x36 ^ 0x5c;
-            }
-            let mut outer = <$hash>::new();
-            outer.update(pad.as_ref());
-            outer.update(&inner_digest);
-            inner_digest.zeroize();
-            let mut digest = outer.finalize();
-            let mut result = Zeroizing::new([0_u8; $digest]);
-            result.copy_from_slice(&digest);
-            digest.zeroize();
-            result
-        }
-    };
-}
-hmac!(hmac_sha512, Sha512, 128, 64);
-hmac!(hmac_sha256, Sha256, 64, 32);
+const DIGEST_BYTES: usize = 32;
+const MAX_OUTPUT: usize = u8::MAX as usize * DIGEST_BYTES;
 
-pub(crate) fn hmac512(key: &[u8], parts: &[&[u8]]) -> Zeroizing<[u8; 64]> {
-    hmac_sha512(key, parts.iter().copied())
+/// Prepared standard HKDF-SHA256 expansion from one 32-byte PRK.
+///
+/// Use this owner for independent contexts under the same PRK. Its keyed state
+/// is erased on drop.
+pub struct HkdfSha256(PreparedHmac<Sha256>);
+
+impl HkdfSha256 {
+    /// Extract a standard PRK over the ordered concatenation of the input parts.
+    #[must_use]
+    pub fn extract(salt: &[u8], ikm: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+        PreparedHmac::<Sha256>::new(salt).into_tag(ikm.iter().copied())
+    }
+
+    /// Prepare the keyed state for independent expansions.
+    #[must_use]
+    pub fn new(prk: &[u8; 32]) -> Self {
+        Self(PreparedHmac::new(prk))
+    }
+
+    /// Expand exact ordered context slices, restarting the counter at one.
+    ///
+    /// Returns a length error and erases the output if it exceeds 8160 bytes
+    /// or if the context plus one digest and counter would overflow C `size_t`.
+    pub fn expand(&self, info: &[&[u8]], output: &mut [u8]) -> Result<(), Error> {
+        Expansion::new(info, output)?.write(&self.0);
+        Ok(())
+    }
+
+    /// Expand one context from a standard PRK. This validates lengths before
+    /// preparing the keyed state, with the same output contract as [`Self::expand`].
+    pub fn expand_from_prk(prk: &[u8; 32], info: &[&[u8]], output: &mut [u8]) -> Result<(), Error> {
+        expand_once(info, output, || Self::new(prk).0)
+    }
 }
 
 /// Exact `GNUNET_CRYPTO_hkdf_gnunet`: concatenate info slices without lengths
 /// or NUL terminators. This differs from standard HKDF-SHA256's extract step.
-/// Output is erased if its size exceeds 255 SHA-256 blocks.
+/// Output is erased on an invalid output or context length.
 pub fn hkdf_gnunet(
     salt: &[u8],
     ikm: &[u8],
     info: &[&[u8]],
     output: &mut [u8],
 ) -> Result<(), Error> {
-    if output.len() > 255 * 32 {
-        output.zeroize();
-        return Err(Error::InvalidInput);
-    }
-    let prk = hmac512(salt, &[ikm]);
-    expand256(prk.as_ref(), info, output)
+    expand_once(info, output, || {
+        PreparedHmac::new(hmac512_parts(salt, &[ikm]).as_ref())
+    })
 }
 
 pub(crate) fn hkdf256(
@@ -74,28 +64,68 @@ pub(crate) fn hkdf256(
     info: &[u8],
     output: &mut [u8],
 ) -> Result<(), Error> {
-    if output.len() > 255 * 32 {
-        output.zeroize();
-        return Err(Error::InvalidInput);
-    }
-    let prk = hmac_sha256(salt, [ikm]);
-    expand256(prk.as_ref(), &[info], output)
+    expand_once(&[info], output, || {
+        HkdfSha256::new(&HkdfSha256::extract(salt, &[ikm])).0
+    })
 }
 
-fn expand256(prk: &[u8], info: &[&[u8]], output: &mut [u8]) -> Result<(), Error> {
-    let mut previous = Zeroizing::new([0_u8; 32]);
-    let mut previous_len = 0;
-    for (index, chunk) in output.chunks_mut(32).enumerate() {
-        let counter = [u8::try_from(index + 1).map_err(|_| Error::Overflow)?];
-        let next = hmac_sha256(
-            prk,
-            core::iter::once(&previous[..previous_len])
-                .chain(info.iter().copied())
-                .chain(core::iter::once(counter.as_slice())),
-        );
-        previous.copy_from_slice(next.as_ref());
-        chunk.copy_from_slice(&previous[..chunk.len()]);
-        previous_len = 32;
+fn expand_once(
+    info: &[&[u8]],
+    output: &mut [u8],
+    prepare: impl FnOnce() -> PreparedHmac<Sha256>,
+) -> Result<(), Error> {
+    let expansion = Expansion::new(info, output)?;
+    if !expansion.output.is_empty() {
+        expansion.write(&prepare());
+    }
+    Ok(())
+}
+
+struct Expansion<'info, 'output> {
+    info: &'info [&'info [u8]],
+    output: &'output mut [u8],
+}
+
+impl<'info, 'output> Expansion<'info, 'output> {
+    fn new(info: &'info [&'info [u8]], output: &'output mut [u8]) -> Result<Self, Error> {
+        if output.len() > MAX_OUTPUT {
+            output.zeroize();
+            return Err(Error::InvalidInput);
+        }
+        if let Err(error) = check_context_lengths(info.iter().map(|part| part.len()), usize::MAX) {
+            output.zeroize();
+            return Err(error);
+        }
+        Ok(Self { info, output })
+    }
+
+    fn write(self, mac: &PreparedHmac<Sha256>) {
+        // Every chunk that can feed the next block is a full digest.
+        let mut previous: &[u8] = &[];
+        for (chunk, counter) in self.output.chunks_mut(DIGEST_BYTES).zip(1..=u8::MAX) {
+            let next: Zeroizing<[u8; DIGEST_BYTES]> = mac.tag(
+                once(previous)
+                    .chain(self.info.iter().copied())
+                    .chain(once(slice::from_ref(&counter))),
+            );
+            chunk.copy_from_slice(&next[..chunk.len()]);
+            previous = chunk;
+        }
+    }
+}
+
+// GNUnet's C expand checks the combined context and reserves room for the
+// previous digest and counter. An explicit ceiling models narrower size_t.
+fn check_context_lengths(
+    lengths: impl IntoIterator<Item = usize>,
+    maximum: usize,
+) -> Result<(), Error> {
+    let total = lengths
+        .into_iter()
+        .try_fold(DIGEST_BYTES + 1, |total, len| total.checked_add(len))
+        .ok_or(Error::Overflow)?;
+    if total > maximum {
+        return Err(Error::Overflow);
     }
     Ok(())
 }
@@ -129,8 +159,8 @@ mod tests {
         ];
         for (key, message, expected256, expected512) in cases {
             let parts = [&message[..3], &[], &message[3..]];
-            assert_eq!(*hmac_sha256(key, parts), hex::<32>(expected256)?);
-            assert_eq!(*hmac512(key, &parts), hex::<64>(expected512)?);
+            assert_eq!(*HkdfSha256::extract(key, &parts), hex::<32>(expected256)?);
+            assert_eq!(*hmac512_parts(key, &parts), hex::<64>(expected512)?);
         }
         Ok(())
     }
@@ -149,5 +179,69 @@ mod tests {
         );
         assert_eq!(oversized, [0; 255 * 32 + 1]);
         Ok(())
+    }
+
+    #[test]
+    fn prepared_expansion_reaches_counter_255_and_restarts_for_a_new_context() -> Result<(), Error>
+    {
+        // HKDF expand vectors generated independently with Python stdlib HMAC.
+        let expand = HkdfSha256::new(&[0x9c; 32]);
+        let mut output = [0; MAX_OUTPUT];
+        expand.expand(&[b"an", b"ordered", b"context"], &mut output)?;
+        assert_eq!(
+            output[MAX_OUTPUT - DIGEST_BYTES..],
+            hex::<32>("b452b6fbbbcc01dcb04b71c0bb178d8489e786731906bc1c583a92a84ea07301")?
+        );
+        expand.expand(&[b"different\0context"], &mut output[..DIGEST_BYTES])?;
+        assert_eq!(
+            output[..DIGEST_BYTES],
+            hex::<32>("3831695427338d3aadb31123cf89a3f8825ce8a4959c5b9b6b46a83adf8d61db")?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_size_t_preflight_rejects_sum_and_digest_counter_overflow() {
+        assert_eq!(check_context_lengths([], usize::MAX), Ok(()));
+        assert_eq!(check_context_lengths([usize::MAX - 33], usize::MAX), Ok(()));
+        assert_eq!(
+            check_context_lengths([usize::MAX - 32], usize::MAX),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            check_context_lengths([usize::MAX, 1], usize::MAX),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            check_context_lengths([usize::MAX - 40, 7], usize::MAX),
+            Ok(())
+        );
+        assert_eq!(
+            check_context_lengths([usize::MAX - 40, 8], usize::MAX),
+            Err(Error::Overflow)
+        );
+    }
+
+    #[test]
+    fn exact_32_bit_size_t_boundary_uses_the_same_checked_kernel_without_hashing() {
+        let maximum = u32::MAX as usize;
+        assert_eq!(check_context_lengths([maximum - 33], maximum), Ok(()));
+        assert_eq!(
+            check_context_lengths([maximum - 32], maximum),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            check_context_lengths([maximum, 1], maximum),
+            Err(Error::Overflow)
+        );
+        // The same slice can be repeated without allocating multi-GiB input.
+        assert_eq!(
+            check_context_lengths(core::iter::repeat_n(65535, 65538), maximum),
+            Err(Error::Overflow)
+        );
+        assert_eq!(
+            check_context_lengths(core::iter::repeat_n(65535, 65536), maximum),
+            Ok(())
+        );
     }
 }

@@ -1,9 +1,9 @@
 # Official resolver client core
 
 This code independently implements the v0.29.1 resolver public client's pure
-state and IPC contract. It is `no_std`, uses no allocator or native FFI, and
-forbids unsafe code. It does not provide a DNS daemon, native gethostname /
-getaddrinfo helper, cache or a system DNS fallback.
+state and IPC contract. It is `no_std` and forbids unsafe code. The default
+owner needs no allocator; the `alloc` feature provides a heap-backed owner.
+Native hostname lookup and service I/O belong to the host.
 
 ## Wire format
 
@@ -17,13 +17,14 @@ NUL after validating the required final NUL, matching C.
 
 ## Request ownership
 
-`ResolverHandle<R,N>` owns R slots, each with N bytes of forward-name storage.
-Slots cover pending local tasks, queued requests, sent/canceled drains and
-pending terminal events. No separate completion queue can overflow after
-admission. Failed admission reserves no slot and consumes no ID. Generation
-exhaustion retires slots. Request IDs are capabilities **only in their original
-owner**; equal slot/generation values in different owners are not detected as
-foreign. No global atomics or global singleton is required.
+`ResolverHandle<R,N>` owns R inline slots and bounds each forward name to N
+bytes. `HeapResolverHandle<R,N>` keeps only slot metadata at startup and
+allocates the actual name for each admitted remote forward request. Numeric,
+loopback and reverse requests do not allocate names. Both owners reserve slots
+for pending local tasks, queued requests, sent cancellations and terminal
+events. Failed admission consumes no slot or ID. Generation exhaustion retires
+slots. Request IDs are valid only in their original owner; equal slot and
+generation values in different owners are not detected as foreign.
 
 The host retains immutable configuration/endpoint data, supplying the actual
 `check_config` result to `new`/`connect`. Numeric forward requests and the two
@@ -38,7 +39,7 @@ complete that API.
 Drive the owner as follows:
 
 1. Admit `ip_get` / `hostname_get` with the original caller timeout and current
-   monotonic microseconds. Every request retains its original deadline. The
+   logical UTC in microseconds. Every request retains its original deadline. The
    official u64::MAX FOREVER duration and finite addition overflow saturate to
    a FOREVER deadline; neither produces a finite timer or expires at MAX.
 2. Drain **one** `next_event(now)` at a time. After every value callback, permit
@@ -95,10 +96,3 @@ The pinned source is revision `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`:
 `gnunet_util_lib.h` and registry constants. Rust fixtures cover direct-wire and
 state boundaries. Use the [native Resolver profile](../../adapters/ipc-unix/examples/RESOLVER.md)
 for service execution; a stored byte fixture does not certify a daemon roundtrip.
-
-A further ordinary normal libgnunetutil caller independently executed the
-65535/65536 admission boundary, FOREVER relative duration, and finite overflow
-saturation. Its five observations and C-source/binary/compiler command hashes
-are retained at `normal-limits-result.json` in the temporary development crate.
-No resolver connection was established: admitted work was canceled before the
-initial connection timer, and no public DNS was queried.

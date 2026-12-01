@@ -152,26 +152,9 @@ impl<'id, const R: usize, const N: usize> Provider for Auxiliary<'id, R, N> {
                     }
                 }
             }
-            EffectKind::Dns {
-                name,
-                authority,
-                record_type,
-                server,
-                security,
-                remaining_steps,
-            } => {
+            EffectKind::Dns(attempt) => {
                 guard(bounds)?;
-                Inner::Dns(self.dns.query(
-                    dns::Request {
-                        name,
-                        authority,
-                        record_type: *record_type,
-                        server: *server,
-                        security,
-                        remaining_steps: *remaining_steps,
-                    },
-                    bounds,
-                )?)
+                Inner::Dns(self.dns.query(attempt, bounds)?)
             }
             EffectKind::Service { service, protocol } => Inner::Registry(
                 self.registry

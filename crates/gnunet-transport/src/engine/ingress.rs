@@ -1,0 +1,449 @@
+//! Bounded receive debts and atomic delivery to the original CORE connections.
+use super::*;
+use gnunet_client::transport::RECEIVE_PREFIX_LEN;
+use gnunet_wire::official::MAX_MESSAGE_SIZE;
+
+pub(super) const MAX_FRAGMENT_ACKS: usize = 64;
+
+pub(super) struct PendingAck {
+    pub(super) id: [u8; 16],
+    pub(super) received: u64,
+}
+
+#[derive(Default)]
+pub(super) struct FragmentAcks(VecDeque<PendingAck>);
+
+impl FragmentAcks {
+    // Reliability ACKs are best effort. A full ring drops its oldest entry;
+    // a storage refusal leaves existing entries and payload delivery intact.
+    pub(super) fn record(&mut self, id: [u8; 16], received: u64) {
+        if self.len() == MAX_FRAGMENT_ACKS {
+            self.0.pop_front();
+        } else if slots::reserve_deque(&mut self.0, MAX_FRAGMENT_ACKS).is_err() {
+            return;
+        }
+        self.0.push_back(PendingAck { id, received });
+    }
+
+    pub(super) fn expire(&mut self, now: u64) {
+        while self.0.front().is_some_and(|ack| {
+            ack.received
+                .saturating_add(crate::fragment::EXPIRY)
+                .min(u64::MAX - 1)
+                <= now
+        }) {
+            self.0.pop_front();
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &PendingAck> {
+        self.0.iter()
+    }
+
+    pub(super) fn release(&mut self, count: usize) {
+        for _ in 0..count {
+            self.0.pop_front();
+        }
+    }
+}
+
+// The engine validates the physical client's brand before accessing these
+// receipts. Its nonrepeating local serial identifies that client inside the
+// engine, including across disconnects and subsequent accepts.
+pub(super) enum CapacityUsers {
+    Empty,
+    One(u64),
+    Several(Vec<u64>),
+}
+
+impl CapacityUsers {
+    pub(super) fn contains(&self, client: &ClientId) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(serial) => *serial == client.serial,
+            Self::Several(serials) => serials.contains(&client.serial),
+        }
+    }
+
+    pub(super) fn remove(&mut self, client: &ClientId) -> bool {
+        match self {
+            Self::One(serial) if *serial == client.serial => {
+                *self = Self::Empty;
+                true
+            }
+            Self::Several(serials) => {
+                let Some(index) = serials.iter().position(|&serial| serial == client.serial) else {
+                    return false;
+                };
+                serials.swap_remove(index);
+                if let [remaining] = serials.as_slice() {
+                    *self = Self::One(*remaining);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+}
+
+// Wire RECV_OK grants aggregate capacity. The receipt owns the original
+// communicator callback independently of the exact local capacity users.
+pub(super) struct InboundAllocation {
+    pub(super) size: usize,
+    pub(super) charge: usize,
+    pub(super) capacity_users: CapacityUsers,
+    pub(super) ack: Option<(ClientId, [u8; 8])>,
+}
+
+pub(super) struct IncomingPacket {
+    pub(super) peer: PeerId,
+    pub(super) validity: u64,
+    pub(super) token: Option<[u8; 8]>,
+}
+
+enum IncomingBody<'a> {
+    Input(FrameInput<'a>),
+    Owned(ReceiveBody),
+}
+
+impl IncomingBody<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Input(input) => input.bytes(),
+            Self::Owned(body) => body.bytes(),
+        }
+    }
+
+    fn retain(self) -> Result<ReceiveBody, Error> {
+        match self {
+            Self::Input(input) => ReceiveBody::retain(input),
+            Self::Owned(body) => Ok(body),
+        }
+    }
+}
+
+impl Engine {
+    pub(super) fn receive_incoming(
+        &mut self,
+        owner: &ClientId,
+        packet: IncomingPacket,
+        mut input: FrameInput<'_>,
+        native: Option<&dv_bridge::NativeOrigin<'_>>,
+        times: Times,
+        signer: &mut impl Signer,
+    ) -> Result<(), Error> {
+        let peer = packet.peer;
+        input.skip_prefix(communicator::INCOMING_PREFIX_LEN)?;
+        let timing = PacketTiming {
+            validity: packet.validity,
+            native_expiry: native.map(|original| original.expiry),
+        };
+        let mut expires = Expiry::monotonic(
+            times
+                .monotonic()
+                .0
+                .checked_add(crate::fragment::EXPIRY)
+                .ok_or(Error::Overflow)?,
+        );
+        if let Some(original) = timing.native_expiry {
+            expires = expires.tighten(original);
+        }
+
+        let step = self.network(owner, peer, &mut input, timing, times, signer);
+        let (step, body) = match step {
+            Ok(NetworkStep::Decapsulated { inner, expiry }) => {
+                expires = expires.tighten(expiry);
+                // The original envelope is consumed. Dispatch and, if blocked,
+                // retain only its inner frame, with the same allocation when owned.
+                match inner {
+                    InnerMessage::Suffix => (
+                        self.network(owner, peer, &mut input, timing, times, signer),
+                        IncomingBody::Input(input),
+                    ),
+                    InnerMessage::Owned(mut body) => (
+                        self.network(owner, peer, &mut body.input()?, timing, times, signer),
+                        IncomingBody::Owned(body),
+                    ),
+                }
+            }
+            other => (other, IncomingBody::Input(input)),
+        };
+
+        match step {
+            Ok(NetworkStep::Processed(hold)) => {
+                if let Some(token) = packet.token {
+                    self.settle_core_input(owner.clone(), peer, token, hold)?;
+                }
+            }
+            Ok(NetworkStep::Diverted) => {
+                let source = match native {
+                    Some(original) => original.source,
+                    None => self.dv_current_source().ok_or(Error::Stale)?,
+                };
+                self.dv_check_source(source)?;
+                let held = Held {
+                    dv: Some(dv_bridge::HeldSource {
+                        source: source.clone(),
+                        until: expires.mono,
+                        absolute_until: expires.absolute,
+                    }),
+                    owner: owner.clone(),
+                    peer,
+                    message: body.retain()?,
+                    token: packet.token,
+                };
+                if let Err(refused) = self.dv_stage_inbox(held) {
+                    let held = refused.value;
+                    if matches!(
+                        refused.reason,
+                        Error::WouldBlock | Error::NotReady | Error::Capacity
+                    ) && self.reserve_held(peer, held.message.len()).is_ok()
+                    {
+                        self.commit_held(held);
+                    } else {
+                        self.dropped = self.dropped.saturating_add(1);
+                        if let Some(token) = held.token {
+                            self.ack(held.owner, peer, token)?;
+                        }
+                    }
+                }
+            }
+            Err(reason @ (Error::WouldBlock | Error::NotReady)) => {
+                let hold_token = if reason == Error::NotReady {
+                    None
+                } else {
+                    packet.token
+                };
+                if self.reserve_held(peer, body.bytes().len()).is_ok() {
+                    self.commit_held(Held {
+                        dv: None,
+                        owner: owner.clone(),
+                        peer,
+                        message: body.retain()?,
+                        token: hold_token,
+                    });
+                    if hold_token.is_none()
+                        && let Some(token) = packet.token
+                    {
+                        self.ack(owner.clone(), peer, token)?;
+                    }
+                } else {
+                    self.dropped = self.dropped.saturating_add(1);
+                    if let Some(token) = packet.token {
+                        self.ack(owner.clone(), peer, token)?;
+                    }
+                }
+            }
+            Ok(NetworkStep::LocalFailure(error)) | Err(error @ Error::Capacity) => {
+                return Err(error);
+            }
+            Ok(NetworkStep::Decapsulated { .. }) => {
+                self.drop_incoming(owner, &packet, body.bytes(), Error::Malformed)?;
+            }
+            Err(reason) => self.drop_incoming(owner, &packet, body.bytes(), reason)?,
+        }
+        Ok(())
+    }
+
+    fn drop_incoming(
+        &mut self,
+        owner: &ClientId,
+        packet: &IncomingPacket,
+        message: &[u8],
+        reason: Error,
+    ) -> Result<(), Error> {
+        self.dropped = self.dropped.saturating_add(1);
+        self.last_remote_drop = Some(RemoteDrop {
+            peer: packet.peer,
+            message_type: Frame::decode(message)
+                .map(|frame| frame.header().message_type().value())
+                .unwrap_or(0),
+            reason,
+        });
+        if let Some(token) = packet.token {
+            self.ack(owner.clone(), packet.peer, token)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn settle_core_input(
+        &mut self,
+        owner: ClientId,
+        peer: PeerId,
+        token: [u8; 8],
+        hold: bool,
+    ) -> Result<(), Error> {
+        if hold {
+            let receipt = self
+                .peers
+                .find_mut(peer)
+                .and_then(|p| p.received.back_mut())
+                .ok_or(Error::Stale)?;
+            receipt.ack = Some((owner, token));
+            Ok(())
+        } else {
+            self.ack(owner, peer, token)
+        }
+    }
+
+    pub(super) fn deliver(
+        &mut self,
+        p: usize,
+        peer: PeerId,
+        input: &mut FrameInput<'_>,
+    ) -> Result<bool, Error> {
+        let length = input.bytes().len();
+        if length > MAX_MESSAGE_SIZE - RECEIVE_PREFIX_LEN {
+            return Err(Error::TooLarge);
+        }
+        // Completed reliability envelopes still need an actual reverse route.
+        if !self.peers[p].is_connected()
+            || self.peer_paths(p, self.last_monotonic) != PathState::Reachable
+        {
+            return Err(Error::NotReady);
+        }
+        let new_used = self.peers[p]
+            .inbound_used
+            .checked_add(length as u64)
+            .ok_or(Error::Overflow)?;
+        self.window_after_release(p, new_used)?;
+        let mut clients = self
+            .clients
+            .iter()
+            .filter(|c| c.role == Role::Core && c.payload);
+        let receivers = clients.clone().count();
+        if receivers == 0 {
+            let released = self.peers[p]
+                .inbound_released
+                .checked_add(length as u64)
+                .ok_or(Error::Overflow)?;
+            self.window_after_release(p, released)?;
+            self.peers[p].inbound_used = new_used;
+            self.peers[p].inbound_released = released;
+            self.peers[p].flow_dirty = true;
+            return Ok(false);
+        }
+        if self.peers[p].core_window <= 0 {
+            return Err(Error::WouldBlock);
+        }
+        // Later smaller grants do not revoke already-in-flight data.
+        let room = self.limits.bytes.saturating_sub(self.buffered_bytes());
+        if self.peers[p].received.len() == self.limits.messages || length > room {
+            return Err(Error::TooLarge);
+        }
+        let next_window = self.peers[p]
+            .core_window
+            .checked_sub(i64::try_from(receivers).map_err(|_| Error::Overflow)?)
+            .ok_or(Error::Overflow)?;
+        if self
+            .output
+            .len()
+            .checked_add(receivers)
+            .ok_or(Error::Overflow)?
+            > self.limits.messages + self.limits.control_messages
+        {
+            return Err(Error::WouldBlock);
+        }
+        slots::reserve_deque(&mut self.peers[p].received, self.limits.messages)?;
+        self.output
+            .try_reserve(receivers)
+            .map_err(|_| Error::Capacity)?;
+        let last = clients.next_back().ok_or(Error::Stale)?;
+        let mut serials = Vec::new();
+        if receivers > 1 {
+            serials
+                .try_reserve_exact(receivers)
+                .map_err(|_| Error::Capacity)?;
+        }
+        let prefix = CoreResponse::receive_prefix(peer, input.bytes())?;
+        // Only the fixed CORE prefix is covered by the message count. If the
+        // backing would consume more byte budget, fall back to a narrower copy.
+        let capacity_limit = room.saturating_add(prefix.len());
+        let frame = FrameStorage::try_prepend(input, &prefix, capacity_limit, receivers > 1)?;
+        let charge = frame.retained_bytes() - prefix.len();
+        let mut publish = |client: &ClientId, bytes| {
+            self.output.push_back(Output::Frame {
+                client: client.clone(),
+                bytes,
+            });
+        };
+        // All fallible preparation is complete before publishing or charging.
+        let capacity_users = if let FrameStorage::Shared(shared) = &frame {
+            for client in clients {
+                serials.push(client.id.serial);
+                publish(&client.id, shared.clone().into());
+            }
+            serials.push(last.id.serial);
+            CapacityUsers::Several(serials)
+        } else {
+            CapacityUsers::One(last.id.serial)
+        };
+        publish(&last.id, frame);
+        self.peers[p].inbound_used = new_used;
+        self.peers[p].core_window = next_window;
+        self.peers[p].received.push_back(InboundAllocation {
+            size: length,
+            charge,
+            capacity_users,
+            ack: None,
+        });
+        self.buffered_other += charge;
+        Ok(next_window <= 0)
+    }
+
+    pub(super) fn grant_receive_window(
+        &mut self,
+        p: usize,
+        client: &ClientId,
+        increase: u32,
+    ) -> Result<(), Error> {
+        self.peers[p].core_window = self.peers[p]
+            .core_window
+            .checked_add(i64::from(increase))
+            .ok_or(Error::Overflow)?;
+        let mut remaining = usize::try_from(increase).map_err(|_| Error::Overflow)?;
+        let mut index = 0;
+        while remaining != 0 && index < self.peers[p].received.len() {
+            let users = &mut self.peers[p].received[index].capacity_users;
+            if users.remove(client) {
+                remaining -= 1;
+                if users.is_empty() {
+                    self.release_receive(p, index)?;
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        self.peers[p].flow_dirty = true;
+        self.release_callbacks(p)
+    }
+
+    pub(super) fn release_receive(&mut self, p: usize, index: usize) -> Result<(), Error> {
+        let peer = &mut self.peers[p];
+        let size = peer.received.get(index).ok_or(Error::Stale)?.size;
+        let released = peer
+            .inbound_released
+            .checked_add(size as u64)
+            .ok_or(Error::Overflow)?;
+        let receipt = peer.received.remove(index).ok_or(Error::Stale)?;
+        peer.inbound_released = released;
+        peer.flow_dirty = true;
+        self.buffered_other -= receipt.charge;
+        if let Some((owner, token)) = receipt.ack {
+            self.ack(owner, self.peers[p].id(), token)?;
+        }
+        Ok(())
+    }
+}

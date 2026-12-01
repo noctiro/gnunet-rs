@@ -39,43 +39,68 @@ fn packed<'a, const N: usize>(
     reason = "Assert exact protocol receipt and delivery state"
 )]
 fn matching_overlap_merges_and_conflicting_overlap_has_no_effect() -> Result<(), Error> {
-    let mut body = [0; 8];
-    let mut coverage = [0; 1];
-    let mut owner = packed::<1>(8, &mut body, &mut coverage)?;
+    const TOTAL: u16 = 49;
+    const LEN: usize = TOTAL as usize;
+    let mut original: [u8; LEN] = core::array::from_fn(|i| i as u8);
+    original[..2].copy_from_slice(&TOTAL.to_be_bytes());
+    original[2..4].copy_from_slice(&83_u16.to_be_bytes());
+    let piece = |id, attempt, start: usize, end: usize| Fragment {
+        total: TOTAL,
+        ..fragment(id, attempt, start as u16, &original[start..end])
+    };
+    let mut body = [0xa5; LEN];
+    let mut coverage = [0; bitmap_len(LEN)];
+    let mut owner = packed::<1>(LEN, &mut body, &mut coverage)?;
     let mut ack = [0; ACK_HEADER_LEN + 4 * ACK_ENTRY_LEN];
     assert_eq!(
-        receive(&mut owner, MonoInstant(1), fragment(1, 1, 4, &FRAME[4..]))?,
+        receive(&mut owner, MonoInstant(1), piece(1, 1, 19, LEN))?,
         Receive::Partial
     );
+    let mut prior_coverage = [0; bitmap_len(LEN)];
+    prior_coverage.copy_from_slice(owner.lanes[0].coverage);
+    let mut conflicting = [0; 37];
+    conflicting.copy_from_slice(&original[5..42]);
+    conflicting[0] ^= 1; // Uncovered and must not be written.
+    conflicting[36] ^= 1; // Already covered, near the end of the new span.
     assert_eq!(
-        receive(&mut owner, MonoInstant(2), fragment(1, 2, 3, &[0, 0])),
+        receive(
+            &mut owner,
+            MonoInstant(2),
+            Fragment {
+                body: &conflicting,
+                ..piece(1, 2, 5, 42)
+            }
+        ),
         Err(Error::Malformed)
     );
+    assert_eq!(owner.lanes[0].body[..19], [0xa5; 19]);
+    assert_eq!(owner.lanes[0].body[19..], original[19..]);
+    assert_eq!(&*owner.lanes[0].coverage, prior_coverage.as_slice());
     let wrong_total = Fragment {
-        total: 7,
-        ..fragment(1, 3, 3, &FRAME[3..6])
+        total: TOTAL - 1,
+        ..piece(1, 3, 3, 6)
     };
     assert_eq!(
         receive(&mut owner, MonoInstant(3), wrong_total),
         Err(Error::Malformed)
     );
     assert_eq!(
-        receive(&mut owner, MonoInstant(4), fragment(9, 4, 0, &FRAME)),
+        receive(&mut owner, MonoInstant(4), piece(9, 4, 0, LEN)),
         Err(Error::Capacity)
     );
     assert_eq!(
-        receive(&mut owner, MonoInstant(5), fragment(1, 5, 0, &FRAME[..6]))?,
+        receive(&mut owner, MonoInstant(5), piece(1, 5, 0, 23))?,
         Receive::Complete
     );
-    assert_eq!(owner.frame(), Some(FRAME.as_slice()));
+    assert_eq!(owner.frame(), Some(original.as_slice()));
     assert_eq!(
-        receive(&mut owner, MonoInstant(6), fragment(1, 6, 3, &FRAME[3..]))?,
+        receive(&mut owner, MonoInstant(6), piece(1, 6, 3, LEN))?,
         Receive::Duplicate
     );
     owner.clear_completed();
     assert_eq!(owner.frame(), None);
     assert_eq!(
-        receive(&mut owner, MonoInstant(7), fragment(1, 7, 0, &FRAME[..1]))?,
+        receive(&mut owner, MonoInstant(7), piece(1, 7, 0, 1))?,
         Receive::Duplicate
     );
     assert_eq!(
@@ -93,11 +118,11 @@ fn matching_overlap_merges_and_conflicting_overlap_has_no_effect() -> Result<(),
     );
     assert_eq!(owner.ack_deadline(), None);
     assert_eq!(
-        receive(&mut owner, MonoInstant(11), fragment(9, 8, 0, &FRAME[..2]))?,
+        receive(&mut owner, MonoInstant(11), piece(9, 8, 0, 2))?,
         Receive::Partial
     );
     assert_eq!(
-        receive(&mut owner, MonoInstant(12), fragment(1, 9, 3, &FRAME[3..])),
+        receive(&mut owner, MonoInstant(12), piece(1, 9, 3, LEN)),
         Err(Error::Replay)
     );
     Ok(())
@@ -400,7 +425,7 @@ fn one_wide_lane_receives_an_fs_sized_dv_box() -> Result<(), Error> {
         dv::{BOX_PREFIX, BoxHeader, MAX_HOPS},
     };
     use core::num::NonZeroU16;
-    use gnunet_crypto::Entropy;
+    use gnunet_crypto::{Entropy, fingerprint::Original};
     use gnunet_types::RelativeTime;
 
     struct EntropyFixture;
@@ -452,10 +477,11 @@ fn one_wide_lane_receives_an_fs_sized_dv_box() -> Result<(), Error> {
     let mut entropy = EntropyFixture;
     let mut completed = false;
     let maximum_body = BOX - crate::p2p::FRAGMENT_HEADER_LEN;
+    let mut original = Original::new(&message);
     for _ in 0..WIDE.div_ceil(maximum_body) {
-        let progress = sender.send(now, &message, &mut scratch, &mut entropy, |wire, _| {
-            assert!(wire.len() <= BOX);
-            owner.receive(now, Fragment::decode(wire)?, |_, raw| {
+        let progress = sender.send(now, &mut original.view(), &mut entropy, |wire, _| {
+            let size = wire.encode(&mut scratch)?;
+            owner.receive(now, Fragment::decode(&scratch[..size])?, |_, raw| {
                 assert!(matches!(RoutingFrame::decode(raw)?, RoutingFrame::Box(_)));
                 Ok(())
             })

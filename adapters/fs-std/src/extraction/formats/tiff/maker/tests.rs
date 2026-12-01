@@ -268,6 +268,60 @@ fn nikon_classic_maker_notes_keep_parent_value_offsets() {
 }
 
 #[test]
+fn nikon_iso_info_fills_missing_sensitivity_within_its_embedded_tiff() {
+    const INFO: [u8; 14] = [60, 1, 12, 0, 0, 0, 60, 1, 12, 0, 0, 0, 0, 0];
+    let make = b"NIKON CORPORATION\0";
+    let note = |direct: Option<u32>, info: &[u8], duplicate| {
+        let count = 1 + u16::from(direct.is_some()) + u16::from(duplicate);
+        let offset = 8 + 2 + 12 * u32::from(count) + 4;
+        let mut note = b"Nikon\0\x02\x10\0\0MM\0*\0\0\0\x08".to_vec();
+        note.extend_from_slice(&count.to_be_bytes());
+        if let Some(direct) = direct {
+            note.extend_from_slice(&row(2, 3, 2, direct));
+        }
+        note.extend_from_slice(&row(0x0025, 7, 14, offset));
+        if duplicate {
+            note.extend_from_slice(&row(0x0025, 7, 14, offset));
+        }
+        note.extend_from_slice(&[0; 4]);
+        note.extend_from_slice(info);
+        note
+    };
+    let fallback = note(None, &INFO, false);
+    assert_eq!(
+        project(&exif(make, &fallback)),
+        [(ISO_SPEED, b"100".to_vec())]
+    );
+    let mut info = INFO;
+    info[0] = 61;
+    assert_eq!(
+        project(&exif(make, &note(Some(0), &info, false))),
+        [(ISO_SPEED, b"106".to_vec())]
+    );
+    assert_eq!(
+        project(&exif(make, &note(Some(u16::MAX.into()), &info, false))),
+        [(ISO_SPEED, b"106".to_vec())]
+    );
+    assert_eq!(
+        project(&exif(make, &note(Some(125), &info, false))),
+        [(ISO_SPEED, b"125".to_vec())]
+    );
+    let standard = exif_with_photo(
+        make,
+        None,
+        &note(Some(125), &info, false),
+        &[row(0x8827, 3, 1, 160 << 16)],
+    );
+    assert_eq!(project(&standard), [(ISO_SPEED, b"160".to_vec())]);
+    assert!(project(&exif(make, &note(None, &INFO, true))).is_empty());
+
+    let end = fallback.len() - 1;
+    let mut truncated = exif(make, &fallback[..end]);
+    truncated.push(fallback[end]);
+    assert!(project(&truncated).is_empty());
+}
+
+#[test]
 fn olympus_camera_settings_keep_their_owner_byte_order_and_bounds() {
     let mut old = b"OLYMP\0\x01\0\x02\0".to_vec();
     old.extend_from_slice(&little_row(0x0201, 3, 2));
@@ -631,10 +685,7 @@ fn samsung_uses_type2_version_for_native_fields_and_preserves_pentax() {
     for mut note in [big, little] {
         assert_eq!(
             project(&exif(b"Samsung\0", &note)),
-            [
-                (ISO_SPEED, b"1600".to_vec()),
-                (FOCAL_LENGTH_35MM, b"26.3 mm".to_vec()),
-            ]
+            [(ISO_SPEED, b"1600".to_vec())]
         );
         let end = note.len() - 4;
         let mut truncated = exif(b"Samsung\0", &note[..end]);
@@ -830,6 +881,15 @@ fn samsung_models_qualify_firmware_before_reading_srw_values() {
         Some(b"24.0 mm"),
     );
     check(
+        b"EX1    \0",
+        0x1000,
+        0x0600_1036,
+        b"EX1_006291",
+        0xff,
+        24,
+        Some(b"24.0 mm"),
+    );
+    check(
         b"EX2F\0",
         0x1000,
         0x0500_0000,
@@ -938,7 +998,7 @@ fn exif_with_model(make: &[u8], model: Option<&[u8]>, note: &[u8]) -> Vec<u8> {
     exif_with_photo(make, model, note, &[])
 }
 
-fn exif_with_photo(
+pub(super) fn exif_with_photo(
     make: &[u8],
     model: Option<&[u8]>,
     note: &[u8],
@@ -949,21 +1009,23 @@ fn exif_with_photo(
     let photo_count = 1 + photo_rows.len() as u16;
     let make_offset = photo_offset + 6 + 12 * u32::from(photo_count);
     let make_end = make_offset + make.len() as u32;
-    let model_end = model.map_or(make_end, |model| {
-        make_end.next_multiple_of(2) + model.len() as u32
-    });
+    let model_offset = make_end.next_multiple_of(2);
+    let external_model = model.filter(|model| model.len() > 4);
+    let model_end = external_model.map_or(make_end, |model| model_offset + model.len() as u32);
     let note_offset = model_end.next_multiple_of(2);
     // IFD0 and its Exif child use big-endian offsets. Each MakerNote declares its own layout.
     let mut bytes = b"MM\0*\0\0\0\x08".to_vec();
     bytes.extend_from_slice(&rows.to_be_bytes());
     bytes.extend_from_slice(&row(0x010f, 2, make.len() as u32, make_offset));
     if let Some(model) = model {
-        bytes.extend_from_slice(&row(
-            0x0110,
-            2,
-            model.len() as u32,
-            make_end.next_multiple_of(2),
-        ));
+        let value = if external_model.is_some() {
+            model_offset
+        } else {
+            let mut inline = [0; 4];
+            inline[..model.len()].copy_from_slice(model);
+            u32::from_be_bytes(inline)
+        };
+        bytes.extend_from_slice(&row(0x0110, 2, model.len() as u32, value));
     }
     bytes.extend_from_slice(&row(0x8769, 4, 1, photo_offset));
     bytes.extend_from_slice(&[0; 4]);
@@ -974,8 +1036,8 @@ fn exif_with_photo(
     bytes.extend_from_slice(&row(super::TAG, 7, note.len() as u32, note_offset));
     bytes.extend_from_slice(&[0; 4]);
     bytes.extend_from_slice(make);
-    if let Some(model) = model {
-        bytes.resize(make_end.next_multiple_of(2) as usize, 0);
+    if let Some(model) = external_model {
+        bytes.resize(model_offset as usize, 0);
         bytes.extend_from_slice(model);
     }
     bytes.resize(note_offset as usize, 0);

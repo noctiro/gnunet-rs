@@ -6,6 +6,8 @@ mod error;
 #[cfg(windows)]
 mod executable;
 mod identity;
+#[cfg(any(unix, windows))]
+mod registry;
 pub use command::compose_arguments;
 pub use command::parse_command;
 #[cfg(windows)]

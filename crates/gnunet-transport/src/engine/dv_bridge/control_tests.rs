@@ -4,8 +4,9 @@
 use super::*;
 use alloc::vec;
 use gnunet_crypto::EddsaPrivateKey;
-use gnunet_wire::official::communicator::{
-    Characteristics, Queue as WireQueue, Request as WireRequest,
+use gnunet_wire::official::{
+    FrameBuffer,
+    communicator::{Characteristics, Queue as WireQueue, Request as WireRequest},
 };
 
 struct Key(EddsaPrivateKey);
@@ -44,6 +45,255 @@ fn response(key: &mut Key, challenge: Challenge, validity: u64) -> Result<Valida
         validity,
     })
 }
+
+#[test]
+fn direct_queue_observations_expire_without_an_engine_turn() -> Result<(), Error> {
+    let h = Harness::new()?;
+    let view = h.engine.dv_direct_queue_view(times(10))?;
+    let original = view.observation().ok_or(Error::NotReady)?;
+    check(view.iter().count() == 1)?;
+
+    let deadline = 1_000_010;
+    let before = h.engine.dv_direct_queue_view(Times::new(
+        MonoInstant(deadline - 1),
+        AbsoluteTime::from_micros(1),
+    ))?;
+    check(before.unchanged_since(&original) && before.iter().count() == 1)?;
+    let expired = h.engine.dv_direct_queue_view(times(deadline))?;
+    check(!expired.unchanged_since(&original) && expired.iter().next().is_none())?;
+    check(h.engine.monotonic_now() == MonoInstant(10))?;
+    let after = expired.observation().ok_or(Error::NotReady)?;
+    check(!view.unchanged_since(&after) && view.iter().count() == 1)?;
+
+    let other = Harness::new()?;
+    check(
+        !other
+            .engine
+            .dv_direct_queue_view(times(10))?
+            .unchanged_since(&original),
+    )
+}
+
+#[test]
+fn direct_queue_observations_change_on_validation_and_retirement() -> Result<(), Error> {
+    let mut h = Harness::new()?;
+    let at = times(10);
+    let before = h
+        .engine
+        .dv_direct_queue_view(at)?
+        .observation()
+        .ok_or(Error::NotReady)?;
+    let signed = response(&mut h.remote, h.challenge, 2_000_000)?.encode();
+    h.engine.receive_at(
+        &h.comm,
+        &wire(WireRequest::Incoming {
+            flow_control: false,
+            flow_id: [0; 8],
+            validity: 1_000_000,
+            peer: h.remote.identity().0,
+            neighbour: [0; 32],
+            message: &signed,
+        })?,
+        at,
+        &mut h.local,
+        &mut h.random,
+    )?;
+    let validated = h.engine.dv_direct_queue_view(at)?;
+    check(!validated.unchanged_since(&before) && validated.iter().map(|q| q.queue()).eq([1, 2]))?;
+    let current = validated.observation().ok_or(Error::NotReady)?;
+
+    // A new same-peer queue inherits the still-valid original bound.
+    let _challenge = add_queue(
+        &mut h.engine,
+        &h.comm,
+        h.carrier,
+        3,
+        u64::MAX,
+        &mut h.local,
+        &mut h.random,
+    )?;
+    let inherited = h.engine.dv_direct_queue_view(at)?;
+    check(
+        !inherited.unchanged_since(&current) && inherited.iter().map(|q| q.queue()).eq([1, 2, 3]),
+    )?;
+    let before = inherited.observation().ok_or(Error::NotReady)?;
+
+    h.engine.route_down(&h.comm, h.carrier, 1)?;
+    let remaining = h.engine.dv_direct_queue_view(at)?;
+    check(!remaining.unchanged_since(&before) && remaining.iter().map(|q| q.queue()).eq([2, 3]))?;
+    let before = remaining.observation().ok_or(Error::NotReady)?;
+
+    h.engine.close(&h.comm)?;
+    let closed = h.engine.dv_direct_queue_view(at)?;
+    check(!closed.unchanged_since(&before) && closed.iter().next().is_none())
+}
+
+#[test]
+fn retired_dv_source_preserves_direct_communicator_send_receipt() -> Result<(), Error> {
+    let mut h = Harness::new()?;
+    let queue = h.engine.dv_direct_queue(&h.comm, h.carrier, 1, times(10))?;
+    let input = message(dv::LEARN_TYPE, 4)?;
+    let prepared = h
+        .engine
+        .dv_prepare_send(&queue, &input, true, Duration(100), times(10))?;
+    let (send, owner, bytes) = h
+        .engine
+        .dv_commit_send(prepared, times(10))
+        .map_err(|refused| refused.reason)?;
+    h.engine.dv_ipc_progress(&send, bytes.len(), true)?;
+
+    let peer = h.remote.identity();
+    h.engine.dv_install_path(
+        &h.source,
+        peer,
+        test_box_mtu(1024)?,
+        Duration(100),
+        times(10),
+    )?;
+    h.engine.dv_retire_source(&h.source)?;
+    check(!h.engine.dv_source_active() && test_virtual_path(&h.engine, peer, 10).is_none())?;
+    check(h.engine.dv_send_owner(&send)? == &owner && owner == h.comm)?;
+    check(h.engine.dv_send_state(&send)?.packet.is_none())?;
+
+    let message_id = bytes[8..16].try_into().map_err(|_| Error::Truncated)?;
+    h.engine.receive_at(
+        &owner,
+        &wire(WireRequest::Sent {
+            queue: queue.queue(),
+            peer: queue.peer().0,
+            message_id,
+            status: 1,
+        })?,
+        times(11),
+        &mut h.local,
+        &mut h.random,
+    )?;
+    let state = h
+        .engine
+        .dv_take_send(send)
+        .map_err(|refused| refused.reason)?;
+    check(state.ipc_written && state.packet == Some(PacketOutcome::Written))?;
+    let replacement = h.engine.dv_attach_source(h.local.identity())?;
+    h.engine.dv_install_path(
+        &replacement,
+        peer,
+        test_box_mtu(1024)?,
+        Duration(100),
+        times(11),
+    )?;
+    check(replacement != h.source && test_virtual_path(&h.engine, peer, 11).is_some())
+}
+
+#[test]
+fn out_of_order_callbacks_keep_bounded_completion_order_and_original_owner() -> Result<(), Error> {
+    let limits = Limits {
+        messages: 8,
+        ..Limits::default()
+    };
+    let mut h = Harness::with_limits(limits, u64::MAX)?;
+    let foreign = h.engine.accept()?;
+    h.engine.receive(
+        &foreign,
+        &wire(WireRequest::Register {
+            characteristics: Characteristics::Reliable,
+            can_burst: false,
+            prefix: b"unix",
+        })?,
+        10,
+        &mut h.local,
+        &mut h.random,
+    )?;
+    let owner = h.comm.clone();
+    let queue = h.engine.dv_direct_queue(&owner, h.carrier, 1, times(10))?;
+    let callback = |h: &mut Harness, from: &ClientId, message_id, status| {
+        h.engine.receive_maintenance_at(
+            from,
+            &wire(WireRequest::Sent {
+                queue: queue.queue(),
+                peer: queue.peer().0,
+                message_id,
+                status,
+            })?,
+            times(11),
+            &mut h.local,
+            &mut h.random,
+        )
+    };
+    let input = message(dv::LEARN_TYPE, 4)?;
+    let send = |engine: &mut Engine, time, lifetime| -> Result<_, Error> {
+        let prepared =
+            engine.dv_prepare_send(&queue, &input, true, Duration(lifetime), times(time))?;
+        let (id, committed_owner, bytes) = engine
+            .dv_commit_send(prepared, times(time))
+            .map_err(|refused| refused.reason)?;
+        check(committed_owner == owner)?;
+        engine.dv_ipc_progress(&id, bytes.len(), true)?;
+        Ok(id)
+    };
+    let original_attempts = h.engine.snapshot().attempts;
+    let mut pending = Vec::new();
+    for _ in 1..limits.messages {
+        pending.push(send(&mut h.engine, 10, 100)?);
+    }
+    let oldest_mid = pending.first().ok_or(Error::NotFound)?.mid;
+    let delayed = send(&mut h.engine, 10, 1)?;
+    let evicted_mid = delayed.mid;
+    check(callback(&mut h, &foreign, evicted_mid, -1) == Err(Error::Stale))?;
+    check(h.engine.snapshot().attempts == original_attempts + limits.messages)?;
+
+    // The newest MID enters completion history first, by expiry. A late native
+    // result still belongs to its DV receipt after this tombstone is evicted.
+    h.engine.expire_outbound(11)?;
+    check(h.engine.dv_send_state(&delayed)?.packet.is_none())?;
+    for (peer, wrong_queue) in [(h.remote.identity(), queue.queue()), (queue.peer(), 2)] {
+        check(
+            h.engine.receive_maintenance_at(
+                &owner,
+                &wire(WireRequest::Sent {
+                    queue: wrong_queue,
+                    peer: peer.0,
+                    message_id: evicted_mid,
+                    status: 1,
+                })?,
+                times(11),
+                &mut h.local,
+                &mut h.random,
+            ) == Err(Error::Stale),
+        )?;
+    }
+
+    for id in pending.into_iter().rev() {
+        check(callback(&mut h, &owner, id.mid, 1)?.is_some())?;
+        let settled = h
+            .engine
+            .dv_take_send(id)
+            .map_err(|refused| refused.reason)?;
+        check(settled.packet == Some(PacketOutcome::Written))?;
+    }
+    check(h.engine.snapshot().attempts == original_attempts)?;
+    check(callback(&mut h, &foreign, evicted_mid, -1) == Err(Error::Stale))?;
+
+    let next = send(&mut h.engine, 11, 100)?;
+    check(callback(&mut h, &owner, next.mid, 1)?.is_some())?;
+    check(callback(&mut h, &foreign, oldest_mid, -1) == Err(Error::Stale))?;
+    let before = h.engine.snapshot();
+    check(callback(&mut h, &foreign, evicted_mid, -1)?.is_some())?;
+    check(callback(&mut h, &owner, oldest_mid, -1)?.is_some())?;
+    let after = h.engine.snapshot();
+    check(
+        after.ignored_local_callbacks == before.ignored_local_callbacks + 1
+            && after.attempts == before.attempts
+            && after.queues == before.queues,
+    )?;
+    check(h.engine.dv_send_state(&delayed)?.packet.is_none())?;
+    check(callback(&mut h, &owner, evicted_mid, 1)?.is_some())?;
+    let settled = h
+        .engine
+        .dv_take_send(delayed)
+        .map_err(|refused| refused.reason)?;
+    check(settled.packet == Some(PacketOutcome::Written))
+}
+
 fn add_queue(
     engine: &mut Engine,
     owner: &ClientId,
@@ -98,11 +348,14 @@ impl Harness {
         Self::with_target_credit(u64::MAX)
     }
     fn with_target_credit(target_credit: u64) -> Result<Self, Error> {
+        Self::with_limits(Limits::default(), target_credit)
+    }
+    fn with_limits(limits: Limits, target_credit: u64) -> Result<Self, Error> {
         let mut local = Key(EddsaPrivateKey::from_seed([1; 32]));
         let mut carrier = Key(EddsaPrivateKey::from_seed([2; 32]));
         let remote = Key(EddsaPrivateKey::from_seed([3; 32]));
         let mut random = Random(0);
-        let mut engine = Engine::new(local.identity(), Limits::default())?;
+        let mut engine = Engine::new(local.identity(), limits)?;
         let comm = engine.accept()?;
         let core = engine.accept()?;
         engine.receive(
@@ -169,7 +422,7 @@ impl Harness {
             source,
         })
     }
-    fn port(&mut self, peer: PeerId, input: &[u8], now: u64) -> Result<Delivery, Error> {
+    fn admit_port(&mut self, now: u64) -> Result<Ingress, Error> {
         // This header reserves only the production Engine's physical-ingress
         // record. This pure test assumes its caller's separate authentication;
         // no cryptographic BOX acceptance is manufactured by the helper.
@@ -186,11 +439,15 @@ impl Harness {
             .engine
             .dv_prepare_incoming(&self.source, &self.comm, &incoming, times(now))?
             .origin;
+        self.engine.dv_input_admitted(&original.id())?;
+        Ok(original)
+    }
+    fn port(&mut self, peer: PeerId, input: &[u8], now: u64) -> Result<Delivery, Error> {
+        let original = self.admit_port(now)?;
         let id = original.id();
-        self.engine.dv_input_admitted(&id)?;
         let result = self
             .engine
-            .dv_deliver(&id, peer, input, times(now), &mut self.local);
+            .dv_deliver(&id, peer, input.into(), times(now), &mut self.local);
         self.engine
             .dv_finish_incoming(original)
             .map_err(|refused| refused.reason)?;
@@ -218,6 +475,13 @@ fn reliable(inner: &[u8]) -> Result<Vec<u8>, Error> {
     }
     .encode(&mut out)?;
     Ok(out)
+}
+fn offer(frame: &mut FrameBuffer, backed: bool) -> FrameInput<'_> {
+    if backed {
+        frame.input()
+    } else {
+        frame.bytes().into()
+    }
 }
 
 #[test]
@@ -248,7 +512,7 @@ fn raw_native_bounds_and_fc_survive_duplicates_held_inbox_and_refusal_reset() ->
             NativeInput {
                 source: &h.source,
                 owner: &h.comm,
-                bytes,
+                frame: bytes.as_slice().into(),
                 until: MonoInstant(70),
                 absolute_until,
             },
@@ -271,7 +535,7 @@ fn raw_native_bounds_and_fc_survive_duplicates_held_inbox_and_refusal_reset() ->
                 NativeInput {
                     source: &h.source,
                     owner: &h.comm,
-                    bytes,
+                    frame: bytes.as_slice().into(),
                     until: MonoInstant(100),
                     absolute_until: AbsoluteTime::from_micros(1_000_100),
                 },
@@ -283,7 +547,7 @@ fn raw_native_bounds_and_fc_survive_duplicates_held_inbox_and_refusal_reset() ->
         ))?;
     }
     check(h.engine.monotonic_now() == MonoInstant(10))?;
-    check(h.engine.dv_source_debts(&h.source) == 2 && h.engine.buffered == 8)?;
+    check(h.engine.dv_source_debts(&h.source) == 2 && h.engine.buffered_bytes() == 8)?;
     // Merely retaining either original must not acknowledge its communicator.
     check(h.engine.output().is_none())?;
     let first_id = h.engine.dv_inbox().ok_or(Error::NotFound)?.id;
@@ -298,14 +562,22 @@ fn raw_native_bounds_and_fc_survive_duplicates_held_inbox_and_refusal_reset() ->
     check(packet.until == MonoInstant(70) && packet.absolute_until == Some(absolute_until))?;
     check(packet.bytes == outer && packet.id.source() == &h.source)?;
     let old = packet.id;
-    let original = h.engine.dv_claim_inbox(&old)?;
-    let current = h.engine.dv_reset_inbox(&old)?;
+    let refusal = h
+        .engine
+        .dv_try_inbox(&old, |_, origin, _| Err::<(), _>(origin))?
+        .err()
+        .ok_or(Error::Conflict)?;
+    let current = refusal.current;
     check(current.serial != old.serial)?;
-    let packet = h.engine.dv_inbox_get(&current)?;
-    check(packet.until == MonoInstant(70) && packet.absolute_until == Some(absolute_until))?;
+    let packet = h.engine.dv_inbox().ok_or(Error::NotFound)?;
+    check(
+        packet.id == current
+            && packet.until == MonoInstant(70)
+            && packet.absolute_until == Some(absolute_until),
+    )?;
     let refused = h
         .engine
-        .dv_finish_incoming(original)
+        .dv_finish_incoming(refusal.original)
         .err()
         .ok_or(Error::Conflict)?;
     check(refused.reason == Error::Stale && h.engine.output().is_none())?;
@@ -314,7 +586,7 @@ fn raw_native_bounds_and_fc_survive_duplicates_held_inbox_and_refusal_reset() ->
         return Err(Error::NotFound);
     };
     check(client == h.comm && bytes.get(8..16) == Some([2; 8].as_slice()))?;
-    check(h.engine.dv_source_debts(&h.source) == 0 && h.engine.buffered == 0)
+    check(h.engine.dv_source_debts(&h.source) == 0 && h.engine.buffered_bytes() == 0)
 }
 
 #[test]
@@ -341,7 +613,7 @@ fn raw_native_input_rejects_expired_unbounded_and_replaced_source_before_effects
                 NativeInput {
                     source: &h.source,
                     owner: &h.comm,
-                    bytes: &bytes,
+                    frame: bytes.as_slice().into(),
                     until: MonoInstant(until),
                     absolute_until: AbsoluteTime::from_micros(absolute_until),
                 },
@@ -361,7 +633,7 @@ fn raw_native_input_rejects_expired_unbounded_and_replaced_source_before_effects
             NativeInput {
                 source: &h.source,
                 owner: &h.comm,
-                bytes: &bytes,
+                frame: bytes.as_slice().into(),
                 until: MonoInstant(100),
                 absolute_until: AbsoluteTime::from_micros(1_000_100),
             },
@@ -437,7 +709,7 @@ fn native_dv_reassembly_keeps_the_earliest_fragment_deadlines() -> Result<(), Er
                 NativeInput {
                     source: &h.source,
                     owner: &h.comm,
-                    bytes: &bytes,
+                    frame: bytes.as_slice().into(),
                     until,
                     absolute_until,
                 },
@@ -487,7 +759,9 @@ fn boxed_response_preserves_real_signature_nonce_origin_and_original_queue() -> 
         h.port(peer, &wrong_origin.encode(), 10),
         Err(Error::Replay)
     ))?;
-    check(h.engine.snapshot().validations == 1 && !h.engine.dv_bridge.has_peer(peer, 10))?;
+    check(
+        h.engine.snapshot().validations == 1 && test_virtual_path(&h.engine, peer, 10).is_none(),
+    )?;
 
     h.engine.receive(
         &h.comm,
@@ -516,9 +790,9 @@ fn boxed_response_preserves_real_signature_nonce_origin_and_original_queue() -> 
         h.engine
             .routes
             .iter()
-            .any(|route| route.description.id == 3 && route.valid_until > 10),
+            .any(|route| route.description.id == 3 && route.valid_until() > 10),
     )?;
-    check(!h.engine.dv_bridge.has_peer(peer, 10) && h.payloads()? == 0)
+    check(test_virtual_path(&h.engine, peer, 10).is_none() && h.payloads()? == 0)
 }
 
 #[test]
@@ -544,10 +818,10 @@ fn boxed_control_without_reverse_route_does_not_authorize_core_payload() -> Resu
     check(
         h.engine
             .peers
-            .iter()
-            .any(|row| row.id == peer && row.remote_time == 12 && !row.connected),
+            .find(peer)
+            .is_some_and(|row| row.remote_time == 12 && !row.is_connected()),
     )?;
-    check(!h.engine.dv_bridge.has_peer(peer, 12))?;
+    check(test_virtual_path(&h.engine, peer, 12).is_none())?;
     let payload = message(64, 4)?;
     check(matches!(h.port(peer, &payload, 12), Err(Error::NotReady)))?;
     check(matches!(
@@ -596,12 +870,7 @@ fn expired_routes_block_reliable_and_completed_fragment_payloads() -> Result<(),
     .encode(&mut last)?;
     // No maintenance tick has refreshed this old connected bool: the final
     // delivery boundary must check the actual route expiration itself.
-    check(
-        h.engine
-            .peers
-            .iter()
-            .any(|row| row.id == peer && row.connected),
-    )?;
+    check(h.engine.peers.find(peer).is_some_and(Peer::is_connected))?;
     check(matches!(h.port(peer, &last, 21), Err(Error::NotReady)))?;
     check(h.engine.assemblies.is_empty())?;
     check(matches!(
@@ -612,10 +881,11 @@ fn expired_routes_block_reliable_and_completed_fragment_payloads() -> Result<(),
     check(h.payloads()? == 0)?;
 
     let virtual_peer = PeerId([4; 32]);
-    h.engine.dv_virtual_peer(
+    let _path = h.engine.dv_install_path(
         &h.source,
         virtual_peer,
-        gnunet_types::Duration(2),
+        test_box_mtu(128)?,
+        Duration(2),
         times(21),
     )?;
     check(matches!(
@@ -623,6 +893,175 @@ fn expired_routes_block_reliable_and_completed_fragment_payloads() -> Result<(),
         Err(Error::NotReady)
     ))?;
     check(h.payloads()? == 0)
+}
+
+#[test]
+fn blocked_box_delivery_reuses_the_grant_or_assembly_without_replaying_the_outer_packet()
+-> Result<(), Error> {
+    for (fragmented, backed) in [(true, true), (false, true), (false, false)] {
+        let mut h = Harness::new()?;
+        let peer = h.carrier;
+        let primer = message(64, 4)?;
+        for now in 11..15 {
+            check(h.port(peer, &primer, now)? == Delivery::Accepted)?;
+        }
+        check(h.payloads()? == 4)?;
+
+        let payload = message(64, 1024)?;
+        let wire = if fragmented {
+            let mut fragment = vec![0; p2p::FRAGMENT_HEADER_LEN + 512];
+            let first = p2p::Fragment {
+                offset: 0,
+                total: 1024,
+                ack: [2; 16],
+                message_id: [4; 8],
+                body: &payload[..512],
+            };
+            first.encode(&mut fragment)?;
+            check(h.port(peer, &fragment, 15)? == Delivery::Accepted)?;
+            p2p::Fragment {
+                offset: 512,
+                ack: [3; 16],
+                body: &payload[512..],
+                ..first
+            }
+            .encode(&mut fragment)?;
+            fragment
+        } else {
+            reliable(&payload)?
+        };
+        let mut outer = FrameBuffer::copy_from(&wire, dv::BOX_PREFIX + dv::PAYLOAD_PREFIX)?;
+        let original_address = outer.as_ptr().wrapping_add(p2p::RELIABLE_HEADER_LEN);
+        let original_capacity = outer.retained_bytes();
+
+        let original = h.admit_port(16)?;
+        let id = original.id();
+        let index = h.engine.dv_ingress_id(&id)?;
+        let initial_acks = h.engine.snapshot().pending_fragment_acks;
+        let initial_bytes = h.engine.buffered_other;
+        let mut address = (!fragmented && backed).then_some(original_address);
+        for now in 16..18 {
+            check(matches!(
+                h.engine.dv_deliver(
+                    &id,
+                    peer,
+                    offer(&mut outer, backed),
+                    times(now),
+                    &mut h.local
+                ),
+                Err(Error::WouldBlock)
+            ))?;
+            match &h.engine.dv_bridge.ingresses[index].state {
+                IngressState::Active(Dispatch::Assembly(body)) if fragmented => {
+                    check(body.bytes() == payload)?;
+                    let address = address.get_or_insert(body.bytes().as_ptr());
+                    check(*address == body.bytes().as_ptr())?;
+                    check(h.engine.buffered_other == initial_bytes + payload.len())?;
+                }
+                IngressState::Active(Dispatch::Reliable) if !fragmented => {
+                    check(h.engine.buffered_other == initial_bytes)?;
+                }
+                _ => return Err(Error::Conflict),
+            }
+            check(outer.bytes() == wire && outer.retained_bytes() == original_capacity)?;
+            let snapshot = h.engine.snapshot();
+            check(
+                snapshot.reassemblies == 0 && snapshot.pending_fragment_acks == initial_acks + 1,
+            )?;
+        }
+
+        let mut grant = [0; gnunet_client::transport::SEND_PREFIX_LEN];
+        CoreRequest::ReceiveContinue { peer, increase: 1 }.encode(&mut grant)?;
+        h.engine
+            .receive_at(&h.core, &grant, times(18), &mut h.local, &mut h.random)?;
+        let acks = h.engine.snapshot().pending_fragment_acks;
+        check(
+            h.engine.dv_deliver(
+                &id,
+                peer,
+                offer(&mut outer, backed),
+                times(18),
+                &mut h.local,
+            )? == Delivery::Accepted,
+        )?;
+        check(outer.is_empty() == (!fragmented && backed))?;
+        check(h.engine.snapshot().pending_fragment_acks == acks)?;
+        check(
+            h.engine.dv_deliver(
+                &id,
+                peer,
+                offer(&mut outer, backed),
+                times(18),
+                &mut h.local,
+            )? == Delivery::AlreadyAccepted,
+        )?;
+
+        let mut deliveries = 0;
+        while let Some(output) = h.engine.output() {
+            if let Output::Frame { client, bytes } = output
+                && client == h.core
+                && let CoreResponse::Received {
+                    peer: sender,
+                    message,
+                } = CoreResponse::decode(&bytes)?
+            {
+                check(sender == peer && message == payload)?;
+                match address {
+                    Some(expected) => check(message.as_ptr() == expected)?,
+                    None => check(message.as_ptr() != original_address)?,
+                }
+                deliveries += 1;
+            }
+        }
+        check(deliveries == 1)?;
+        h.engine
+            .dv_finish_incoming(original)
+            .map_err(|refused| refused.reason)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn core_accounts_for_the_transferred_capacity_and_copies_when_only_payload_fits()
+-> Result<(), Error> {
+    use gnunet_client::transport::RECEIVE_PREFIX_LEN;
+
+    for tight in [false, true] {
+        let mut h = Harness::new()?;
+        let peer = h.carrier;
+        let mut frame = FrameBuffer::copy_from(&message(64, 512)?, 256)?;
+        let length = frame.len();
+        let capacity = frame.retained_bytes();
+        let original = h.admit_port(11)?;
+        let initial = h.engine.buffered_other;
+        if tight {
+            h.engine.limits.bytes = h.engine.buffered_bytes() + length;
+        }
+        check(
+            h.engine
+                .dv_deliver(&original.id(), peer, frame.input(), times(11), &mut h.local)?
+                == Delivery::Accepted,
+        )?;
+        check(frame.is_empty() != tight)?;
+        let p = h.engine.peers.position(peer).ok_or(Error::NotFound)?;
+        let charge = if tight {
+            length
+        } else {
+            capacity - RECEIVE_PREFIX_LEN
+        };
+        check(h.engine.buffered_other == initial + charge)?;
+        check(h.engine.peers[p].inbound_used == length as u64)?;
+        h.engine.grant_receive_window(p, &h.core, 1)?;
+        check(
+            h.engine.peers[p].inbound_released == length as u64
+                && h.engine.buffered_other == initial,
+        )?;
+        check(h.payloads()? == 1)?;
+        h.engine
+            .dv_finish_incoming(original)
+            .map_err(|refused| refused.reason)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -646,7 +1085,7 @@ fn restored_credit_preserves_successfully_validated_route_schedule() -> Result<(
         .ok_or(Error::NotFound)?;
     let next = route.challenge_next;
     let monitor = route.monitor_next_validation;
-    check(!route.challenge_pending && route.valid_until > 10 + RETRY && next > 10 + RETRY)?;
+    check(!route.challenge_pending && route.valid_until() > 10 + RETRY && next > 10 + RETRY)?;
 
     h.engine.receive_at(
         &h.comm,

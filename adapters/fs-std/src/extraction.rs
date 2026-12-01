@@ -538,24 +538,13 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
                 None
             };
             let reader = FileReader::from_file(file)?;
-            let want = usize::try_from(before.bytes.min(p.max_probe_bytes as u64))
-                .map_err(|_| Error::Limit)?;
-            let mut got = if want <= 4096 && want as u64 == before.bytes {
-                want
-            } else {
-                want.min(8)
-            };
-            self.context
-                .read_original(&reader, 0, &mut self.probe[..got])?;
-            loop {
-                let needed = formats::Format::identification_len(&self.probe[..got], want);
-                if needed <= got {
-                    break;
-                }
-                self.context
-                    .read_original(&reader, got as u64, &mut self.probe[got..needed])?;
-                got = needed;
-            }
+            let formats::Probe {
+                detection,
+                prefix: data,
+                scratch,
+            } = formats::Probe::read(&mut self.probe, before.bytes, |offset, out| {
+                self.context.read_original(&reader, offset, out)
+            })?;
             if let Some(provider) = &mut self.provider {
                 let extracted = provider.extract_file(file, || self.context.check())?;
                 provider_observation = Some(extracted.metadata.observation());
@@ -592,9 +581,11 @@ impl<'a, C: FnMut(Progress) -> Control> Extractor<'a, C> {
                 }
             }
             self.context.check()?;
-            let (data, scratch) = self.probe.split_at_mut(got);
-            let format = formats::Format::detect(data);
-            let fallback = format.is_none().then(|| fallback_mime(data)).flatten();
+            let (format, fallback) = match detection {
+                formats::Detection::Structured(format) => (Some(format), None),
+                formats::Detection::Binary(mime) => (None, Some(mime)),
+                formats::Detection::Unknown => (None, text_mime(data)),
+            };
             let mut fields = ContentFields::new(&mut values, p, max_bytes);
             if let Some(mime) = fallback {
                 fields.text(1, mime)?;
@@ -702,18 +693,8 @@ fn ascii_find(data: &[u8], needle: &[u8]) -> Option<usize> {
 fn ascii_contains(data: &[u8], needle: &[u8]) -> bool {
     ascii_find(data, needle).is_some()
 }
-fn fallback_mime(data: &[u8]) -> Option<&'static [u8]> {
-    if data.starts_with(b"OggS") {
-        Some(b"application/ogg")
-    } else if data.starts_with(b"fLaC") {
-        Some(b"audio/flac")
-    } else if data.starts_with(b"PK\x03\x04") {
-        Some(b"application/zip")
-    } else if data.starts_with(b"\x1f\x8b") {
-        Some(b"application/gzip")
-    } else if data.starts_with(b"\x7fELF") {
-        Some(b"application/x-executable")
-    } else if ascii_contains(data, b"<html") || ascii_contains(data, b"<!doctype html") {
+fn text_mime(data: &[u8]) -> Option<&'static [u8]> {
+    if ascii_contains(data, b"<html") || ascii_contains(data, b"<!doctype html") {
         Some(b"text/html")
     } else if !data.is_empty()
         && std::str::from_utf8(data).is_ok()
@@ -931,8 +912,15 @@ fn filename_terms(terms: &mut Vec<Vec<u8>>, text: &str, policy: Policy) -> Resul
     Ok(())
 }
 pub(crate) fn terms(wire: &[u8], policy: Policy) -> Result<Vec<Vec<u8>>, Error> {
+    terms_from_metadata(decoded(wire, policy)?, policy)
+}
+
+pub(crate) fn terms_from_metadata(
+    metadata: md::Metadata<'_>,
+    policy: Policy,
+) -> Result<Vec<Vec<u8>>, Error> {
     let mut terms = Vec::new();
-    for item in decoded(wire, policy)?.items() {
+    for item in metadata.items() {
         let Some(text) = item.text().and_then(|b| std::str::from_utf8(b).ok()) else {
             continue;
         };

@@ -1,4 +1,4 @@
-//! Checked metadata, record arenas and bounded DFS storage accounting.
+//! Bounded source frames and workspace for official directory plans.
 use super::{TreeBudget, TreeLimits, TreePublishCause};
 use crate::input_tree::FrameSource;
 use crate::input_tree::{Kind, Stamp};
@@ -6,7 +6,7 @@ use gnunet_fs::{Content, Location, Uri, directory as dir, metadata as md};
 use gnunet_types::Error as ProtocolError;
 use std::{fs::File, num::NonZeroUsize, path::PathBuf};
 
-pub(crate) fn allocation(length: usize) -> Result<Vec<u8>, TreePublishCause> {
+fn allocation(length: usize) -> Result<Vec<u8>, TreePublishCause> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(length)
@@ -73,11 +73,76 @@ pub(crate) fn metadata(items: &[md::Item<'_>], cap: usize) -> Result<Vec<u8>, Tr
     plan.write(&mut bytes)?;
     Ok(bytes)
 }
+#[derive(Clone, Copy)]
+pub(crate) struct MetadataSlot(NonZeroUsize);
+impl MetadataSlot {
+    pub(crate) fn from_index(index: usize) -> Option<Self> {
+        index.checked_add(1).and_then(NonZeroUsize::new).map(Self)
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.0.get() - 1
+    }
+}
+
+/// The directory owns its bytes; the optional ticket binds a pending archive.
+pub(crate) struct MetadataBody {
+    bytes: Vec<u8>,
+    archive: Option<MetadataSlot>,
+}
+impl MetadataBody {
+    pub(crate) fn local(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            archive: None,
+        }
+    }
+
+    pub(crate) fn pending(bytes: Vec<u8>, archive: MetadataSlot) -> Self {
+        Self {
+            bytes,
+            archive: Some(archive),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub(crate) fn finish_archive<E>(
+        &mut self,
+        finish: impl FnOnce(MetadataSlot, &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if let Some(slot) = self.archive {
+            finish(slot, &self.bytes)?;
+            self.archive = None;
+        }
+        Ok(())
+    }
+
+    fn archive_pending(&self) -> bool {
+        self.archive.is_some()
+    }
+}
+
 pub(crate) struct Entry {
     pub(crate) content: Option<Content>,
     pub(crate) location: Option<NonZeroUsize>,
-    pub(crate) metadata: Vec<u8>,
-    pub(crate) record: Vec<u8>,
+    pub(crate) metadata: MetadataBody,
+    pub(crate) record_bound: usize,
+}
+impl Entry {
+    fn target(&self, locations: &[(usize, Location)]) -> Result<Uri<'static>, ProtocolError> {
+        let content = self.content.ok_or(ProtocolError::NotReady)?;
+        match self.location {
+            Some(slot) => locations
+                .get(slot.get() - 1)
+                .filter(|(_, location)| location.content() == content)
+                .map(|(_, location)| Uri::Location(*location))
+                .ok_or(ProtocolError::InvalidInput),
+            None => Ok(content.uri()),
+        }
+    }
 }
 pub(crate) struct Frame {
     pub(crate) source: FrameSource,
@@ -101,7 +166,18 @@ pub(crate) struct Ledger {
     pub(crate) stored_bytes: u128,
 }
 
-/// Shared bounded source/metadata/record frame for immediate and prepared trees.
+pub(crate) fn chk_record_bound(metadata_bytes: usize) -> Result<usize, TreePublishCause> {
+    let longest_chk = Content {
+        key: [0; 64],
+        query: [0; 64],
+        size: u64::MAX,
+    };
+    dir::PreparedEntry::prefix_bytes(longest_chk.uri())?
+        .checked_add(metadata_bytes)
+        .ok_or_else(|| ProtocolError::Overflow.into())
+}
+
+/// Shared bounded source frame for immediate and prepared trees.
 #[expect(
     clippy::too_many_arguments,
     reason = "Explicit original source, parent binding and shared global budgets"
@@ -144,13 +220,6 @@ pub(crate) fn frame(
         limits.max_retained_name_bytes,
         TreeBudget::Path,
     )?;
-    let longest_uri = Content {
-        key: [0; 64],
-        query: [0; 64],
-        size: u64::MAX,
-    }
-    .uri()
-    .encoded_len()?;
     let mut entries = Vec::new();
     entries
         .try_reserve_exact(source.names.len())
@@ -176,10 +245,7 @@ pub(crate) fn frame(
             &items[..if name.kind == Kind::Directory { 2 } else { 1 }],
             limits.max_metadata_bytes,
         )?;
-        let length = longest_uri
-            .checked_add(5)
-            .and_then(|n| n.checked_add(bytes.len()))
-            .ok_or(ProtocolError::Overflow)?;
+        let length = chk_record_bound(bytes.len())?;
         if length > limits.max_record_bytes {
             return Err(TreePublishCause::Limit(TreeBudget::Records));
         }
@@ -202,8 +268,8 @@ pub(crate) fn frame(
         entries.push(Entry {
             content: None,
             location: None,
-            metadata: bytes,
-            record: allocation(length)?,
+            metadata: MetadataBody::local(bytes),
+            record_bound: length,
         });
     }
     ledger.metadata = add_usize(
@@ -241,72 +307,72 @@ pub(crate) fn frame(
     })
 }
 
-/// Shared official directory record preparation and checked placement. Entries
-/// borrow their existing record arenas; no complete directory output is owned.
-pub(crate) struct DirectoryPlan<'a> {
-    root: dir::PreparedMetadata<'a>,
-    entries: Vec<dir::PreparedEntry<'a>>,
+/// Recycled by the postorder walker, one directory at a time.
+#[derive(Default)]
+pub(crate) struct DirectoryWorkspace {
+    prefixes: Vec<u8>,
     placements: Vec<dir::Placement>,
-    options: dir::BuildOptions,
 }
-impl<'a> DirectoryPlan<'a> {
-    pub(crate) fn prepare(
-        entries: &'a mut [Entry],
-        root_metadata: &'a [u8],
-        limits: TreeLimits,
-    ) -> Result<Self, TreePublishCause> {
-        Self::prepare_with_locations(entries, root_metadata, limits, &[])
-    }
-
-    pub(crate) fn prepare_with_locations(
-        entries: &'a mut [Entry],
+impl DirectoryWorkspace {
+    pub(crate) fn prepare<'a>(
+        &'a mut self,
+        entries: &'a [Entry],
         root_metadata: &'a [u8],
         limits: TreeLimits,
         locations: &[(usize, Location)],
-    ) -> Result<Self, TreePublishCause> {
+    ) -> Result<DirectoryPlan<'a>, TreePublishCause> {
         let md_limits = md::Limits {
             max_coded_bytes: limits.max_metadata_bytes,
             max_plain_bytes: limits.max_metadata_bytes,
             max_entries: limits.max_metadata_bytes / md::ENTRY_BYTES,
         };
+        let bytes = entries.iter().try_fold(0usize, |total, entry| {
+            let size = dir::PreparedEntry::prefix_bytes(entry.target(locations)?)?;
+            if size > entry.record_bound {
+                return Err(dir::Error::Capacity.into());
+            }
+            total
+                .checked_add(size)
+                .ok_or_else(|| TreePublishCause::from(ProtocolError::Overflow))
+        })?;
+        crate::resize(&mut self.prefixes, bytes, 0).map_err(|_| ProtocolError::Capacity)?;
+        crate::resize(
+            &mut self.placements,
+            entries.len(),
+            dir::Placement::default(),
+        )
+        .map_err(|_| ProtocolError::Capacity)?;
+        let mut prefixes = self.prefixes.as_mut_slice();
         let mut prepared = Vec::new();
         prepared
             .try_reserve_exact(entries.len())
             .map_err(|_| ProtocolError::Capacity)?;
         for entry in entries {
-            let content = entry.content.ok_or(ProtocolError::NotReady)?;
-            let target = if let Some(slot) = entry.location {
-                let &(_, location) = locations
-                    .get(slot.get() - 1)
-                    .filter(|(_, location)| location.content() == content)
-                    .ok_or(ProtocolError::InvalidInput)?;
-                Uri::Location(location)
-            } else {
-                content.uri()
-            };
+            let target = entry.target(locations)?;
+            let width = dir::PreparedEntry::prefix_bytes(target)?;
+            if entry.metadata.archive_pending() {
+                return Err(ProtocolError::NotReady.into());
+            }
             let metadata = dir::PreparedMetadata::validate(
-                &entry.metadata,
+                entry.metadata.bytes(),
                 &mut [],
                 &mut md::NoCodec,
                 md_limits,
             )?;
-            prepared.push(dir::PreparedEntry::prepare(
-                target,
-                metadata,
-                &mut entry.record,
-            )?);
+            if metadata.bytes().len() > entry.record_bound - width {
+                return Err(dir::Error::Capacity.into());
+            }
+            let prefix = prefixes
+                .split_off_mut(..width)
+                .ok_or(ProtocolError::Capacity)?;
+            prepared.push(dir::PreparedEntry::prepare(target, metadata, prefix)?);
         }
         let root =
             dir::PreparedMetadata::validate(root_metadata, &mut [], &mut md::NoCodec, md_limits)?;
-        let mut placements = Vec::new();
-        placements
-            .try_reserve_exact(prepared.len())
-            .map_err(|_| ProtocolError::Capacity)?;
-        placements.resize(prepared.len(), dir::Placement::default());
-        Ok(Self {
+        Ok(DirectoryPlan {
             root,
             entries: prepared,
-            placements,
+            placements: &mut self.placements,
             options: dir::BuildOptions {
                 max_output_bytes: limits.max_directory_extent,
                 max_source_entries: limits.max_children,
@@ -317,7 +383,17 @@ impl<'a> DirectoryPlan<'a> {
             },
         })
     }
+}
+
+/// Checked records that borrow the active workspace and the original metadata.
+pub(crate) struct DirectoryPlan<'a> {
+    root: dir::PreparedMetadata<'a>,
+    entries: Vec<dir::PreparedEntry<'a>>,
+    placements: &'a mut [dir::Placement],
+    options: dir::BuildOptions,
+}
+impl DirectoryPlan<'_> {
     pub(crate) fn plan(&mut self) -> Result<dir::BuildPlan<'_>, TreePublishCause> {
-        dir::plan(self.root, &self.entries, &mut self.placements, self.options).map_err(Into::into)
+        dir::plan(self.root, &self.entries, self.placements, self.options).map_err(Into::into)
     }
 }

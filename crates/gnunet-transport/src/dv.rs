@@ -4,6 +4,8 @@ use crate::{PeerId, p2p};
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
 use gnunet_wire::official::Frame;
+#[cfg(feature = "alloc")]
+use gnunet_wire::official::FrameBuffer;
 
 pub mod routes;
 /// Official TRANSPORT_DV_LEARN message type.
@@ -20,6 +22,52 @@ pub const HOP_BYTES: usize = 96;
 pub const BOX_PREFIX: usize = 86;
 /// Decrypted sender32, signature64 and source-monotonic stamp8, before the frame.
 pub const PAYLOAD_PREFIX: usize = 104;
+/// Bytes preceding the inner message in a BOX with the given number of hops.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` if the route exceeds the official hop limit.
+pub fn box_overhead(hops: usize) -> Result<usize, Error> {
+    if hops > MAX_HOPS {
+        return Err(Error::InvalidInput);
+    }
+    Ok(BOX_PREFIX + hops * 32 + PAYLOAD_PREFIX)
+}
+
+/// Inner MTU and envelope size for the same selected BOX route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BoxMtu {
+    inner: u16,
+    overhead: u16,
+}
+
+impl BoxMtu {
+    /// Derive the inner MTU from a complete BOX limit and its route length.
+    ///
+    /// # Errors
+    ///
+    /// Rejects an oversized route or wire limit, or a limit too small for a frame.
+    pub fn new(max_wire_bytes: usize, hops: usize) -> Result<Self, Error> {
+        let overhead = box_overhead(hops)?;
+        let max_wire_bytes = u16::try_from(max_wire_bytes).map_err(|_| Error::TooLarge)?;
+        let overhead = u16::try_from(overhead).map_err(|_| Error::Overflow)?;
+        let inner = max_wire_bytes
+            .checked_sub(overhead)
+            .filter(|&len| usize::from(len) >= gnunet_wire::official::HEADER_LEN)
+            .ok_or(Error::TooLarge)?;
+        Ok(Self { inner, overhead })
+    }
+
+    /// Largest complete inner frame carried on this route.
+    pub const fn inner(self) -> usize {
+        self.inner as usize
+    }
+
+    /// Prefix needed to turn an inner frame into this route's complete BOX.
+    pub const fn overhead(self) -> usize {
+        self.overhead as usize
+    }
+}
 /// Purpose of the immutable initiator/challenge statement.
 pub const INIT_PURPOSE: u32 = 37;
 /// Purpose of one predecessor/successor/challenge statement.
@@ -269,6 +317,21 @@ pub struct BoxPacket<'a> {
     count: u16,
     traversed: u16,
 }
+
+struct ForwardLayout {
+    removed: usize,
+    size: u16,
+    traversed: u16,
+    remaining: u16,
+}
+
+impl ForwardLayout {
+    fn write_header(&self, prefix: &mut [u8]) {
+        prefix[..2].copy_from_slice(&self.size.to_be_bytes());
+        prefix[8..10].copy_from_slice(&self.traversed.to_be_bytes());
+        prefix[10..12].copy_from_slice(&self.remaining.to_be_bytes());
+    }
+}
 impl core::fmt::Debug for BoxPacket<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DvBox")
@@ -369,7 +432,7 @@ impl<'a> BoxPacket<'a> {
         }
         Ok(None)
     }
-    fn forward_layout(self, selected: usize) -> Result<(usize, u16, usize), Error> {
+    fn forward_layout(self, selected: usize) -> Result<ForwardLayout, Error> {
         if selected >= self.hop_count() {
             return Err(Error::NotFound);
         }
@@ -380,38 +443,40 @@ impl<'a> BoxPacket<'a> {
         if traversed > MAX_HOPS {
             return Err(Error::TooLarge);
         }
-        Ok((skipped, traversed as u16, self.raw.len() - skipped * 32))
+        let removed = skipped * 32;
+        Ok(ForwardLayout {
+            removed,
+            size: (self.raw.len() - removed) as u16,
+            traversed: traversed as u16,
+            remaining: (self.hop_count() - skipped) as u16,
+        })
     }
     /// Strip precisely the selected prefix and account every skipped path entry.
     /// Immutable ciphertext/encapsulation/nonce/MAC/orig_size are copied verbatim.
     pub fn forward(self, selected: usize, out: &mut [u8]) -> Result<usize, Error> {
-        let (skipped, traversed, size) = self.forward_layout(selected)?;
+        let layout = self.forward_layout(selected)?;
+        let size = usize::from(layout.size);
         if out.len() < size {
             return Err(Error::Capacity);
         }
-        out[..BOX_PREFIX].copy_from_slice(&self.raw[..BOX_PREFIX]);
-        out[..2].copy_from_slice(&(size as u16).to_be_bytes());
-        out[8..10].copy_from_slice(&traversed.to_be_bytes());
-        out[10..12].copy_from_slice(&((self.hop_count() - skipped) as u16).to_be_bytes());
-        out[BOX_PREFIX..size].copy_from_slice(&self.raw[BOX_PREFIX + skipped * 32..]);
+        let (prefix, body) = out[..size].split_at_mut(BOX_PREFIX);
+        prefix.copy_from_slice(&self.raw[..BOX_PREFIX]);
+        layout.write_header(prefix);
+        body.copy_from_slice(&self.raw[BOX_PREFIX + layout.removed..]);
         Ok(size)
     }
-    /// Compact an owned received frame without a second ciphertext buffer.
-    /// All structural and selected-hop checks precede the first mutation; a
-    /// refusal preserves the complete input. On success only the returned prefix
-    /// is the new frame, and the caller must truncate its original owned buffer.
+    /// Forward an owned BOX by moving its header over the selected hops.
+    /// The ciphertext and the remaining hop entries stay at their addresses.
     /// This transformation establishes no authentication or write outcome.
-    pub fn forward_in_place(raw: &mut [u8], selected: usize) -> Result<usize, Error> {
-        let (skipped, traversed, size, remaining) = {
-            let packet = BoxPacket::decode(raw)?;
-            let (skipped, traversed, size) = packet.forward_layout(selected)?;
-            (skipped, traversed, size, packet.hop_count() - skipped)
-        };
-        raw.copy_within(BOX_PREFIX + skipped * 32.., BOX_PREFIX);
-        raw[..2].copy_from_slice(&(size as u16).to_be_bytes());
-        raw[8..10].copy_from_slice(&traversed.to_be_bytes());
-        raw[10..12].copy_from_slice(&(remaining as u16).to_be_bytes());
-        Ok(size)
+    ///
+    /// # Errors
+    /// A malformed frame or invalid hop selection leaves the frame unchanged.
+    #[cfg(feature = "alloc")]
+    pub fn forward_in_place(frame: &mut FrameBuffer, selected: usize) -> Result<(), Error> {
+        let layout = BoxPacket::decode(frame.bytes())?.forward_layout(selected)?;
+        let prefix = frame.remove_after_prefix(BOX_PREFIX, layout.removed)?;
+        layout.write_header(prefix);
+        Ok(())
     }
 }
 /// Exact box construction parameters. Key generation, KEM and AEAD are performed
@@ -448,12 +513,11 @@ impl BoxHeader {
         ciphertext_len: usize,
         out: &mut [u8],
     ) -> Result<usize, Error> {
-        if route.len() > MAX_HOPS || ciphertext_len < PAYLOAD_PREFIX + 4 {
+        if ciphertext_len < PAYLOAD_PREFIX + 4 {
             return Err(Error::InvalidInput);
         }
-        let size = BOX_PREFIX
-            .checked_add(route.len() * 32)
-            .and_then(|n| n.checked_add(ciphertext_len))
+        let size = (box_overhead(route.len())? - PAYLOAD_PREFIX)
+            .checked_add(ciphertext_len)
             .ok_or(Error::Overflow)?;
         if size > u16::MAX as usize {
             return Err(Error::TooLarge);
@@ -473,6 +537,49 @@ impl BoxHeader {
             out[BOX_PREFIX + i * 32..BOX_PREFIX + (i + 1) * 32].copy_from_slice(&peer.0);
         }
         Ok(size)
+    }
+
+    /// Encode the prefix and split out the body and its detached tag slot.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same layout errors as [`Self::encode_prefix`].
+    pub fn encode_draft<'a>(
+        &self,
+        route: &[PeerId],
+        ciphertext_len: usize,
+        out: &'a mut [u8],
+    ) -> Result<BoxDraft<'a>, Error> {
+        let size = self.encode_prefix(route, ciphertext_len, out)?;
+        let (prefix, body) = out[..size].split_at_mut(size - ciphertext_len);
+        Ok(BoxDraft {
+            tag: &mut prefix[68..84],
+            body,
+        })
+    }
+}
+
+/// Mutable ciphertext and tag slots in a structurally encoded BOX.
+pub struct BoxDraft<'a> {
+    tag: &'a mut [u8],
+    body: &'a mut [u8],
+}
+impl BoxDraft<'_> {
+    /// Bytes at their final ciphertext offset.
+    pub fn body_mut(&mut self) -> &mut [u8] {
+        self.body
+    }
+
+    /// Write the actual detached AEAD tag into the encoded prefix.
+    pub fn finish(self, mac: &[u8; 16]) {
+        self.tag.copy_from_slice(mac);
+    }
+}
+impl core::fmt::Debug for BoxDraft<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BoxDraft")
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
     }
 }
 /// Still-untrusted plaintext view after a caller decodes/decrypts a buffer. Only
@@ -502,6 +609,10 @@ impl<'a> Plaintext<'a> {
     pub fn stamp(self) -> Result<u64, Error> {
         p2p::u64_at(self.raw, 96)
     }
+    /// Sender signature carried by this plaintext. Reading it does not verify it.
+    pub fn signature(self) -> Result<EddsaSignature, Error> {
+        Ok(EddsaSignature::from_bytes(p2p::bytes(self.raw, 32)?))
+    }
     /// Exact original inner frame.
     pub fn message(self) -> &'a [u8] {
         &self.raw[PAYLOAD_PREFIX..]
@@ -512,7 +623,7 @@ impl<'a> Plaintext<'a> {
         EddsaPublicKey::from_bytes(self.sender()?.0).verify(
             EPHEMERAL_PURPOSE,
             &ephemeral_region(target, self.stamp()?, encapsulation),
-            &EddsaSignature::from_bytes(p2p::bytes(self.raw, 32)?),
+            &self.signature()?,
         )
     }
 }
@@ -535,16 +646,24 @@ pub fn encode_plaintext(
     if out.len() < size {
         return Err(Error::Capacity);
     }
-    out[..32].copy_from_slice(&sender.0);
-    out[32..96].copy_from_slice(signature);
-    out[96..104].copy_from_slice(&stamp.to_be_bytes());
-    out[104..size].copy_from_slice(message);
+    out[..PAYLOAD_PREFIX].copy_from_slice(&plaintext_prefix(sender, stamp, signature));
+    out[PAYLOAD_PREFIX..size].copy_from_slice(message);
     Ok(size)
 }
 
-#[cfg(test)]
+/// Construct the signed plaintext metadata immediately before the inner frame.
+pub fn plaintext_prefix(sender: PeerId, stamp: u64, signature: &[u8; 64]) -> [u8; PAYLOAD_PREFIX] {
+    let mut out = [0; PAYLOAD_PREFIX];
+    out[..32].copy_from_slice(&sender.0);
+    out[32..96].copy_from_slice(signature);
+    out[96..].copy_from_slice(&stamp.to_be_bytes());
+    out
+}
+
+#[cfg(all(test, feature = "alloc"))]
 mod in_place_tests {
     use super::*;
+    use gnunet_wire::official::OwnedFrame;
 
     fn check(condition: bool) -> Result<(), Error> {
         if condition {
@@ -575,16 +694,19 @@ mod in_place_tests {
         for selected in 0..3 {
             let mut expected = [0; 1024];
             let size = BoxPacket::decode(&original[..len])?.forward(selected, &mut expected)?;
-            let mut owned = original;
-            let address = owned.as_ptr();
-            let compacted = BoxPacket::forward_in_place(&mut owned[..len], selected)?;
-            check(compacted == size && owned.as_ptr() == address)?;
-            check(owned[..size] == expected[..size])?;
-            let packet = BoxPacket::decode(&owned[..size])?;
+            let mut owned = FrameBuffer::copy_from(&original[..len], 64)?;
+            let capacity = owned.retained_bytes();
+            let ciphertext = BoxPacket::decode(&owned)?.ciphertext().as_ptr();
+            BoxPacket::forward_in_place(&mut owned, selected)?;
+            check(owned.bytes() == &expected[..size])?;
+            check(owned.retained_bytes() == capacity)?;
+            let packet = BoxPacket::decode(&owned)?;
             check(
                 packet.hop_count() == 2 - selected && packet.traversed() == (selected + 1) as u16,
             )?;
-            check(packet.ciphertext() == [0x64; 600])?;
+            check(
+                packet.ciphertext() == [0x64; 600] && packet.ciphertext().as_ptr() == ciphertext,
+            )?;
             check(owned[4..8] == original[4..8] && owned[12..86] == original[12..86])?;
         }
         Ok(())
@@ -593,19 +715,19 @@ mod in_place_tests {
     #[test]
     fn in_place_refusal_keeps_the_complete_original_frame() -> Result<(), Error> {
         let (original, len) = received()?;
-        let mut owned = original;
-        check(BoxPacket::forward_in_place(&mut owned[..len], 3) == Err(Error::NotFound))?;
-        check(owned == original)?;
+        let mut owned = FrameBuffer::copy_from(&original[..len], 64)?;
+        check(BoxPacket::forward_in_place(&mut owned, 3) == Err(Error::NotFound))?;
+        check(owned.bytes() == &original[..len])?;
         // This remains structurally decodable, but skipping two further hops
         // would exceed the official traversal limit. Nothing may be compacted.
         owned[8..10].copy_from_slice(&15u16.to_be_bytes());
-        let overflowing = owned;
-        BoxPacket::decode(&owned[..len])?;
-        check(BoxPacket::forward_in_place(&mut owned[..len], 1) == Err(Error::TooLarge))?;
-        check(owned == overflowing)?;
+        let overflowing = OwnedFrame::copy_from(&owned)?;
+        BoxPacket::decode(&owned)?;
+        check(BoxPacket::forward_in_place(&mut owned, 1) == Err(Error::TooLarge))?;
+        check(owned.bytes() == overflowing.bytes())?;
         owned[2..4].copy_from_slice(&0u16.to_be_bytes());
-        let malformed = owned;
-        check(BoxPacket::forward_in_place(&mut owned[..len], 0) == Err(Error::Malformed))?;
-        check(owned == malformed)
+        let malformed = OwnedFrame::copy_from(&owned)?;
+        check(BoxPacket::forward_in_place(&mut owned, 0) == Err(Error::Malformed))?;
+        check(owned.bytes() == malformed.bytes())
     }
 }

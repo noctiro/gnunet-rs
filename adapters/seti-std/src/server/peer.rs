@@ -132,13 +132,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
         {
             pending.action = Action::RetiredData(effect);
         }
-        if self
-            .held
-            .as_ref()
-            .is_some_and(|h| link.operation == Some(h.effect.operation()))
-        {
-            self.held = None;
-        }
         link.channel = None;
         link.input = None;
         if let Some(source) = link.source.take() {
@@ -182,7 +175,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
         {
             self.listeners[index] = None;
         }
-        self.held = None;
         let reason = match &cause {
             cadet::LossCause::Protocol(e) => *e,
             cadet::LossCause::Io(_) => ProtocolError::Io,
@@ -711,83 +703,43 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
             .as_ref()
             .and_then(|l| l.channel)
             .ok_or(ProtocolError::NotReady)?;
-        if !self.native_free()
-            || self.held.is_some()
-            || self.cadet.channel_info(channel)?.send_credit == 0
-        {
+        if !self.native_free() || self.cadet.channel_info(channel)?.send_credit == 0 {
             return Ok(false);
         }
-        if !self.core.peer_output_ready(operation)? {
-            return Ok(false);
-        }
-        let mut bytes = buffer(MAX_APPLICATION_MESSAGE_SIZE)?;
-        let Some(prepared) = self.core.prepare_peer(operation, &mut bytes)? else {
+        let Some(len) = self.core.next_peer_output_len(operation)? else {
             return Ok(false);
         };
-        let effect = prepared.effect;
-        let len = prepared.bytes.len();
-        bytes.truncate(len);
-        self.held = Some(Held {
-            effect,
-            bytes: OwnedFrame::new(bytes),
+        // The carrier reserves the final envelope before SETI prepares an
+        // effect. Only that envelope survives admission, including short writes.
+        let mut effect = None;
+        let sent = self.cadet.send_with(channel, 0, len, |bytes| {
+            let prepared = self
+                .core
+                .prepare_peer(operation, bytes)?
+                .ok_or(ProtocolError::NotReady)?;
+            effect = Some(prepared.effect);
+            self.core.can_queue(prepared.effect)
         });
-        Ok(true)
-    }
-    fn send_held(&mut self, observe: &mut impl FnMut(Event<'id, 'cadet>)) -> Result<bool, Error> {
-        if !self.native_free() {
-            return Ok(false);
-        }
-        let Some(held) = &self.held else {
-            return Ok(false);
-        };
-        let effect = held.effect;
-        if let Err(e) = self.core.can_queue(effect) {
-            self.core.reject_prepared(effect)?;
-            self.held = None;
-            if e != ProtocolError::Closed {
-                return Err(e.into());
-            }
-            return Ok(true);
-        }
-        let index = self
-            .links
-            .iter()
-            .position(|l| {
-                l.as_ref()
-                    .is_some_and(|l| l.operation == Some(effect.operation()))
-            })
-            .ok_or(ProtocolError::StaleGeneration)?;
-        if self.links[index]
-            .as_ref()
-            .is_some_and(|link| link.remote_closed)
-        {
-            // This prepared frame never entered native IO. Preserve admitted
-            // suffixes separately; do not send new output on a gone channel.
-            self.core.reject_prepared(effect)?;
-            self.held = None;
-            return Ok(true);
-        }
-        let channel = self.links[index]
-            .as_ref()
-            .and_then(|l| l.channel)
-            .ok_or(ProtocolError::NotReady)?;
-        match self.cadet.send(channel, 0, held.bytes.bytes()) {
+        match sent {
             Ok(transmit) => {
+                let effect = effect.ok_or(ProtocolError::NotReady)?;
                 self.core.queued(effect)?;
-                self.held = None;
                 self.track(transmit, Action::Data(effect))?;
                 observe(Event::PeerQueued { effect, transmit });
                 Ok(true)
             }
-            Err(e) if transient(&e) => Ok(false),
             Err(e) => {
-                self.core.reject_prepared(effect)?;
-                self.held = None;
+                if let Some(effect) = effect {
+                    self.core.reject_prepared(effect)?;
+                }
+                if transient(&e) {
+                    return Ok(false);
+                }
                 let reason = match e {
                     cadet::Error::Protocol(e) => e,
                     _ => ProtocolError::Io,
                 };
-                self.core.external_failure(effect.operation(), reason)?;
+                self.core.external_failure(operation, reason)?;
                 observe(Event::PeerRefused {
                     channel: Some(channel),
                     reason,
@@ -801,9 +753,6 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore> Server<'id, 'store, 'bytes, 'cadet, '
         now: u64,
         observe: &mut impl FnMut(Event<'id, 'cadet>),
     ) -> Result<bool, Error> {
-        if self.send_held(observe)? {
-            return Ok(true);
-        }
         for n in 0..self.listeners.len() {
             let i = (self.listener_cursor + n) % self.listeners.len();
             if self.listeners[i].is_some() && self.listener_work(i)? {

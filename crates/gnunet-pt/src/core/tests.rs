@@ -1,5 +1,6 @@
 //! State-machine contracts with modeled allocation results, not native VPN leases.
 use super::*;
+use crate::packet::{self, AddressRecord};
 use alloc::vec;
 use gnunet_wire::official::dns::Decision;
 
@@ -272,7 +273,7 @@ fn source_replacement_reuses_storage_without_reusing_old_allocation_authority() 
     let mut core = Core::new(&instance, limits(packet.len(), 2 * packet.len()), FAMILIES)?;
     let old = core.attached(Stage::Post, ReplyLimit::MAXIMUM)?;
     let old_request = core.admit(old, ID, &packet, UNTIL, NOW)?;
-    let Some(Work::Allocate { job, .. }) = core.next_work(NOW)? else {
+    let Some(Work::Allocate { job: old_job, .. }) = core.next_work(NOW)? else {
         return Err(Error::Conflict);
     };
     core.source_stopped(old)?;
@@ -281,7 +282,6 @@ fn source_replacement_reuses_storage_without_reusing_old_allocation_authority() 
     let request = core.admit(fresh, ID, &packet, UNTIL, NOW)?;
     assert_ne!(fresh, old);
     assert_ne!(request, old_request);
-    assert_eq!(core.allocation(job, None, NOW), Err(Error::Stale));
     let Some(Work::Allocate {
         job,
         request: actual,
@@ -291,6 +291,7 @@ fn source_replacement_reuses_storage_without_reusing_old_allocation_authority() 
         return Err(Error::Conflict);
     };
     assert_eq!(actual, request);
+    assert_eq!(core.allocation(old_job, None, NOW), Err(Error::Stale));
     core.allocation(job, None, NOW)?;
     assert!(
         matches!(core.next_work(NOW)?, Some(Work::Reply { request: actual, decision: Decision::Drop, .. }) if actual == request)

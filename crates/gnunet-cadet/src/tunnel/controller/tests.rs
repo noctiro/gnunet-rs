@@ -7,8 +7,9 @@
 use super::*;
 use crate::connection::{
     Authentication, FrameSlot, Instance, Neighbor, NeighborSlot, OriginSlot, RouteSlot,
+    RouteStorage,
 };
-use crate::tunnel::SkippedSlot;
+use crate::tunnel::{SkippedChainSlot, SkippedSlot};
 use gnunet_wire::official::cadet_peer::{
     CONNECTION_INITIATOR_PURPOSE, ConnectionInitiatorPurpose, PathPeers,
 };
@@ -69,7 +70,13 @@ fn with_pair(
     let mut an = [NeighborSlot::new(); 2];
     let mut bn = [NeighborSlot::new(); 2];
     let mut ar = [RouteSlot::<4>::new(); 4];
+    let mut ar_cid_order = [0; 4];
+    let mut ar_endpoint_order = [0; 4];
+    let mut ar_route_work = [Default::default(); 4];
     let mut br = [RouteSlot::<4>::new(); 4];
+    let mut br_cid_order = [0; 4];
+    let mut br_endpoint_order = [0; 4];
+    let mut br_route_work = [Default::default(); 4];
     let mut ao = [OriginSlot::new(); 2];
     let mut bo = [OriginSlot::new(); 2];
     let mut ab = [[0; 512]; 4];
@@ -80,7 +87,12 @@ fn with_pair(
         &mut ai,
         a.peer(),
         &mut an,
-        &mut ar,
+        RouteStorage::new(
+            &mut ar,
+            &mut ar_cid_order,
+            &mut ar_endpoint_order,
+            &mut ar_route_work,
+        )?,
         &mut ao,
         &mut af,
         MonoInstant(0),
@@ -90,7 +102,12 @@ fn with_pair(
         &mut bi,
         b.peer(),
         &mut bn,
-        &mut br,
+        RouteStorage::new(
+            &mut br,
+            &mut br_cid_order,
+            &mut br_endpoint_order,
+            &mut br_route_work,
+        )?,
         &mut bo,
         &mut bf,
         MonoInstant(0),
@@ -122,13 +139,13 @@ fn with_pair(
         matches!(abook.receive(at_a,PeerMessage::decode(&wire[..length])?,MonoInstant(0))?,connection::Event::Ready(found) if found==route)
     );
     let mut as1 = [const { SkippedSlot::new() }; 4];
-    let mut at1 = [const { SkippedSlot::new() }; 4];
+    let mut ac1 = [const { SkippedChainSlot::new() }; 4];
     let mut as2 = [const { SkippedSlot::new() }; 4];
-    let mut at2 = [const { SkippedSlot::new() }; 4];
+    let mut ac2 = [const { SkippedChainSlot::new() }; 4];
     let mut bs1 = [const { SkippedSlot::new() }; 4];
-    let mut bt1 = [const { SkippedSlot::new() }; 4];
+    let mut bc1 = [const { SkippedChainSlot::new() }; 4];
     let mut bs2 = [const { SkippedSlot::new() }; 4];
-    let mut bt2 = [const { SkippedSlot::new() }; 4];
+    let mut bc2 = [const { SkippedChainSlot::new() }; 4];
     let limits = Limits {
         crypto: CryptoLimits {
             plaintext_bytes: 256,
@@ -142,14 +159,8 @@ fn with_pair(
         &a,
         abook.reset_authority(),
         Stores {
-            first: Storage {
-                skipped: &mut as1,
-                staging: &mut at1,
-            },
-            second: Storage {
-                skipped: &mut as2,
-                staging: &mut at2,
-            },
+            first: Storage::borrowed(&mut as1, &mut ac1)?,
+            second: Storage::borrowed(&mut as2, &mut ac2)?,
         },
         limits,
         MonoInstant(0),
@@ -159,14 +170,8 @@ fn with_pair(
         &b,
         bbook.reset_authority(),
         Stores {
-            first: Storage {
-                skipped: &mut bs1,
-                staging: &mut bt1,
-            },
-            second: Storage {
-                skipped: &mut bs2,
-                staging: &mut bt2,
-            },
+            first: Storage::borrowed(&mut bs1, &mut bc1)?,
+            second: Storage::borrowed(&mut bs2, &mut bc2)?,
         },
         limits,
         MonoInstant(0),
@@ -271,9 +276,101 @@ fn first_proof(controller: &Controller<'_, '_, '_>) -> Result<[u8; 64], Error> {
 }
 
 #[test]
+fn full_book_preserves_original_channel_preparation_and_send_key() -> Result<(), Error> {
+    with_pair(|a, b, abook, bbook, sources, entropy| {
+        let now = MonoInstant(0);
+        a.request(a.scope(), now, entropy)?;
+        let mut kx = [0; 168];
+        let length = emit_control(a, abook, now.0, &mut kx, entropy)?;
+        control(b, bbook, sources[1], &kx[..length], now.0, entropy)?;
+        let mut response = [0; 168];
+        let length = emit_control(b, bbook, now.0, &mut response, entropy)?;
+        control(a, abook, sources[0], &response[..length], now.0, entropy)?;
+
+        let route = abook.select(a.scope().peer()).ok_or(Error::NotReady)?;
+        let length = PeerMessage::KeyExchange {
+            connection: route.connection(),
+            flags: 0,
+            ephemeral_key: [0; 32],
+            ratchet_key: [0; 32],
+        }
+        .encode(&mut kx)?;
+        let filler = PeerMessage::decode(&kx[..length])?;
+        let mut retained = [None; 4];
+        for slot in &mut retained {
+            let frame = abook.queue_payload(route, filler, now)?;
+            abook.cancel_frame(frame)?;
+            *slot = Some(frame);
+        }
+
+        let instance = peer::Instance::new();
+        let mut send = [0; 16];
+        let mut receive = [0; 16];
+        let mut sends = [peer::SendSlot::new(&mut send)];
+        let mut receives = [peer::ReceiveSlot::new(&mut receive)];
+        let owner = peer::Address {
+            channel: 1,
+            local_peer: a.scope().local(),
+            remote_peer: a.scope().peer(),
+            port: [5; 64],
+        };
+        let mut channel = peer::ChannelOwner::outbound(
+            &instance,
+            owner,
+            &mut sends,
+            &mut receives,
+            now,
+            peer::Limits {
+                window: 1,
+                ..peer::Limits::default()
+            },
+        )?;
+        let mut plaintext = [0; 128];
+        let prepared = channel
+            .prepare_next(now, &mut plaintext)?
+            .ok_or(Error::NotReady)?;
+        let attempt = prepared.attempt();
+        let before = a.crypto_snapshot().ok_or(Error::NotReady)?;
+        let draws = entropy.0;
+        let Err(rejected) = a.queue_channel(a.scope(), &channel, prepared, abook, now, entropy)
+        else {
+            return Err(Error::Conflict);
+        };
+        assert_eq!(rejected.reason, Error::Capacity);
+        assert_eq!(rejected.prepared.attempt(), attempt);
+        assert_eq!(a.crypto_snapshot(), Some(before));
+        assert_eq!(entropy.0, draws);
+
+        abook.release_frame(retained[0].ok_or(Error::NotReady)?)?;
+        let queued = a
+            .queue_channel(a.scope(), &channel, rejected.prepared, abook, now, entropy)
+            .map_err(|rejected| rejected.reason)?;
+        assert_eq!(queued.route, route);
+        assert_eq!(
+            a.crypto_snapshot().ok_or(Error::NotReady)?.sent,
+            before.sent + 1
+        );
+        let mut wire = [0; 512];
+        let length = emit_connection(abook, now.0, &mut wire)?;
+        let mut output = [0; 128];
+        let received = open(b, bbook, sources[1], &wire[..length], now.0, &mut output)?;
+        assert_eq!(
+            ChannelMessage::decode(received.opened.bytes())?,
+            ChannelMessage::Open {
+                options_bytes: [2, 0, 0, 0],
+                h_port: peer::hash_port(&owner.port, &owner.remote_peer),
+                channel: owner.channel,
+            }
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn final_original_auth_survives_first_ratchet_and_unverified_rekey_preserves_working_session()
 -> Result<(), Error> {
     with_pair(|a, b, abook, bbook, sources, entropy| {
+        assert_eq!(a.outbound_epoch(), None);
         assert!(matches!(
             a.request(a.scope(), MonoInstant(0), entropy)?,
             Event::Started(_)
@@ -314,6 +411,8 @@ fn final_original_auth_survives_first_ratchet_and_unverified_rekey_preserves_wor
         assert_eq!(&plain[..4], &PLAIN);
         let established = b.crypto_snapshot();
         let confirmed = b.snapshot().confirmed;
+        let epoch = b.outbound_epoch().ok_or(Error::NotReady)?;
+        assert_eq!(confirmed.map(Generation::value), Some(epoch.get()));
         let fresh = LocalKeys::generate(entropy)?.exchange();
         let unsolicited = PeerMessage::KeyExchange {
             connection: [9; 32],
@@ -327,6 +426,7 @@ fn final_original_auth_survives_first_ratchet_and_unverified_rekey_preserves_wor
             Event::Candidate(_)
         ));
         assert_eq!(b.snapshot().confirmed, confirmed);
+        assert_eq!(b.outbound_epoch(), Some(epoch));
         assert_eq!(b.crypto_snapshot(), established);
         let bad = PeerMessage::KeyExchangeAuth {
             connection: [9; 32],
@@ -739,9 +839,11 @@ fn retained_unadmitted_keepalive_yields_to_auth_and_confirmed_failed_auth_is_new
 -> Result<(), Error> {
     with_pair(|a, b, abook, bbook, sources, entropy| {
         establish(a, b, abook, bbook, sources, entropy)?;
+        assert!(!a.has_control_output());
         let now = 30_000_000;
         let route = abook.select(a.scope().peer()).ok_or(Error::NotReady)?;
         a.keepalive(a.scope(), route, abook, MonoInstant(now))?;
+        assert!(a.has_control_output());
         assert_eq!(
             a.keepalive(a.scope(), route, abook, MonoInstant(now)),
             Err(Error::NotReady)
@@ -750,11 +852,13 @@ fn retained_unadmitted_keepalive_yields_to_auth_and_confirmed_failed_auth_is_new
         let prepared = a
             .prepare(a.scope(), abook, MonoInstant(now), &mut keepalive, entropy)?
             .ok_or(Error::NotReady)?;
+        assert!(!a.has_control_output());
         let abandoned = prepared.attempt();
         assert_eq!(abandoned.kind(), Kind::KeepAlive);
         let sent = a.crypto_snapshot().ok_or(Error::NotReady)?.sent;
         assert_eq!(sent, 1);
         a.reject_prepared(prepared)?;
+        assert!(a.has_control_output());
         // A real remote KX_AUTH requests a response while the previous lower
         // priority keepalive was explicitly refused before Book admission.
         let live = b.active.as_ref().ok_or(Error::NotReady)?;
@@ -787,6 +891,7 @@ fn retained_unadmitted_keepalive_yields_to_auth_and_confirmed_failed_auth_is_new
         if let Err(rejected) = a.submit(prepared, abook, physical) {
             return Err(rejected.reason);
         }
+        assert!(!a.has_control_output());
         // Terminal original Unsent, then terminal original Unknown: each needs
         // a new auth attempt even though the key generation is already active.
         let completion = abook.settle(physical, false, MonoInstant(now))?;

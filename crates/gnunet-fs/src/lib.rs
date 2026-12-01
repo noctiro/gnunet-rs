@@ -5,7 +5,7 @@
 //! not establish that a peer is reachable, still stores the file, or is unexpired.
 //! Block retrieval, publication, metadata extraction and native FS services use
 //! separate host owners. Default protocol builds require no runtime or heap
-//! allocator. The optional `alloc` feature supports bounded larger GAP filters.
+//! allocator. The optional `alloc` feature supports bounded on-demand query and GAP storage.
 //! ```
 //! use gnunet_fs::{Content, Limits, Uri};
 //! let content = Content { key: [1; 64], query: [2; 64], size: 42 };

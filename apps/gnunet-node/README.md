@@ -37,11 +37,12 @@ all peer bind options. Local GNUnet IPC is available in either mode.
   the node stops.
 - `--bootstrap-data-directory PATH` selects the data directory containing
   packaged `hellos`.
-- Repeat `--dns-server ADDRESS:PORT` to supply numeric upstreams in preferred
-  order. IPv6 addresses use brackets and can include a numeric scope.
-- Use `--system-dns` on Linux, macOS, Windows or FreeBSD to delegate address
-  and reverse queries to the system resolver. This option excludes
-  `--dns-server`.
+- The foreground command uses system DNS on Linux, macOS, Windows and FreeBSD
+  by default. `--system-dns` requires this backend explicitly.
+- Repeat `--dns-server ADDRESS:PORT` to use ordered numeric upstreams instead.
+  IPv6 addresses use brackets and can include a numeric scope.
+- Use `--no-dns` to start without upstream DNS. `--system-dns`, `--no-dns`
+  and a list of `--dns-server` values are mutually exclusive.
 - Use `--nat-helpers-directory PATH` to select the installed GNUnet NAT
   reversal observer and sender from one trusted absolute directory.
 - `--startup-timeout-ms` and `--drain-timeout-ms` set the startup and TRANSPORT
@@ -51,15 +52,16 @@ Linux, Android and OpenHarmony standard systems use rtnetlink notifications.
 macOS and FreeBSD use a read-only routing socket. Both sources report
 interface, address and default-route changes. Windows uses IP Helper's
 interface, unicast-address and route change subscriptions. Notifications
-trigger the existing interface scans. Timed scans remain available where the
-system refuses the subscription. System DNS handles its own network policy.
+trigger existing interface scans. After a temporary failure the node
+reopens the subscription with capped backoff and requests a scan on loss
+and restoration. Timed scans continue during recovery and on systems that
+deny or lack the subscription. System DNS handles its own network policy.
 [Resolver backends](../../adapters/resolver-std/README.md#platforms-and-entry-points)
 
-The process writes `READY` with its agreed peer identity and actual bound
-endpoints. SIGINT and SIGTERM on Unix and native console events on Windows
-request retirement. The process writes `STOPPED` after its local owners retire.
-Keep the process alive through that point when the supervisor requires orderly
-shutdown.
+The foreground process writes `READY` with its agreed peer identity and
+actual bound endpoints. SIGINT and SIGTERM on Unix and native console events
+on Windows request retirement. The process writes `STOPPED` after its local
+owners retire. A stop before readiness reports `STOPPED before-ready`.
 
 ## NAT reversal
 

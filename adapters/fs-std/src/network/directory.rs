@@ -126,7 +126,8 @@ impl Buffers {
         if content.size > directory_limits.max_extent {
             return Err(crate::Error::from(dir::Error::Limit).into());
         }
-        self.prepare(content, options.limits)?;
+        self.prepare(content.size, options.limits)?;
+        self.prepare_record()?;
         let mut larger = Vec::new();
         let (result, grown) = {
             let mut transfer = Download::new(
@@ -135,8 +136,7 @@ impl Buffers {
                 cache,
                 options,
                 &mut self.keys,
-                &mut self.plain,
-                &mut self.encoded,
+                &mut self.block,
             )?;
             let mut sink = DirectorySink {
                 parser: SourceParser::new(content, &mut self.record, directory_limits)
@@ -173,7 +173,7 @@ impl Buffers {
     pub async fn store_directory<'id>(
         &mut self,
         plan: &dir::BuildPlan<'_>,
-        store: Client<'id, '_, '_>,
+        store: Client<'id, '_>,
         options: PublishOptions,
         control: impl FnMut(Progress) -> Control,
     ) -> Result<StoredFile, Error> {
@@ -194,7 +194,7 @@ impl Buffers {
     pub(super) async fn store_directory_tracked<'id>(
         &mut self,
         plan: &dir::BuildPlan<'_>,
-        store: Client<'id, '_, '_>,
+        store: Client<'id, '_>,
         options: PublishOptions,
         progress: &mut Progress,
         stored_bytes: &mut u128,

@@ -1,37 +1,19 @@
 //! One explicit qualified private store, one original worker and one staged
 //! durable change. Successful receipts come only from actual worker completion.
 use super::*;
-use gnunet_snapshot_host::{Namespace, backend, worker};
+use gnunet_snapshot_host::{Namespace, backend, backend::Body, worker};
 use std::{
     path::PathBuf,
     task::{Context as TaskContext, Poll},
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{mpsc, oneshot};
+mod material;
 mod snapshot;
-/// Explicit signer selection for a fresh owned store. Existing qualified stores
-/// import their own original key; no new key is generated on recovery failure.
-pub enum KeySource {
-    /// Actual AWS-LC RSA generation for a new empty Rust namespace only.
-    Rs256 {
-        /// Original requested RSA width.
-        bits: usize,
-        /// Actual bounded backend policy.
-        limits: gnunet_oidc_crypto_host::Limits,
-    },
-    /// Actual caller-selected HS512 secret, never an RSA fallback.
-    Hs512 {
-        /// Explicit opaque owned secret; erased on release.
-        secret: Zeroizing<Vec<u8>>,
-        /// Actual bounded backend policy.
-        limits: gnunet_oidc_crypto_host::Limits,
-    },
-}
-impl std::fmt::Debug for KeySource {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("OidcKeySource([REDACTED])")
-    }
-}
+#[cfg(test)]
+mod tests;
+pub use material::KeySource;
+use material::Material;
 /// Explicit persistent-provider inputs. No legacy/C store discovery or migration
 /// exists. The directory must be new or already marked for this Rust namespace.
 pub struct Options<'a> {
@@ -88,9 +70,10 @@ impl Failure {
         Error::OidcPersistence(Arc::new(self))
     }
 }
-pub(super) struct Material {
-    tag: u8,
-    key: Zeroizing<Vec<u8>>,
+impl From<backend::Failure> for Error {
+    fn from(error: backend::Failure) -> Self {
+        Failure::Store(Arc::new(error)).error()
+    }
 }
 #[derive(Clone, Copy)]
 struct Pending {
@@ -107,14 +90,13 @@ struct Gate {
 pub(super) enum Change {
     Issue {
         row: usize,
-        serial: u64,
-        grant: Grant,
+        grant: Arc<IssuedGrant>,
     },
     Exchange {
         row: usize,
         serial: u64,
         access_row: usize,
-        access: Access,
+        access: Arc<Access>,
     },
 }
 impl Change {
@@ -122,7 +104,7 @@ impl Change {
         Pending {
             serial,
             issue: match self {
-                Self::Issue { row, serial, .. } => Some((*row, *serial)),
+                Self::Issue { row, grant } => Some((*row, grant.serial)),
                 Self::Exchange { .. } => None,
             },
         }
@@ -140,7 +122,8 @@ impl Change {
                     .grants
                     .get(*row)
                     .and_then(Option::as_ref)
-                    .filter(|g| g.serial == *serial && matches!(g.state, GrantState::Issued { .. }))
+                    .and_then(Grant::issued)
+                    .filter(|g| g.serial == *serial)
                     .ok_or(Fault::StaleGeneration)?;
                 Ok(Bound {
                     until: grant.bound.until.min(access.bound.until),
@@ -151,24 +134,26 @@ impl Change {
         }
     }
     fn abort(&self, state: &mut State) {
-        if let Self::Issue { row, serial, .. } = self
+        if let Self::Issue { row, grant } = self
             && state.grants[*row]
                 .as_ref()
-                .is_some_and(|g| g.serial == *serial && matches!(g.state, GrantState::Reserved))
+                .and_then(|g| g.reservation(grant.serial))
+                .is_some()
         {
             state.grants[*row] = None;
         }
     }
     fn apply(self, state: &mut State, now: u64) -> Result<(), Fault> {
         match self {
-            Self::Issue { row, serial, grant } => {
+            Self::Issue { row, grant } => {
                 let same = state.grants[row]
                     .as_ref()
-                    .is_some_and(|g| g.serial == serial && matches!(g.state, GrantState::Reserved));
+                    .and_then(|g| g.reservation(grant.serial))
+                    .is_some();
                 if !same && (state.grants[row].is_some() || grant.bound.live(now)) {
                     return Err(Fault::Conflict);
                 }
-                state.grants[row] = grant.bound.live(now).then_some(grant);
+                state.grants[row] = grant.bound.live(now).then_some(Grant::Issued(grant));
             }
             Self::Exchange {
                 row,
@@ -176,11 +161,13 @@ impl Change {
                 access_row,
                 access,
             } => {
-                if state.grants[row].as_ref().is_some_and(|g| {
-                    g.serial != serial || !matches!(g.state, GrantState::Issued { .. })
-                }) || state.accesses[access_row].as_ref().is_some_and(|old| {
-                    old.subject != access.subject || !equal(&old.token, &access.token)
-                }) {
+                if state.grants[row]
+                    .as_ref()
+                    .is_some_and(|g| g.issued().is_none_or(|g| g.serial != serial))
+                    || state.accesses[access_row].as_ref().is_some_and(|old| {
+                        old.subject != access.subject || !equal(&old.token, &access.token)
+                    })
+                {
                     return Err(Fault::Conflict);
                 }
                 state.grants[row] = None;
@@ -191,17 +178,20 @@ impl Change {
     }
 }
 struct Command {
-    serial: u64,
-    change: Change,
-    body: Zeroizing<Vec<u8>>,
+    body: Body,
     until: u64,
     hard: Instant,
+    intent: Intent,
+}
+struct Intent {
+    serial: u64,
+    change: Change,
     response: oneshot::Sender<Result<u64, Arc<Failure>>>,
 }
 pub(super) struct Port {
     sender: mpsc::Sender<Command>,
     gate: Rc<RefCell<Gate>>,
-    material: Rc<Material>,
+    material: Arc<Material>,
     max_bytes: usize,
 }
 impl Port {
@@ -252,15 +242,17 @@ impl Port {
             .checked_add(1)
             .ok_or(Fault::Overflow)?;
         let pending = change.pending(serial);
-        let body = snapshot::encode(provider, &self.material, Some(&change), self.max_bytes)?;
+        let body = snapshot::prepare(provider, &self.material, Some(&change), self.max_bytes)?;
         let (response, receiving) = oneshot::channel();
         let command = Command {
-            serial,
-            change,
             body,
             until: until.min(bound.until),
             hard: hard.min(bound.hard),
-            response,
+            intent: Intent {
+                serial,
+                change,
+                response,
+            },
         };
         self.sender.try_send(command).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => Error::Core(Fault::WouldBlock),
@@ -287,7 +279,7 @@ impl Port {
 }
 struct Active {
     job: worker::Job,
-    command: Command,
+    intent: Intent,
 }
 /// One original durable transition observation; counts/generation only, no token
 /// or key content. It is not a RECLAIM issue/consume or HTTP-delivery receipt.
@@ -371,10 +363,10 @@ impl Driver {
         g.pending = None;
         g.closed = true;
     }
-    fn abort(&mut self, command: Command, error: Arc<Failure>) {
-        command.change.abort(&mut self.state.borrow_mut());
+    fn abort(&mut self, intent: Intent, error: Arc<Failure>) {
+        intent.change.abort(&mut self.state.borrow_mut());
         self.gate.borrow_mut().pending = None;
-        let _delivered = command.response.send(Err(error));
+        let _delivered = intent.response.send(Err(error));
     }
     /// Poll only actual original worker completion/admission. A dropped response
     /// future never discards an already-admitted file result or replays a job.
@@ -389,7 +381,7 @@ impl Driver {
                     let failure = Arc::new(Failure::Source(e));
                     self.fail(failure.clone());
                     if let Some(active) = self.active.take() {
-                        self.abort(active.command, failure.clone());
+                        self.abort(active.intent, failure.clone());
                     }
                     return Poll::Ready(Err(Error::OidcPersistence(failure)));
                 }
@@ -397,7 +389,7 @@ impl Driver {
                     let failure = Arc::new(Failure::Source(Fault::OutcomeUnknown));
                     self.fail(failure.clone());
                     if let Some(active) = self.active.take() {
-                        self.abort(active.command, failure.clone());
+                        self.abort(active.intent, failure.clone());
                     }
                     return Poll::Ready(Err(Error::OidcPersistence(failure)));
                 }
@@ -410,27 +402,26 @@ impl Driver {
                             .gate
                             .borrow()
                             .pending
-                            .is_some_and(|p| p.serial == active.command.serial)
+                            .is_some_and(|p| p.serial == active.intent.serial)
                     {
                         let failure = Arc::new(Failure::Apply(Fault::StaleGeneration));
                         self.fail(failure.clone());
-                        self.abort(active.command, failure.clone());
+                        self.abort(active.intent, failure.clone());
                         return Poll::Ready(Err(Error::OidcPersistence(failure)));
                     }
                     match result {
                         Err(cause) => {
                             let failure = Arc::new(Failure::Store(cause));
                             self.fail(failure.clone());
-                            self.abort(active.command, failure.clone());
+                            self.abort(active.intent, failure.clone());
                             return Poll::Ready(Err(Error::OidcPersistence(failure)));
                         }
                         Ok(receipt) => {
-                            let Command {
+                            let Intent {
                                 serial,
                                 change,
                                 response,
-                                ..
-                            } = active.command;
+                            } = active.intent;
                             if receipt.namespace() != Namespace::Oidc
                                 || self.generation.checked_add(1) != Some(receipt.generation())
                             {
@@ -470,7 +461,12 @@ impl Driver {
                 }
             }
         }
-        let command = match self.receiver.poll_recv(cx) {
+        let Command {
+            body,
+            until,
+            hard,
+            intent,
+        } = match self.receiver.poll_recv(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(None) => return Poll::Pending,
             Poll::Ready(Some(c)) => c,
@@ -480,30 +476,27 @@ impl Driver {
             Err(e) => {
                 let failure = Arc::new(Failure::Source(e));
                 self.fail(failure.clone());
-                self.abort(command, failure);
+                self.abort(intent, failure);
                 return Poll::Ready(Err(Error::Clock(e)));
             }
         };
-        if command.response.is_closed() || now >= command.until || Instant::now() >= command.hard {
-            let serial = command.serial;
-            self.abort(command, Arc::new(Failure::Source(Fault::Deadline)));
+        if intent.response.is_closed() || now >= until || Instant::now() >= hard {
+            let serial = intent.serial;
+            self.abort(intent, Arc::new(Failure::Source(Fault::Deadline)));
             return Poll::Ready(Ok(Progress::NotAdmitted { serial }));
         }
-        // Move the exact original body to the sole actual worker; retain the
-        // rest of the original command and completion sender in this owner.
-        let mut command = command;
-        let body = std::mem::replace(&mut command.body, Zeroizing::new(Vec::new()));
+        // The disk worker takes the body; the original transition stays here.
         match self.worker.submit(self.generation, body) {
             Ok(job) => {
-                self.active = Some(Active { job, command });
+                self.active = Some(Active { job, intent });
                 cx.waker().wake_by_ref();
                 Poll::Pending
             }
             Err((reason, body)) => {
-                command.body = body;
+                drop(body);
                 let failure = Arc::new(Failure::Source(reason));
                 self.fail(failure.clone());
-                self.abort(command, failure.clone());
+                self.abort(intent, failure.clone());
                 Poll::Ready(Err(Error::OidcPersistence(failure)))
             }
         }
@@ -576,49 +569,36 @@ impl Provider {
         {
             return Err(Fault::InvalidInput.into());
         }
-        let (store, loaded) = backend::Store::open(
+        let (store, loaded) = backend::Store::open_decoded(
             Namespace::Oidc,
             &options.directory,
             backend::Limits {
                 body_bytes: options.snapshot_bytes,
             },
-        )
-        .map_err(|e| Failure::Store(Arc::new(e)).error())?;
-        if loaded.namespace() != Namespace::Oidc {
-            return Err(Fault::Authentication.into());
-        }
-        let generation = loaded.generation();
-        if generation == 0 && !loaded.created_directory() {
-            return Err(Fault::NotReady.into());
-        }
-        let body = loaded.into_body();
-        if (generation == 0) != body.is_empty() {
-            return Err(Fault::Malformed.into());
-        }
-        let anchor = Instant::now();
-        let now = clock.sample().map_err(Error::Clock)?.now.as_micros();
-        let wall = wall_now()?;
-        let (signer, material, state) = snapshot::recover(&body, &options, now, wall, anchor)?;
-        drop(body);
-        let mut provider = Provider::new(
-            clock.clone(),
-            signer,
-            options.origin,
-            options.login_ui,
-            options.client_secret,
-            options.limits,
+            |body| snapshot::read(body, &options),
         )?;
-        if let Some(state) = state {
-            provider.state = Rc::new(RefCell::new(state));
-        }
-        let material = Rc::new(material);
+        let generation = loaded.generation();
+        let created = loaded.created_directory();
+        let (signer, material, state) = match loaded.into_body() {
+            Some(image) => image.restore(&options, clock.as_ref())?,
+            None if created => {
+                clock.sample().map_err(Error::Clock)?;
+                wall_now()?;
+                let (signer, material) = Material::fresh(&options.signer)?;
+                (signer, material, State::new(options.limits)?)
+            }
+            None => return Err(Fault::NotReady.into()),
+        };
+        let issuer = Issuer::new(options.origin, options.login_ui, options.client_secret)?;
+        let mut provider = Self::from_state(clock.clone(), signer, issuer, options.limits, state);
+        let material = Arc::new(material);
         let mut worker = worker::Worker::start(store)?;
         // Once Worker::start succeeded, every initial error must still drain
         // and join that same original owner before the public constructor errs.
         let initialized: Result<u64, Error> = async {
             let mut committed = generation;
             if generation == 0 {
-                let body = snapshot::encode(&provider, &material, None, options.snapshot_bytes)?;
+                let body = snapshot::prepare(&provider, &material, None, options.snapshot_bytes)?;
                 let job = worker.submit(0, body).map_err(|(e, _)| e)?;
                 let completion = poll_fn(|cx| worker.poll(cx))
                     .await?

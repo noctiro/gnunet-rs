@@ -1,17 +1,20 @@
 //! Caller-driven original KX/rekey controller. No I/O, allocator or background clock.
 //! One confirmed session, one candidate and one retained control output are bounded.
 use super::{
-    Context, Exchange, Identity, Limits as CryptoLimits, LocalKeys, Opened, Role, Scope, Sealed,
-    Session, Snapshot as CryptoSnapshot, Storage, identity_dh,
+    Context, Exchange, Identity, Limits as CryptoLimits, LocalKeys, Opened, Role, Scope, Session,
+    Snapshot as CryptoSnapshot, Storage, identity_dh,
 };
 use crate::statistics::Metric;
 use crate::{
     connection::{self, Book, Endpoint, ResetAuthority, ResetProof, Route},
     peer,
 };
+use core::num::NonZeroU64;
 use gnunet_crypto::{Entropy, hash512};
 use gnunet_types::{Error, MonoInstant};
-use gnunet_wire::official::cadet_peer::{ChannelMessage, KX_AUTH_LEN, KX_FORCE_REPLY, PeerMessage};
+use gnunet_wire::official::cadet_peer::{
+    CHANNEL_DESTROY_LEN, ChannelMessage, KX_AUTH_LEN, KX_FORCE_REPLY, PeerMessage,
+};
 use subtle::ConstantTimeEq;
 
 /// Original cryptographic epoch within one uniquely allocated owned tunnel Context.
@@ -150,30 +153,6 @@ impl<'id, 'route> QueuedControl<'id, 'route> {
         self.frame
     }
 }
-/// One genuine encrypted unknown-channel DESTROY, with original route/epoch.
-/// Native caller reserves a Book frame first and retains these exact bytes.
-pub struct Rejection<'id, 'route, 'out> {
-    generation: Generation<'id>,
-    route: Route<'route>,
-    sealed: Sealed<'id, 'out>,
-}
-impl<'id, 'route, 'out> Rejection<'id, 'route, 'out> {
-    /// Original key epoch, never a wire identifier.
-    #[must_use]
-    pub const fn generation(&self) -> Generation<'id> {
-        self.generation
-    }
-    /// Actually selected eligible endpoint route.
-    #[must_use]
-    pub const fn route(&self) -> Route<'route> {
-        self.route
-    }
-    /// Original whole immutable ciphertext.
-    #[must_use]
-    pub const fn bytes(&self) -> &'out [u8] {
-        self.sealed.bytes()
-    }
-}
 /// Refused binding returns the original linear preview, never drops an output
 /// whose actual connection owner may still need explicit retirement.
 pub struct RejectedControl<'id, 'route, 'out> {
@@ -272,7 +251,7 @@ impl Candidate<'_, '_> {
     }
 }
 
-/// Exactly two caller-owned crypto stores: at most confirmed plus one candidate.
+/// Independent skipped-key stores for one confirmed session and one candidate.
 pub struct Stores<'slots> {
     /// First committed/staged skipped-key pair.
     pub first: Storage<'slots>,
@@ -280,10 +259,15 @@ pub struct Stores<'slots> {
     pub second: Storage<'slots>,
 }
 impl Stores<'_> {
-    /// Preflight both empty original crypto stores before peer allocation.
-    pub fn validate(&self, limits: CryptoLimits) -> Result<(), Error> {
-        Session::validate_storage(&self.first, limits)?;
-        Session::validate_storage(&self.second, limits)
+    /// Start with no key slots allocated. Each session may retain at most
+    /// `limit` skipped keys and has a separate bounded temporary buffer.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub const fn lazy(limit: usize) -> Self {
+        Self {
+            first: Storage::lazy(limit),
+            second: Storage::lazy(limit),
+        }
     }
 }
 /// Explicit control/resource policy in canonical monotonic microseconds.
@@ -385,49 +369,12 @@ pub struct Received<'id, 'out> {
     /// Authenticated original plaintext and original peer Context.
     pub opened: Opened<'id, 'out>,
 }
-/// Original channel operation bound once to original immutable sealed bytes.
-pub struct SealedChannel<'id, 'route, 'channel, 'out> {
-    generation: Generation<'id>,
-    route: Route<'route>,
-    original: peer::Attempt<'channel>,
-    sealed: Sealed<'id, 'out>,
-}
-impl<'id, 'route, 'channel, 'out> SealedChannel<'id, 'route, 'channel, 'out> {
-    /// Actual original channel attempt; full local write is not DATA_ACK.
-    #[must_use]
-    pub const fn original(&self) -> peer::Attempt<'channel> {
-        self.original
-    }
-    /// Original cryptographic epoch even after later authenticated rekey.
-    #[must_use]
-    pub const fn generation(&self) -> Generation<'id> {
-        self.generation
-    }
-    /// Original chosen route allocation, not a newly looked-up equal CID.
-    #[must_use]
-    pub const fn route(&self) -> Route<'route> {
-        self.route
-    }
-    /// Exact immutable original ciphertext, never a request to re-seal it.
-    #[must_use]
-    pub const fn bytes(&self) -> &'out [u8] {
-        self.sealed.bytes()
-    }
-    /// Verify the actual containing CORE owner retained this exact original
-    /// route and immutable ciphertext before any physical exposure. The caller
-    /// then retains both original attempt tokens through actual settlement.
-    pub fn check_core<const P: usize>(
-        &self,
-        book: &Book<'route, '_, '_, P>,
-        original: connection::Attempt<'route>,
-    ) -> Result<(), Error> {
-        if original.route() != Some(self.route)
-            || book.frame_bytes(original.frame())? != self.bytes()
-        {
-            return Err(Error::StaleGeneration);
-        }
-        Ok(())
-    }
+/// Ciphertext for one channel attempt, committed to its original route and frame.
+pub struct QueuedChannel<'route> {
+    /// Original selected route allocation.
+    pub route: Route<'route>,
+    /// Original immutable Book frame. Admission does not imply native exposure.
+    pub frame: connection::Frame<'route>,
 }
 /// Preflight/crypto refusal returns unconsumed original channel plaintext.
 pub struct RejectedChannel<'channel, 'plain> {
@@ -547,8 +494,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         {
             return Err(Error::InvalidInput);
         }
-        Session::validate_storage(&stores.first, limits.crypto)?;
-        Session::validate_storage(&stores.second, limits.crypto)?;
+        limits.crypto.validate()?;
         Ok(Self {
             context,
             identity,
@@ -595,6 +541,17 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             scope: self.scope(),
             serial,
         }
+    }
+    /// Confirmed epoch for new channel output within this controller's scope.
+    /// The serial is local to that scope and does not authorize a seal or route.
+    #[must_use]
+    pub fn outbound_epoch(&self) -> Option<NonZeroU64> {
+        if self.closed || self.traffic_paused {
+            return None;
+        }
+        self.active
+            .as_ref()
+            .and_then(|active| NonZeroU64::new(active.generation))
     }
     /// Current public facts, without inferred physical output or remote receipt.
     #[must_use]
@@ -670,6 +627,20 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             }
         })
     }
+
+    /// Whether a new or returned control preview may be prepared after ticking
+    /// the controller. The actual route and preview are checked by `prepare`.
+    #[must_use]
+    pub fn has_control_output(&self) -> bool {
+        !self.closed
+            && self
+                .pending
+                .as_ref()
+                .map_or(self.intent.is_some(), |pending| {
+                    matches!(pending.state, PendingState::Retained)
+                })
+    }
+
     fn expires(&self) -> Result<MonoInstant, Error> {
         Ok(MonoInstant(
             self.last_now
@@ -1642,6 +1613,23 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
             }
         }
     }
+    fn can_schedule_keepalive(&self) -> bool {
+        self.outbound_epoch().is_some() && self.pending.is_none() && self.intent.is_none()
+    }
+
+    /// Earliest keepalive deadline when this tunnel and an original route can
+    /// accept the intent. An unavailable tunnel or route waits for its owner.
+    #[must_use]
+    pub fn keepalive_deadline<const P: usize>(
+        &self,
+        book: &Book<'route, '_, '_, P>,
+    ) -> Option<MonoInstant> {
+        if !self.can_schedule_keepalive() || self.book(book).is_err() {
+            return None;
+        }
+        book.next_keepalive_for(self.scope().peer())
+    }
+
     /// Schedule a real due per-connection encrypted KEEPALIVE. This is a bounded
     /// lower-priority control intent, never a plaintext wire heartbeat or ACK.
     /// An already pending control or unavailable original route returns NotReady.
@@ -1655,9 +1643,7 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         self.authorize(scope)?;
         self.time(now)?;
         self.book(book)?;
-        if self.traffic_paused
-            || self.pending.is_some()
-            || self.intent.is_some()
+        if !self.can_schedule_keepalive()
             || book.route_info(route)?.expected_peer != Some(self.context.binding.peer)
             || !book.keepalive_ready(route, now)
         {
@@ -2162,19 +2148,18 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         })
     }
 
-    /// Seal one actual linear channel Prepared exactly once. Successful output
-    /// consumes Prepared; neither it nor its private fields can be recreated by
-    /// copying Attempt. A refused call returns that same original Prepared.
-    /// Native reservation precedes this method; bytes/Attempt live with caller.
-    pub fn seal_channel<'channel, 'plain, 'out, const P: usize>(
+    /// Seal one original channel preparation directly into its reserved Book
+    /// frame. A refusal returns the same preparation; successful admission
+    /// consumes it and retains the exact ciphertext for the physical attempt.
+    pub fn queue_channel<'channel, 'plain, const P: usize>(
         &mut self,
         scope: Scope<'id>,
         owner: &peer::ChannelOwner<'channel, '_, '_>,
         prepared: peer::Prepared<'channel, 'plain>,
-        book: &Book<'route, '_, '_, P>,
-        output: &'out mut [u8],
+        book: &mut Book<'route, '_, '_, P>,
+        now: MonoInstant,
         entropy: &mut impl Entropy,
-    ) -> Result<SealedChannel<'id, 'route, 'channel, 'out>, RejectedChannel<'channel, 'plain>> {
+    ) -> Result<QueuedChannel<'route>, RejectedChannel<'channel, 'plain>> {
         let preflight = (|| {
             self.authorize(scope)?;
             self.book(book)?;
@@ -2208,36 +2193,31 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
                 prepared,
             });
         };
-        let original = prepared.attempt();
-        match live.session.seal(
-            live.session.scope(),
-            route.connection(),
-            prepared.bytes(),
-            output,
-            entropy,
-        ) {
-            Ok(sealed) => Ok(SealedChannel {
-                generation: Generation {
-                    scope,
-                    serial: live.generation,
-                },
-                route,
-                original,
-                sealed,
-            }),
+        match book.queue_encrypted(route, now, prepared.bytes().len(), |output| {
+            live.session
+                .seal(
+                    live.session.scope(),
+                    route.connection(),
+                    prepared.bytes(),
+                    output,
+                    entropy,
+                )
+                .map(|_| ())
+        }) {
+            Ok(frame) => Ok(QueuedChannel { route, frame }),
             Err(reason) => Err(RejectedChannel { reason, prepared }),
         }
     }
-    /// Seal an actual unknown-channel DESTROY only after the containing owner
-    /// reserved final frame capacity. Never expose a generic DATA sealing bypass.
-    pub fn reject_channel<'out, const P: usize>(
+    /// Queue an encrypted unknown-channel DESTROY on an eligible endpoint route.
+    /// The Book reserves its final storage before sealing can advance the key.
+    pub fn reject_channel<const P: usize>(
         &mut self,
         scope: Scope<'id>,
         channel: u32,
-        book: &Book<'route, '_, '_, P>,
-        output: &'out mut [u8],
+        book: &mut Book<'route, '_, '_, P>,
+        now: MonoInstant,
         entropy: &mut impl Entropy,
-    ) -> Result<Rejection<'id, 'route, 'out>, Error> {
+    ) -> Result<connection::Frame<'route>, Error> {
         self.authorize(scope)?;
         self.book(book)?;
         if self.traffic_paused {
@@ -2246,31 +2226,23 @@ impl<'id, 'slots, 'route> Controller<'id, 'slots, 'route> {
         let route = book
             .select(self.context.binding.peer)
             .ok_or(Error::WouldBlock)?;
-        if !book.payload_capacity(route, 124)? {
-            return Err(Error::Capacity);
-        }
-        let mut plaintext = [0; 12];
+        let mut plaintext = [0; CHANNEL_DESTROY_LEN];
         ChannelMessage::Destroy {
             reserved: 0,
             channel,
         }
         .encode(&mut plaintext)?;
         let live = self.active.as_mut().ok_or(Error::NotReady)?;
-        let generation = Generation {
-            scope,
-            serial: live.generation,
-        };
-        let sealed = live.session.seal(
-            live.session.scope(),
-            route.connection(),
-            &plaintext,
-            output,
-            entropy,
-        )?;
-        Ok(Rejection {
-            generation,
-            route,
-            sealed,
+        book.queue_encrypted(route, now, plaintext.len(), |output| {
+            live.session
+                .seal(
+                    live.session.scope(),
+                    route.connection(),
+                    &plaintext,
+                    output,
+                    entropy,
+                )
+                .map(|_| ())
         })
     }
     /// External canonical count/time policy may request the next permitted DH

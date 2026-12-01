@@ -228,10 +228,7 @@ pub(super) async fn execute(
     let stop = Cell::new(false);
     let mut signal_error = None;
     let mut identity = gnunet::datastore_host::Instance::new();
-    let mut wire = Vec::new();
-    wire.try_reserve_exact(65535)?;
-    wire.resize(65535, 0);
-    let mut slots = [gnunet::datastore_host::Slot::new(&mut wire)];
+    let mut slots = [gnunet::datastore_host::Slot::new()];
     let mut reservations = [gnunet::datastore_host::ReservationSlot::default(); 1];
     let store = datastore_client(&mut identity, &mut slots, &mut reservations, store_source)?;
     let mut buffers = Buffers::new();

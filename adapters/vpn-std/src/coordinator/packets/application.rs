@@ -144,7 +144,7 @@ impl<'id, 'store, 'bytes, 'cadet, 'cstore, 'policy>
         }
         self.control.dead = true;
         self.output = None;
-        self.input = None;
+        self.input = TunInput::default();
         Some(closed)
     }
 }

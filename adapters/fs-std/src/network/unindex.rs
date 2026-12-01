@@ -349,7 +349,7 @@ fn observe_remove_status(observation: &mut Observation, keyword: bool, code: i32
     reason = "One exact removal retains its original request, native/canonical bound, control, cumulative observations and durable barrier together"
 )]
 async fn remove(
-    store: &mut Client<'_, '_, '_>,
+    store: &mut Client<'_, '_>,
     time: &mut TimeLimit,
     key: &[u8; 64],
     value: &[u8],
@@ -571,7 +571,7 @@ impl Buffers {
         input: &mut File,
         filename: &Path,
         fs_source: EndpointSource,
-        store: Client<'_, '_, '_>,
+        store: Client<'_, '_>,
         options: Options<'_>,
         control: impl FnMut(Observation) -> Control,
     ) -> Result<Report, Box<Failure>> {
@@ -595,7 +595,7 @@ impl Buffers {
         input: &mut File,
         filename: &Path,
         fs_source: EndpointSource,
-        mut store: Client<'_, '_, '_>,
+        mut store: Client<'_, '_>,
         options: Options<'_>,
         mut control: impl FnMut(Observation) -> Control,
         recorder: &mut impl Recorder,
@@ -652,23 +652,16 @@ impl Buffers {
             gate(&mut time, report.observation, &mut control).await?;
             let original = Stamp::of(input)?;
             original.stable(input, filename)?;
-            self.prepare(
-                Content {
-                    key: [0; 64],
-                    query: [0; 64],
-                    size: original.0.bytes,
-                },
-                options.limits,
-            )
-            .map_err(Error::from)?;
+            self.prepare(original.0.bytes, options.limits)
+                .map_err(Error::from)?;
             input.rewind().map_err(Error::from)?;
             let mut hash = Hash512State::new();
             while report.observation.hashed_bytes < original.0.bytes {
                 gate(&mut time, report.observation, &mut control).await?;
                 original.stable(input, filename)?;
                 let count = (original.0.bytes - report.observation.hashed_bytes)
-                    .min(self.plain.len() as u64) as usize;
-                let read = match input.read(&mut self.plain[..count]) {
+                    .min(self.block.len() as u64) as usize;
+                let read = match input.read(&mut self.block[..count]) {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     value => value.map_err(Error::from)?,
                 };
@@ -676,7 +669,7 @@ impl Buffers {
                     return Err(Error::from(crate::Error::SourceChanged).into());
                 }
                 original.stable(input, filename)?;
-                hash.update(&self.plain[..read]);
+                hash.update(&self.block[..read]);
                 report.observation.hashed_bytes += read as u64;
             }
             let mut extra = [0u8; 1];
@@ -749,7 +742,7 @@ impl Buffers {
                     let mut got = 0;
                     while got < count {
                         gate(&mut time, report.observation, &mut control).await?;
-                        match input.read(&mut self.plain[got..count]) {
+                        match input.read(&mut self.block[got..count]) {
                             Ok(0) => return Err(Error::from(crate::Error::SourceChanged).into()),
                             Ok(n) => got += n,
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -757,14 +750,12 @@ impl Buffers {
                         }
                     }
                     original.stable(input, filename)?;
-                    second.update(&self.plain[..count]);
+                    second.update(&self.block[..count]);
                     encoder
-                        .push_data(&self.plain[..count], &mut self.encoded)
+                        .push_data_in_place(&mut self.block)
                         .map_err(Error::from)?
                 } else {
-                    encoder
-                        .emit_index(&mut self.index, &mut self.encoded)
-                        .map_err(Error::from)?
+                    encoder.emit_index(&mut self.block).map_err(Error::from)?
                 };
                 if encoder.next().is_none() {
                     loop {

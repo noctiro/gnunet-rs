@@ -40,11 +40,11 @@ impl ElementTypeOrder {
 /// Finite metadata, byte and source-lifetime policy.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Fixed concurrent operation metadata slots.
+    /// Maximum concurrent operations.
     pub operations: usize,
-    /// Fixed pending listener suggestion slots.
+    /// Maximum pending listener suggestions.
     pub incoming: usize,
-    /// Sum of retained unconsumed incoming frames, including context.
+    /// Total buffer capacity of pending suggestions, including their context.
     pub incoming_bytes: usize,
     /// Original physical FIFO retained bytes/frames.
     pub output: Budget,

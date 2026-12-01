@@ -2,13 +2,13 @@
 
 use super::ContactRow;
 use crate::{
-    Error,
-    slots::{Entry, EntryCell, Table},
-    storage::Backing,
+    ContactKey, Error,
+    slots::{
+        Entry, EntryCell,
+        bounded::{BoundedTable, EmptyCell, SlotAdmission, SlotPlan},
+    },
 };
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
-use core::{fmt, mem::size_of};
+use core::{fmt, num::NonZeroU64};
 use gnunet_types::Error as Fault;
 
 /// One opaque cell in caller-owned contact storage.
@@ -37,97 +37,150 @@ impl EntryCell<ContactRow> for ContactCell {
     }
 }
 
-pub(crate) struct BorrowedContacts<'id>(&'id mut [ContactCell]);
-
-impl AsRef<[ContactCell]> for BorrowedContacts<'_> {
-    fn as_ref(&self) -> &[ContactCell] {
-        self.0
+impl EmptyCell for ContactCell {
+    fn empty_cell() -> Self {
+        Self::empty()
     }
 }
 
-impl AsMut<[ContactCell]> for BorrowedContacts<'_> {
-    fn as_mut(&mut self) -> &mut [ContactCell] {
-        self.0
-    }
+pub(crate) struct ContactTable<'id> {
+    slots: BoundedTable<'id, ContactRow, ContactCell>,
+    issued: u64,
 }
 
-impl Drop for BorrowedContacts<'_> {
-    fn drop(&mut self) {
-        // Drop each live row and its zeroizing name before returning the cells.
-        self.0.fill_with(ContactCell::empty);
-    }
+pub(crate) struct ContactPlan {
+    pub key: ContactKey,
+    pub minimum_bytes: usize,
 }
 
-pub(crate) type ContactTable<'id> =
-    Table<ContactRow, Backing<ContactCell, BorrowedContacts<'id>>, ContactCell>;
+pub(crate) struct ContactAdmission<'table, 'id> {
+    slot: SlotAdmission<'table, 'id, ContactRow, ContactCell>,
+    issued: &'table mut u64,
+    key: ContactKey,
+}
+
+impl ContactAdmission<'_, '_> {
+    pub fn key(&self) -> ContactKey {
+        self.key
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.slot.bytes()
+    }
+
+    pub fn insert(self, row: ContactRow) -> ContactKey {
+        self.slot.insert_with_generation(self.key.generation, row);
+        *self.issued = self.key.generation.get();
+        self.key
+    }
+}
 
 impl<'id> ContactTable<'id> {
     #[cfg(feature = "alloc")]
-    pub fn new(limit: usize) -> Result<Self, Error> {
-        let mut cells = Vec::new();
-        cells
-            .try_reserve_exact(limit)
-            .map_err(|_| Fault::Capacity)?;
-        cells.resize_with(limit, ContactCell::empty);
-        Ok(Self::start(Backing::Owned(cells)))
+    pub fn owned(maximum: usize) -> Self {
+        Self { slots: BoundedTable::owned(maximum), issued: 0 }
     }
 
-    pub fn fixed(cells: &'id mut [ContactCell], limit: usize) -> Result<Self, Error> {
-        if cells.len() != limit {
-            return Err(Fault::Capacity.into());
-        }
-        cells.fill_with(ContactCell::empty);
-        Ok(Self::start(Backing::fixed(BorrowedContacts(cells))))
+    pub fn fixed(cells: &'id mut [ContactCell]) -> Self {
+        Self { slots: BoundedTable::fixed(cells), issued: 0 }
     }
 
-    pub fn required_bytes(limit: usize) -> Result<usize, Error> {
-        limit
-            .checked_mul(size_of::<ContactCell>())
-            .ok_or_else(|| Fault::Overflow.into())
+    pub fn required_bytes(count: usize) -> Result<usize, Error> {
+        BoundedTable::<ContactRow, ContactCell>::required_bytes(count)
     }
 
     pub fn bytes(&self) -> Result<usize, Error> {
-        Self::required_bytes(self.storage().capacity())
+        self.slots.bytes()
     }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
 
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Check the caller-owned contact buffer's charge and reset after drop"
-    )]
-    fn dropping_contacts_returns_empty_cells() -> Result<(), Error> {
-        let mut cells = [ContactCell::empty()];
-        assert!(matches!(
-            ContactTable::fixed(&mut cells, 2),
-            Err(Error::Protocol(Fault::Capacity))
-        ));
-        {
-            let mut table = ContactTable::fixed(&mut cells, 1)?;
-            assert_eq!(table.bytes()?, ContactTable::required_bytes(1)?);
-            let contact = ContactRow {
-                key: [1; 36],
-                name: None,
-                anonymous_context: None,
-                #[cfg(feature = "alloc")]
-                local: false,
-                canonical: true,
-                rooms: 0,
-            };
-            table.insert(contact).map_err(|(error, _)| error)?;
-        }
-        // Open the returned storage without reinitializing it, to observe Drop.
-        let table = ContactTable::start(Backing::fixed(BorrowedContacts(&mut cells)));
-        assert!(table.slot_at(0).is_none());
-        assert_eq!(table.next_key()?.generation, 1);
-        Ok(())
+    pub fn backed_slots(&self) -> usize {
+        self.slots.backed_slots()
+    }
+
+    pub fn slot_at(&self, index: usize) -> Option<ContactKey> {
+        self.slots.slot_at(index).and_then(|slot| ContactKey::from_slot(slot).ok())
+    }
+
+    pub fn get(&self, key: ContactKey) -> Result<&ContactRow, Error> {
+        self.slots.get(key.slot())
+    }
+
+    pub fn get_mut(&mut self, key: ContactKey) -> Result<&mut ContactRow, Error> {
+        self.slots.get_mut(key.slot())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (ContactKey, &ContactRow)> {
+        self.slots.iter().filter_map(|(slot, row)| Some((ContactKey::from_slot(slot).ok()?, row)))
     }
 
     #[cfg(feature = "alloc")]
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut ContactRow> {
+        self.slots.iter_mut().map(|(_, row)| row)
+    }
+
+    pub fn remove(&mut self, key: ContactKey) -> Result<ContactRow, Error> {
+        self.slots.remove(key.slot())
+    }
+
+    fn next_generation(&self) -> Result<NonZeroU64, Error> {
+        self.issued.checked_add(1).and_then(NonZeroU64::new).ok_or_else(|| Fault::Overflow.into())
+    }
+
+    pub fn plan_slot(&self) -> Result<ContactPlan, Error> {
+        let SlotPlan { key, minimum_bytes } = self.slots.plan_slot()?;
+        Ok(ContactPlan {
+            key: ContactKey { index: key.index, generation: self.next_generation()? },
+            minimum_bytes,
+        })
+    }
+
+    pub fn prepare_admission(&mut self, budget: usize) -> Result<ContactAdmission<'_, 'id>, Error> {
+        let generation = self.next_generation()?;
+        let slot = self.slots.prepare_admission(budget)?;
+        Ok(ContactAdmission {
+            key: ContactKey { index: slot.key().index, generation },
+            slot,
+            issued: &mut self.issued,
+        })
+    }
+
+    pub fn issued(&self) -> u64 {
+        self.issued
+    }
+
+    pub fn restore_generation(&mut self, issued: u64) {
+        self.issued = issued;
+    }
+
+    pub fn check_issued(&self, key: ContactKey) -> Result<(), Error> {
+        if key.generation.get() > self.issued {
+            return Err(Fault::Malformed.into());
+        }
+        Ok(())
+    }
+
+    pub fn reserve_restore(&mut self, minimum: usize, budget: usize) -> Result<usize, Error> {
+        self.slots.reserve_restore(minimum, budget)
+    }
+
+    pub fn restore_entry(&mut self, key: ContactKey, row: ContactRow) -> Result<(), Error> {
+        self.check_issued(key)?;
+        self.slots.restore_entry(key.index, key.generation.get(), row)
+    }
+
+    pub fn finish_restore(&mut self) {
+        self.slots.finish_restore();
+    }
+}
+
+#[cfg(all(test, feature = "alloc"))]
+mod tests {
+    use super::*;
+
     #[test]
     #[expect(
         clippy::panic_in_result_fn,
@@ -135,7 +188,8 @@ mod tests {
     )]
     fn fixed_name_replacement_and_retirement_preserve_pool_capacity() -> Result<(), Error> {
         use crate::{
-            Instance, OriginalPool, OriginalPoolInstance, OriginalSlot, model::structural_core,
+            Instance, OriginalPool, OriginalPoolInstance, OriginalSlot,
+            model::{insert_contact_fixture, structural_core},
             state::ByteStore,
         };
 
@@ -143,7 +197,10 @@ mod tests {
         let mut name_instance = OriginalPoolInstance::new();
         let mut slots = [OriginalSlot::EMPTY; 2];
         let mut bytes = [0; 6];
+        let mut contacts = [ContactCell::empty(), ContactCell::empty()];
         let mut core = structural_core(&mut instance)?;
+        core.contacts = ContactTable::fixed(&mut contacts);
+        core.charge(core.contacts.bytes()?)?;
         core.names = ByteStore::Fixed(OriginalPool::new(
             &mut name_instance,
             &mut slots,
@@ -158,16 +215,9 @@ mod tests {
             #[cfg(feature = "alloc")]
             local: false,
             canonical: true,
-            rooms: 0,
         };
-        let first = core
-            .contacts
-            .insert(contact(1))
-            .map_err(|(error, _)| error)?;
-        let second = core
-            .contacts
-            .insert(contact(2))
-            .map_err(|(error, _)| error)?;
+        let first = insert_contact_fixture(&mut core, contact(1))?;
+        let second = insert_contact_fixture(&mut core, contact(2))?;
         core.replace_contact_name(first, b"foo")?;
         core.replace_contact_name(second, b"bar")?;
         let charged = core.charged_bytes();
@@ -184,16 +234,10 @@ mod tests {
 
         core.forget_room(room)?;
         assert_eq!(core.charged_bytes(), baseline);
-        let replacement = core
-            .contacts
-            .insert(contact(3))
-            .map_err(|(error, _)| error)?;
+        let replacement = insert_contact_fixture(&mut core, contact(3))?;
         assert_eq!(core.contact_name_at(replacement)?, None);
         core.replace_contact_name(replacement, b"reuse!")?;
-        let more = core
-            .contacts
-            .insert(contact(4))
-            .map_err(|(error, _)| error)?;
+        let more = insert_contact_fixture(&mut core, contact(4))?;
         core.replace_contact_name(more, b"")?;
         Ok(())
     }

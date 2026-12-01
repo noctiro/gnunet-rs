@@ -4,13 +4,33 @@ The release checker validates external requirements, semantic inventories and
 source-bound evidence. Known product gaps are tracked in
 [Implementation status](../../../IMPLEMENTATION_STATUS.md).
 
+A full release requires strict conformance for the pinned C comparison revision
+and qualification of the applicable native, SDK and performance profiles below.
+Claims for the signed stable package require results from that package for the
+affected profiles. See the [reference policy](../compatibility.md#reference-versions).
+An upstream defect or unavailable native mechanism leaves the affected required
+profile open.
+
 ## Checker modes
 
 `cargo xtask check-conformance` and `check-external-release` use the canonical
-stage2 requirement format. Ordinary mode exits 0 for an internally valid pending
-report. `--strict` exits 1 while any required review, case, profile, direction or
-evidence remains unresolved. Checker success in ordinary mode is an integrity
-result, not a protocol or release pass.
+stage2 requirement format. Ordinary mode exits 0 for an internally valid report,
+including a pending report. `--strict` exits 0 only after the reference source
+is checked and every required review, case and evidence slot is resolved.
+
+Run the release gate with a clean checkout of the pinned C comparison revision
+and the [reviewed evidence bundles](#evidence-requirements):
+
+```sh
+GNUNET_REFERENCE_SOURCE=/path/to/pinned-gnunet \
+cargo xtask check-conformance --strict \
+  --evidence-bundle /path/to/watch-bundle \
+  --evidence-bundle /path/to/database-bundle
+```
+
+Each bundle supplies `index.json` and its own referenced files. The checker
+reports their combined coverage and rejects duplicate slots. Without a bundle,
+the checked-in index is used by default.
 
 Stage2 preserves the stage1 subsystem, foundation, registry, operation, profile
 and case identities, including aliases and zero-use registry entries. Unresolved
@@ -60,15 +80,29 @@ The checker rejects self-awarded draft-to-reviewed changes. Satisfying an
 obligation requires an explicit review model and permitted case/profile/direction
 slots; a status string or passing parser cannot establish completeness.
 
-## Reviewed additions
+## Reviewed obligations
 
-The canonical checker can load `release-review-catalog.json` from this directory
-once its digest is pinned in the verifier. The catalog binds the stage2 lock and
-reference revision. New operations cite the original source, and their cases
-bind specific profiles, directions and adapters. Every topology and adapter
-must be used by a case. The checker evaluates the new cases alongside the
-original floor and pending semantic reviews.
-[Release verifier](../../../tools/external-contracts/release.py)
+The checker pins the digest of the [review catalog](release-review-catalog.json).
+The catalog binds the stage2 lock and reference revision. New operations cite
+the original source, and their cases bind specific profiles, directions and
+adapters. A slot can select the signed package pinned in the catalog. Every
+topology and adapter must be used by a case.
+
+Add cases alongside the retained requirements. Review retained obligations by
+their original IDs. Map required behavior to reviewed cases and evidence slots;
+reference-only classifications retain their ID and source basis. Reviews without
+matching evidence leave their required slots pending.
+
+The [initial STATISTICS WATCH bundle](../../../tools/external-contracts/README.md#statistics-watch)
+has one Linux slot per client-to-service direction for each of the pinned Git
+reference and the signed GNU package. The cases cover the first numeric
+notification for an exact selector. The report lists unresolved slots under
+`pending_evidence_slots`.
+
+The [STATISTICS database exchange](../../../tools/external-contracts/README.md#statistics-database-exchange)
+requires four separate slots: each Linux writer-to-reader direction against
+the pinned Git reference and the signed GNU package. It checks clean shutdown,
+unchanged SET snapshot bytes and recovery of persistent values only.
 
 ## Historical input
 
@@ -94,28 +128,63 @@ and the external floor remain independently checked. A shared-cache UUID is not
 a file-content hash. Each observed process image must match the bytes of a
 binary in the build provenance.
 
-The adapter registry and evidence index contain no accepted entries. Draft FS
-IDs cannot be receipt targets. Existing component results are not automatically
-release receipts. A reviewed adapter reads frozen artifacts and validates the
-unchanged receipt; it cannot execute a new profile while evaluating old evidence.
-Each receipt must match a reviewed case, profile, direction and adapter slot.
+Draft cases require catalog review before they can receive evidence. An
+existing result is eligible only if its retained artifacts satisfy the reviewed
+slot. A reviewed adapter reads frozen artifacts and validates the unchanged
+receipt; it cannot run a new profile to evaluate old evidence.
+Each receipt must match a reviewed case, profile, direction, reference and
+adapter slot. Files resolve only within the receipt's bundle, and indexes
+must remain unchanged throughout verification. Schema 1 receipts bind the Git
+revision and tracked-source survey. Schema 2 receipts retain the reviewed GNU
+archive, detached signature, public key and signature verification log. The
+checker matches the pinned archive and signature hashes and derives the source
+tree digest from the archive. The WATCH adapter checks the C build and runtime
+against that identity and the version in the generated C configuration.
+The database exchange checks the same provenance for both daemons and binds
+the private socket peers and the separately retained database files.
 The verifier runs the checked adapter bytes in an isolated Python process.
 Reference C software, generated responses and substitute services cannot stand
 in for production Rust behavior.
 
+Each reviewed profile declares the implementation files and directories used
+to build and run its actors and ship its packages. Include platform sources,
+build settings and packaging inputs when used. Record generated configuration
+and other runtime artifacts in the receipt. Changes outside the reviewed input
+scope do not invalidate it.
+
 Readiness derives from unresolved reviews, cases, evidence slots, semantic
-inventory and actual reference-source checking. The current pending inputs keep
-`complete_semantic_inventory`, `release_ready` and
-`full_GNUnet_conformance_verified` false. Full release also requires the platform,
-living-standard, non-C, submodule and cross-owner surveys, architecture/resource
-correctness, interoperability and performance criteria in the
+inventory and actual reference-source checking. Full release also requires
+the platform, living-standard, non-C, submodule and cross-owner surveys and
+the architecture, resource, interoperability and performance criteria in the
 [implementation contract](../architecture.md).
 
-For each shipped [desktop service recipe](../../../tools/xtask/node/README.md#deploy-as-an-operating-system-service),
-verify installation, startup readiness, a manager-issued stop through
-retirement and restart with the original peer key. Observe readiness through
-the systemd or SCM status on those targets and through the node's ready event
-under launchd or rc.d.
+## Native and SDK qualification
+
+Qualify Linux, macOS, Windows and FreeBSD independently against the same
+required capability scope using their native mechanisms. A native substitute
+must preserve the required public behavior. A deployment profile may omit an
+unavailable optional provider when its scope records the omission. A missing
+required native capability leaves the affected profile open.
+
+Generate the [desktop archives](../../../tools/xtask/node/README.md#desktop-archives)
+on their native runners. The archive check starts the extracted foreground
+node, observes retirement, and restarts it with the original identity. It also
+uses the shipped ARM and STATISTICS commands and services to exercise on-demand
+Unix stream activation, a persistent SET, manager shutdown and recovery from
+the original database. Use the candidate package on the target deployment
+image to qualify its runtime dependencies, including the Windows runtime
+imports.
+
+The desktop workflow also exercises each shipped
+[service recipe](../../../tools/xtask/node/README.md#deploy-as-an-operating-system-service)
+with isolated installation paths and state. Qualify startup readiness, a
+manager-issued stop through retirement and restart with the original peer
+identity using the package on the target deployment image. Observe systemd or
+SCM readiness status where applicable and collect the node's lifecycle records
+on every platform. Keep the `desktop-evidence-*` artifact for each candidate
+archive. Match its archive SHA-256 and require both probe results to pass.
+These artifacts cover package and service lifecycle; official C interoperability
+and performance require their own results.
 
 For shipped [system DNS providers](../../../adapters/resolver-std/README.md#platforms-and-entry-points),
 verify A, AAAA and PTR results through RESOLVER IPC, system search and
@@ -125,25 +194,36 @@ For deployments that grant [native NAT reversal](../../../apps/gnunet-node/READM
 verify the approved helper identity, a peer reversal through the NAT service,
 and child retirement when its interface is removed or the node stops.
 
+For [Messenger history](../../../crates/gnunet-messenger-core/ARCHIVE.md),
+qualify membership changes beyond the working session, epoch and contact
+capacities, publication before slot reuse, and permitted and refused reads
+after restart. Verify that a contact shared across rooms remains available
+until its last working session is released.
+Exercise official local GET and signed peer REQUEST in the applicable C
+directions. On Windows, rooted cuts require a local NTFS state directory and
+parent that support directory synchronization under the service account.
+
 For application SDKs, build a consumer from the distributed package. Record
 the application and extension identities, signing profile and installed SDK
 version on the target. Verify official peer interoperability, network changes
 and bounded shutdown. Exercise permission revocation for each shipped VPN or
 DNS provider.
 
-- Install the [Android library](../../../platform/android/README.md#android-library-build)
-  from its Maven publication on each supported device profile. For image
-  deployments, verify init integration under the product's SELinux policy.
-- Build and provision the [iOS app and network extensions](../../../tools/ci/ios-sdk-consumer/README.md)
-  with their own bundle identities. Verify Packet Tunnel outbound detours and
-  DNS behavior across network changes. For DNS Proxy, qualify managed-profile
-  activation, UDP GNUnet DNS client phases, TCP DNS forwarding, upstream
-  recursion exclusion and original native flow retirement.
-- Build the [OpenHarmony source HAR](../../../platform/openharmony/README.md)
-  with Hvigor and exercise it in a signed HAP. Verify VPN protection and native
-  descriptor retirement on each supported API profile. For image deployments,
-  verify init integration on the product image. Evaluate Huawei HarmonyOS
-  separately with its SDK, signing and devices.
+- Build the [Android Maven ZIP consumer](../../../platform/android/tools/README.md#artifact-checks)
+  and install an app using the Maven publication on each supported device
+  profile. For image deployments, verify init integration under the product's
+  SELinux policy.
+- Build the [iOS app and network extensions](../../../tools/ci/ios-sdk-consumer/README.md)
+  from the distributed Swift package archive. Provision them with their own
+  bundle identities. Verify Packet Tunnel outbound detours and DNS behavior
+  across network changes. For DNS Proxy, qualify managed-profile activation,
+  UDP GNUnet DNS client phases, TCP DNS forwarding, upstream recursion exclusion
+  and original native flow retirement.
+- Build the [OpenHarmony source HAR consumer](../../../platform/openharmony/README.md#package-checks)
+  from the distributed artifact and exercise it in a signed HAP. Verify VPN
+  protection and native descriptor retirement on each supported API profile. For
+  image deployments, verify init integration on the product image. Evaluate
+  Huawei HarmonyOS separately with its SDK, signing and devices.
 
 For [HiSpark Taurus Linux](../../../platform/openharmony/system/small-linux/README.md),
 build the staged GN target into the product image. Verify the installed init
@@ -155,6 +235,20 @@ For a product with DoT tickets enabled, verify full and resumed queries
 against a ticket-issuing server for both certificates and raw public keys.
 Verify a fresh authentication after ticket rejection and after a change to
 the qualified route or its TLSA proof.
+
+## Performance acceptance
+
+Measure representative node workloads, including connection setup, sustained
+traffic and idle residency, and include paths affected by hot-path or ownership
+changes. Use the pinned C baseline for equivalent interoperability workloads
+and a named Rust baseline to measure a Rust change. Define offered load,
+required outcomes and resource limits before comparing results, and hold protocol
+and security behavior equivalent. Record the build and target settings, latency,
+throughput, CPU use, peak and idle memory, and allocation costs. Results must meet
+the profile's resource bounds. Explain any accepted regression with its measured
+cost and the behavior it enables. Run expensive workloads on suitable CI runners
+or dedicated hosts. See the
+[performance tools](../../../tools/README.md#performance).
 
 ## Integrity controls
 

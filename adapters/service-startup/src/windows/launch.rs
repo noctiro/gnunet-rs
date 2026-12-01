@@ -59,8 +59,9 @@ pub struct AccountCommand<'a> {
     pub arguments: &'a [OsString],
     /// Original loaded profile and verified primary token for this child.
     pub profile: AccountProfile,
-    /// Quiescent IPv4/IPv6 TCP listeners in import order, retained until actual readiness
-    /// or explicit failed-child retirement. An empty slice selects self-binding startup.
+    /// Quiescent TCP and protected AF_UNIX listeners in import order, retained
+    /// until qualified readiness or failed-child retirement. An empty slice
+    /// selects self-binding startup.
     pub listeners: &'a [Source<'a>],
 }
 /// Native launch failure, retaining original diagnostics and provider reservations.

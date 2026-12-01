@@ -407,6 +407,13 @@ impl Store {
         self.rows.len()
     }
 
+    /// Drop the reusable frame allocation while keeping the lock, record
+    /// digests and any separate uncertain append candidate.
+    #[cfg(feature = "network")]
+    pub(crate) fn release_scratch(&mut self) {
+        self.scratch = Vec::new();
+    }
+
     /// Read one accepted record through the original FD into the sole reusable
     /// buffer. Missing indices are distinct from real I/O/authority failures.
     /// A later self-consistent rewrite is refused against the original digest.

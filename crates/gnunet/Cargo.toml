@@ -146,7 +146,21 @@ official-set-client = ["std", "dep:gnunet-set-client-host"]
 official-setu-client = ["std", "dep:gnunet-setu-client-host"]
 official-setu-server = ["std", "setu-zlib", "official-cadet-client", "dep:gnunet-setu-host"]
 fs-compression = ["alloc", "fs-codec", "gnunet-fs-codec/alloc"]
-alloc = ["gnunet-gns/alloc", "gnunet-types/alloc", "gnunet-resources/alloc", "gnunet-transport/alloc", "gnunet-udp-communicator-core/alloc", "gnunet-messenger-core?/alloc"]
+alloc = [
+    "gnunet-cadet/alloc",
+    "gnunet-datastore/alloc",
+    "gnunet-fs/alloc",
+    "gnunet-gns/alloc",
+    "gnunet-messenger-core?/alloc",
+    "gnunet-peerstore/alloc",
+    "gnunet-resources/alloc",
+    "gnunet-seti/alloc",
+    "gnunet-tcp-communicator-core/alloc",
+    "gnunet-transport-quic?/alloc",
+    "gnunet-transport/alloc",
+    "gnunet-types/alloc",
+    "gnunet-udp-communicator-core/alloc",
+]
 std = ["alloc", "gnunet-types/std", "gnunet-resources/std", "gnunet-messenger-core?/std"]
 official-fs = ["std", "dep:gnunet-fs-host"]
 official-fs-extraction = ["official-fs", "gnunet-fs-host/extraction"]

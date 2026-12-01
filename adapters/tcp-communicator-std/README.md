@@ -6,10 +6,21 @@ Communicator owns one process-level PEERSTORE and TRANSPORT IPC pair and one com
 
 The host's connection/session/service owners are shared across Linux, macOS,
 FreeBSD and Windows. Local service streams and peer carriers retain their
-original source identities. The domain IPC link keeps its bounded offline
-completion FIFO across explicit service attachment; it owns no reconnect loop.
-Each read/write step offers at most 32 KiB to the original socket. Retained RX
-and TX allocations are erased on release, retirement or Drop.
+original source identities. The IPC link uses [shared framing](../service-runtime/README.md#framing-and-cancellation).
+Disconnecting retires the input and output of the original connection. Only
+frames admitted while offline wait in the bounded FIFO for explicit attachment.
+Each IPC read/write step offers at most 32 KiB to the socket. Peer TCP sockets
+borrow read windows on demand once input is available. When a peer cannot
+advance, a small unread tail can move into a compact buffer and return the
+window to the shared pool. The pool keeps at most one spare and releases it
+when the last session retires. Preamble bytes stay with their original peer in
+storage sized to that prefix.
+
+An admitted large TRANSPORT SEND transfers the original receive allocation to
+the peer's waiting queue, retaining at most the fixed SEND prefix in addition
+to the message. Received peer messages and variable address announcements go
+directly into their outgoing IPC allocation. Fixed control messages use a
+small shared buffer.
 
 Normal PROGRAM startup, paired replay storage and native process epochs are
 owned by [the TCP runtime](../tcp-runtime-std/); remaining work is tracked in
@@ -21,7 +32,20 @@ Use Communicator::new, admit or admit_connecting, then drive with the original c
 
 CREATE requests are retained in a bounded owned queue. Their CreateId capabilities bind the original process, service epoch and request serial. created requires this capability and reports connect-attempt admission, not successful authentication. Shutdown refuses queued and later CREATE requests and finishes existing peers. Service loss retires the old callback epoch; reconnect registers once and reannounces surviving queue identities. A failed or canceled wait never fabricates an application ACK.
 
-Received messages retain their original flow callback until the matching official flow-ID/peer ACK or service failure. Each peer advertises the finite capacity of its reserved waiting-send queue. Its local send continuation admits ACK and then one additive capacity frame exactly once, retaining the original owner between those stages even with a one-frame IPC budget. Neither admission claims remote delivery. Unexpected excess SENDs remain in the bounded original input frame while peer writes and service TX continue; capacity pressure does not report a broken TCP route. Every service direction and each peer's connect/read/write/effect task has a rotating scheduler position.
+Received messages retain their original flow callback until the matching official flow-ID/peer ACK or service failure. Each peer advertises the finite limit of its waiting-send queue. Its local send continuation admits ACK and then one additive capacity frame exactly once, retaining the original owner between those stages even with a one-frame IPC budget. Neither admission claims remote delivery. Unexpected excess SENDs remain in the bounded original input frame while peer writes and service TX continue; capacity pressure does not report a broken TCP route.
+
+Session, replay, receive callback and waiting-send storage grows on demand within
+configured limits. The scheduler rotates through shared service directions and
+ready peers. A peer is polled after native readiness, a local state change, or a
+timer. Effects blocked on shared service or replay capacity are retried on the
+next owner poll. Each ready peer rotates through its connect, read, write and
+effect tasks. An idle peer releases oversized empty protocol buffers; busy
+peers reuse their backing. A retired peer's waker cannot schedule a successor in
+the same slot. Separate deadline indexes retain the original native and protocol
+handshake bounds and the current session timer. One native wait arms the
+earliest handshake bound.
+`retire_next` returns the oldest closed session whose original receive and
+replay callbacks have settled. Pending callbacks hold only their own session.
 
 Terminal native sessions withdraw their queue through one common bounded DOWN
 path before clearing unsent requests. Already prepared BOX/ciphertext and active
@@ -33,12 +57,13 @@ records and END drive the iterator. The same-source durable local floor is
 compared after ReplayStart admission, without creating NEXT/END or callback
 credit. Before each original STORE byte string is admitted, the production
 ReplayHistory port waits for the bounded ledger worker receipt and the
-original frontier minimum-generation durability barrier. Manager retains the
-original session generation, PS epoch, scan and STORE callbacks. Queuing is not
-persistence or a remote STORE_RESULT. Canceled or uncertain disk work must still
-retire its original worker debt; an older late remote REPLACE cannot lower the
-local max floor. Actual catalog capacity and failures are explicit, with no
-production NoLedger fallback or silent eviction.
+original frontier minimum-generation durability barrier. The host indexes
+replies by their original PEERSTORE request ID and queues local retirement when
+a session starts closing or its remote work ends. A claim holds its session
+until both the original remote work and local worker debt retire. Queuing is not
+persistence or a remote STORE_RESULT. An older late remote REPLACE cannot lower
+the local max floor. Catalog capacity and failures are explicit, with no silent
+eviction.
 
 The standard product entry is `apps/gnunet-communicator-tcp` (binary
 `gnunet-communicator-tcp`), composed with `adapters/tcp-runtime-std`. It uses the

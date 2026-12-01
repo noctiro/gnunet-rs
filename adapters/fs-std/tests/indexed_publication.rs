@@ -67,12 +67,12 @@ fn runtime() -> io::Result<tokio::runtime::Runtime> {
         .enable_all()
         .build()
 }
-fn native<'id, 'slots, 'buf>(
+fn native<'id, 'slots>(
     instance: &'id mut Instance,
-    slots: &'slots mut [Slot<'buf>],
+    slots: &'slots mut [Slot],
     reservations: &'slots mut [ReservationSlot],
     path: PathBuf,
-) -> Result<Client<'id, 'slots, 'buf>, gnunet_datastore_host::Error> {
+) -> Result<Client<'id, 'slots>, gnunet_datastore_host::Error> {
     let core = ProtocolClient::new(
         instance,
         slots,
@@ -93,7 +93,7 @@ fn native<'id, 'slots, 'buf>(
         },
     )
 }
-fn options(client: &Client<'_, '_, '_>, reserve: bool) -> Result<PublishOptions, ProtocolError> {
+fn options(client: &Client<'_, '_>, reserve: bool) -> Result<PublishOptions, ProtocolError> {
     let mut options = PublishOptions::new(
         AbsoluteTime::from_micros(client.clock().sample()?.now.as_micros() + 4_000_000),
         BlockOptions {
@@ -183,8 +183,7 @@ fn indexed_publication_uses_real_registration_exact_reservation_and_type6_leaves
             let (fs_path, fs_listener) = directory.socket("fs.sock")?;
             let (ds_path, ds_listener) = directory.socket("ds.sock")?;
             let mut identity = Instance::new();
-            let mut bytes = [0; 65535];
-            let mut slots = [Slot::new(&mut bytes)];
+            let mut slots = [Slot::new()];
             let mut reservations = [ReservationSlot::default(); 1];
             let client = native(&mut identity, &mut slots, &mut reservations, ds_path)?;
             let policy = options(&client, true)?;
@@ -292,8 +291,7 @@ fn indexed_failure_preserves_registration_and_put_prefix_without_unindex_or_repl
             let (fs_path, fs_listener) = directory.socket("fs.sock")?;
             let (ds_path, ds_listener) = directory.socket("ds.sock")?;
             let mut identity = Instance::new();
-            let mut buffer = [0; 65535];
-            let mut slots = [Slot::new(&mut buffer)];
+            let mut slots = [Slot::new()];
             let mut reservations = [];
             let client = native(&mut identity, &mut slots, &mut reservations, ds_path)?;
             let policy = options(&client, false)?;

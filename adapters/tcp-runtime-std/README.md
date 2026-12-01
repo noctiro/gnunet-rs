@@ -48,15 +48,18 @@ profile does not change separately started UDP, QUIC, HTTP/3 or UNIX runtimes.
 
 The pure core owns framing, handshake/rekey and replay comparison. The host
 Manager retains session, ticket, physical-MQ epoch and PEERSTORE scan
-identities. Pool owns one fixed backing allocation per configured session; pending
-reversal parents reserve separate bounded registry metadata, without doubling the
-payload/crypto backing. ProcessPorts supplies the original ClockPort and a single
-replay Ledger/Worker to those same Manager operations. The runtime owns sockets,
+identities. Pool grows its bounded registry and session backing on demand.
+Once a session's native resources and callbacks are retired, the registry reuses
+its slot and the pool keeps at most one cleared set of record buffers. Pending
+reversal parents reserve only registry metadata. ProcessPorts supplies the original
+ClockPort and a single replay Ledger/Worker to the same Manager operations.
+It retains one in-flight disk publication and allocates task records as durable
+floors and permits await retirement. The runtime owns sockets,
 publication and shutdown; the standard app injects the shared statistics Producer. The runtime and protocol host have no dependency on the native IPC publisher.
 
 Process capability acquisition, Resolver and final publisher retirement stay in
-`startup.rs`. `startup/generation.rs` owns one immutable matched key pair, Pool,
-fixed backing, replay worker and its complete original cleanup. The listeners
+`startup.rs`. `startup/generation.rs` owns one immutable matched key pair, Pool
+and replay worker through retirement. The listeners
 are borrowed from the process owner. The old mutable current-key port is removed;
 crypto operations cannot pick up another generation's private key. The process
 supervisor retains its original observer, listeners, writer fence, Resolver and
@@ -119,6 +122,8 @@ Session reaching Established for the exact parent can satisfy that request. NAT
 connectback writes the probe and hands the same socket to the existing
 Session. The Rust implementation deliberately waits longer than C's early
 clear-probe cleanup; this changes internal ownership, not wire authentication.
+Pending NAT requests and both types of preamble sockets share one native timer.
+Each retains its own deadline; handoff preserves the socket's original bounds.
 
 ## Persistent replay recovery
 

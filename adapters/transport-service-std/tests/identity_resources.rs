@@ -19,8 +19,9 @@ use gnunet_transport_service_host::{
     Failure,
     generation::Reservations,
     owner::{Event, Instances, Owner, Sources},
+    pils as pils_host,
     settings::Settings,
-    time::Clock,
+    time::{Bounds, Clock},
     writer,
 };
 use gnunet_wire::official::{nat, peerstore as ps, pils};
@@ -28,15 +29,15 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
     fs,
-    future::poll_fn,
+    future::{Future, poll_fn},
     io,
     path::PathBuf,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
     time::Instant,
 };
@@ -61,6 +62,165 @@ impl Drop for Directory {
     fn drop(&mut self) {
         let _cleanup = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn pils_cancellation_holds_job_credit_until_the_original_receipt_is_taken() -> Result<(), Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let directory = Directory::new()?;
+            let path = directory.0.join("pils");
+            let _listener = UnixListener::bind(&path)?;
+            let mut instance = pc::Instance::new();
+            let hello = hello_limits();
+            let mut client = pils_host::Pils::new(
+                &mut instance,
+                EndpointSource::unix(path),
+                Profile::ReferenceDeterministic,
+                hello,
+                pils_host::Limits {
+                    jobs: 1,
+                    ..Default::default()
+                },
+            )?;
+            let connected =
+                tokio::time::timeout(Duration::from_secs(2), poll_fn(|cx| client.poll(cx)))
+                    .await??;
+            assert!(matches!(connected, pils_host::Event::Connected(_)));
+
+            let addresses = gnunet_hello::AddressSet::from_canonical(&[], hello)?;
+            let bounds = Bounds::after(
+                SystemClock.sample()?.now.as_micros(),
+                Duration::from_secs(5),
+            )?;
+            let first = client.feed(1, addresses, bounds).map_err(|r| r.reason)?;
+            client.cancel(first)?;
+            let mut cx = Context::from_waker(Waker::noop());
+            client.native_guard(&mut cx)?;
+            assert_eq!(client.pending_jobs(), 0);
+            assert!(matches!(
+                client.feed(2, addresses, bounds),
+                Err(gnunet_types::Rejected {
+                    value: 2,
+                    reason: gnunet_types::Error::Capacity
+                })
+            ));
+            assert!(matches!(
+                client.poll(&mut cx),
+                Poll::Ready(Ok(pils_host::Event::Failed {
+                    origin: 1,
+                    reason: pils_host::Reason::Cancelled
+                }))
+            ));
+
+            client.feed(2, addresses, bounds).map_err(|r| r.reason)?;
+            client.close();
+            assert!(matches!(
+                client.poll(&mut cx),
+                Poll::Ready(Ok(pils_host::Event::Failed { origin: 2, .. }))
+            ));
+            assert!(matches!(
+                client.poll(&mut cx),
+                Poll::Ready(Ok(pils_host::Event::SourceLost { .. }))
+            ));
+            Ok(())
+        })
+}
+
+#[test]
+fn writer_drains_each_original_store_before_reporting_source_closure() -> Result<(), Failure> {
+    use gnunet_peerstore_client_host::{Instance, Limits, Reason, Submission};
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let directory = Directory::new()?;
+            let path = directory.0.join("writer");
+            let listener = UnixListener::bind(&path)?;
+            let mut instance = Instance::new();
+            let mut writer = writer::Writer::new(
+                &mut instance,
+                EndpointSource::unix(path),
+                Limits {
+                    operations: 2,
+                    ..Default::default()
+                },
+                Duration::from_secs(30),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )?;
+            let bounds = Bounds::after(
+                SystemClock.sample()?.now.as_micros(),
+                Duration::from_secs(10),
+            )?;
+            let record = ps::Record {
+                peer: [7; 32],
+                expiry: u64::MAX,
+                subsystem: Some(b"transport"),
+                key: Some(b"test-address"),
+                value: b"test",
+            };
+            writer.store(1, record, 0, bounds).map_err(|r| r.reason)?;
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !writer.connected() {
+                    if let writer::Event::SourceLost(error) = poll_fn(|cx| writer.poll(cx)).await? {
+                        return Err(error);
+                    }
+                }
+                let (mut wire, _) = listener.accept().await?;
+                let mut header = [0; 4];
+                let mut read = std::pin::pin!(wire.read_exact(&mut header));
+                poll_fn(|cx| {
+                    if let Poll::Ready(result) = read.as_mut().poll(cx) {
+                        return Poll::Ready(result.map(|_| ()).map_err(Into::into));
+                    }
+                    match writer.poll(cx) {
+                        Poll::Ready(Ok(writer::Event::Activity)) => cx.waker().wake_by_ref(),
+                        Poll::Ready(Ok(writer::Event::SourceLost(error)) | Err(error)) => {
+                            return Poll::Ready(Err(error));
+                        }
+                        Poll::Ready(Ok(_)) => {
+                            return Poll::Ready(Err("unexpected STORE completion".into()));
+                        }
+                        Poll::Pending => {}
+                    }
+                    Poll::Pending
+                })
+                .await
+            })
+            .await??;
+            // The second STORE is admitted but the writer never polls its IO.
+            writer.store(2, record, 0, bounds).map_err(|r| r.reason)?;
+            writer.close();
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut seen = BTreeMap::new();
+            for _ in 0..2 {
+                let Poll::Ready(Ok(writer::Event::Ended {
+                    origin,
+                    reason: Reason::Closed,
+                    submission,
+                })) = writer.poll(&mut cx)
+                else {
+                    return Err("missing original STORE retirement".into());
+                };
+                seen.insert(origin, submission);
+            }
+            assert_eq!(
+                seen,
+                BTreeMap::from([(1, Submission::Unknown), (2, Submission::Unsent)])
+            );
+            assert!(matches!(
+                writer.poll(&mut cx),
+                Poll::Ready(Ok(writer::Event::SourceLost(error)))
+                    if error.downcast_ref() == Some(&gnunet_types::Error::Closed)
+            ));
+            assert!(writer.poll(&mut cx).is_pending());
+            Ok(())
+        })
 }
 
 struct Random;

@@ -31,13 +31,28 @@ A `Session` owns one bounded physical chain with separate replay-operation token
 ACK registration, backpressure, immutable partial output, rekey and closing state.
 Identity keys cannot change behind an admitted session. `Registry` issues
 instance/generation-bound admission so copied metadata cannot create or retire
-another session.
+another session. A borrowed registry initializes slots as it uses them; the
+owned registry also allocates them on demand. Both return retired slots to a free
+list and keep occupancy and pending reversal counts with the state transitions.
+
+Replay storage and its scheduling indexes belong to the session. Each slot holds
+one original query or store at a time. Ready effects rotate across slots; close
+cancels live operations in slot order after the current lease settles. Host
+backing grows on demand, and both hosts and firmware can recover the backing
+after the last original completion.
 
 Cipher state persists across reads/writes. Decoding stops at each record boundary;
 a REKEY switches context before subsequent ciphertext is decrypted. Authentication
 failure erases accumulated plaintext and closes that decoder. Capacity refusal
 precedes sender mutation. Borrowed authenticated bytes cannot escape into the next
 mutable decode operation.
+
+Transmit storage holds unread ciphertext followed by at most one staged BOX.
+The BOX joins the writable window only after in-place encryption. A live write
+can see only the ciphertext prefix it originally leased. The window holds up
+to `CIPHERTEXT_CAPACITY` bytes; owned storage can grow by one `MAX_RECORD` beyond
+it. Borrowed backing can return `WouldBlock` before MAC preparation if it cannot
+hold the whole BOX. A pending REKEY waits for the staged BOX to enter the window.
 
 ## Cancellation and close
 

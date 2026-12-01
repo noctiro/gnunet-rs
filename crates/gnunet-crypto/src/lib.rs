@@ -13,12 +13,15 @@
 mod crc32;
 pub use crc32::crc32_n;
 pub mod eddsa;
+pub mod fingerprint;
 pub mod gns;
+mod hmac;
 mod kdf;
 #[cfg(feature = "pow")]
 pub mod pow;
 pub mod symmetric;
-pub use kdf::hkdf_gnunet;
+pub use hmac::{HmacSha512, hmac512_parts};
+pub use kdf::{HkdfSha256, hkdf_gnunet};
 
 pub use eddsa::{EddsaPrivateKey, EddsaPublicKey, EddsaSignature};
 use gnunet_types::Error;
@@ -30,14 +33,6 @@ use zeroize::Zeroize;
 pub trait Entropy {
     /// Fill `output` with fresh cryptographic random bytes, returning an error if unready.
     fn fill(&mut self, output: &mut [u8]) -> Result<(), Error>;
-}
-
-/// Standard HMAC-SHA512 over exact ordered message parts. Key pads and the
-/// returned tag retain the existing KDF primitive's zeroizing ownership. This
-/// primitive grants no JWT issuer, audience, source or algorithm authorization.
-#[must_use]
-pub fn hmac512_parts(key: &[u8], parts: &[&[u8]]) -> zeroize::Zeroizing<[u8; 64]> {
-    kdf::hmac512(key, parts)
 }
 
 /// SHA-256 with no hidden domain framing; callers supply canonical, domain-separated bytes.
@@ -114,7 +109,7 @@ pub fn hash512_parts(parts: &[&[u8]]) -> [u8; 64] {
     hash.finalize().into()
 }
 
-/// Standard HKDF-SHA256; output is erased on an invalid output length.
+/// Standard HKDF-SHA256; output is erased on a length error.
 pub fn hkdf256(salt: &[u8], ikm: &[u8], info: &[u8], output: &mut [u8]) -> Result<(), Error> {
     kdf::hkdf256(salt, ikm, info, output)
 }

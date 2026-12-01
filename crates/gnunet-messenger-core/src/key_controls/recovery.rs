@@ -19,7 +19,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     ) -> Result<Option<Operation<'id>>, Error> {
         let row = self.rooms.get(source.room)?;
         let local = row.sessions.get(member.slot)?.contact;
-        let selected = row.nodes.iter().find_map(|(_, node)| {
+        let selected = row.history.iter().find_map(|(_, node)| {
             if node.epoch == row.current_epoch
                 || node.auth.is_none()
                 || matches!(node.phase, MessagePhase::Deleted | MessagePhase::Rejected)
@@ -28,7 +28,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             }
             let epoch = row.epochs.get(row.find_epoch(&node.epoch)?).ok()?;
             let sender = node.auth?.owner?.contact;
-            if !epoch.complete
+            if !epoch.is_complete()
                 || !row.epoch_has_member(epoch, local)
                 || !row.epoch_has_member(epoch, sender)
             {
@@ -38,7 +38,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 && node.semantic_kind == Kind::APPEAL
                 && !node.local_sent
             {
-                if row.nodes.iter().any(|(_, reply)| {
+                if row.history.iter().any(|(_, reply)| {
                     reply.local_sent
                         && reply.semantic_kind == Kind::ACCESS
                         && reply.references[0] == node.hash
@@ -48,7 +48,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 let Body::Appeal { event, .. } = node.body(&self.frames).ok()? else {
                     return None;
                 };
-                let original = row.nodes.get(row.find_node(event)?).ok()?;
+                let original = row.history.get(row.find_node(event)?).ok()?;
                 if original.auth.is_none()
                     || !original.complete
                     || !original.semantic_applied
@@ -79,7 +79,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 let Body::Appeal { event, .. } = node.body(&self.frames).ok()? else {
                     return None;
                 };
-                let original = row.nodes.get(row.find_node(event)?).ok()?;
+                let original = row.history.get(row.find_node(event)?).ok()?;
                 if !original.complete
                     || !original.semantic_applied
                     || original.auth.is_none()
@@ -121,7 +121,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     return None;
                 }
                 let event = group.confirmations.iter().find_map(|confirmation| {
-                    row.nodes
+                    row.history
                         .get(row.find_node(&confirmation.message)?)
                         .ok()
                         .filter(|original| {

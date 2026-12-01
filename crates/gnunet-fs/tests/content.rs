@@ -33,6 +33,14 @@ fn data_boundaries_are_deterministic_and_capacity_rejection_is_atomic() -> Resul
         assert_eq!(key.key, hash512(&input));
         assert_eq!(key.query, hash512(&bytes));
         assert_eq!(sealed(&input)?, (key, bytes.clone()));
+        let mut block = vec![0xa7; length + TAG_BYTES + 3];
+        block[..length].copy_from_slice(&input);
+        let encoded = content::encode_data_in_place(&mut block, length)?;
+        assert_eq!(encoded.key(), key);
+        assert_eq!(encoded.bytes(), bytes);
+        let (sealed, rest) = block.split_at_mut(length + TAG_BYTES);
+        assert_eq!(content::open_data_in_place(key, sealed)?, input);
+        assert_eq!(rest, &[0xa7; 3]);
         let mut output = vec![0xa7; length + 3];
         assert_eq!(content::open_data(key, &bytes, &mut output)?, input);
         assert_eq!(&output[length..], &[0xa7; 3]);
@@ -40,6 +48,10 @@ fn data_boundaries_are_deterministic_and_capacity_rejection_is_atomic() -> Resul
             let mut short = vec![0x55; capacity];
             assert!(matches!(
                 content::encode_data(&input, &mut short),
+                Err(Error::Capacity)
+            ));
+            assert!(matches!(
+                content::encode_data_in_place(&mut short, length),
                 Err(Error::Capacity)
             ));
             assert!(short.iter().all(|b| *b == 0x55));
@@ -71,6 +83,11 @@ fn data_boundaries_are_deterministic_and_capacity_rejection_is_atomic() -> Resul
         Err(Error::TooLarge)
     );
     assert_eq!(untouched, [0x55; 32]);
+    assert_eq!(
+        content::open_data_in_place(BlockKey::default(), &mut untouched[..TAG_BYTES - 1]),
+        Err(Error::Truncated)
+    );
+    assert_eq!(untouched, [0x55; 32]);
     Ok(())
 }
 
@@ -100,6 +117,13 @@ fn query_tag_and_plaintext_key_are_three_independent_authentication_checks() -> 
         );
         assert!(output[..input.len()].iter().all(|b| *b == 0));
         assert_eq!(&output[input.len()..], &[0xa7; 3]);
+        let mut owned = ciphertext.to_vec();
+        assert_eq!(
+            content::open_data_in_place(reference, &mut owned),
+            Err(Error::Authentication)
+        );
+        assert!(owned[..input.len()].iter().all(|b| *b == 0));
+        assert_eq!(&owned[input.len()..], &ciphertext[input.len()..]);
     }
     // Forge a valid query AND tag under material from H(A), but encrypt B.
     // Only checking the plaintext hash catches this self-consistent false CHK.
@@ -126,6 +150,11 @@ fn query_tag_and_plaintext_key_are_three_independent_authentication_checks() -> 
         Err(Error::Authentication)
     );
     assert!(output.iter().all(|b| *b == 0));
+    assert_eq!(
+        content::open_data_in_place(reference, &mut forged),
+        Err(Error::Authentication)
+    );
+    assert!(forged[..input.len()].iter().all(|b| *b == 0));
     Ok(())
 }
 
@@ -136,9 +165,8 @@ fn index_has_only_ordered_raw_chks_and_rejects_count_shape_or_capacity() -> Resu
         if count > 1 {
             children[count - 1] = children[0];
         }
-        let mut scratch = vec![0xa7; count * CHK_BYTES + 2];
         let mut output = vec![0xa7; count * CHK_BYTES + TAG_BYTES + 3];
-        let encoded = content::encode_index(&children, &mut scratch, &mut output)?;
+        let encoded = content::encode_index(&children, &mut output)?;
         let mut plain = vec![0xa7; count * CHK_BYTES];
         let index = content::open_index(encoded.key(), encoded.bytes(), &mut plain)?;
         assert_eq!(index.len(), count);
@@ -152,26 +180,23 @@ fn index_has_only_ordered_raw_chks_and_rejects_count_shape_or_capacity() -> Resu
             assert_eq!(&chunk[..64], &child.key);
             assert_eq!(&chunk[64..], &child.query);
         }
-        assert_eq!(&scratch[count * CHK_BYTES..], &[0xa7; 2]);
         assert_eq!(&output[count * CHK_BYTES + TAG_BYTES..], &[0xa7; 3]);
     }
     for count in [0, MAX_CHILDREN + 1] {
-        let mut scratch = vec![0x55; (MAX_CHILDREN + 1) * CHK_BYTES];
-        let mut output = scratch.clone();
+        let mut output = vec![0x55; (MAX_CHILDREN + 1) * CHK_BYTES + TAG_BYTES];
         assert!(matches!(
-            content::encode_index(&references(count), &mut scratch, &mut output),
+            content::encode_index(&references(count), &mut output),
             Err(Error::InvalidInput)
         ));
-        assert!(scratch.iter().chain(&output).all(|b| *b == 0x55));
+        assert!(output.iter().all(|b| *b == 0x55));
     }
-    for (slen, olen) in [(127, 144), (128, 143)] {
-        let mut scratch = vec![0x55; slen];
-        let mut output = vec![0x55; olen];
+    for capacity in [0, CHK_BYTES, CHK_BYTES + TAG_BYTES - 1] {
+        let mut output = vec![0x55; capacity];
         assert!(matches!(
-            content::encode_index(&references(1), &mut scratch, &mut output),
+            content::encode_index(&references(1), &mut output),
             Err(Error::Capacity)
         ));
-        assert!(scratch.iter().chain(&output).all(|b| *b == 0x55));
+        assert!(output.iter().all(|b| *b == 0x55));
     }
     for length in [0, 1, CHK_BYTES - 1, CHK_BYTES + 1] {
         let (key, bytes) = sealed(&vec![0; length])?;

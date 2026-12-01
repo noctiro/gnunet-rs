@@ -13,6 +13,7 @@ use gnunet_exit::{
 };
 use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::vpn::PeerMessage;
+use std::num::NonZeroUsize;
 struct ModelEntropy(u8);
 impl Entropy for ModelEntropy {
     fn fill(&mut self, b: &mut [u8]) -> Result<(), Error> {
@@ -64,62 +65,126 @@ fn packed_inner_ready_is_not_outer_ack_and_capacity_preserves_original() -> Resu
         },
     )?;
     let source = engine.attached()?;
-    let tun = engine.tun_attached()?;
+    const HOST_PREFIX: usize = 4;
+    let tun = engine.tun_attached(HOST_PREFIX)?;
     let flow = engine.accept(
         &source,
         [7; 32],
         Target::Internet(Family::V4),
         MonoInstant(1),
     )?;
+    let other = engine.accept(
+        &source,
+        [8; 32],
+        Target::Internet(Family::V4),
+        MonoInstant(1),
+    )?;
     let mut entropy = ModelEntropy(1);
     let data = message()?;
-    let first = engine.receive(&flow, &data, MonoInstant(2), &mut entropy)?;
+    let two = NonZeroUsize::new(2).ok_or(Error::InvalidInput)?;
+    let batch = engine.begin_batch(&flow, two, MonoInstant(2))?;
+    assert_eq!(
+        engine
+            .begin_batch(&other, NonZeroUsize::MIN, MonoInstant(2))
+            .err(),
+        Some(Error::WouldBlock),
+        "the whole budget is reserved before the first inner frame"
+    );
+    let first = engine.receive_batched(&batch, &data, MonoInstant(2), &mut entropy)?;
     let output = engine.tun_output().ok_or(Error::NotReady)?;
     let write = output.write;
+    let address = output.bytes.as_ptr();
+    let len = output.bytes.len();
+    assert_eq!(
+        engine.submit_tun::<(), Error>(&tun, &write, |_| Err(Error::WouldBlock)),
+        Err(Error::WouldBlock)
+    );
+    let pending = engine.tun_output().ok_or(Error::NotReady)?;
+    assert_eq!(pending.write, write);
+    assert_eq!(pending.bytes.as_ptr(), address);
+    let submitted = engine.submit_tun(&tun, &write, |mut packet| {
+        packet
+            .take_buffer_with_prefix(HOST_PREFIX, len + HOST_PREFIX)
+            .ok_or(Error::Capacity)
+    })?;
+    assert_eq!(submitted[HOST_PREFIX..].as_ptr(), address);
+    assert!(engine.tun_output().is_none());
+    assert!(engine.effect().is_none());
+    assert_eq!(
+        engine.receive_batched(&batch, &data, MonoInstant(2), &mut entropy),
+        Err(Error::WouldBlock)
+    );
+    drop(submitted);
     engine.tun_written(&tun, &write)?;
     let Some(Effect::Processed { input, .. }) = engine.effect() else {
         return Err(Error::NotReady);
     };
     assert_eq!(input, first);
-    engine.processing_batched(&input)?;
+    assert_eq!(engine.acknowledged(&input), Err(Error::NotReady));
+    engine.processing_batched(&batch, &input)?;
+    assert_eq!(engine.batch_acknowledged(&batch), Err(Error::NotReady));
     // No native outer ACK has happened. A second inner frame can nevertheless
     // enter the same original flow after the first real forwarding write.
-    let second = engine.receive(&flow, &data, MonoInstant(3), &mut entropy)?;
-    let write = engine.tun_output().ok_or(Error::NotReady)?.write;
+    let second = engine.receive_batched(&batch, &data, MonoInstant(3), &mut entropy)?;
+    let original_deadline = MonoInstant(2 + engine.input_lifetime());
+    let output = engine.tun_output().ok_or(Error::NotReady)?;
+    assert_eq!(output.expires, original_deadline);
+    let write = output.write;
     engine.tun_written(&tun, &write)?;
     let Some(Effect::Processed { input, .. }) = engine.effect() else {
         return Err(Error::NotReady);
     };
     assert_eq!(input, second);
-    engine.processing_batched(&input)?;
-    let other = engine.accept(
-        &source,
-        [8; 32],
-        Target::Internet(Family::V4),
-        MonoInstant(4),
-    )?;
-    let third = engine.receive(&other, &data, MonoInstant(5), &mut entropy)?;
+    assert_eq!(engine.processing_batched(&batch, &first), Err(Error::Stale));
+    engine.processing_batched(&batch, &input)?;
+    assert_eq!(
+        engine.receive_batched(&batch, &data, MonoInstant(3), &mut entropy),
+        Err(Error::Conflict),
+        "the original outer frame declared exactly two inner frames"
+    );
+    assert_eq!(
+        engine
+            .begin_batch(&other, NonZeroUsize::MIN, MonoInstant(3))
+            .err(),
+        Some(Error::WouldBlock)
+    );
+    assert_eq!(engine.batch_retired(&batch), Err(Error::NotReady));
+    // The real outer ACK releases both reservations at once.
+    engine.batch_acknowledged(&batch)?;
+    let replacement = engine.begin_batch(&flow, NonZeroUsize::MIN, MonoInstant(4))?;
+    assert_eq!(engine.batch_acknowledged(&batch), Err(Error::Stale));
+    let other_batch = engine.begin_batch(&other, NonZeroUsize::MIN, MonoInstant(4))?;
+    let third = engine.receive_batched(&other_batch, &data, MonoInstant(5), &mut entropy)?;
     let write = engine.tun_output().ok_or(Error::NotReady)?.write;
     engine.tun_written(&tun, &write)?;
     let Some(Effect::Processed { input, .. }) = engine.effect() else {
         return Err(Error::NotReady);
     };
     assert_eq!(input, third);
-    assert_eq!(engine.processing_batched(&third), Err(Error::WouldBlock));
-    // This is the model's exact original outer ACK Written boundary. Merely
-    // taking Processed/batching above did not settle either original receipt.
-    engine.acknowledged(&first)?;
-    engine.acknowledged(&second)?;
-    assert_eq!(engine.acknowledged(&first), Err(Error::Stale));
-    engine.processing_batched(&third)?;
+    assert_eq!(
+        engine.processing_batched(&replacement, &third),
+        Err(Error::Stale)
+    );
+    engine.processing_batched(&other_batch, &third)?;
     engine.close(&other)?;
-    engine.closed(&other)?;
+    assert_eq!(
+        engine
+            .begin_batch(&other, NonZeroUsize::MIN, MonoInstant(5))
+            .err(),
+        Some(Error::Closed),
+        "logical closure refuses new ingress before the native close"
+    );
+    assert_eq!(engine.batch_retired(&other_batch), Err(Error::NotReady));
     assert!(engine.next_closed().is_none());
-    // An actual original source loss settles retained ACK debt without inventing
-    // an ACK or transferring it to a new attachment/channel generation.
+    // An ACK already in the native writer can still complete during closure.
+    engine.batch_acknowledged(&other_batch)?;
+    engine.closed(&other)?;
+    assert_eq!(engine.next_closed().ok_or(Error::NotReady)?.flow, other);
+
+    // Actual source loss settles an unfinished batch without inventing an ACK.
     engine.source_lost(&source)?;
     engine.tun_lost(&tun, None)?;
     assert!(engine.is_quiescent());
-    assert_eq!(engine.acknowledged(&third), Err(Error::Stale));
+    assert_eq!(engine.batch_acknowledged(&replacement), Err(Error::Stale));
     Ok(())
 }

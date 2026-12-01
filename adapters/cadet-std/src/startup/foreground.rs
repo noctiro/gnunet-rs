@@ -6,7 +6,7 @@ use crate::startup::{
     peer,
     readiness::Announcement,
     reports::Reports,
-    settings::{Settings, filled},
+    settings::{Settings, pool},
     statistics,
 };
 use gnunet_cadet::service as pure;
@@ -190,28 +190,19 @@ async fn application<'p>(
     failures: &mut Failures,
 ) -> Result<Report, Box<dyn Error>> {
     let mut instance = pure::Instance::new();
-    let mut clients = filled(settings.clients, pure::ClientSlot::new())?;
-    let mut ports = filled(settings.ports, pure::PortSlot::new())?;
-    let mut channels = filled(settings.channels, pure::ChannelSlot::new())?;
-    // Two contiguous global byte allocations, independent of channel metadata.
-    // One per-MQ ingress buffer and shared source baseline/surplus slots.
-    let mut ingress = filled(settings.ingress_bytes, 0_u8)?;
-    let mut outgoing = filled(settings.source_bytes, 0_u8)?;
+    let mut clients = pool(settings.clients, pure::ClientSlot::new)?;
+    let mut ports = pool(settings.ports, pure::PortSlot::new)?;
+    let mut channels = pool(settings.channels, pure::ChannelSlot::new)?;
+    let ingress_limit = settings.protocol.remote_payload_bytes;
+    let source_limit = ingress_limit.max(settings.protocol.loop_payload_bytes);
     let mut messages = Vec::new();
     messages
-        .try_reserve_exact(
-            settings
-                .clients
-                .checked_add(settings.source_buffers)
-                .ok_or(ProtocolError::Overflow)?,
-        )
+        .try_reserve_exact(settings.message_slots)
         .map_err(|_| ProtocolError::Capacity)?;
-    for bytes in ingress.chunks_exact_mut(settings.protocol.remote_payload_bytes) {
-        messages.push(pure::MessageSlot::new(bytes));
-    }
-    for bytes in outgoing.chunks_exact_mut(settings.source_payload_bytes) {
-        messages.push(pure::MessageSlot::new(bytes));
-    }
+    messages.resize_with(settings.clients, || pure::MessageSlot::lazy(ingress_limit));
+    messages.resize_with(settings.message_slots, || {
+        pure::MessageSlot::lazy(source_limit)
+    });
     let local = *identity.peer().as_bytes();
     let service = pure::Service::new(
         &mut instance,

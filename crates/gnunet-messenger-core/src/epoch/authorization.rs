@@ -8,11 +8,11 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         e: Slot,
         identifier: ShortHash,
         event: Slot,
-        sender: Slot,
+        sender: ContactKey,
     ) -> Result<(Slot, Option<Slot>, u64), Error> {
         let row = self.rooms.get(r)?;
         let epoch = row.epochs.get(e)?;
-        let original = row.nodes.get(event)?;
+        let original = row.history.get(event)?;
         if original.epoch != epoch.hash || original.phase == MessagePhase::Deleted {
             return Err(Error::AttributionConflict);
         }
@@ -43,7 +43,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                         partner
                     };
                 let reference = row
-                    .nodes
+                    .history
                     .get(row.find_node(selected).ok_or(Fault::NotReady)?)?;
                 if reference.epoch != epoch.hash || reference.phase == MessagePhase::Deleted {
                     return Err(Error::AttributionConflict);
@@ -106,13 +106,13 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         message: Message<'_>,
         identifier: ShortHash,
         event: Hash,
-        sender: Slot,
+        sender: ContactKey,
         now: u64,
     ) -> Result<(), Error> {
         let source = self
             .rooms
             .get(r)?
-            .nodes
+            .history
             .get(node)?
             .origin
             .require_live(self.instance)?;
@@ -137,7 +137,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             let announced = self
                 .rooms
                 .get(r)?
-                .nodes
+                .history
                 .get(announcement)?
                 .message(&self.frames)?;
             crypto::group::verify_mac(announced, &key)?;
@@ -154,11 +154,11 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     ) -> Result<(crypto::group::Authorization, u64), Error> {
         let row = self.rooms.get(source.room)?;
         let event = row.find_node(&event).ok_or(Fault::NotFound)?;
-        let original = row.nodes.get(event)?;
+        let original = row.history.get(event)?;
         let e = row.find_epoch(&original.epoch).ok_or(Fault::NotReady)?;
         let epoch = row.epochs.get(e)?;
         let sender = row.sessions.get(member.slot)?.contact;
-        if !epoch.complete
+        if !epoch.is_complete()
             || epoch.hash != row.current_epoch
             || !row.epoch_has_member(epoch, sender)
         {
@@ -179,7 +179,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         }
         let key = target.key.as_ref().ok_or(Fault::NotReady)?;
         if let Some(announcement) = announcement {
-            crypto::group::verify_mac(row.nodes.get(announcement)?.message(&self.frames)?, key)?;
+            crypto::group::verify_mac(row.history.get(announcement)?.message(&self.frames)?, key)?;
         }
         Ok((
             crypto::group::Authorization::seal(

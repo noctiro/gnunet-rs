@@ -2,7 +2,7 @@
 set -efu
 
 usage() {
-    printf 'Usage: %s [--intel-simulator] [--rust-targets | --link-profiles]\n' "$0"
+    printf 'Usage: %s [--intel-simulator] [--archive | --rust-targets | --link-profiles]\n' "$0"
 }
 
 intel=false
@@ -18,11 +18,13 @@ profiles() {
     fi
 }
 
+export_zip=false
 if [ "$#" -eq 1 ]; then
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --rust-targets) profiles | cut -d ' ' -f 1; exit ;;
         --link-profiles) profiles | cut -d ' ' -f 2-; exit ;;
+        --archive) export_zip=true; shift ;;
     esac
 fi
 if [ "$#" -ne 0 ]; then
@@ -127,7 +129,7 @@ done <<EOF
 $configurations
 EOF
 
-package="$work/package"
+package="$work/GNUnetNode"
 mkdir "$package"
 cp "$ios/Package.swift" "$package/"
 cp -R "$ios/Sources" "$package/"
@@ -146,5 +148,13 @@ xcodebuild -create-xcframework \
     -library "$simulator" -headers "$work/simulator-headers" \
     -output "$package/GNUnetNodeNative.xcframework" >&2
 destination="$output/sdk.${work##*.}"
-mv "$package" "$destination"
-printf '%s\n' "$destination"
+if "$export_zip"; then
+    publish="$work/publish"
+    mkdir "$publish"
+    ditto -c -k --norsrc --keepParent "$package" "$publish/GNUnetNode.zip"
+    mv "$publish" "$destination"
+    printf '%s/GNUnetNode.zip\n' "$destination"
+else
+    mv "$package" "$destination"
+    printf '%s\n' "$destination"
+fi

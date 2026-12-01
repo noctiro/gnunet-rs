@@ -3,7 +3,7 @@ use super::{
     MAX_DATAGRAM_BYTES, TcpFlow,
     callback::{Callback, thread_safe},
     lifetime::{self, Pending},
-    provider::ProviderLease,
+    provider::{ProviderLease, Session},
 };
 use block2::RcBlock;
 use std::{
@@ -97,19 +97,13 @@ impl fmt::Debug for Connection {
 }
 impl Connection {
     /// Start plain TCP using the flow's original retained native remote endpoint.
+    /// A managed flow reserves a connection in its own provider session.
+    ///
     /// # Errors
-    /// Refuses a closed original flow or native endpoint/connection allocation errors.
+    /// Refuses a closed flow, a stopped or full provider session, or a failed
+    /// native endpoint or connection allocation.
     pub fn tcp(flow: &TcpFlow) -> io::Result<Self> {
-        Self::tcp_owned(flow, None)
-    }
-    /// Start original-endpoint TCP with a provider retirement keeper reserved first.
-    /// # Errors
-    /// Refuses a closed original flow or native endpoint/connection allocation errors.
-    pub fn tcp_in_provider(flow: &TcpFlow, lease: ProviderLease) -> io::Result<Self> {
-        Self::tcp_owned(flow, Some(lease))
-    }
-    fn tcp_owned(flow: &TcpFlow, lease: Option<ProviderLease>) -> io::Result<Self> {
-        let endpoint = flow.upstream_endpoint()?;
+        let (endpoint, lease) = flow.reserve_upstream()?;
         let owners = sdk::create(
             std::ptr::from_ref(endpoint.object()).cast_mut().cast(),
             sdk::Transport::Tcp(flow),
@@ -129,14 +123,17 @@ impl Connection {
     pub fn udp(peer: SocketAddr) -> io::Result<Self> {
         Self::udp_owned(peer, None)
     }
-    /// Start numeric UDP with a provider retirement keeper reserved before start.
+    /// Start numeric UDP with a new connection reservation in this session.
+    ///
     /// # Errors
-    /// Preserves the numeric endpoint checks and native allocation failures.
-    pub fn udp_in_provider(peer: SocketAddr, lease: ProviderLease) -> io::Result<Self> {
-        Self::udp_owned(peer, Some(lease))
+    /// Refuses an invalid endpoint or a stopped or full session before native
+    /// startup, and preserves native allocation failures.
+    pub fn udp_in_provider(peer: SocketAddr, session: &Session) -> io::Result<Self> {
+        Self::udp_owned(peer, Some(session))
     }
-    fn udp_owned(peer: SocketAddr, lease: Option<ProviderLease>) -> io::Result<Self> {
+    fn udp_owned(peer: SocketAddr, session: Option<&Session>) -> io::Result<Self> {
         let peer = qualify_udp_peer(peer)?;
+        let lease = session.map(Session::lease).transpose()?;
         let endpoint = sdk::numeric_endpoint(peer)?;
         let owners = sdk::create(endpoint.raw(), sdk::Transport::Udp)?;
         Ok(Self::new(owners, Target::Udp(peer), lease))

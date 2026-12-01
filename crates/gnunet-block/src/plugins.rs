@@ -1,11 +1,17 @@
 //! Installed official plugin dispatch without C ABI, heap or implicit time.
 use crate::{
-    BlockType, Hash, ReplyEvaluation, ReturnValue,
-    bloom::{BloomGroup, NativeEndian, compute_size, test_and_set},
-    pow, regex,
+    BlockType, Hash, Reply, ReplyEvaluation, ReturnValue,
+    bloom::{BloomGroup, NativeEndian, compute_size},
+    regex, revocation,
 };
 use gnunet_crypto::{EddsaPublicKey, EddsaSignature, gns, hash512};
 use gnunet_types::Error;
+
+#[cfg(feature = "alloc")]
+use crate::bloom::OwnedBloomGroup;
+
+const GROUP_ROUNDS: u32 = 16;
+
 /// Explicit wrapper validation work bound. Exceeding it is a resource error,
 /// never an invalid signature or a successful opaque fallback.
 pub const MAX_CONSENSUS_NESTING: usize = 32;
@@ -116,14 +122,14 @@ pub struct KeyResult {
 }
 /// Explicit scratch/capability profile, no global allocator or weaker fallback.
 pub struct Work<'a> {
-    /// HELLO canonical address storage; failed parsing may change scratch.
-    pub hello: &'a mut [u8],
+    /// Caller-selected HELLO address backing.
+    pub hello: gnunet_hello::Scratch<'a>,
     /// Explicit HELLO work/input bounds.
     pub hello_limits: gnunet_hello::Limits,
     /// Exactly one official HELLO compilation profile.
     pub hello_profile: gnunet_hello::SignatureProfile,
-    /// PoW workspace, at least1024 blocks only when validating revocation.
-    pub pow: &'a mut [pow::Block],
+    /// Caller-owned PoW scratch used only by authenticated revocation proofs.
+    pub pow: revocation::Scratch<'a>,
 }
 /// Borrowed static Rust plugin registry, with one explicit native uint32 profile.
 /// Destruction releases the borrow; plugin state belongs to the caller. No
@@ -148,6 +154,20 @@ impl<'a> Context<'a> {
     pub fn has_type(&self, kind: BlockType) -> bool {
         self.find(kind).is_some()
     }
+    /// Validate a complete DHT HELLO and return its peer key in one operation.
+    /// `None` means the announcement is invalid or expired. An absent HELLO
+    /// handler returns `Error::Unsupported`; resource failures remain errors.
+    pub fn check_hello(
+        &self,
+        block: &[u8],
+        work: &mut Work<'_>,
+        clock: &mut (impl Clock + ?Sized),
+    ) -> Result<Option<Hash>, Error> {
+        if !self.has_type(BlockType::DHT_HELLO) {
+            return Err(Error::Unsupported);
+        }
+        hello_peer(block, work, clock).map(|peer| peer.map(|peer| hash512(peer.as_bytes())))
+    }
     /// Create only supported Bloom groups. Caller storage need not be power-of-two;
     /// no memory is touched if the required prefix is unavailable.
     pub fn create_group<'b>(
@@ -158,9 +178,39 @@ impl<'a> Context<'a> {
         fresh_nonce: u32,
         storage: &'b mut [u8],
     ) -> Result<Option<BloomGroup<'b>>, Error> {
-        let Some(plugin) = self.find(kind) else {
+        let Some(size) = self.group_size(kind, sizing, raw) else {
             return Ok(None);
         };
+        let storage = storage.get_mut(..size).ok_or(Error::Capacity)?;
+        BloomGroup::new(storage, kind, GROUP_ROUNDS, raw, fresh_nonce, self.profile).map(Some)
+    }
+
+    /// Restore a builtin group in its native serialized layout, without scratch storage.
+    /// Returns `None` for plugins and block types without a group.
+    ///
+    /// # Errors
+    /// Propagates resource errors and rejects a serialized group missing its nonce.
+    #[cfg(feature = "alloc")]
+    pub fn create_owned_group(
+        &self,
+        kind: BlockType,
+        sizing: GroupSizing,
+        raw: Option<&[u8]>,
+        fresh_nonce: u32,
+    ) -> Result<Option<OwnedBloomGroup>, Error> {
+        let Some(size) = self.group_size(kind, sizing, raw) else {
+            return Ok(None);
+        };
+        OwnedBloomGroup::restore(kind, GROUP_ROUNDS, size, raw, fresh_nonce, self.profile).map(Some)
+    }
+
+    fn group_size(
+        &self,
+        kind: BlockType,
+        sizing: GroupSizing,
+        raw: Option<&[u8]>,
+    ) -> Option<usize> {
+        let plugin = self.find(kind)?;
         if matches!(
             plugin,
             Plugin::Revocation(_)
@@ -170,28 +220,18 @@ impl<'a> Context<'a> {
                 | Plugin::Consensus
         ) || matches!(kind, BlockType::FS_DBLOCK | BlockType::FS_IBLOCK)
         {
-            return Ok(None);
+            return None;
         }
-        let mut size = match sizing {
-            GroupSizing::SeenSet(count) => compute_size(count, 16),
+        let size = match sizing {
+            GroupSizing::SeenSet(count) => compute_size(count, GROUP_ROUNDS),
             GroupSizing::FilterBytes(size) => size as usize,
             GroupSizing::Fallback => 8,
         };
         if plugin == Plugin::Fs && size == 0 {
-            size = raw.map_or(0, |raw| raw.len());
+            Some(raw.map_or(0, <[u8]>::len))
+        } else {
+            Some(size)
         }
-        if storage.len() < size {
-            return Err(Error::Capacity);
-        }
-        BloomGroup::new(
-            &mut storage[..size],
-            kind,
-            16,
-            raw,
-            fresh_nonce,
-            self.profile,
-        )
-        .map(Some)
     }
     /// Independent query validation. ANY and unavailable plugins return SYSERR.
     pub fn check_query(&self, kind: BlockType, _query: &Hash, xquery: &[u8]) -> ReturnValue {
@@ -250,7 +290,7 @@ impl<'a> Context<'a> {
                 Plugin::Fs => truth(fs_valid(block)),
                 Plugin::Dns => truth(dns_valid(block, clock)),
                 Plugin::Gns => truth(gns_valid(block)?),
-                Plugin::Dht => truth(hello_key(block, work, clock)?.is_some()),
+                Plugin::Dht => truth(hello_peer(block, work, clock)?.is_some()),
                 Plugin::Regex if kind == BlockType::REGEX => {
                     match regex::State::parse_prefix(block) {
                         Ok(state) => truth(state.check(None, None)? != ReturnValue::SysErr),
@@ -268,7 +308,7 @@ impl<'a> Context<'a> {
                 Plugin::SetUnion => truth(block.first() == Some(&0)),
                 Plugin::Consensus => return Err(Error::Stale),
                 Plugin::Revocation(config) => {
-                    crate::revocation::check(block, config, work.pow, clock)?
+                    revocation::check(block, config, &mut work.pow, clock)?
                 }
             });
         }
@@ -312,7 +352,9 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            Plugin::Dht => Some(hello_key(block, work, clock)?.unwrap_or([0; 64])),
+            Plugin::Dht => Some(
+                hello_peer(block, work, clock)?.map_or([0; 64], |peer| hash512(peer.as_bytes())),
+            ),
             Plugin::Regex if kind == BlockType::REGEX => {
                 Some(regex::State::parse_prefix(block).map_or([0; 64], |state| state.key()))
             }
@@ -341,17 +383,11 @@ impl<'a> Context<'a> {
     /// Source reply classification assumes prior key/block validation. It does not
     /// automatically repeat signatures/expiry except DHT HELLO's own parser path.
     /// C assertion/OOB preconditions are safe Rust errors, never executed as UB.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep the separate official plugin inputs and explicit scratch/clock ports"
-    )]
     pub fn check_reply(
         &self,
         kind: BlockType,
         group: Option<&mut BloomGroup<'_>>,
-        query: &Hash,
-        xquery: Option<&[u8]>,
-        reply: &[u8],
+        reply: Reply<'_>,
         work: &mut Work<'_>,
         clock: &mut (impl Clock + ?Sized),
     ) -> Result<ReplyEvaluation, Error> {
@@ -360,66 +396,81 @@ impl<'a> Context<'a> {
             let Some(plugin) = self.find(kind) else {
                 return Ok(ReplyEvaluation::Unsupported);
             };
+            let block = reply.block();
             if plugin == Plugin::Consensus {
                 if depth == MAX_CONSENSUS_NESTING {
                     return Err(Error::Capacity);
                 }
-                let (nested, marker, body) = consensus_body(reply).ok_or(Error::Malformed)?;
+                let (nested, marker, body) = consensus_body(block).ok_or(Error::Malformed)?;
                 if marker != 0 || nested == 0 {
                     return Ok(ReplyEvaluation::More);
                 }
                 kind = BlockType(u32::from(nested));
-                reply = body;
+                reply = reply.nested(body);
                 continue;
             }
-            let hash = match plugin {
+            match plugin {
                 Plugin::Fs if kind != BlockType::FS_UBLOCK => return Ok(ReplyEvaluation::Last),
                 Plugin::Revocation(_) => return Ok(ReplyEvaluation::Last),
-                Plugin::Dht => match hello_key(reply, work, clock)? {
-                    Some(hash) => hash,
-                    None => return Ok(ReplyEvaluation::Irrelevant),
-                },
+                Plugin::Dht => {
+                    let Some(peer) = hello_peer(block, work, clock)? else {
+                        return Ok(ReplyEvaluation::Irrelevant);
+                    };
+                    return Ok(classify_group(group, |group| {
+                        group.test_and_set(&hash512(peer.as_bytes()))
+                    }));
+                }
                 Plugin::Gns => {
-                    if reply.len() < 112 || be32(reply, 0)? as usize > reply.len() {
+                    if block.len() < 112 || be32(block, 0)? as usize > block.len() {
                         return Err(Error::Malformed);
                     }
-                    hash512(reply)
                 }
                 Plugin::Regex if kind == BlockType::REGEX => {
+                    let xquery = reply.xquery;
                     if xquery.is_some_and(|xquery| !xquery.is_empty() && xquery.last() != Some(&0))
                     {
                         return Err(Error::Malformed);
                     }
-                    match regex::State::parse_prefix(reply)?.check(Some(query), xquery)? {
-                        ReturnValue::Yes => hash512(reply),
+                    match regex::State::parse_prefix(block)?.check(Some(reply.query), xquery)? {
+                        ReturnValue::Yes => {}
                         ReturnValue::No => return Ok(ReplyEvaluation::Irrelevant),
                         ReturnValue::SysErr => return Err(Error::Malformed),
                     }
                 }
                 Plugin::Regex => {
-                    if reply.len() != 176 || be32(reply, 0)? != 80 {
+                    if block.len() != 176 || be32(block, 0)? != 80 {
                         return Err(Error::Malformed);
                     }
-                    hash512(reply)
                 }
                 Plugin::SetIntersection | Plugin::SetUnion | Plugin::SetTest => {
-                    if reply.first() != Some(&0) {
+                    if block.first() != Some(&0) {
                         return Err(Error::Malformed);
                     }
                     return Ok(ReplyEvaluation::More);
                 }
                 Plugin::Consensus => return Err(Error::Stale),
-                Plugin::Test | Plugin::Fs | Plugin::Dns => hash512(reply),
-            };
-            return Ok(if test_and_set(group, &hash) {
-                ReplyEvaluation::Duplicate
-            } else {
-                ReplyEvaluation::More
-            });
+                Plugin::Test | Plugin::Fs | Plugin::Dns => {}
+            }
+            return Ok(classify_group(group, |group| match reply.payload_hash() {
+                Some(hash) => group.test_and_set(hash),
+                None => group.test_and_set(&hash512(block)),
+            }));
         }
         Err(Error::Capacity)
     }
 }
+
+fn classify_group(
+    group: Option<&mut BloomGroup<'_>>,
+    test: impl FnOnce(&mut BloomGroup<'_>) -> bool,
+) -> ReplyEvaluation {
+    if group.is_some_and(test) {
+        ReplyEvaluation::Duplicate
+    } else {
+        ReplyEvaluation::More
+    }
+}
+
 fn truth(value: bool) -> ReturnValue {
     if value {
         ReturnValue::Yes
@@ -500,12 +551,12 @@ fn gns_valid(block: &[u8]) -> Result<bool, Error> {
         _ => false,
     })
 }
-fn hello_key(
+fn hello_peer(
     block: &[u8],
     work: &mut Work<'_>,
     clock: &mut (impl Clock + ?Sized),
-) -> Result<Option<Hash>, Error> {
-    let hello = match gnunet_hello::Hello::parse_block(block, work.hello, work.hello_limits) {
+) -> Result<Option<EddsaPublicKey>, Error> {
+    let hello = match work.hello.parse_block(block, work.hello_limits) {
         Ok(value) => value,
         Err(error @ Error::Capacity) => return Err(error),
         Err(_) => return Ok(None),
@@ -516,7 +567,7 @@ fn hello_key(
     if hello.expiration().as_micros() < clock.now() {
         return Ok(None);
     }
-    Ok(Some(hash512(hello.peer().as_bytes())))
+    Ok(Some(hello.peer()))
 }
 
 #[cfg(test)]

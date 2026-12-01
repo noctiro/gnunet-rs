@@ -1,6 +1,7 @@
 import type { NodeOptions, NodeSnapshot, VpnCommand, VpnRouteToken } from 'libgnunet_node.so';
 
 export enum Command {
+  Probe,
   Start,
   Snapshot,
   Stop,

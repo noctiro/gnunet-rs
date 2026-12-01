@@ -1,16 +1,19 @@
 //! IIM coded-character-set declarations and per-dataset ISO 2022 state.
 
+mod accent;
 mod announce;
 mod control;
-mod latin6937;
 mod multibyte;
 mod presentation;
 mod repertoire;
 mod unicode;
 
+use accent::Composition;
 use announce::{Announcements, Level};
-use control::{C1Form, C1Set, C1Wire, ControlSets, PrimaryControls, Width};
-use gnunet_fs::metadata::c_prefix;
+use control::{
+    C1Form, C1Set, C1Wire, ControlSets, ControlString, EmbeddedEvent, PrimaryControls,
+    SequenceFormat, Width,
+};
 use multibyte::DoubleByte94;
 use presentation::{Effect, TablePosition, Text};
 use repertoire::{Glyph, Graphic, Repertoire};
@@ -39,11 +42,8 @@ impl Encoding {
         limit: usize,
     ) -> Option<&'a [u8]> {
         match self.0 {
-            Profile::Default => {
-                let bytes = c_prefix(bytes);
-                Graphics::default_for(bytes).decode(bytes, output, limit)
-            }
-            Profile::Iso2022(initial) => initial.decode(c_prefix(bytes), output, limit),
+            Profile::Default => Graphics::default_for(bytes).decode(bytes, output, limit),
+            Profile::Iso2022(initial) => initial.decode(bytes, output, limit),
             Profile::Unicode(coding) => coding.decode(bytes, output, limit),
             Profile::Unsupported => None,
         }
@@ -143,7 +143,7 @@ impl Graphics {
                 Level::Two | Level::Three
                     if g1.is_none()
                         || (g2.is_none() && g3.is_none())
-                        || !matches!(state.controls.c1, C1Set::IsoIr77 | C1Set::IsoIr105) =>
+                        || !matches!(state.controls.c1, C1Set::Iso6429(_) | C1Set::IsoIr105) =>
                 {
                     return None;
                 }
@@ -155,12 +155,12 @@ impl Graphics {
 
     fn decode<'a>(
         mut self,
-        mut bytes: &'a [u8],
+        bytes: &'a [u8],
         out: &'a mut String,
         limit: usize,
     ) -> Option<&'a [u8]> {
         if self.controls.primary.has_literal_whitespace()
-            && !(self.positions_c0()
+            && !(self.controls.positions_c0()
                 && bytes
                     .iter()
                     .copied()
@@ -171,22 +171,28 @@ impl Graphics {
             let text = trim_leading_space(bytes);
             return (!text.is_empty() && text.len() <= limit).then_some(text);
         }
-        let mut text = Text::new(out, limit, bytes.len());
-        let mut diacritic = None;
-        while let Some(byte) = take(&mut bytes) {
-            if byte <= 0x0d
-                && self.positions_c0()
-                && let Some(effect) = Effect::iso646_position(byte)
-            {
-                if diacritic.is_some() {
-                    return None;
-                }
-                effect.project(&mut bytes, &mut text, |at| self.table_character(at))?;
-                continue;
+        let mut state = self;
+        let length = match state.decode_into(bytes, out, limit) {
+            Some(length) => length,
+            None => {
+                self.controls.retry_as_eight_bit(state.controls)?;
+                self.decode_into(bytes, out, limit)?
             }
+        };
+        out.as_bytes().get(out.len().checked_sub(length)?..)
+    }
+
+    fn decode_into(&mut self, mut bytes: &[u8], out: &mut String, limit: usize) -> Option<usize> {
+        let mut text = Text::new(out, limit, bytes.len());
+        let mut composition = Composition::default();
+        while let Some(byte) = take(&mut bytes) {
             let graphic = match byte {
-                0x09..=0x0d if self.controls.primary.has_literal_whitespace() => {
-                    if diacritic.is_some() {
+                0 if self.controls.primary.has_null_padding() => continue,
+                0x09..=0x0d
+                    if self.controls.primary.has_literal_whitespace()
+                        && !self.controls.positions_c0() =>
+                {
+                    if !composition.permits_presentation() {
                         return None;
                     }
                     text.literal(char::from(byte))?;
@@ -194,17 +200,38 @@ impl Graphics {
                 }
                 0x00..=0x1f | 0x80..=0x9f => match self.control(byte, &mut bytes)? {
                     Control::Text(effect) => {
-                        if diacritic.is_some() {
+                        if !composition.permits_presentation() {
                             return None;
                         }
-                        effect.project(&mut bytes, &mut text, |at| self.table_character(at))?;
+                        effect.project(&mut bytes, &mut text)?;
+                        continue;
+                    }
+                    Control::Sequence(format) => {
+                        if !composition.permits_presentation() {
+                            return None;
+                        }
+                        let layout = self.layout;
+                        let sequence = format.read(&mut bytes, |event| self.embedded(event))?;
+                        text.control_sequence(&sequence, |at| self.table_character(layout, at))?;
+                        continue;
+                    }
+                    Control::String(string) => {
+                        if !composition.permits_presentation() {
+                            return None;
+                        }
+                        text.commit_graphic()?;
+                        string.consume(&mut bytes, |event| self.string_event(string, event))?;
                         continue;
                     }
                     Control::Utf8Switch => {
-                        if diacritic.is_some() {
+                        if !composition.permits_presentation() {
                             return None;
                         }
-                        text.push_utf8(unicode::take_returning(&mut bytes)?)?;
+                        let run = unicode::take_returning(&mut bytes)?;
+                        if !run.is_empty() {
+                            composition = Composition::default();
+                        }
+                        text.push_utf8(run)?;
                         continue;
                     }
                     Control::Alternate => {
@@ -212,27 +239,20 @@ impl Graphics {
                         let first = self.single_area.position(take(&mut bytes)?)?;
                         set.graphic(first, self.single_area, &mut bytes)?
                     }
-                    Control::Single94 => {
-                        let first = take(&mut bytes)?;
-                        let set = self.designated[Slot::G2 as usize]?;
-                        if !set.single_byte_94() {
-                            return None;
-                        }
-                        set.graphic(first, Area::Left, &mut bytes)?
-                    }
-                    Control::Single(slot) => {
-                        let first = self.single_area.position(take(&mut bytes)?)?;
-                        self.designated[slot as usize]?.graphic(
-                            first,
-                            self.single_area,
-                            &mut bytes,
-                        )?
+                    Control::Single(shift) => {
+                        self.single_graphic(shift, &mut bytes, &composition)?
                     }
                     control => {
-                        if diacritic.is_some()
-                            && !matches!(control, Control::Lock(..) | Control::Designate(..))
+                        if !composition.permits_presentation()
+                            && !(composition.permits_invocation()
+                                && matches!(control, Control::Lock(..) | Control::Designate(..)))
                         {
                             return None;
+                        }
+                        if let Control::Supplementary(set) = &control
+                            && self.controls.c1 != *set
+                        {
+                            text.require_baseline()?;
                         }
                         text.commit_graphic()?;
                         self.apply(control, Part::Data)?;
@@ -242,9 +262,9 @@ impl Graphics {
                 0x20..=0x7f => {
                     let set = self.designated[self.layout.left() as usize]?;
                     match byte {
-                        0x20 if set.is_94() => Graphic::Primary(' '),
+                        0x20 if set.is_94() => Graphic::Space,
                         0x7f if set.is_94() => {
-                            if diacritic.is_some() {
+                            if !composition.permits_presentation() {
                                 return None;
                             }
                             text.commit_graphic()?;
@@ -263,24 +283,74 @@ impl Graphics {
                     )?
                 }
             };
-            let glyph = match graphic {
-                Graphic::Diacritic(mark) => {
-                    if diacritic.replace(mark).is_some() {
-                        return None;
-                    }
-                    continue;
-                }
-                graphic => match diacritic.take() {
-                    Some(mark) => mark.compose(graphic)?,
-                    None => graphic.into_glyph()?,
-                },
-            };
-            text.decoded_graphic(glyph, self.controls.c1 == C1Set::IsoIr77)?;
+            if let Some(glyph) = composition.read(graphic)? {
+                text.decoded_graphic(glyph, self.controls.c1.positions_text())?;
+            }
         }
-        if diacritic.is_some() {
+        if !composition.ready() {
             return None;
         }
-        text.finish()
+        self.controls.finish()?;
+        text.finish().map(<[u8]>::len)
+    }
+
+    fn embedded(&mut self, event: EmbeddedEvent) -> Option<()> {
+        match event {
+            EmbeddedEvent::HighByte => self.controls.set_width(Width::Eight),
+            EmbeddedEvent::Shift(byte) => {
+                let lock @ Control::Lock(..) = self.controls.primary_control(byte)? else {
+                    return None;
+                };
+                self.controls.set_width(Width::Seven)?;
+                self.apply(lock, Part::Data)
+            }
+        }
+    }
+
+    fn string_event(&mut self, string: ControlString, event: EmbeddedEvent) -> Option<()> {
+        if let (ControlString::Character(_), EmbeddedEvent::Shift(byte)) = (string, &event) {
+            if let Some(lock @ Control::Lock(..)) = self.controls.primary_control(*byte)
+                && self.controls.character_string_shift()
+            {
+                self.apply(lock, Part::Data)?;
+            }
+            return Some(());
+        }
+        self.embedded(event)
+    }
+
+    fn single_graphic(
+        &mut self,
+        shift: SingleShift,
+        bytes: &mut &[u8],
+        composition: &Composition,
+    ) -> Option<Graphic> {
+        let (slot, mut area) = match shift {
+            SingleShift::Announced(slot) | SingleShift::Iso6429(slot) => (slot, self.single_area),
+            SingleShift::Gl94(slot) => (slot, Area::Left),
+            SingleShift::SingleByteGl94 => (Slot::G2, Area::Left),
+        };
+        let set = self.designated[slot as usize]?;
+        if !shift.permits(set) {
+            return None;
+        }
+        let mut operand = take(bytes)?;
+        if matches!(shift, SingleShift::Iso6429(_)) {
+            // A converted operand keeps its designated set even when SO/SI
+            // changes the locking invocation for subsequent graphics.
+            while matches!(operand, 0x0e | 0x0f) {
+                if !composition.permits_invocation() {
+                    return None;
+                }
+                self.embedded(EmbeddedEvent::Shift(operand))?;
+                operand = take(bytes)?;
+            }
+            if matches!(operand, 0xa0..=0xfe) {
+                self.embedded(EmbeddedEvent::HighByte)?;
+                area = Area::Right;
+            }
+        }
+        set.graphic(area.position(operand)?, area, bytes)
     }
 
     fn alternate_graphics(&self) -> Option<Repertoire> {
@@ -301,43 +371,25 @@ impl Graphics {
 
     fn control(&mut self, first: u8, bytes: &mut &[u8]) -> Option<Control> {
         let control = match first {
-            0x0f if self.controls.primary.locking_shifts() => {
-                Some(Control::Lock(Area::Left, Slot::G0))
-            }
-            0x0e if self.controls.primary.locking_shifts() => {
-                Some(Control::Lock(Area::Left, Slot::G1))
-            }
-            0x1c if self.controls.primary == PrimaryControls::IsoIr36 => Some(Control::Single94),
-            0x1c if self.controls.primary == PrimaryControls::Newspaper => Some(Control::Alternate),
-            0x00..=0x1f if first != 0x1b && self.controls.primary == PrimaryControls::Newspaper => {
-                Some(Control::Text(Effect::newspaper(first)?))
-            }
-            0x19 if self.controls.primary == PrimaryControls::IsoIr140 => {
-                Some(Control::Single(Slot::G2))
-            }
-            0x80..=0x9f => self.controls.supplementary(first - 0x40, C1Form::Raw),
             0x1b => self.escape(bytes),
-            _ => None,
+            0x80..=0x9f => self.controls.supplementary(first - 0x40, C1Form::Raw),
+            _ => self.controls.primary_control(first),
         }?;
         match (self.announcements.level(), &control) {
-            (Some(_), Control::Alternate | Control::Single94) => None,
+            (Some(_), Control::Alternate) => None,
             (Some(Level::One), Control::Single(_)) => None,
             (Some(_), Control::Single(_)) if first < 0x1b => None,
             _ => Some(control),
         }
     }
 
-    fn positions_c0(&self) -> bool {
-        self.controls.primary == PrimaryControls::Iso646 && self.controls.c1 == C1Set::IsoIr77
-    }
-
-    fn table_character(&mut self, position: TablePosition) -> Option<Glyph> {
+    fn table_character(&mut self, layout: GraphicLayout, position: TablePosition) -> Option<Glyph> {
         let byte = position.byte();
         let (area, slot) = if byte >= 0xa0 {
             self.controls.set_width(Width::Eight)?;
-            (Area::Right, self.layout.right()?)
+            (Area::Right, layout.right()?)
         } else {
-            (Area::Left, self.layout.left())
+            (Area::Left, layout.left())
         };
         let set = self.designated[slot as usize]?;
         if byte == 0x20 && set.is_94() {
@@ -351,7 +403,7 @@ impl Graphics {
         Some(match take(bytes)? {
             selector @ (b'('..=b'+') => {
                 let slot = Slot::from_index(selector - b'(')?;
-                Control::Designate(slot, Repertoire::set94(take(bytes)?)?)
+                Control::Designate(slot, Repertoire::set94(take_designation_suffix(bytes)?)?)
             }
             selector @ (b'-'..=b'/') => {
                 let slot = Slot::from_index(selector - b'-' + 1)?;
@@ -360,23 +412,16 @@ impl Graphics {
             b'$' => double_byte_designation(bytes, None)?,
             b'&' => {
                 let revision = take(bytes)?;
-                *bytes = bytes.strip_prefix(b"\x1b$")?;
-                double_byte_designation(bytes, Some(revision))?
+                *bytes = bytes.strip_prefix(b"\x1b")?;
+                match take(bytes)? {
+                    b'$' => double_byte_designation(bytes, Some(revision))?,
+                    b'"' => Control::Supplementary(C1Set::revised(take(bytes)?, revision)?),
+                    _ => return None,
+                }
             }
             b'%' if take(bytes)? == b'G' => Control::Utf8Switch,
-            b'!' => Control::Primary(match take(bytes)? {
-                b'@' => PrimaryControls::Iso646,
-                b'C' => PrimaryControls::Newspaper,
-                b'D' => PrimaryControls::IsoIr36,
-                b'G' => PrimaryControls::EscapeOnly,
-                b'L' => PrimaryControls::IsoIr140,
-                _ => return None,
-            }),
-            b'"' => Control::Supplementary(match take(bytes)? {
-                b'C' => C1Set::IsoIr77,
-                b'G' => C1Set::IsoIr105,
-                _ => return None,
-            }),
+            b'!' => Control::Primary(PrimaryControls::designated(take(bytes)?)?),
+            b'"' => Control::Supplementary(C1Set::designated(take(bytes)?)?),
             b' ' => Control::Announce(take(bytes)?),
             b'n' => Control::Lock(Area::Left, Slot::G2),
             b'o' => Control::Lock(Area::Left, Slot::G3),
@@ -422,9 +467,10 @@ impl Graphics {
             Control::Supplementary(set) => self.controls.c1 = set,
             Control::Announce(_)
             | Control::Alternate
+            | Control::Sequence(_)
+            | Control::String(_)
             | Control::Text(_)
             | Control::Utf8Switch
-            | Control::Single94
             | Control::Single(_) => {
                 return None;
             }
@@ -510,6 +556,18 @@ impl Graphics {
     }
 }
 
+fn take_designation_suffix<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    // The supported registrations use a final byte with at most one more intermediate.
+    let length = match *bytes {
+        [0x30..=0x7e, ..] => 1,
+        [0x20..=0x2f, 0x30..=0x7e, ..] => 2,
+        _ => return None,
+    };
+    let (suffix, rest) = bytes.split_at(length);
+    *bytes = rest;
+    Some(suffix)
+}
+
 fn double_byte_designation(bytes: &mut &[u8], revision: Option<u8>) -> Option<Control> {
     let (slot, final_byte) = match take(bytes)? {
         final_byte @ b'@'..=b'B' => (Slot::G0, final_byte),
@@ -537,14 +595,33 @@ fn take(bytes: &mut &[u8]) -> Option<u8> {
 enum Control {
     Designate(Slot, Repertoire),
     Lock(Area, Slot),
-    Single94,
-    Single(Slot),
+    Single(SingleShift),
     Alternate,
+    Sequence(SequenceFormat),
+    String(ControlString),
     Text(Effect),
     Utf8Switch,
     Primary(PrimaryControls),
     Supplementary(C1Set),
     Announce(u8),
+}
+
+#[derive(Clone, Copy)]
+enum SingleShift {
+    Announced(Slot),
+    Iso6429(Slot),
+    Gl94(Slot),
+    SingleByteGl94,
+}
+
+impl SingleShift {
+    fn permits(self, set: Repertoire) -> bool {
+        match self {
+            Self::Announced(_) | Self::Iso6429(_) => true,
+            Self::Gl94(_) => set.is_94(),
+            Self::SingleByteGl94 => set.single_byte_94(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

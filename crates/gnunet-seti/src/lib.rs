@@ -1,11 +1,18 @@
-//! Allocation-free SETI sets, snapshots and actual Bloom-reconciliation owner.
+//! Bounded SETI sets, snapshots and Bloom reconciliation; allocation-free by default.
 //! All clocks, entropy, original MQ/CADET effects and physical-close facts are
 //! supplied by explicit caller ports. This crate creates no network or thread.
 #![no_std]
 #![forbid(unsafe_code)]
+#[cfg(feature = "alloc")]
+extern crate alloc;
+mod elements;
 mod exchange;
+mod membership;
+mod payload;
 mod types;
 use core::ptr;
+pub use elements::{ElementSlot, SetSlot};
+use elements::{ElementTable, SetState};
 pub use exchange::bloom_parameters;
 use gnunet_crypto::hash512_parts;
 use gnunet_types::Error;
@@ -28,7 +35,7 @@ pub struct Service<'id, 'store, 'bytes> {
     clients: &'store mut [ClientSlot],
     sets: &'store mut [SetSlot],
     listeners: &'store mut [ListenerSlot],
-    elements: &'store mut [ElementSlot<'bytes>],
+    elements: ElementTable<'store, 'bytes>,
     operations: &'store mut [OperationSlot<'bytes>],
     limits: Limits,
     next_accept: u32,
@@ -36,7 +43,8 @@ pub struct Service<'id, 'store, 'bytes> {
     operation_cursor: usize,
 }
 impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
-    /// Borrow all explicitly bounded storage; performs no allocation or I/O.
+    /// Borrow the fixed metadata and validate slot backing without allocating or
+    /// performing I/O. Slots may use fixed buffers or allocate on admission.
     pub fn new(
         domain: &'id mut Instance,
         clients: &'store mut [ClientSlot],
@@ -46,11 +54,9 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         operations: &'store mut [OperationSlot<'bytes>],
         limits: Limits,
     ) -> Result<Self, Error> {
-        let bitmap = elements.len().checked_add(7).ok_or(Error::Overflow)? / 8;
         if clients.is_empty()
             || sets.is_empty()
             || operations.is_empty()
-            || elements.len() > u32::MAX as usize
             || limits.element_bytes > 65535 - limits.result_layout.prefix()
             || limits.bloom_bytes == 0
             || limits.bloom_bytes > u32::MAX as usize
@@ -61,13 +67,8 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             || clients.iter().any(|s| s.state.is_some())
             || sets.iter().any(|s| s.state.is_some())
             || listeners.iter().any(|s| s.state.is_some())
-            || elements.iter().any(|s| s.state.is_some())
             || operations.iter().any(|s| {
-                s.state.is_some()
-                    || s.members.len() < bitmap
-                    || s.active.len() < bitmap
-                    || s.reported.len() < bitmap
-                    || s.bloom.is_empty()
+                s.state.is_some() || !s.membership.supports(elements.len()) || s.bloom.limit() == 0
             })
         {
             return Err(Error::InvalidInput);
@@ -77,7 +78,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             clients,
             sets,
             listeners,
-            elements,
+            elements: ElementTable::new(elements)?,
             operations,
             limits,
             next_accept: 0,
@@ -129,7 +130,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             .sets
             .get(r.index)
             .and_then(|s| s.state)
-            .is_none_or(|s| s.serial != r.serial)
+            .is_none_or(|s| s.serial() != r.serial)
         {
             return Err(Error::StaleGeneration);
         }
@@ -207,12 +208,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             .position(|s| s.state.is_none())
             .ok_or(Error::Capacity)?;
         let serial = self.serial()?;
-        self.sets[i].state = Some(SetState {
-            serial,
-            client: c,
-            generation: 0,
-            count: 0,
-        });
+        self.sets[i].state = Some(SetState::new(serial, c)?);
         if let Some(s) = self.clients[c.index].state.as_mut() {
             s.set = Some(Reference { index: i, serial })
         }
@@ -229,12 +225,11 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
     /// Current local elements, independent of any in-flight operation snapshot.
     pub fn elements(&self, set: Set<'id>) -> Result<impl Iterator<Item = Element<'_>>, Error> {
         let r = self.set_ref(set)?;
-        Ok(self.elements.iter().filter_map(move |e| {
-            e.state.filter(|s| s.set == r && s.active).map(|s| Element {
-                element_type: s.element_type,
-                data: &e.bytes[..s.len],
-            })
-        }))
+        let s = self.sets[r.index]
+            .state
+            .as_ref()
+            .ok_or(Error::StaleGeneration)?;
+        Ok(self.elements.live(s))
     }
     /// Add without cloning payloads per operation. Exact duplicates are ignored;
     /// hash collisions with different bytes are rejected instead of conflated.
@@ -243,115 +238,33 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         if element.data.len() > self.limits.element_bytes {
             return Err(Error::TooLarge);
         }
+        let s = self.sets[r.index]
+            .state
+            .as_mut()
+            .ok_or(Error::StaleGeneration)?;
         let hash = element_hash(element, self.limits.native)?;
-        if let Some(i) = self
-            .elements
-            .iter()
-            .position(|e| e.state.is_some_and(|s| s.set == r && s.hash == hash))
-        {
-            let s = self.elements[i].state.ok_or(Error::StaleGeneration)?;
-            if s.element_type != element.element_type
-                || &self.elements[i].bytes[..s.len] != element.data
-            {
-                return Err(Error::Conflict);
-            }
-            if s.active {
-                return Ok(false);
-            }
-            let generation = self.sets[r.index]
-                .state
-                .ok_or(Error::StaleGeneration)?
-                .generation
-                .checked_add(1)
-                .ok_or(Error::Overflow)?;
-            let count = self.sets[r.index]
-                .state
-                .ok_or(Error::StaleGeneration)?
-                .count
-                .checked_add(1)
-                .ok_or(Error::Overflow)?;
-            if let Some(s) = self.elements[i].state.as_mut() {
-                s.active = true;
-                s.added = generation
-            }
-            if let Some(s) = self.sets[r.index].state.as_mut() {
-                s.generation = generation;
-                s.count = count
-            }
-            return Ok(true);
-        }
-        let i = self
-            .elements
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.state.is_none() && e.bytes.len() >= element.data.len())
-            .min_by_key(|(_, e)| e.bytes.len())
-            .map(|(i, _)| i)
-            .ok_or(Error::Capacity)?;
-        let old = self.sets[r.index].state.ok_or(Error::StaleGeneration)?;
-        let generation = old.generation.checked_add(1).ok_or(Error::Overflow)?;
-        let count = old.count.checked_add(1).ok_or(Error::Overflow)?;
-        self.elements[i].bytes[..element.data.len()].copy_from_slice(element.data);
-        self.elements[i].state = Some(ElementState {
-            set: r,
-            active: true,
-            references: 0,
-            element_type: element.element_type,
-            len: element.data.len(),
-            hash,
-            added: generation,
-        });
-        if let Some(s) = self.sets[r.index].state.as_mut() {
-            s.generation = generation;
-            s.count = count
-        }
-        Ok(true)
+        self.elements.add(s, element, hash)
     }
     /// Local Rust collection operation only. Official SETI has no REMOVE IPC
     /// assignment; old operation snapshots retain the original selected bytes.
     pub fn remove(&mut self, set: Set<'id>, element: Element<'_>) -> Result<bool, Error> {
         let r = self.set_ref(set)?;
+        let s = self.sets[r.index]
+            .state
+            .as_mut()
+            .ok_or(Error::StaleGeneration)?;
         let hash = element_hash(element, self.limits.native)?;
-        let Some(i) = self.elements.iter().position(|e| {
-            e.state
-                .is_some_and(|s| s.set == r && s.active && s.hash == hash)
-        }) else {
-            return Ok(false);
-        };
-        let e = self.elements[i].state.ok_or(Error::StaleGeneration)?;
-        if e.element_type != element.element_type
-            || &self.elements[i].bytes[..e.len] != element.data
-        {
-            return Err(Error::Conflict);
-        }
-        let old = self.sets[r.index].state.ok_or(Error::StaleGeneration)?;
-        let generation = old.generation.checked_add(1).ok_or(Error::Overflow)?;
-        if e.references == 0 {
-            self.elements[i].state = None
-        } else if let Some(e) = self.elements[i].state.as_mut() {
-            e.active = false
-        }
-        if let Some(s) = self.sets[r.index].state.as_mut() {
-            s.generation = generation;
-            s.count -= 1
-        }
-        Ok(true)
+        self.elements.remove(s, element, &hash)
     }
     /// Release the logical set while retained operations continue on snapshots.
     /// An actual MQ detach is different and cancels that source's operations.
     pub fn release_set(&mut self, set: Set<'id>) -> Result<(), Error> {
         let r = self.set_ref(set)?;
-        let s = self.sets[r.index].state.ok_or(Error::StaleGeneration)?;
-        for e in &mut *self.elements {
-            if let Some(m) = e.state.as_mut()
-                && m.set == r
-            {
-                m.active = false;
-                if m.references == 0 {
-                    e.state = None
-                }
-            }
-        }
+        let s = self.sets[r.index]
+            .state
+            .as_mut()
+            .ok_or(Error::StaleGeneration)?;
+        self.elements.release_set(s);
         if let Some(c) = self
             .clients
             .get_mut(s.client.index)
@@ -442,9 +355,8 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             if let Some(o) = op.state.as_mut()
                 && o.listener == Some(r)
             {
-                o.phase = Phase::Canceled;
-                o.close = !o.peer_dead;
-                o.listener = None
+                o.listener = None;
+                op.abort(Abort::Cancel);
             }
         }
         if let Some(c) = self.clients[s.client.index].state.as_mut()
@@ -476,19 +388,12 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         let i = self
             .operations
             .iter()
-            .position(|s| s.state.is_none() && s.context.len() >= len)
+            .position(|s| s.state.is_none() && s.context_limit() >= len)
             .ok_or(Error::Capacity)?;
         let serial = self.serial()?;
         let slot = &mut self.operations[i];
-        slot.members.fill(0);
-        slot.active.fill(0);
-        slot.reported.fill(0);
-        if let Some(c) = context {
-            slot.context[..len].copy_from_slice(c)
-        }
-        let mut state = OperationState::empty(serial, peer, app, deadline);
-        state.context = len;
-        slot.state = Some(state);
+        slot.store_context(context)?;
+        slot.state = Some(OperationState::empty(serial, peer, app, deadline));
         Ok(Reference { index: i, serial })
     }
     fn snapshot(
@@ -499,40 +404,16 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         mode: ResultMode,
     ) -> Result<(), Error> {
         let s = self.sets[set.index].state.ok_or(Error::StaleGeneration)?;
-        if s.serial != set.serial {
+        if s.serial() != set.serial {
             return Err(Error::StaleGeneration);
         }
-        for e in &*self.elements {
-            if let Some(e) = e.state
-                && e.set == set
-                && e.active
-            {
-                e.references.checked_add(1).ok_or(Error::Overflow)?;
-            }
-        }
         let slot = &mut self.operations[op.index];
-        let mut count = 0;
-        let mut sum = [0; 64];
-        for (i, e) in self.elements.iter_mut().enumerate() {
-            if let Some(e) = e.state.as_mut()
-                && e.set == set
-                && e.active
-            {
-                set_bit(slot.members, i, true);
-                set_bit(slot.active, i, true);
-                e.references += 1;
-                count += 1;
-                xor(&mut sum, &e.hash)
-            }
-        }
         let o = slot.state.as_mut().ok_or(Error::StaleGeneration)?;
-        o.set = Some(set);
+        let summary = self.elements.snapshot(&s, &mut slot.membership, mode)?;
         o.client = Some(s.client);
-        o.generation = s.generation;
         o.request_id = request_id;
-        o.mode = mode;
-        o.count = count;
-        o.xor = sum;
+        o.count = summary.count;
+        o.xor = summary.xor;
         Ok(())
     }
     fn request_available(&self, client: Reference, rid: u32) -> Result<(), Error> {
@@ -568,7 +449,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         self.request_available(c, request_id)?;
         let op = self.allocate_operation(peer, app, deadline, context)?;
         if let Err(e) = self.snapshot(op, r, request_id, mode) {
-            self.operations[op.index].state = None;
+            self.operations[op.index].reset();
             return Err(e);
         }
         Ok(self.op(op))
@@ -695,7 +576,7 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
             // this operation's active view. Send a real empty BF first: the
             // ordinary C initiator rejects ELEMENT_INFO when its own count is0.
             // DONE still requires the actual peer agreement/close phase.
-            slot.active.fill(0);
+            slot.membership.clear_active();
             o.count = 0;
             o.xor = [0; 64];
             o.phase = Phase::Bloom;
@@ -728,44 +609,31 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
     /// Explicit incoming refusal; actual channel close remains a caller effect.
     pub fn reject(&mut self, operation: Operation<'id>) -> Result<(), Error> {
         let r = self.op_ref(operation)?;
-        let o = self.operations[r.index]
-            .state
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?;
-        if !matches!(o.phase, Phase::AwaitRequest | Phase::AwaitAccept) {
+        let slot = &mut self.operations[r.index];
+        let phase = slot.state.ok_or(Error::StaleGeneration)?.phase;
+        if !matches!(phase, Phase::AwaitRequest | Phase::AwaitAccept) {
             return Err(Error::Conflict);
         }
-        o.phase = Phase::Canceled;
-        o.close = !o.peer_dead;
+        slot.abort(Abort::Cancel);
         Ok(())
     }
     /// Explicit operation cancel. Already frozen output keeps its original effect
     /// until actual write/physical retirement; no result is replayed or invented.
     pub fn cancel(&mut self, operation: Operation<'id>) -> Result<(), Error> {
         let r = self.op_ref(operation)?;
-        let o = self.operations[r.index]
-            .state
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?;
-        o.phase = Phase::Canceled;
-        o.close = !o.peer_dead;
-        o.next = NextPeer::None;
-        o.build = false;
+        self.operations[r.index].abort(Abort::Cancel);
         Ok(())
     }
     /// Actual open failure, without inventing a connected source or success.
     pub fn open_failed(&mut self, operation: Operation<'id>, reason: Error) -> Result<(), Error> {
         let r = self.op_ref(operation)?;
-        let o = self.operations[r.index]
-            .state
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?;
+        let slot = &mut self.operations[r.index];
+        let o = slot.state.as_mut().ok_or(Error::StaleGeneration)?;
         if o.source.is_some() {
             return Err(Error::Conflict);
         }
-        o.phase = Phase::Failed;
-        o.failure = Some(reason);
         o.peer_dead = true;
+        slot.abort(Abort::Fail(reason));
         Ok(())
     }
     /// Actual external-port/resource failure, without inventing a peer close.
@@ -842,17 +710,13 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
     pub fn expire(&mut self, now: u64) -> usize {
         let mut count = 0;
         for slot in &mut *self.operations {
-            if let Some(o) = slot.state.as_mut()
-                && o.deadline != u64::MAX
-                && now >= o.deadline
-                && !matches!(o.phase, Phase::Failed | Phase::Canceled | Phase::Finished)
-            {
-                o.phase = Phase::Failed;
-                o.failure = Some(Error::Deadline);
-                o.close = !o.peer_dead;
-                o.next = NextPeer::None;
-                o.build = false;
-                count += 1
+            if slot.state.as_ref().is_some_and(|o| {
+                o.deadline != u64::MAX
+                    && now >= o.deadline
+                    && !matches!(o.phase, Phase::Failed | Phase::Canceled | Phase::Finished)
+            }) {
+                slot.abort(Abort::Fail(Error::Deadline));
+                count += 1;
             }
         }
         count
@@ -872,16 +736,9 @@ impl<'id, 'store, 'bytes> Service<'id, 'store, 'bytes> {
         {
             return Err(Error::WouldBlock);
         }
-        for (i, e) in self.elements.iter_mut().enumerate() {
-            if bit(self.operations[r.index].members, i) {
-                let s = e.state.as_mut().ok_or(Error::StaleGeneration)?;
-                s.references = s.references.checked_sub(1).ok_or(Error::StaleGeneration)?;
-                if !s.active && s.references == 0 {
-                    e.state = None
-                }
-            }
-        }
-        self.operations[r.index].state = None;
+        let slot = &mut self.operations[r.index];
+        self.elements.retire_snapshot(&slot.membership)?;
+        slot.reset();
         Ok(())
     }
 }

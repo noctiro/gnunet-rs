@@ -89,11 +89,11 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
     )?;
     let row = service.rooms.get(room.slot)?;
     let node = row
-        .nodes
+        .history
         .get(row.find_node(&connection).ok_or(Fault::NotFound)?)?;
     assert!(node.auth.is_some() && node.complete && node.frontier_applied);
     assert!(node.semantic_applied && row.queues.peers.is_empty());
-    assert_eq!(row.queues.frontier.as_slice(), &[connection]);
+    assert_eq!(row.history.frontier(), &[connection]);
     let announcement = commit(&mut service, room, peer_binding, peer_bytes.expose())?;
     assert_eq!(
         service.service_room_ring(room)?.local_connection(),
@@ -132,7 +132,7 @@ fn connection_before_peer_preserves_service_and_client_frontier_coverage() -> Re
     service.bind_service_client(client_source, local.public_key()?, LOCAL)?;
     let row = client.rooms.get(address.0.slot)?;
     let frame = row
-        .nodes
+        .history
         .get(row.find_node(&joined).ok_or(Fault::NotFound)?)?
         .frame
         .as_ref()

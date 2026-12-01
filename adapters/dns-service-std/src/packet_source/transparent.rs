@@ -185,9 +185,14 @@ struct Session {
 struct Active<'id> {
     open: Open,
     output: Option<Output<'id>>,
-    received: Option<UnqualifiedDatagram>,
+    received: Option<PendingInput>,
     refresh: Option<Refresh>,
     refresh_requested: bool,
+}
+
+struct PendingInput {
+    datagram: UnqualifiedDatagram,
+    received_at: Instant,
 }
 
 impl<'id> Active<'id> {
@@ -331,19 +336,28 @@ impl<'id> Transparent<'id> {
             return Poll::Pending;
         };
         let open = &mut active.open;
-        if let Some(datagram) = &active.received {
+        if active.received.is_some() {
             let receipt = ready!(open.probes.poll(cx, Lane::Input));
-            let length = datagram.body_len();
-            let Some(datagram) = active.received.take() else {
+            let Some(PendingInput {
+                datagram,
+                received_at,
+            }) = active.received.take()
+            else {
                 return Poll::Pending;
             };
+            let length = datagram.body_len();
             let admitted = match open.ingress.admit(datagram, receipt) {
                 Ok(admitted) => admitted,
                 Err(error) => return Poll::Ready(SourceEvent::Refused(error.into())),
             };
             let input = OwnedFrame::copy_from(&self.read_buffer[..length])
                 .map(|frame| {
-                    OriginalInput::checked(frame, 0..length, ReplyOwner::Transparent(admitted))
+                    OriginalInput::checked(
+                        frame,
+                        0..length,
+                        ReplyOwner::Transparent(admitted),
+                        received_at,
+                    )
                 })
                 .map_err(input::InputRefusal::from);
             return Poll::Ready(SourceEvent::Input(input));
@@ -371,6 +385,7 @@ impl<'id> Transparent<'id> {
                     SourceEvent::Refused(error.into())
                 }
                 Poll::Ready(Ok(PendingReceive::Captured(datagram))) => {
+                    let received_at = Instant::now();
                     self.read_cursor = (index + 1) % listeners.len();
                     match open
                         .ingress
@@ -378,7 +393,10 @@ impl<'id> Transparent<'id> {
                         .and_then(|request| open.probes.submit(Lane::Input, request))
                     {
                         Ok(()) => {
-                            active.received = Some(datagram);
+                            active.received = Some(PendingInput {
+                                datagram,
+                                received_at,
+                            });
                             cx.waker().wake_by_ref();
                             return Poll::Pending;
                         }

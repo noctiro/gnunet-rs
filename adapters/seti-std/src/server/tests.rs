@@ -6,8 +6,12 @@ use super::*;
 use gnunet_cadet::service as cadet_core;
 use gnunet_cadet_host::server as cadet_server;
 use gnunet_service_runtime::{clock::SystemClock, local::Listener as UnixListener};
-use gnunet_wire::official::seti::{ADD_LOCAL, DEL_LOCAL, DONE, Response};
-use std::{error::Error as StdError, path::PathBuf};
+use gnunet_wire::official::{
+    MAX_MESSAGE_SIZE, MessageHeader, MessageType,
+    cadet::MAX_APPLICATION_MESSAGE_SIZE,
+    seti::{ADD_LOCAL, DEL_LOCAL, DONE, RESULT_PREFIX, Response},
+};
+use std::{cell::Cell, error::Error as StdError, path::PathBuf};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -42,11 +46,9 @@ impl Entropy for Random {
     }
 }
 async fn request(stream: &mut TcpStream, request: Request<'_>) -> Result<(), Failure> {
-    let mut bytes = [0; 256];
-    let n = request.encode(&mut bytes)?;
-    for part in bytes[..n].chunks(3) {
-        stream.write_all(part).await?;
-    }
+    let mut bytes = vec![0; request.encoded_len()?];
+    request.encode(&mut bytes)?;
+    stream.write_all(&bytes).await?;
     Ok(())
 }
 async fn frame(stream: &mut TcpStream) -> Result<Vec<u8>, Failure> {
@@ -62,18 +64,37 @@ async fn frame(stream: &mut TcpStream) -> Result<Vec<u8>, Failure> {
     Ok(bytes)
 }
 struct OpBacking {
-    members: [u8; 1],
-    active: [u8; 1],
-    reported: [u8; 1],
+    membership: [u8; core::OperationSlot::membership_bytes(4)],
     bloom: [u8; 512],
-    context: [u8; 32],
+    context: Vec<u8>,
 }
 #[test]
 fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Result<(), Failure> {
+    reconcile(b"b", 4, 3)
+}
+
+#[test]
+fn maximum_ipc_result_and_cadet_message_reconcile_over_partial_writes() -> Result<(), Failure> {
+    let peer_request_prefix = core::PeerMessage::OperationRequest {
+        element_count: 0,
+        app_id: [0; 64],
+        context: None,
+    }
+    .encoded_len()?;
+    reconcile(
+        &vec![0x5a; MAX_MESSAGE_SIZE - RESULT_PREFIX],
+        MAX_APPLICATION_MESSAGE_SIZE - peer_request_prefix,
+        4096,
+    )
+}
+
+fn reconcile(shared: &[u8], context_len: usize, io_slice_bytes: usize) -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
+            let stage = Cell::new("starting services");
+            let last_report = Cell::new(Report::default());
             tokio::time::timeout(Duration::from_secs(8), async {
                 let directory = Directory::new()?;
                 let backend_path = directory.0.join("c");
@@ -88,7 +109,9 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                 let mut carrier_clients = [cadet_core::ClientSlot::new(); 1];
                 let mut carrier_ports = [cadet_core::PortSlot::new(); 1];
                 let mut carrier_channels = [cadet_core::ChannelSlot::new(); 4];
-                let mut carrier_bytes = [[0; 1024]; 8];
+                let carrier_payload_limit = (context_len + 128).min(MAX_APPLICATION_MESSAGE_SIZE);
+                let mut carrier_bytes =
+                    std::array::from_fn::<_, 8, _>(|_| vec![0; carrier_payload_limit]);
                 let mut carrier_messages = carrier_bytes
                     .each_mut()
                     .map(|b| cadet_core::MessageSlot::new(b));
@@ -101,15 +124,15 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                     &mut carrier_messages,
                     cadet_core::Limits {
                         window: 1,
-                        loop_payload_bytes: 1024,
-                        remote_payload_bytes: 1024,
+                        loop_payload_bytes: carrier_payload_limit,
+                        remote_payload_bytes: carrier_payload_limit,
                     },
                 )?;
                 let mut carrier = cadet_server::Server::new(
                     carrier,
                     cadet_server::Limits {
                         clients: 1,
-                        io_slice_bytes: 3,
+                        io_slice_bytes,
                     },
                     ServiceOptions::default(),
                     UnixAccess::default(),
@@ -124,7 +147,7 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                     &mut cadet_ports,
                     &mut cadet_channels,
                     cadet::Limits {
-                        io_slice_bytes: 3,
+                        io_slice_bytes,
                         ..cadet::Limits::default()
                     },
                 )?;
@@ -132,23 +155,20 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                 let mut clients = [core::ClientSlot::new(); 3];
                 let mut sets = [core::SetSlot::new(); 2];
                 let mut listeners = [core::ListenerSlot::new(); 1];
-                let mut payloads = [[0; 8]; 4];
+                let mut payloads = [
+                    vec![0; 8],
+                    vec![0; shared.len()],
+                    vec![0; shared.len()],
+                    vec![0; 8],
+                ];
                 let mut elements = payloads.each_mut().map(|b| core::ElementSlot::new(b));
                 let mut buffers = std::array::from_fn::<_, 4, _>(|_| OpBacking {
-                    members: [0; 1],
-                    active: [0; 1],
-                    reported: [0; 1],
+                    membership: [0; core::OperationSlot::membership_bytes(4)],
                     bloom: [0; 512],
-                    context: [0; 32],
+                    context: vec![0; context_len],
                 });
                 let mut operations = buffers.each_mut().map(|b| {
-                    core::OperationSlot::new(
-                        &mut b.members,
-                        &mut b.active,
-                        &mut b.reported,
-                        &mut b.bloom,
-                        &mut b.context,
-                    )
+                    core::OperationSlot::new(&mut b.membership, &mut b.bloom, &mut b.context)
                 });
                 let core = core::Service::new(
                     &mut domain,
@@ -158,7 +178,7 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                     &mut elements,
                     &mut operations,
                     core::Limits {
-                        element_bytes: 8,
+                        element_bytes: shared.len().max(8),
                         bloom_bytes: 512,
                         ..core::Limits::default()
                     },
@@ -170,7 +190,7 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                         clients: 3,
                         listeners: 1,
                         operations: 4,
-                        io_slice_bytes: 3,
+                        io_slice_bytes,
                         ..Limits::default()
                     },
                     ServiceOptions::default(),
@@ -179,8 +199,44 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                 let mut random = Random(0x1234_5678);
                 macro_rules! poll_both {
                     ($cx:expr) => {{
-                        let a = server.poll($cx, &app_listeners, &mut random, None, &mut |_| {});
-                        let b = carrier.poll($cx, &backend_listeners, None, &mut |_| {});
+                        let before = std::array::from_fn::<_, 3, _>(|i| {
+                            server.apps[i].as_ref().map(|app| {
+                                (app.io.charged_bytes(), app.io.retained_storage_bytes())
+                            })
+                        });
+                        let mut write = None;
+                        let mut fault = None;
+                        let a = server.poll($cx, &app_listeners, &mut random, None, &mut |event| {
+                            match event {
+                                Event::Write { effect, complete, .. } => write = Some((effect, complete)),
+                                Event::PeerRefused { reason, .. } => fault = Some(format!("SETI peer refused: {reason}")),
+                                Event::Closed { cause: CloseCause::Fault(error), .. } => fault = Some(format!("SETI client fault: {error}")),
+                                Event::BackendLost { cause, .. } => fault = Some(format!("SETI backend lost: {cause:?}")),
+                                _ => {}
+                            }
+                        });
+                        last_report.set(server.report());
+                        if let Some((effect, complete)) = write {
+                            let (i, app) = server.apps.iter().enumerate().find_map(|(i, app)| {
+                                let app = app.as_ref()?;
+                                (effect.destination() == core::Destination::Client(app.client))
+                                    .then_some((i, app))
+                            }).ok_or("original output client missing")?;
+                            let (wire, retained) = before[i].ok_or("previous output client missing")?;
+                            assert_eq!(
+                                retained?,
+                                app.io.retained_storage_bytes()? + if complete { wire } else { 0 },
+                                "the original frame must retain exactly its wire size until fully written",
+                            );
+                        }
+                        let b = carrier.poll($cx, &backend_listeners, None, &mut |event| {
+                            if let cadet_server::Event::Blocked { stage, reason, .. } = event {
+                                fault = Some(format!("CADET {stage:?} blocked: {reason}"));
+                            }
+                        });
+                        if let Some(fault) = fault {
+                            return Poll::Ready(Err(fault.into()));
+                        }
                         match (a, b) {
                             (Poll::Ready(Err(e)), _) => {
                                 return Poll::Ready(Err(Box::new(e) as Failure));
@@ -225,12 +281,13 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                         .await?
                     }};
                 }
+                stage.set("sending sets and listener");
                 let mut a = TcpStream::connect(app_listener.local_addr()?).await?;
                 let mut b = TcpStream::connect(app_listener.local_addr()?).await?;
                 let mut listening = TcpStream::connect(app_listener.local_addr()?).await?;
                 request(&mut a, Request::Create).await?;
                 request(&mut b, Request::Create).await?;
-                for value in [b"a", b"b"] {
+                for value in [b"a", shared] {
                     request(
                         &mut a,
                         Request::Add {
@@ -241,7 +298,7 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                     )
                     .await?;
                 }
-                for value in [b"b", b"c"] {
+                for value in [shared, b"c"] {
                     request(
                         &mut b,
                         Request::Add {
@@ -260,8 +317,11 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                     },
                 )
                 .await?;
+                stage.set("waiting for listener binding");
                 until!(server.listeners.iter().flatten().any(|l| l.bound.is_some()));
-                let context = [0, 4, 0x12, 0x34];
+                let mut context = vec![0x3c; context_len];
+                MessageHeader::from_total_size(MessageType::new(0x1234), context_len)?
+                    .encode(&mut context)?;
                 request(
                     &mut a,
                     Request::Evaluate {
@@ -273,6 +333,7 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                     },
                 )
                 .await?;
+                stage.set("reading the incoming suggestion");
                 let suggestion = read_driven!(&mut listening);
                 let Response::Request {
                     accept_id,
@@ -297,6 +358,7 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                 let mut b_done = false;
                 let mut a_result = 0;
                 let mut b_result = 0;
+                stage.set("reading intersection results");
                 while !a_done {
                     let bytes = read_driven!(&mut a);
                     let Response::Result {
@@ -316,10 +378,11 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                     } else {
                         assert_eq!(status, ADD_LOCAL);
                         assert_eq!(element_type, 0x1234);
-                        assert_eq!(data, b"b");
+                        assert_eq!(data, shared);
                         a_result += 1;
                     }
                 }
+                stage.set("reading removal results");
                 while !b_done {
                     let bytes = read_driven!(&mut b);
                     let Response::Result {
@@ -363,6 +426,7 @@ fn actual_ipc_and_cadet_service_reconcile_then_close_original_sources() -> Resul
                 drop(directory);
                 Ok::<(), Failure>(())
             })
-            .await?
+            .await
+            .map_err(|_| format!("SETI loopback timed out while {}: {:?}", stage.get(), last_report.get()))?
         })
 }

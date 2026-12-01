@@ -17,6 +17,22 @@ impl Instance {
         self.next.set(n);
         Ok(n)
     }
+
+    pub(super) fn allocate_in_slot(&self, slot: usize, mask: u64) -> Result<u64, Error> {
+        let slot = slot as u64;
+        debug_assert_eq!(slot & mask, slot);
+        let previous = self.next.get();
+        // Select the next serial with these low bits. Advancing the same
+        // counter keeps IDs distinct even across engines with different masks.
+        let candidate = (previous & !mask) | slot;
+        let serial = if candidate > previous {
+            candidate
+        } else {
+            candidate.checked_add(mask + 1).ok_or(Error::Overflow)?
+        };
+        self.next.set(serial);
+        Ok(serial)
+    }
 }
 impl Default for Instance {
     fn default() -> Self {
@@ -48,6 +64,13 @@ pub struct Client<'id> {
     pub(super) row: usize,
     pub(super) serial: u64,
 }
+impl Client<'_> {
+    /// Index for parallel host storage. Compare the full client token before use.
+    #[must_use]
+    pub const fn slot_index(self) -> usize {
+        self.row
+    }
+}
 /// Original attached native interception source generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Source<'id> {
@@ -60,6 +83,14 @@ pub struct Request<'id> {
     pub(super) scope: Scope<'id>,
     pub(super) row: usize,
     pub(super) serial: u64,
+}
+impl Request<'_> {
+    /// Index for parallel host storage. Compare the full request before using
+    /// a record: another request can later occupy the same slot.
+    #[must_use]
+    pub const fn slot_index(self) -> usize {
+        self.row
+    }
 }
 /// Exact source-scoped actual resolver operation; no wire field is introduced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,7 +153,7 @@ pub enum Phase {
 pub struct Limits {
     ///1..64; eligible phase snapshot is one u64 bitmap.
     pub clients: usize,
-    /// Fixed request rows, allocated once.
+    /// Fixed request rows in `1..=u32::MAX`, allocated once.
     pub requests: usize,
     /// Shared current payload capacities; no maximum buffer per client/request.
     pub bytes: usize,
@@ -151,6 +182,16 @@ pub enum OutputPhase {
     /// Original complete local-write observed; callback decision may still wait.
     Written,
 }
+
+/// Next action for one original native client MQ.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CallbackWork<'id> {
+    /// Prepare this original request's callback for the selected client.
+    Send(Request<'id>),
+    /// Retire the native MQ carrying expired callback debt.
+    Close,
+}
+
 /// One next actual provider/output requirement, borrowed without admission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Work<'id> {

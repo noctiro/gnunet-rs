@@ -2,16 +2,27 @@ use crate::{
     PeerId, Times,
     communicator::{self, Queue},
     flow_timing::{KEEPALIVE_MICROS as FLOW_KEEPALIVE, MIN_MICROS as FLOW_MIN},
-    fragment::Assembly,
-    outbound::{self, Book, Coverage, FragmentSend, Job, Span},
+    fragment::Expiry,
+    outbound::{
+        self, Book, Coverage, FragmentSend, Job, Packet, Payload, SendPrefix, Span, Traffic,
+    },
     p2p::{self, Challenge, Flow, Validation},
+    receive_body::ReceiveBody,
+    slots,
 };
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use callbacks::{Attempt, Callbacks, Key as AttemptKey, Located as LocatedAttempt};
 use gnunet_client::transport::{Request as CoreRequest, Response as CoreResponse};
 use gnunet_crypto::Entropy;
 use gnunet_types::{Error, MonoInstant};
-use gnunet_wire::official::{AbsoluteTime, Frame, RelativeTime};
-use zeroize::Zeroizing;
+use gnunet_wire::official::{
+    AbsoluteTime, Frame, FrameInput, FrameStorage, OwnedFrame, RelativeTime,
+};
+use ingress::{FragmentAcks, InboundAllocation, IncomingPacket, MAX_FRAGMENT_ACKS};
+use jobs::Jobs;
+use peers::{Peer, Peers};
+use reassembly::Assemblies;
+use routes::{Route, Routes};
 
 /// Signatures are authorized by the node's actual persistent identity owner.
 pub trait Signer {
@@ -34,10 +45,14 @@ pub struct Limits {
     /// Maximum known peers, confirmed or not. Also bounds a separate pool of
     /// fixed-size application suggestion metadata across all local clients.
     pub peers: usize,
-    /// Maximum capacity_users local transmissions and queued messages per class.
+    /// Maximum ordinary local transmissions and queued messages per class.
     pub messages: usize,
-    /// Maximum buffered payload/receive-assembly bytes. Outgoing retry bitmap
-    /// metadata has an additional messages*8192 bound and separate observation.
+    /// Maximum buffered network payload and receive assembly coverage bytes.
+    /// Jobs charge retained capacity beyond one fixed communicator prefix;
+    /// CORE receive receipts charge retained capacity beyond one CORE prefix;
+    /// staged virtual frames charge their full retained capacity.
+    /// Fixed framing reservations are bounded by message counts.
+    /// Outgoing retry bitmap metadata has a separate messages*8192 bound.
     pub bytes: usize,
     /// Additional control jobs/attempts, kept available beyond ordinary work.
     /// Also bounds separate pools of original address-create, validation-signing and local-address metadata.
@@ -77,6 +92,17 @@ impl PartialEq for ClientId {
     }
 }
 impl Eq for ClientId {}
+impl ClientId {
+    /// Admission order within one engine. Use the complete ID for ownership checks.
+    #[must_use]
+    pub const fn diagnostic(&self) -> u64 {
+        self.serial
+    }
+
+    pub(crate) fn serial_in(&self, instance: &Arc<()>) -> Option<u64> {
+        Arc::ptr_eq(&self.instance, instance).then_some(self.serial)
+    }
+}
 /// Nonfatal rejection of one fully parsed update to an existing original queue.
 /// It creates no wire ACK and leaves that queue's state unchanged.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,8 +155,8 @@ pub enum Output {
     Frame {
         /// Original local connection owner.
         client: ClientId,
-        /// Complete current-profile official IPC bytes.
-        bytes: Vec<u8>,
+        /// Complete current-profile official IPC bytes, wiped on last drop.
+        bytes: FrameStorage,
     },
     /// Persist a newly authenticated address before processing further output.
     Validated {
@@ -214,7 +240,7 @@ pub struct Snapshot {
     pub outputs: usize,
     /// Retained incomplete original-message reassemblies.
     pub reassemblies: usize,
-    /// Body and coverage storage charged for those reassemblies.
+    /// Logical body and coverage bytes charged for those reassemblies.
     pub reassembly_bytes: usize,
     /// Received fragment attempts still waiting for an outgoing cumulative ACK.
     pub pending_fragment_acks: usize,
@@ -247,101 +273,66 @@ struct AddressCreate {
 }
 // Local bounded admission policy, not an official protocol timeout/default.
 const ADDRESS_CREATE_LIFETIME: u64 = 60_000_000;
-struct Route {
-    owner: ClientId,
-    description: Queue,
-    address: Vec<u8>,
-    serial: u64,
-    nonce: [u8; 32],
-    challenge_pending: bool,
-    challenge_first: u64,
-    challenge_last: u64,
-    challenge_next: u64,
-    // Monotonic rate floor minted only by actual local Challenge job admission.
-    // This is neither a physical write nor remote validation receipt.
-    challenge_not_before: u64,
-    valid_until: u64,
-    monitor_last_validation: u64,
-    monitor_valid_until: u64,
-    monitor_next_validation: u64,
-    monitor_rtt: Option<u64>,
-    inflight: u64,
-    available: u64,
-    unlimited: bool,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PathState {
+    Absent,
+    Unvalidated,
+    Reachable,
 }
-impl Route {
-    fn schedule_challenge(&mut self, times: Times, desired: u64) {
-        self.challenge_next = desired.max(self.challenge_not_before);
-        self.monitor_next_validation = monitor::next_absolute(
-            times,
-            self.challenge_next.saturating_sub(times.monotonic().0),
-        );
+
+impl PathState {
+    fn direct<'a>(routes: impl Iterator<Item = &'a Route>, now: u64) -> Self {
+        let mut state = Self::Absent;
+        for route in routes {
+            if route.valid_until() > now {
+                return Self::Reachable;
+            }
+            state = Self::Unvalidated;
+        }
+        state
     }
 }
+
 pub mod burst;
+mod callbacks;
 /// Actual DV bridge ports, independent of the route/Flow implementation.
 pub mod dv_bridge;
+mod ingress;
+mod jobs;
 mod maintenance;
 /// Physical observation subscriptions, independent of route authority.
 pub mod monitor;
-struct PendingAck {
-    id: [u8; 16],
-    received: u64,
-}
-struct Peer {
-    id: PeerId,
-    connected: bool,
-    // One stale transition per original inbound-activity period, independent
-    // of direct/virtual connection state and route validation expiration.
-    liveness_expired: bool,
-    remote_sequence: Option<u32>,
-    remote_time: u64,
-    remote_burst_rtt: u64,
-    outbound_window: u64,
-    outbound_used: u64,
-    inbound_used: u64,
-    inbound_released: u64,
-    loss_anchor_sent: u64,
-    loss_anchor_released: u64,
-    ack_counter: u32,
-    fragment_acks: VecDeque<PendingAck>,
-    flow_sequence: u32,
-    flow_time: u64,
-    monitor_last_flow: u64,
-    monitor_incoming_window: u64,
-    flow_next: u64,
-    flow_waiting_range: bool,
-    flow_dirty: bool,
-    last_inbound: u64,
-    rtt: u64,
-    core_window: i64,
-    received: VecDeque<InboundAllocation>,
-}
-// FIFO allocation accounting only: wire366 grants aggregate capacity and names
-// no message. Reclaiming these debits is not proof of application processing.
-// The optional callback still owns the exact original communicator token.
-struct InboundAllocation {
-    size: usize,
-    capacity_users: Vec<ClientId>,
-    ack: Option<(ClientId, [u8; 8])>,
-}
+mod peers;
+mod reassembly;
+mod routes;
 struct Held {
     dv: Option<dv_bridge::HeldSource>,
     owner: ClientId,
     peer: PeerId,
-    message: Zeroizing<Vec<u8>>,
+    message: ReceiveBody,
     token: Option<[u8; 8]>,
 }
+const HELD_PER_PEER: usize = 16;
 enum NetworkStep {
     LocalFailure(Error),
     Processed(bool),
-    OwnedMessage(Zeroizing<Vec<u8>>, crate::fragment::Expiry),
+    Decapsulated { inner: InnerMessage, expiry: Expiry },
     Diverted,
+}
+enum InnerMessage {
+    /// The supplied input view now starts at the validated inner frame.
+    Suffix,
+    Owned(ReceiveBody),
+}
+#[derive(Clone, Copy)]
+enum PacketOrigin<'a> {
+    Communicator(&'a ClientId),
+    AuthenticatedBox,
 }
 #[derive(Clone, Copy)]
 struct PacketTiming {
     validity: u64,
-    native_expiry: Option<crate::fragment::Expiry>,
+    native_expiry: Option<Expiry>,
 }
 impl PacketTiming {
     const fn unbound(validity: u64) -> Self {
@@ -352,27 +343,15 @@ impl PacketTiming {
     }
 }
 enum ReceiveMode<'a> {
-    Domain(Option<dv_bridge::NativeInput<'a>>),
-    Maintenance(Option<dv_bridge::NativeInput<'a>>),
+    Domain(Option<dv_bridge::NativeOrigin<'a>>),
+    Maintenance(Option<dv_bridge::NativeOrigin<'a>>),
 }
 impl ReceiveMode<'_> {
-    fn native(&self) -> Option<&dv_bridge::NativeInput<'_>> {
+    fn native(&self) -> Option<&dv_bridge::NativeOrigin<'_>> {
         match self {
             Self::Domain(native) | Self::Maintenance(native) => native.as_ref(),
         }
     }
-}
-#[derive(Clone)]
-struct Attempt {
-    owner: ClientId,
-    peer: PeerId,
-    queue: u32,
-    route: u64,
-    message_id: [u8; 8],
-    retired: bool,
-    remote_record: Option<u64>,
-    expires: u64,
-    bytes: usize,
 }
 const RETRY: u64 = 1_000_000;
 const UNCONFIRMED: u64 = 300_000_000;
@@ -397,6 +376,7 @@ pub struct Engine {
     ignored_local_callbacks: u64,
     fragment_seed: Option<u64>,
     fragment_serial: u64,
+    // Appended in admission serial order; close preserves that order.
     clients: Vec<Client>,
     demands: crate::application::Demands,
     address_creates: Vec<AddressCreate>,
@@ -404,15 +384,15 @@ pub struct Engine {
     signing: crate::signing::Requests,
     address_create_bytes: usize,
     address_create_serial: u32,
-    routes: Vec<Route>,
-    peers: Vec<Peer>,
-    jobs: VecDeque<Job>,
-    assemblies: Vec<Assembly>,
+    routes: Routes,
+    peers: Peers,
+    jobs: Jobs,
+    assemblies: Assemblies,
     held: VecDeque<Held>,
-    attempts: Vec<Attempt>,
-    completed: VecDeque<Attempt>,
+    callbacks: Callbacks,
     output: VecDeque<Output>,
-    buffered: usize,
+    // The reassembly table owns its charge separately.
+    buffered_other: usize,
     last_monotonic: u64,
     wire_monotime: u64,
     sender_ranges: crate::monotime::Book,
@@ -437,7 +417,7 @@ fn message(kind: u16, size: usize) -> Result<Vec<u8>, Error> {
     Ok(v)
 }
 impl Engine {
-    /// Reserve bounded metadata for direct reliable or acknowledged queues.
+    /// Create an engine with bounded direct reliable or acknowledged queues.
     /// No OS resources or global services are opened. Original local callbacks
     /// and remote acknowledgement records have separate finite ownership.
     pub fn new(identity: PeerId, limits: Limits) -> Result<Self, Error> {
@@ -465,9 +445,21 @@ impl Engine {
             .messages
             .checked_mul(usize::from(u16::MAX).div_ceil(8))
             .ok_or(Error::Capacity)?;
+        slots::check_limit::<Client>(limits.clients)?;
+        slots::check_limit::<Route>(limits.queues)?;
+        slots::check_limit::<Peer>(limits.peers)?;
+        let assemblies = Assemblies::new(limits.assemblies)?;
+        slots::check_limit::<Held>(limits.messages)?;
+        slots::check_limit::<AddressCreate>(limits.control_messages)?;
+
+        // Leave output slots ready for acknowledgements and teardown frames.
+        let mut output = VecDeque::new();
+        output
+            .try_reserve_exact(queue_limit)
+            .map_err(|_| Error::Capacity)?;
         let instance = Arc::new(());
-        let mut value = Self {
-            dv_bridge: dv_bridge::Book::new(limits)?,
+        Ok(Self {
+            dv_bridge: dv_bridge::Book::new(limits, queue_limit)?,
             burst: burst::Book::new(limits.peers),
             monitor: monitor::Book::new(limits)?,
             instance: instance.clone(),
@@ -486,7 +478,7 @@ impl Engine {
             fragment_seed: None,
             fragment_serial: 0,
             clients: Vec::new(),
-            demands: crate::application::Demands::new(limits.peers)?,
+            demands: crate::application::Demands::new(instance.clone(), limits.peers)?,
             address_creates: Vec::new(),
             local_addresses: crate::addresses::Book::new(
                 instance.clone(),
@@ -500,15 +492,14 @@ impl Engine {
             )?,
             address_create_bytes: 0,
             address_create_serial: 0,
-            routes: Vec::new(),
-            peers: Vec::new(),
-            jobs: VecDeque::new(),
-            assemblies: Vec::new(),
+            routes: Routes::default(),
+            peers: Peers::default(),
+            jobs: Jobs::new(queue_limit, limits.peers)?,
+            assemblies,
             held: VecDeque::new(),
-            attempts: Vec::new(),
-            completed: VecDeque::new(),
-            output: VecDeque::new(),
-            buffered: 0,
+            callbacks: Callbacks::new(queue_limit, limits.messages)?,
+            output,
+            buffered_other: 0,
             last_monotonic: 0,
             wire_monotime: 0,
             sender_ranges: crate::monotime::Book::new(instance),
@@ -517,48 +508,7 @@ impl Engine {
             last_backchannel_drop: None,
             last_remote_drop: None,
             validations: 0,
-        };
-        value
-            .clients
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Error::Capacity)?;
-        value
-            .routes
-            .try_reserve_exact(limits.queues)
-            .map_err(|_| Error::Capacity)?;
-        value
-            .peers
-            .try_reserve_exact(limits.peers)
-            .map_err(|_| Error::Capacity)?;
-        value
-            .assemblies
-            .try_reserve_exact(limits.assemblies)
-            .map_err(|_| Error::Capacity)?;
-        value
-            .jobs
-            .try_reserve_exact(queue_limit)
-            .map_err(|_| Error::Capacity)?;
-        value
-            .held
-            .try_reserve_exact(limits.messages)
-            .map_err(|_| Error::Capacity)?;
-        value
-            .attempts
-            .try_reserve_exact(queue_limit)
-            .map_err(|_| Error::Capacity)?;
-        value
-            .completed
-            .try_reserve_exact(queue_limit)
-            .map_err(|_| Error::Capacity)?;
-        value
-            .output
-            .try_reserve_exact(queue_limit)
-            .map_err(|_| Error::Capacity)?;
-        value
-            .address_creates
-            .try_reserve_exact(limits.control_messages)
-            .map_err(|_| Error::Capacity)?;
-        Ok(value)
+        })
     }
     /// Current dirty aggregate, borrowed until a real PILS operation copies it.
     pub fn address_publication(&self) -> Result<Option<crate::addresses::Publication<'_>>, Error> {
@@ -574,7 +524,7 @@ impl Engine {
         self.local_addresses.contains(lease)
     }
     /// Immutable aggregate view independently of whether an original FEED is
-    /// pending or settled. Its id changes only when the aggregate URI set changes.
+    /// pending or settled. Its ID changes on URI set changes or an explicit refresh.
     pub fn address_snapshot(&self) -> Result<crate::addresses::Publication<'_>, Error> {
         self.local_addresses.snapshot()
     }
@@ -610,9 +560,7 @@ impl Engine {
     }
     /// Admit a new physical connection with no protocol role yet.
     pub fn accept(&mut self) -> Result<ClientId, Error> {
-        if self.clients.len() == self.limits.clients {
-            return Err(Error::Capacity);
-        }
+        slots::reserve_vec(&mut self.clients, self.limits.clients)?;
         self.serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
         let id = ClientId {
             instance: self.instance.clone(),
@@ -629,9 +577,12 @@ impl Engine {
         Ok(id)
     }
     fn client(&self, id: &ClientId) -> Result<usize, Error> {
-        self.clients
-            .iter()
-            .position(|v| &v.id == id)
+        let index = self
+            .clients
+            .binary_search_by_key(&id.serial, |client| client.id.serial)
+            .map_err(|_| Error::Stale)?;
+        (self.clients[index].id == *id)
+            .then_some(index)
             .ok_or(Error::Stale)
     }
     /// Whether the original CORE registration is bound to the local peer.
@@ -648,19 +599,18 @@ impl Engine {
         self.signing.retire(|_, _| false, self.last_monotonic);
         self.sender_ranges.retire_authority();
         self.jobs.retain(|job| {
-            let old_response = job.control && Validation::decode(&job.message).is_ok();
+            let old_response = job.traffic.is_control() && Validation::decode(&job.message).is_ok();
             if old_response {
-                self.buffered -= job.charge();
+                self.buffered_other -= job.charge();
                 self.remote_acks.remove_job(job.id);
-                self.dv_bridge.job_retired(job.id);
+                self.dv_bridge.job_retired(job);
             }
             !old_response
         });
-        while let Some(route) = self
-            .routes
-            .iter()
-            .find(|route| route.description.peer == peer)
-        {
+        loop {
+            let Some(route) = self.routes.for_peer(peer).next() else {
+                break;
+            };
             let owner = route.owner.clone();
             self.route_down(&owner, peer, route.description.id)?;
         }
@@ -691,9 +641,12 @@ impl Engine {
     }
     fn time_at(&mut self, times: Times) -> Result<(), Error> {
         self.validate_times(times)?;
+        self.commit_time(times);
+        Ok(())
+    }
+    fn commit_time(&mut self, times: Times) {
         self.last_monotonic = times.monotonic().0;
         self.monitor.invalidate();
-        Ok(())
     }
     /// Configure the finite original storage demand budget before first use.
     /// A host without a durable provider safely defers FLOW; no RAM fallback
@@ -721,7 +674,7 @@ impl Engine {
         self.sender_ranges
             .install(id, span, times, self.wire_monotime)?;
         self.time_at(times)?;
-        for peer in &mut self.peers {
+        for peer in self.peers.iter_mut() {
             if peer.flow_waiting_range {
                 peer.flow_next = peer.flow_next.min(times.monotonic().0);
                 peer.flow_waiting_range = false;
@@ -748,7 +701,10 @@ impl Engine {
         if self.output.len() >= self.limits.messages + self.limits.control_messages {
             return Err(Error::Capacity);
         }
-        self.output.push_back(Output::Frame { client, bytes });
+        self.output.push_back(Output::Frame {
+            client,
+            bytes: OwnedFrame::new(bytes).into(),
+        });
         Ok(())
     }
     fn output_room(&self, needed: usize) -> bool {
@@ -798,8 +754,8 @@ impl Engine {
         }
         if self
             .routes
-            .iter()
-            .any(|r| r.description.peer == request.peer && r.address == request.address)
+            .for_peer(request.peer)
+            .any(|r| r.address == request.address)
             || self
                 .address_creates
                 .iter()
@@ -823,6 +779,7 @@ impl Engine {
         let Some(serial) = self.address_create_serial.checked_add(1) else {
             return Ok(AddressAdmission::Declined(Error::Overflow));
         };
+        slots::reserve_vec(&mut self.address_creates, self.limits.control_messages)?;
         let wire = serial.to_be_bytes();
         let address = copy(request.address)?;
         let mut output = message(1206, 41 + address.len())?;
@@ -856,9 +813,7 @@ impl Engine {
     ) -> Result<Option<crate::application::Discovery>, Error> {
         let now = times.monotonic().0;
         self.time_at(times)?;
-        self.demands.next(now, |peer| {
-            self.peers.iter().any(|p| p.id == peer && p.connected)
-        })
+        self.demands.next(now)
     }
     /// Whether the original application connection/request is still live.
     #[must_use]
@@ -960,69 +915,34 @@ impl Engine {
         Ok(())
     }
     fn ensure_peer(&mut self, id: PeerId, now: u64) -> Result<usize, Error> {
+        let admission = self.reserve_peer(id)?;
+        Ok(self.peers.commit(admission, now))
+    }
+    fn reserve_peer(&mut self, id: PeerId) -> Result<peers::Admission, Error> {
         if id == self.identity {
             return Err(Error::Authentication);
         }
-        if let Some(i) = self.peers.iter().position(|p| p.id == id) {
-            return Ok(i);
-        }
-        if self.peers.len() == self.limits.peers {
-            return Err(Error::Capacity);
-        }
-        let mut received = VecDeque::new();
-        received
-            .try_reserve_exact(self.limits.messages)
-            .map_err(|_| Error::Capacity)?;
-        let mut fragment_acks = VecDeque::new();
-        fragment_acks
-            .try_reserve_exact(64)
-            .map_err(|_| Error::Capacity)?;
-        self.peers.push(Peer {
-            id,
-            connected: false,
-            liveness_expired: false,
-            remote_sequence: None,
-            remote_time: 0,
-            remote_burst_rtt: u64::MAX,
-            outbound_window: p2p::DEFAULT_WINDOW,
-            outbound_used: 0,
-            inbound_used: 0,
-            inbound_released: 0,
-            loss_anchor_sent: 0,
-            loss_anchor_released: 0,
-            ack_counter: 0,
-            fragment_acks,
-            flow_sequence: 0,
-            flow_time: 0,
-            monitor_last_flow: 0,
-            monitor_incoming_window: 0,
-            flow_next: now,
-            flow_waiting_range: false,
-            flow_dirty: true,
-            last_inbound: now,
-            rtt: 0,
-            core_window: 4,
-            received,
-        });
-        Ok(self.peers.len() - 1)
+        self.peers.reserve(id, self.limits.peers)
     }
     fn backchannel_drop(&mut self, reason: Error) {
         self.backchannel_dropped = self.backchannel_dropped.saturating_add(1);
         self.last_backchannel_drop = Some(reason);
     }
+    fn buffered_bytes(&self) -> usize {
+        self.buffered_other + self.assemblies.bytes()
+    }
     fn control_room(&self, bytes: usize) -> bool {
         self.jobs.len() < self.limits.messages + self.limits.control_messages
             && bytes
-                <= (self.limits.bytes + self.limits.control_bytes).saturating_sub(self.buffered)
+                <= (self.limits.bytes + self.limits.control_bytes)
+                    .saturating_sub(self.buffered_bytes())
     }
-    fn control_route_fits(&self, peer: PeerId, bytes: usize) -> bool {
-        self.routes.iter().any(|q| {
-            q.description.peer == peer
-                && bytes <= (q.description.mtu as usize).min(communicator::MAX_INCOMING_MESSAGE_LEN)
-        }) || self
-            .dv_bridge
-            .virtual_path(peer, self.last_monotonic)
-            .is_some_and(|(_, mtu)| bytes <= mtu)
+    fn control_route_fits(&self, peer: &Peer, bytes: usize) -> bool {
+        peer.virtual_mtu(self.last_monotonic)
+            .is_some_and(|mtu| bytes <= mtu.inner())
+            || self.routes.for_peer(peer.id()).any(|q| {
+                bytes <= (q.description.mtu as usize).min(communicator::MAX_INCOMING_MESSAGE_LEN)
+            })
     }
     fn enqueue(
         &mut self,
@@ -1030,8 +950,22 @@ impl Engine {
         peer: PeerId,
         input: &[u8],
         core: Option<ClientId>,
-        control: bool,
+        traffic: Traffic,
     ) -> Result<(), Error> {
+        let slot = self.peers.position(peer).ok_or(Error::Stale)?;
+        let job = self.prepare_job(route, slot, input.into(), core, traffic)?;
+        self.commit_job(job);
+        Ok(())
+    }
+    fn prepare_job(
+        &mut self,
+        route: Option<u64>,
+        peer_slot: usize,
+        input: FrameInput<'_>,
+        core: Option<ClientId>,
+        traffic: Traffic,
+    ) -> Result<Job, Error> {
+        let control = traffic.is_control();
         let extra_messages = if control {
             self.limits.control_messages
         } else {
@@ -1042,13 +976,10 @@ impl Engine {
         } else {
             0
         };
-        if self.jobs.len() >= self.limits.messages + extra_messages
-            || self
-                .buffered
-                .checked_add(input.len())
-                .ok_or(Error::Overflow)?
-                > self.limits.bytes + extra_bytes
-        {
+        let room = (self.limits.bytes + extra_bytes)
+            .checked_sub(self.buffered_bytes())
+            .ok_or(Error::Capacity)?;
+        if self.jobs.len() >= self.limits.messages + extra_messages || input.bytes().len() > room {
             return Err(Error::Capacity);
         }
         let job_id = self.job_serial.checked_add(1).ok_or(Error::Overflow)?;
@@ -1060,10 +991,11 @@ impl Engine {
                 .filter(|n| *n != u64::MAX)
                 .ok_or(Error::Overflow)?
         };
-        let message = copy(input)?;
-        self.buffered += message.len();
-        self.job_serial = job_id;
-        self.jobs.push_back(Job {
+        self.jobs.reserve(
+            self.limits.messages + extra_messages,
+            core.is_some() && !traffic.bypasses_flow(),
+        )?;
+        Ok(Job {
             id: job_id,
             preferences: 0,
             coverage: None,
@@ -1071,14 +1003,37 @@ impl Engine {
             expires,
             deferred: None,
             route,
-            peer,
-            message: Zeroizing::new(message),
+            peer_slot,
+            // Only an admitted original may detach the native receive allocation.
+            message: Payload::retain(input, room)?,
             fragment: None,
             origin: core.clone(),
             core,
-            control,
-        });
-        Ok(())
+            traffic,
+        })
+    }
+    fn commit_job(&mut self, job: Job) {
+        self.job_serial = job.id;
+        self.buffered_other += job.charge();
+        self.jobs.push(job);
+    }
+    fn reserve_held(&mut self, peer: PeerId, bytes: usize) -> Result<(), Error> {
+        if self.held.len() == self.limits.messages
+            || bytes > self.limits.bytes.saturating_sub(self.buffered_bytes())
+            || self
+                .held
+                .iter()
+                .filter(|h| h.peer == peer)
+                .nth(HELD_PER_PEER - 1)
+                .is_some()
+        {
+            return Err(Error::Capacity);
+        }
+        slots::reserve_deque(&mut self.held, self.limits.messages)
+    }
+    fn commit_held(&mut self, held: Held) {
+        self.buffered_other += held.message.len();
+        self.held.push_back(held);
     }
     fn ack(&mut self, owner: ClientId, peer: PeerId, id: [u8; 8]) -> Result<(), Error> {
         let mut out = message(1203, 48)?;
@@ -1111,6 +1066,25 @@ impl Engine {
         signer: &mut impl Signer,
         entropy: &mut impl Entropy,
     ) -> Result<ReceiveOutcome, Error> {
+        self.receive_from_at(id, input.into(), times, signer, entropy)
+    }
+    /// Process complete IPC input whose backing storage may transfer on admission.
+    /// A CORE SEND with matching headroom can move into the TX queue. Direct
+    /// communicator payloads, including reliable inner messages, can transfer
+    /// through receive staging to CORE after admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns framing, role, time or resource errors. Pumping the queue can
+    /// separately report a deferral or error after the input is already admitted.
+    pub fn receive_from_at(
+        &mut self,
+        id: &ClientId,
+        input: FrameInput<'_>,
+        times: Times,
+        signer: &mut impl Signer,
+        entropy: &mut impl Entropy,
+    ) -> Result<ReceiveOutcome, Error> {
         self.receive_inner(id, input, times, signer, entropy, ReceiveMode::Domain(None))
     }
     /// Process one original communicator input which can depend on this DV
@@ -1124,20 +1098,21 @@ impl Engine {
         entropy: &mut impl Entropy,
     ) -> Result<ReceiveOutcome, Error> {
         self.check_native_input(&input, times)?;
+        let original = input.origin();
         self.receive_inner(
             input.owner,
-            input.bytes,
+            input.frame,
             times,
             signer,
             entropy,
-            ReceiveMode::Domain(Some(input)),
+            ReceiveMode::Domain(Some(original)),
         )
     }
-    fn check_native_input(
+    fn check_native_input<'a>(
         &self,
-        input: &dv_bridge::NativeInput<'_>,
+        input: &'a dv_bridge::NativeInput<'_>,
         times: Times,
-    ) -> Result<(), Error> {
+    ) -> Result<communicator::Request<'a>, Error> {
         self.validate_times(times)?;
         self.dv_check_source(input.source)?;
         if input.until.0 == u64::MAX
@@ -1147,13 +1122,14 @@ impl Engine {
         {
             return Err(Error::Deadline);
         }
+        let request = communicator::Request::decode(input.frame.bytes())?;
         let communicator::Request::Incoming {
             flow_control,
             flow_id,
             peer,
             message,
             ..
-        } = communicator::Request::decode(input.bytes)?
+        } = request
         else {
             return Err(Error::Unsupported);
         };
@@ -1165,17 +1141,18 @@ impl Engine {
         if flow_control && self.dv_flow_in_use(input.owner, peer, flow_id) {
             return Err(Error::Conflict);
         }
-        Ok(())
+        Ok(request)
     }
     fn receive_inner(
         &mut self,
         id: &ClientId,
-        input: &[u8],
+        frame: FrameInput<'_>,
         times: Times,
         signer: &mut impl Signer,
         entropy: &mut impl Entropy,
         mode: ReceiveMode<'_>,
     ) -> Result<ReceiveOutcome, Error> {
+        let input = frame.bytes();
         let native = mode.native();
         let now = times.monotonic().0;
         // Preserve clock-error preflight without letting rejected ownership or
@@ -1214,24 +1191,32 @@ impl Engine {
                     self.clients[client].role = Role::Core;
                     self.clients[client].payload = start.options & 2 != 0;
                     for i in 0..self.peers.len() {
-                        if self.peers[i].connected {
-                            self.core_frame(id.clone(), CoreResponse::Connected(self.peers[i].id))?;
+                        if self.peers[i].is_connected() {
+                            self.core_frame(
+                                id.clone(),
+                                CoreResponse::Connected(self.peers[i].id()),
+                            )?;
                         }
                     }
                 }
-                CoreRequest::Send {
-                    peer,
-                    message,
-                    priority,
-                } => {
+                CoreRequest::Send { peer, priority, .. } => {
                     if self.clients[client].role != Role::Core {
                         return Err(Error::PermissionDenied);
                     }
-                    if self.peers.iter().any(|p| p.id == peer && p.connected) {
-                        self.enqueue(None, peer, message, Some(id.clone()), false)?;
-                        if let Some(job) = self.jobs.back_mut() {
-                            job.preferences = priority;
-                        }
+                    if let Some(slot) = self.peers.position(peer)
+                        && self.peers[slot].is_connected()
+                    {
+                        let mut frame = frame;
+                        frame.skip_prefix(gnunet_client::transport::SEND_PREFIX_LEN)?;
+                        let mut job = self.prepare_job(
+                            None,
+                            slot,
+                            frame,
+                            Some(id.clone()),
+                            Traffic::Payload,
+                        )?;
+                        job.preferences = priority;
+                        self.commit_job(job);
                     } else {
                         self.core_frame(id.clone(), CoreResponse::SendCredit(peer))?;
                     }
@@ -1240,45 +1225,13 @@ impl Engine {
                     if self.clients[client].role != Role::Core {
                         return Err(Error::PermissionDenied);
                     }
-                    if let Some(p) = self.peers.iter().position(|p| p.id == peer) {
-                        // RECV_OK is an aggregate window delta on this physical
-                        // CORE MQ, not an operation-id or a delivery proof. A late
-                        // delta for a lost/unconfirmed link is explicitly ignored.
-                        if self.peers[p].connected {
-                            self.peers[p].core_window = self.peers[p]
-                                .core_window
-                                .checked_add(i64::from(increase))
-                                .ok_or(Error::Overflow)?;
-                            let available = self.peers[p]
-                                .received
-                                .iter()
-                                .filter(|r| r.capacity_users.contains(id))
-                                .count();
-                            let release = available
-                                .min(usize::try_from(increase).map_err(|_| Error::Overflow)?);
-                            for _ in 0..release {
-                                let r = self.peers[p]
-                                    .received
-                                    .iter()
-                                    .position(|r| r.capacity_users.contains(id))
-                                    .ok_or(Error::Stale)?;
-                                self.peers[p].received[r].capacity_users.retain(|c| c != id);
-                                if self.peers[p].received[r].capacity_users.is_empty() {
-                                    let receipt =
-                                        self.peers[p].received.remove(r).ok_or(Error::Stale)?;
-                                    self.peers[p].inbound_released = self.peers[p]
-                                        .inbound_released
-                                        .checked_add(receipt.size as u64)
-                                        .ok_or(Error::Overflow)?;
-                                    self.buffered -= receipt.size;
-                                    if let Some((owner, token)) = receipt.ack {
-                                        self.ack(owner, peer, token)?;
-                                    }
-                                }
-                            }
-                            self.peers[p].flow_dirty = true;
-                            self.release_callbacks(p)?;
-                        }
+                    // A late aggregate delta for a lost link releases no debt.
+                    if let Some(p) = self
+                        .peers
+                        .position(peer)
+                        .filter(|&p| self.peers[p].is_connected())
+                    {
+                        self.grant_receive_window(p, id, increase)?;
                     }
                 }
             }
@@ -1297,7 +1250,11 @@ impl Engine {
                 if cancel {
                     self.demands.cancel(id, preference.peer)?;
                 } else if preference.peer != self.identity {
-                    self.demands.add(id.clone(), preference, now)?;
+                    let connected = self
+                        .peers
+                        .find(preference.peer)
+                        .is_some_and(Peer::is_connected);
+                    self.demands.add(id, preference, now, connected)?;
                 }
             }
             if self.clients[client].role == Role::Unregistered {
@@ -1332,70 +1289,67 @@ impl Engine {
                             return Err(Error::Unsupported);
                         }
                         if self.routes.len() == self.limits.queues
-                            || self.routes.iter().any(|q| {
-                                q.owner == *id
-                                    && q.description.peer == queue.peer
-                                    && q.description.id == queue.id
-                            })
+                            || self.routes.queue_index(id, queue.peer, queue.id).is_some()
                         {
                             return Err(Error::Capacity);
                         }
-                        self.ensure_peer(queue.peer, now)?;
+                        let peer_admission = self.reserve_peer(queue.peer)?;
+                        self.routes.reserve(self.limits.queues)?;
                         let mut nonce = [0; 32];
                         entropy.fill(&mut nonce)?;
-                        self.route_serial =
-                            self.route_serial.checked_add(1).ok_or(Error::Overflow)?;
-                        let route = self.route_serial;
+                        let route = self.route_serial.checked_add(1).ok_or(Error::Overflow)?;
                         let route_index = self.routes.len();
                         let inherited = self
                             .routes
-                            .iter()
-                            .filter(|q| q.description.peer == queue.peer && q.valid_until > now)
-                            .map(|q| q.valid_until)
+                            .for_peer(queue.peer)
+                            .map(Route::valid_until)
+                            .filter(|&until| until > now)
                             .max()
                             .unwrap_or(0);
-                        self.routes.push(Route {
-                            owner: id.clone(),
-                            description: queue,
-                            address: copy(address)?,
-                            serial: route,
+                        let native_address = copy(address)?;
+                        let challenge = if queue.mtu >= 48 && queue.length > 0 {
+                            Some(self.prepare_job(
+                                Some(route),
+                                peer_admission.slot(),
+                                Challenge { nonce, origin: now }.encode().as_slice().into(),
+                                None,
+                                Traffic::Control,
+                            )?)
+                        } else {
+                            None
+                        };
+                        // SETUP owns its peer, route and original challenge
+                        // only after every required slot and frame is ready.
+                        let _slot = self.peers.commit(peer_admission, now);
+                        self.route_serial = route;
+                        self.routes.push(Route::new(
+                            id.clone(),
+                            queue,
+                            native_address,
+                            route,
                             nonce,
-                            challenge_pending: true,
-                            challenge_first: now,
-                            challenge_last: now,
-                            challenge_next: now.saturating_add(RETRY),
-                            challenge_not_before: 0,
-                            valid_until: inherited,
-                            monitor_last_validation: 0,
-                            monitor_valid_until: 0,
-                            monitor_next_validation: monitor::next_absolute(times, RETRY),
-                            monitor_rtt: None,
-                            inflight: 0,
-                            available: queue.length,
-                            unlimited: queue.length == u64::MAX,
-                        });
+                            times,
+                            inherited,
+                        ));
                         if let Some(i) = self.address_creates.iter().position(|r| {
                             r.owner == *id && r.peer == queue.peer && r.address == address
                         }) {
                             self.remove_address_create(i);
                         }
-                        if queue.mtu >= 48 && queue.length > 0 {
-                            self.enqueue_challenge(route_index, times)?;
+                        if let Some(job) = challenge {
+                            self.commit_job(job);
+                            self.note_queued_challenge(route_index, times);
                         }
                     }
                     communicator::Request::QueueUpdate(queue) => {
                         if queue.mtu <= 32 {
                             return Err(Error::Unsupported);
                         }
-                        let q = self
+                        let index = self
                             .routes
-                            .iter_mut()
-                            .find(|q| {
-                                q.owner == *id
-                                    && q.description.peer == queue.peer
-                                    && q.description.id == queue.id
-                            })
+                            .queue_index(id, queue.peer, queue.id)
                             .ok_or(Error::Stale)?;
+                        let q = &mut self.routes[index];
                         let (available, unlimited) = if queue.length == u64::MAX {
                             (u64::MAX, true)
                         } else {
@@ -1411,18 +1365,22 @@ impl Engine {
                         };
                         let previously_usable =
                             q.description.mtu >= 48 && (q.unlimited || q.available > 0);
-                        q.description = queue;
+                        q.description = Queue {
+                            peer: q.description.peer,
+                            id: q.description.id,
+                            ..queue
+                        };
                         q.available = available;
                         q.unlimited = unlimited;
                         if !previously_usable
                             && queue.mtu >= 48
                             && queue.length > 0
-                            && q.valid_until <= now
+                            && q.valid_until() <= now
                         {
                             // Packet credit recovery does not invalidate an
                             // already checked address or advance its renewal.
                             q.schedule_challenge(times, now);
-                            if q.valid_until == 0
+                            if q.valid_until() == 0
                                 && now.saturating_sub(q.challenge_first) > UNCONFIRMED
                             {
                                 q.challenge_pending = false;
@@ -1439,212 +1397,56 @@ impl Engine {
                         flow_id,
                         validity,
                         peer,
-                        message,
                         ..
-                    } => {
-                        let mut reassembled = None;
-                        let timing = PacketTiming {
+                    } => self.receive_incoming(
+                        id,
+                        IncomingPacket {
+                            peer,
                             validity,
-                            native_expiry: native.map(|original| crate::fragment::Expiry {
-                                mono: original.until.0,
-                                absolute: Some(original.absolute_until),
-                            }),
-                        };
-                        let mut expiry = crate::fragment::Expiry::monotonic(
-                            now.checked_add(crate::fragment::EXPIRY)
-                                .ok_or(Error::Overflow)?,
-                        );
-                        if let Some(original) = timing.native_expiry {
-                            expiry = expiry.tighten(original);
-                        }
-                        let mut diverted = false;
-                        let result = match self.network(id, peer, message, timing, times, signer) {
-                            Ok(NetworkStep::LocalFailure(error)) => return Err(error),
-                            Ok(NetworkStep::Processed(hold)) => Ok(hold),
-                            Ok(NetworkStep::Diverted) => {
-                                diverted = true;
-                                Ok(false)
-                            }
-                            Ok(NetworkStep::OwnedMessage(body, original_expiry)) => {
-                                expiry = expiry.tighten(original_expiry);
-                                reassembled = Some(body);
-                                // The assembly has left the table before an
-                                // inner handler can change link state. Its
-                                // exact owned body remains alive for dispatch.
-                                match self.network(
-                                    id,
-                                    peer,
-                                    reassembled.as_deref().ok_or(Error::Stale)?,
-                                    timing,
-                                    times,
-                                    signer,
-                                ) {
-                                    Ok(NetworkStep::LocalFailure(error)) => return Err(error),
-                                    Ok(NetworkStep::Processed(hold)) => Ok(hold),
-                                    Ok(NetworkStep::OwnedMessage(_, _)) => Err(Error::Malformed),
-                                    Ok(NetworkStep::Diverted) => {
-                                        diverted = true;
-                                        Ok(false)
-                                    }
-                                    Err(error) => Err(error),
-                                }
-                            }
-                            Err(error) => Err(error),
-                        };
-                        let retained = reassembled.as_deref().map_or(message, |b| b.as_slice());
-                        match result {
-                            Ok(hold) => {
-                                if diverted {
-                                    let source = match &native {
-                                        Some(original) => original.source.clone(),
-                                        None => {
-                                            self.dv_current_source().ok_or(Error::Stale)?.clone()
-                                        }
-                                    };
-                                    // Explicit native inputs cannot migrate to
-                                    // a different Actor/source during dispatch.
-                                    self.dv_check_source(&source)?;
-                                    let held = Held {
-                                        dv: Some(dv_bridge::HeldSource {
-                                            source,
-                                            until: expiry.mono,
-                                            absolute_until: expiry.absolute,
-                                        }),
-                                        owner: id.clone(),
-                                        peer,
-                                        message: match reassembled.take() {
-                                            Some(body) => body,
-                                            None => Zeroizing::new(copy(message)?),
-                                        },
-                                        token: flow_control.then_some(flow_id),
-                                    };
-                                    if let Err(refused) = self.dv_stage_inbox(held) {
-                                        let held = refused.value;
-                                        if matches!(
-                                            refused.reason,
-                                            Error::WouldBlock | Error::NotReady
-                                        ) && self.held.len() < self.limits.messages
-                                            && self.held.iter().filter(|h| h.peer == peer).count()
-                                                < 16
-                                            && self
-                                                .buffered
-                                                .checked_add(held.message.len())
-                                                .is_some_and(|n| n <= self.limits.bytes)
-                                        {
-                                            self.buffered += held.message.len();
-                                            self.held.push_back(held);
-                                        } else {
-                                            self.dropped = self.dropped.saturating_add(1);
-                                            if let Some(token) = held.token {
-                                                self.ack(held.owner, held.peer, token)?;
-                                            }
-                                        }
-                                    }
-                                } else if flow_control && hold {
-                                    let p = self
-                                        .peers
-                                        .iter_mut()
-                                        .find(|p| p.id == peer)
-                                        .ok_or(Error::Stale)?;
-                                    let last = p.received.back_mut().ok_or(Error::Stale)?;
-                                    last.ack = Some((id.clone(), flow_id));
-                                } else if flow_control {
-                                    self.ack(id.clone(), peer, flow_id)?;
-                                }
-                            }
-                            Err(Error::WouldBlock | Error::NotReady) => {
-                                let unconfirmed = result == Err(Error::NotReady);
-                                let per_peer = self.held.iter().filter(|h| h.peer == peer).count();
-                                if per_peer >= 16
-                                    || self.held.len() == self.limits.messages
-                                    || self
-                                        .buffered
-                                        .checked_add(retained.len())
-                                        .ok_or(Error::Overflow)?
-                                        > self.limits.bytes
-                                {
-                                    self.dropped = self.dropped.saturating_add(1);
-                                    if flow_control {
-                                        self.ack(id.clone(), peer, flow_id)?;
-                                    }
-                                } else {
-                                    self.held.push_back(Held {
-                                        dv: None,
-                                        owner: id.clone(),
-                                        peer,
-                                        message: match reassembled.take() {
-                                            Some(body) => body,
-                                            None => Zeroizing::new(copy(message)?),
-                                        },
-                                        token: (flow_control && !unconfirmed).then_some(flow_id),
-                                    });
-                                    self.buffered +=
-                                        self.held.back().ok_or(Error::Stale)?.message.len();
-                                    if flow_control && unconfirmed {
-                                        self.ack(id.clone(), peer, flow_id)?;
-                                    }
-                                }
-                            }
-                            Err(Error::Capacity) => return Err(Error::Capacity),
-                            Err(reason) => {
-                                self.dropped = self.dropped.saturating_add(1);
-                                self.last_remote_drop = Some(RemoteDrop {
-                                    peer,
-                                    message_type: Frame::decode(retained)
-                                        .map(|f| f.header().message_type().value())
-                                        .unwrap_or(0),
-                                    reason,
-                                });
-                                if flow_control {
-                                    self.ack(id.clone(), peer, flow_id)?;
-                                }
-                            }
-                        }
-                    }
+                            token: flow_control.then_some(flow_id),
+                        },
+                        frame,
+                        native,
+                        times,
+                        signer,
+                    )?,
                     communicator::Request::Sent {
                         message_id,
                         queue,
                         peer,
                         status,
                     } => {
+                        let original = self.callbacks.lookup(message_id);
+                        if original
+                            .as_ref()
+                            .is_some_and(|a| !a.key().matches_queue(&self.peers, id, peer, queue))
+                        {
+                            // A known MID belongs to a different original
+                            // owner/peer/queue; it has no authority here.
+                            return Err(Error::Stale);
+                        }
+                        // A DV send can still own a late callback after the
+                        // ordinary attempt history has been evicted.
                         self.dv_bridge.sent(id, peer, queue, message_id, status);
-                        let original = |a: &Attempt| {
-                            a.owner == *id
-                                && a.peer == peer
-                                && a.queue == queue
-                                && a.message_id == message_id
-                        };
-                        if let Some(i) = self.attempts.iter().position(original) {
-                            let attempt = self.attempts.remove(i);
-                            if let Some(record) = attempt.remote_record {
-                                self.remote_acks.local_done(record, attempt.message_id);
-                            }
-                            if !attempt.retired {
-                                if let Some(q) =
-                                    self.routes.iter_mut().find(|q| q.serial == attempt.route)
-                                {
-                                    q.inflight =
-                                        q.inflight.checked_sub(1).ok_or(Error::Overflow)?;
+                        if let Some(original) = original {
+                            if let LocatedAttempt::Active(i, _) = original {
+                                // The physical callback has been consumed even
+                                // if later route cleanup reports an error.
+                                let attempt = self.callbacks.complete(i)?;
+                                if let Some(record) = attempt.remote_record {
+                                    self.remote_acks.local_done(record, attempt.message_id);
                                 }
-                                if status != 1 {
-                                    self.route_down(id, peer, queue)?;
+                                if !attempt.retired {
+                                    if let Some(q) = self.routes.by_serial_mut(attempt.route) {
+                                        q.inflight =
+                                            q.inflight.checked_sub(1).ok_or(Error::Overflow)?;
+                                    }
+                                    if status != 1 {
+                                        self.route_down(id, peer, queue)?;
+                                    }
                                 }
                             }
-                            if self.completed.len() == self.limits.messages {
-                                self.completed.pop_front();
-                            }
-                            self.completed.push_back(attempt);
-                        } else if !self.completed.iter().any(original) {
-                            if self
-                                .attempts
-                                .iter()
-                                .chain(self.completed.iter())
-                                .any(|a| a.message_id == message_id)
-                            {
-                                // A known MID belongs to a different original
-                                // owner/peer/queue; it has no authority here.
-                                return Err(Error::Stale);
-                            }
+                        } else {
                             // A delayed callback may outlive its bounded
                             // tombstone or old physical owner. Unknown IDs do
                             // not mutate a replacement or close a shared MQ.
@@ -1664,7 +1466,11 @@ impl Engine {
                             .ok_or(Error::Overflow)?;
                         // The official backchannel is best effort. No route or
                         // no fitting direct control route creates no pending job.
-                        if !self.control_route_fits(peer, size) {
+                        if !self
+                            .peers
+                            .find(peer)
+                            .is_some_and(|p| self.control_route_fits(p, size))
+                        {
                             self.backchannel_drop(Error::NotReady);
                         } else if !self.control_room(size) {
                             self.backchannel_drop(Error::Capacity);
@@ -1675,7 +1481,7 @@ impl Engine {
                                 communicator: target,
                             }
                             .encode(&mut out)?;
-                            self.enqueue(None, peer, &out, None, true)?;
+                            self.enqueue(None, peer, &out, None, Traffic::Control)?;
                         }
                     }
                     communicator::Request::Created {
@@ -1747,46 +1553,68 @@ impl Engine {
         &mut self,
         owner: &ClientId,
         peer: PeerId,
-        input: &[u8],
+        input: &mut FrameInput<'_>,
         timing: PacketTiming,
         times: Times,
         signer: &mut impl Signer,
     ) -> Result<NetworkStep, Error> {
-        if !self
-            .routes
-            .iter()
-            .any(|q| q.owner == *owner && q.description.peer == peer)
-        {
+        if !self.routes.for_peer(peer).any(|q| q.owner == *owner) {
             return Err(Error::Authentication);
         }
-        self.network_peer(Some(owner), peer, input, timing, times, signer)
+        self.network_peer_from(
+            PacketOrigin::Communicator(owner),
+            peer,
+            input,
+            timing,
+            times,
+            signer,
+        )
     }
-    fn network_peer(
+    fn network_box(
         &mut self,
-        owner: Option<&ClientId>,
         peer: PeerId,
-        input: &[u8],
+        input: &mut FrameInput<'_>,
+        times: Times,
+        signer: &mut impl Signer,
+    ) -> Result<NetworkStep, Error> {
+        self.network_peer_from(
+            PacketOrigin::AuthenticatedBox,
+            peer,
+            input,
+            PacketTiming::unbound(0),
+            times,
+            signer,
+        )
+    }
+    fn network_peer_from(
+        &mut self,
+        origin: PacketOrigin<'_>,
+        peer: PeerId,
+        frame: &mut FrameInput<'_>,
         timing: PacketTiming,
         times: Times,
         signer: &mut impl Signer,
     ) -> Result<NetworkStep, Error> {
+        let input = frame.bytes();
         let now = times.monotonic().0;
         let p = self.ensure_peer(peer, now)?;
         self.peers[p].last_inbound = now;
         self.peers[p].liveness_expired = false;
         match Frame::decode(input)?.header().message_type().value() {
             1303 => {
-                let owner = owner.ok_or(Error::Unsupported)?;
+                let PacketOrigin::Communicator(owner) = origin else {
+                    return Err(Error::Unsupported);
+                };
                 let challenge = Challenge::decode(input)?;
-                if !self.control_route_fits(peer, 120) || !self.control_room(120) {
+                if !self.control_route_fits(&self.peers[p], 120) || !self.control_room(120) {
                     return Ok(NetworkStep::Processed(false));
                 }
                 let lifetime = timing.validity.min(p2p::MAX_VALIDITY);
                 if signer.validation_mode() == crate::signing::ValidationMode::Deferred {
                     let route = self
                         .routes
-                        .iter()
-                        .find(|q| q.owner == *owner && q.description.peer == peer)
+                        .for_peer(peer)
+                        .find(|q| q.owner == *owner)
                         .ok_or(Error::Stale)?
                         .serial;
                     self.signing.stage(crate::signing::Context {
@@ -1814,7 +1642,7 @@ impl Engine {
                     }
                     .encode(),
                     None,
-                    true,
+                    Traffic::Control,
                 )?;
             }
             1304 => {
@@ -1825,10 +1653,10 @@ impl Engine {
                 response.verify(peer.0)?;
                 let q = self
                     .routes
-                    .iter()
-                    .position(|q| {
-                        q.description.peer == peer
-                            && q.challenge_pending
+                    .peer_indices(peer)
+                    .find(|&index| {
+                        let q = &self.routes[index];
+                        q.challenge_pending
                             && q.nonce == response.nonce
                             && q.challenge_first <= response.origin
                             && response.origin <= q.challenge_last
@@ -1858,7 +1686,7 @@ impl Engine {
                     address: copy(&self.routes[q].address)?,
                     until: cache_until.as_micros(),
                 });
-                self.routes[q].valid_until = until;
+                self.routes.set_valid_until(q, until);
                 self.routes[q].monitor_last_validation = times.absolute().as_micros();
                 self.routes[q].monitor_valid_until =
                     cache_until.as_micros() - cache_lifetime + lifetime;
@@ -1867,8 +1695,7 @@ impl Engine {
                 self.routes[q].challenge_pending = false;
                 self.peers[p].rtt = now.saturating_sub(response.origin);
                 self.validations = self.validations.saturating_add(1);
-                if !self.peers[p].connected {
-                    self.peers[p].connected = true;
+                if self.set_peer_connected(p, true) {
                     self.notify(peer, true)?;
                 }
                 self.peers[p].flow_dirty = true;
@@ -1932,14 +1759,14 @@ impl Engine {
                         out[40..].copy_from_slice(envelope.message);
                         self.output.push_back(Output::Frame {
                             client: target,
-                            bytes: out,
+                            bytes: OwnedFrame::new(out).into(),
                         });
                     }
                 } else {
                     self.backchannel_drop(Error::NotFound);
                 }
             }
-            1214 => return self.fragment(p, peer, input, times, timing.native_expiry),
+            1214 => return self.fragment(p, input, times, timing.native_expiry),
             1216 => {
                 let boxed = p2p::Reliable::decode(input)?;
                 let inner = Frame::decode(boxed.message)?
@@ -1949,33 +1776,29 @@ impl Engine {
                 if matches!(inner, 1214 | 1216) {
                     return Err(Error::Unsupported);
                 }
-                let body = Zeroizing::new(copy(boxed.message)?);
+                let uuid = boxed.uuid;
+                let expiry = Expiry::monotonic(
+                    now.checked_add(crate::fragment::EXPIRY)
+                        .ok_or(Error::Overflow)?,
+                );
+                frame.skip_prefix(p2p::RELIABLE_HEADER_LEN)?;
                 // Countdown is an upper bound, and the protocol permits an
                 // earlier ACK. Keep the bounded immediate batching policy.
-                if self.peers[p].fragment_acks.len() == 64 {
-                    self.peers[p].fragment_acks.pop_front();
-                }
-                self.peers[p].fragment_acks.push_back(PendingAck {
-                    id: boxed.uuid,
-                    received: now,
+                self.peers[p].fragment_acks.record(uuid, now);
+                return Ok(NetworkStep::Decapsulated {
+                    inner: InnerMessage::Suffix,
+                    expiry,
                 });
-                return Ok(NetworkStep::OwnedMessage(
-                    body,
-                    crate::fragment::Expiry::monotonic(
-                        now.checked_add(crate::fragment::EXPIRY)
-                            .ok_or(Error::Overflow)?,
-                    ),
-                ));
             }
             1217 => {
                 for (delay, uuid) in p2p::acknowledgements(input)? {
-                    let Some(ack) = self.remote_acks.acknowledged(peer, uuid, delay, now) else {
+                    let Some(ack) = self.remote_acks.acknowledged(p, uuid, delay, now) else {
                         continue;
                     };
                     if let Some(job) = self
                         .jobs
                         .iter_mut()
-                        .find(|j| j.id == ack.job && j.peer == peer)
+                        .find(|j| j.id == ack.job && j.peer_slot == p)
                         && let Some(coverage) = job.coverage.as_mut()
                     {
                         coverage.mark(ack.span);
@@ -1989,181 +1812,46 @@ impl Engine {
             // These active network families remain explicit required branches;
             // refusing them never converts a control envelope into CORE plaintext.
             1218 | 1219 => {
-                if owner.is_some() && self.dv_accepting() {
+                if matches!(origin, PacketOrigin::Communicator(_)) && self.dv_accepting() {
                     return Ok(NetworkStep::Diverted);
                 }
                 return Err(Error::Unsupported);
             }
-            _ => return self.deliver(p, peer, input).map(NetworkStep::Processed),
+            _ => return self.deliver(p, peer, frame).map(NetworkStep::Processed),
         }
         Ok(NetworkStep::Processed(false))
-    }
-    fn deliver(&mut self, p: usize, peer: PeerId, input: &[u8]) -> Result<bool, Error> {
-        if input.len() > 65535 - 36 {
-            return Err(Error::TooLarge);
-        }
-        // Apply this at the final payload boundary, including bodies completed
-        // by reliability/reassembly. Authenticated control traffic may precede
-        // a usable reverse route, but cannot make CORE payloads bypass it.
-        if !self.peers[p].connected || !self.payload_route_live(peer, self.last_monotonic) {
-            return Err(Error::NotReady);
-        }
-        let new_used = self.peers[p]
-            .inbound_used
-            .checked_add(input.len() as u64)
-            .ok_or(Error::Overflow)?;
-        // Admit no payload whose eventual real release could overflow a grant
-        // previously anchored by an untrusted peer report.
-        self.window_after_release(p, new_used)?;
-        let receivers = self
-            .clients
-            .iter()
-            .filter(|c| c.role == Role::Core && c.payload)
-            .count();
-        if receivers == 0 {
-            let released = self.peers[p]
-                .inbound_released
-                .checked_add(input.len() as u64)
-                .ok_or(Error::Overflow)?;
-            self.window_after_release(p, released)?;
-            self.peers[p].inbound_used = new_used;
-            self.peers[p].inbound_released = released;
-            self.peers[p].flow_dirty = true;
-            return Ok(false);
-        }
-        if self.peers[p].core_window <= 0 {
-            return Err(Error::WouldBlock);
-        }
-        // A later cumulative grant may be lower than one that authorized
-        // already-in-flight data. Check actual retained resources, as C does,
-        // rather than revoking that original wire authorization here.
-        if self.peers[p].received.len() == self.limits.messages
-            || self
-                .buffered
-                .checked_add(input.len())
-                .ok_or(Error::Overflow)?
-                > self.limits.bytes
-        {
-            return Err(Error::TooLarge);
-        }
-        let next_window = self.peers[p]
-            .core_window
-            .checked_sub(i64::try_from(receivers).map_err(|_| Error::Overflow)?)
-            .ok_or(Error::Overflow)?;
-        if self
-            .output
-            .len()
-            .checked_add(receivers)
-            .ok_or(Error::Overflow)?
-            > self.limits.messages + self.limits.control_messages
-        {
-            return Err(Error::WouldBlock);
-        }
-        // Prepare the complete fanout and its original capacity users before
-        // publishing any copy or debit. A queue/allocator refusal cannot leave
-        // a partial recipient set without the corresponding release receipt.
-        let mut prepared = Vec::new();
-        prepared
-            .try_reserve_exact(receivers)
-            .map_err(|_| Error::Capacity)?;
-        let mut capacity_users = Vec::new();
-        capacity_users
-            .try_reserve_exact(receivers)
-            .map_err(|_| Error::Capacity)?;
-        self.output
-            .try_reserve(receivers)
-            .map_err(|_| Error::Capacity)?;
-        self.peers[p]
-            .received
-            .try_reserve(1)
-            .map_err(|_| Error::Capacity)?;
-        for client in self
-            .clients
-            .iter()
-            .filter(|c| c.role == Role::Core && c.payload)
-        {
-            let mut bytes = message(365, 36 + input.len())?;
-            CoreResponse::Received {
-                peer,
-                message: input,
-            }
-            .encode(&mut bytes)?;
-            capacity_users.push(client.id.clone());
-            prepared.push(Output::Frame {
-                client: client.id.clone(),
-                bytes,
-            });
-        }
-        self.output.extend(prepared);
-        self.peers[p].inbound_used = new_used;
-        self.peers[p].core_window = next_window;
-        self.peers[p].received.push_back(InboundAllocation {
-            size: input.len(),
-            capacity_users,
-            ack: None,
-        });
-        self.buffered += input.len();
-        Ok(self.peers[p].core_window <= 0)
     }
     fn fragment(
         &mut self,
         p: usize,
-        peer: PeerId,
         input: &[u8],
         times: Times,
-        native_expiry: Option<crate::fragment::Expiry>,
+        native_expiry: Option<Expiry>,
     ) -> Result<NetworkStep, Error> {
-        let now = times.monotonic().0;
-        if !self.peers[p].connected {
+        let now = times.monotonic();
+        if !self.peers[p].is_connected() {
             return Err(Error::Authentication);
         }
         let fragment = p2p::Fragment::decode(input)?;
-        let source = self.dv_current_source().cloned();
-        // The original may be a network control. Its final destination
-        // handler, rather than assembly, checks any narrower CORE envelope.
-        self.expire_assemblies(now);
-        let index = if let Some(i) = self
-            .assemblies
-            .iter()
-            .position(|a| a.peer == peer && a.id == fragment.message_id && a.source == source)
+        let source = self.dv_current_source().map(dv_bridge::Source::epoch);
+        let completed = self.assemblies.receive(
+            reassembly::Input {
+                peer: p,
+                source,
+                now,
+                native_expiry,
+                fragment,
+            },
+            &self.limits,
+            self.buffered_other,
+        )?;
+        let step = if let Some(reassembly::Complete {
+            body,
+            mut expiry,
+            native_expiry,
+        }) = completed
         {
-            i
-        } else {
-            let total = usize::from(fragment.total);
-            let charge = total
-                .checked_add(total.div_ceil(8))
-                .ok_or(Error::Overflow)?;
-            if self.assemblies.len() >= self.limits.assemblies
-                || self.assemblies.iter().filter(|a| a.peer == peer).count()
-                    >= self.limits.assemblies_per_peer
-                || self.buffered.checked_add(charge).ok_or(Error::Overflow)? > self.limits.bytes
-            {
-                // A remote sender's chosen total/count cannot retire the shared
-                // communicator or occupy its unrelated peers' owners.
-                return Err(Error::TooLarge);
-            }
-            let assembly =
-                Assembly::new(peer, fragment.message_id, fragment.total, now)?.bind_source(source);
-            self.buffered += assembly.charge();
-            self.assemblies.push(assembly);
-            self.assemblies.len() - 1
-        };
-        let complete = self.assemblies[index].insert(fragment)?;
-        if let Some(original) = native_expiry {
-            let assembly = &mut self.assemblies[index];
-            assembly.native_expiry = Some(
-                assembly
-                    .native_expiry
-                    .map_or(original, |old| old.tighten(original)),
-            );
-        }
-        let body = if complete {
-            let assembly = self.assemblies.remove(index);
-            let mut expiry = crate::fragment::Expiry::monotonic(assembly.expires);
-            let native_expiry = assembly.native_expiry;
-            self.buffered -= assembly.charge();
-            let body = assembly.into_body();
-            let kind = Frame::decode(&body)?.header().message_type().value();
+            let kind = Frame::decode(body.bytes())?.header().message_type().value();
             if matches!(kind, 1214 | 1216) {
                 return Err(Error::Unsupported);
             }
@@ -2177,70 +1865,31 @@ impl Engine {
                     return Err(Error::Deadline);
                 }
             }
-            Some((body, expiry))
+            NetworkStep::Decapsulated {
+                inner: InnerMessage::Owned(body),
+                expiry,
+            }
         } else {
-            None
+            NetworkStep::Processed(false)
         };
-        // ACKs name only received attempts. They are not the communicator FC
-        // callbacks and never claim assembly/application delivery. A bounded
-        // pending ring may lose an ACK under sustained pressure, like a network
-        // control packet; reliable transmission itself does not wait on it.
-        if self.peers[p].fragment_acks.len() == 64 {
-            self.peers[p].fragment_acks.pop_front();
-        }
-        self.peers[p].fragment_acks.push_back(PendingAck {
-            id: fragment.ack,
-            received: now,
-        });
-        Ok(match body {
-            Some((body, expiry)) => NetworkStep::OwnedMessage(body, expiry),
-            None => NetworkStep::Processed(false),
-        })
-    }
-    fn expire_assemblies(&mut self, now: u64) {
-        let mut i = 0;
-        while i < self.assemblies.len() {
-            let expires = self.assemblies[i].expires;
-            if expires != u64::MAX && now >= expires {
-                self.buffered -= self.assemblies.remove(i).charge();
-            } else {
-                i += 1;
-            }
-        }
-    }
-    fn discard_assemblies(&mut self, peer: PeerId) {
-        let mut i = 0;
-        while i < self.assemblies.len() {
-            if self.assemblies[i].peer == peer {
-                self.buffered -= self.assemblies.remove(i).charge();
-            } else {
-                i += 1;
-            }
-        }
+        // This records the attempt, independently of assembly or delivery.
+        self.peers[p].fragment_acks.record(fragment.ack, now.0);
+        Ok(step)
     }
     fn flush_fragment_acks(&mut self, now: u64) -> Result<(), Error> {
         for p in 0..self.peers.len() {
-            let peer = self.peers[p].id;
+            let peer = self.peers[p].id();
             // ACKs are best effort; their original receipt cannot become an
             // immortal control Job while a return carrier shrinks or vanishes.
-            while self.peers[p].fragment_acks.front().is_some_and(|ack| {
-                ack.received
-                    .saturating_add(crate::fragment::EXPIRY)
-                    .min(u64::MAX - 1)
-                    <= now
-            }) {
-                self.peers[p].fragment_acks.pop_front();
-            }
+            self.peers[p].fragment_acks.expire(now);
             if self.peers[p].fragment_acks.is_empty() {
                 continue;
             }
             let direct_mtu = self
                 .routes
-                .iter()
+                .for_peer(peer)
                 .filter(|q| {
-                    q.description.peer == peer
-                        && self.clients.iter().any(|c| c.id == q.owner)
-                        && (q.unlimited || q.available > 0)
+                    self.clients.iter().any(|c| c.id == q.owner) && (q.unlimited || q.available > 0)
                 })
                 .map(|q| {
                     usize::try_from(q.description.mtu)
@@ -2252,25 +1901,27 @@ impl Engine {
             // actual installed path also carries standard reliability ACKs.
             // A small direct fallback cannot hide a usable virtual carrier;
             // transmit_job still rechecks which current route fits this control.
-            let virtual_mtu = self.dv_bridge.virtual_path(peer, now).map(|(_, mtu)| mtu);
+            let virtual_mtu = self.peers[p].virtual_mtu(now).map(|mtu| mtu.inner());
             let Some(mtu) = direct_mtu.into_iter().chain(virtual_mtu).max() else {
                 continue;
             };
             let count = self.peers[p]
                 .fragment_acks
                 .len()
-                .min(64)
                 .min(mtu.saturating_sub(8) / 24)
                 .min(
                     (self.limits.bytes + self.limits.control_bytes)
-                        .saturating_sub(self.buffered)
+                        .saturating_sub(self.buffered_bytes())
                         .saturating_sub(8)
                         / 24,
                 );
             let size = 8 + count * 24;
             if count == 0
                 || self.jobs.len() >= self.limits.messages + self.limits.control_messages
-                || self.buffered.checked_add(size).ok_or(Error::Overflow)?
+                || self
+                    .buffered_bytes()
+                    .checked_add(size)
+                    .ok_or(Error::Overflow)?
                     > self.limits.bytes + self.limits.control_bytes
             {
                 continue;
@@ -2286,7 +1937,9 @@ impl Engine {
                 .saturating_add(crate::fragment::EXPIRY)
                 .min(u64::MAX - 1);
             let job = self.job_serial.checked_add(1).ok_or(Error::Overflow)?;
-            let mut entries = [(0, [0; 16]); 64];
+            self.jobs
+                .reserve(self.limits.messages + self.limits.control_messages, false)?;
+            let mut entries = [(0, [0; 16]); MAX_FRAGMENT_ACKS];
             for (slot, pending) in entries
                 .iter_mut()
                 .zip(self.peers[p].fragment_acks.iter())
@@ -2295,9 +1948,9 @@ impl Engine {
                 *slot = (now.saturating_sub(pending.received), pending.id);
             }
             let counter = self.peers[p].ack_counter.wrapping_add(count as u32);
-            let mut out = message(1217, size)?;
-            p2p::encode_acknowledgements(counter, &entries[..count], &mut out)?;
-            self.jobs.push_back(Job {
+            let mut body = Payload::zeroed(size)?;
+            p2p::encode_acknowledgements(counter, &entries[..count], body.as_mut_slice())?;
+            self.commit_job(Job {
                 id: job,
                 preferences: 0,
                 coverage: None,
@@ -2305,18 +1958,14 @@ impl Engine {
                 expires,
                 deferred: None,
                 route: None,
-                peer,
-                message: Zeroizing::new(out),
+                peer_slot: p,
+                message: body,
                 fragment: None,
                 origin: None,
                 core: None,
-                control: true,
+                traffic: Traffic::Control,
             });
-            self.buffered += size;
-            self.job_serial = job;
-            for _ in 0..count {
-                self.peers[p].fragment_acks.pop_front();
-            }
+            self.peers[p].fragment_acks.release(count);
             self.peers[p].ack_counter = counter;
         }
         Ok(())
@@ -2325,7 +1974,7 @@ impl Engine {
         if self.peers[p].core_window <= 0 {
             return Ok(());
         }
-        let peer = self.peers[p].id;
+        let peer = self.peers[p].id();
         for i in 0..self.peers[p].received.len() {
             if let Some((owner, token)) = self.peers[p].received[i].ack.take()
                 && self.client(&owner).is_ok()
@@ -2349,35 +1998,35 @@ impl Engine {
         self.window_after_release(p, self.peers[p].inbound_released)
     }
     fn route_down(&mut self, owner: &ClientId, peer: PeerId, id: u32) -> Result<(), Error> {
-        self.routes.retain(|q| {
-            !(q.owner == *owner && q.description.peer == peer && q.description.id == id)
-        });
-        for attempt in &mut self.attempts {
-            if attempt.owner == *owner && attempt.peer == peer && attempt.queue == id {
+        self.routes.remove_queue(owner, peer, id);
+        for attempt in self.callbacks.iter_mut() {
+            if attempt.key.matches_queue(&self.peers, owner, peer, id) {
                 attempt.retired = true;
                 if let Some(record) = attempt.remote_record {
-                    self.remote_acks.local_done(record, attempt.message_id);
+                    self.remote_acks.local_done(record, attempt.key.message_id);
                 }
             }
         }
         self.retire_signing(self.last_monotonic);
-        self.refresh(peer)
+        if let Some(slot) = self.peers.position(peer) {
+            self.refresh_peer(slot, self.peer_paths(slot, self.last_monotonic))?;
+        }
+        Ok(())
     }
-    fn payload_route_live(&self, peer: PeerId, now: u64) -> bool {
-        self.dv_bridge.has_peer(peer, now)
-            || self
-                .routes
-                .iter()
-                .any(|q| q.description.peer == peer && q.valid_until > now)
+    fn peer_paths(&self, slot: usize, now: u64) -> PathState {
+        let peer = &self.peers[slot];
+        if peer.virtual_mtu(now).is_some() {
+            return PathState::Reachable;
+        }
+        self.routes.direct_paths(peer.id(), now)
     }
     // Exact output count for the existing refresh transition. Both native
     // queue retirement and virtual-path withdrawal preflight this same policy.
-    fn refresh_outputs(&self, peer: PeerId, routes: bool, live: bool) -> Result<usize, Error> {
-        let Some(p) = self.peers.iter().find(|p| p.id == peer) else {
-            return Ok(0);
-        };
-        let lost = p.connected && !live;
-        if !lost && routes {
+    fn refresh_outputs(&self, slot: usize, paths: PathState) -> Result<usize, Error> {
+        let p = &self.peers[slot];
+        let peer = p.id();
+        let lost = p.is_connected() && paths != PathState::Reachable;
+        if !lost && paths != PathState::Absent {
             return Ok(0);
         }
         let notifications = if lost {
@@ -2403,8 +2052,8 @@ impl Engine {
             .jobs
             .iter()
             .filter(|j| {
-                j.peer == peer
-                    && (!j.control || !routes)
+                j.peer_slot == slot
+                    && (!j.traffic.is_control() || paths == PathState::Absent)
                     && j.core
                         .as_ref()
                         .is_some_and(|owner| self.client(owner).is_ok())
@@ -2416,71 +2065,69 @@ impl Engine {
             .and_then(|n| n.checked_add(credits))
             .ok_or(Error::Overflow)
     }
-    fn refresh(&mut self, peer: PeerId) -> Result<(), Error> {
-        if let Some(p) = self.peers.iter().position(|p| p.id == peer) {
-            let virtual_live = self.dv_bridge.has_peer(peer, self.last_monotonic);
-            let routes = virtual_live || self.routes.iter().any(|q| q.description.peer == peer);
-            let live = self.payload_route_live(peer, self.last_monotonic);
-            let lost = self.peers[p].connected && !live;
-            if lost {
-                self.peers[p].connected = false;
-                self.notify(peer, false)?;
+    fn refresh_peer(&mut self, p: usize, paths: PathState) -> Result<(), Error> {
+        let peer = self.peers[p].id();
+        let lost = paths != PathState::Reachable && self.set_peer_connected(p, false);
+        if lost {
+            self.notify(peer, false)?;
+        }
+        if lost || paths == PathState::Absent {
+            self.assemblies.discard_peer(p);
+            self.peers[p].fragment_acks = FragmentAcks::default();
+            while let Some(receipt) = self.peers[p].received.pop_front() {
+                self.buffered_other -= receipt.charge;
+                if let Some((owner, token)) = receipt.ack
+                    && self.client(&owner).is_ok()
+                {
+                    self.ack(owner, peer, token)?;
+                }
             }
-            if lost || !routes {
-                self.discard_assemblies(peer);
-                self.peers[p].fragment_acks.clear();
-                while let Some(receipt) = self.peers[p].received.pop_front() {
-                    self.buffered -= receipt.size;
-                    if let Some((owner, token)) = receipt.ack
-                        && self.client(&owner).is_ok()
-                    {
-                        self.ack(owner, peer, token)?;
-                    }
-                }
-                let count = self.held.len();
-                for _ in 0..count {
-                    if let Some(held) = self.held.pop_front() {
-                        if held.peer == peer {
-                            self.buffered -= held.message.len();
-                            if let Some(token) = held.token
-                                && self.client(&held.owner).is_ok()
-                            {
-                                self.ack(held.owner, peer, token)?;
-                            }
-                        } else {
-                            self.held.push_back(held);
+            self.peers[p].received = VecDeque::new();
+            let count = self.held.len();
+            for _ in 0..count {
+                if let Some(held) = self.held.pop_front() {
+                    if held.peer == peer {
+                        self.buffered_other -= held.message.len();
+                        if let Some(token) = held.token
+                            && self.client(&held.owner).is_ok()
+                        {
+                            self.ack(held.owner, peer, token)?;
                         }
+                    } else {
+                        self.held.push_back(held);
                     }
                 }
-                let count = self.jobs.len();
-                for _ in 0..count {
-                    if let Some(job) = self.jobs.pop_front() {
-                        if job.peer == peer && (!job.control || !routes) {
-                            self.buffered -= job.charge();
-                            self.remote_acks.remove_job(job.id);
-                            self.dv_bridge.job_retired(job.id);
-                            if let Some(core) = job.core
-                                && self.client(&core).is_ok()
-                            {
-                                self.core_frame(core, CoreResponse::SendCredit(peer))?;
-                            }
-                        } else {
-                            self.jobs.push_back(job);
-                        }
-                    }
+            }
+            let count = self.jobs.len();
+            for _ in 0..count {
+                let Some(job) = self.jobs.front() else {
+                    break;
+                };
+                if job.peer_slot != p || (job.traffic.is_control() && paths != PathState::Absent) {
+                    self.jobs.rotate_front();
+                    continue;
                 }
-                self.peers[p].core_window = 4;
-                if !routes {
-                    self.peers[p].remote_sequence = None;
-                    self.peers[p].remote_time = 0;
-                    self.peers[p].outbound_window = p2p::DEFAULT_WINDOW;
-                    self.peers[p].outbound_used = 0;
-                    self.peers[p].inbound_used = 0;
-                    self.peers[p].inbound_released = 0;
-                    self.peers[p].loss_anchor_sent = 0;
-                    self.peers[p].loss_anchor_released = 0;
-                    self.peers[p].flow_dirty = true;
+                let job = self.jobs.remove(0).ok_or(Error::Stale)?;
+                self.buffered_other -= job.charge();
+                self.remote_acks.remove_job(job.id);
+                self.dv_bridge.job_retired(&job);
+                if let Some(core) = job.core
+                    && self.client(&core).is_ok()
+                {
+                    self.core_frame(core, CoreResponse::SendCredit(peer))?;
                 }
+            }
+            self.peers[p].core_window = 4;
+            if paths == PathState::Absent {
+                self.peers[p].remote_sequence = None;
+                self.peers[p].remote_time = 0;
+                self.peers[p].outbound_window = p2p::DEFAULT_WINDOW;
+                self.peers[p].outbound_used = 0;
+                self.peers[p].inbound_used = 0;
+                self.peers[p].inbound_released = 0;
+                self.peers[p].loss_anchor_sent = 0;
+                self.peers[p].loss_anchor_released = 0;
+                self.peers[p].flow_dirty = true;
             }
         }
         Ok(())
@@ -2495,54 +2142,17 @@ impl Engine {
         if job.complete() {
             return Ok(Some(true));
         }
-        // FLOW/ACK carried by a DV BOX may bypass FLOW without being a
-        // structural control Job: it can still need ordinary fragmentation
-        // and reliability accounting under the original resource limits.
-        let bypass = job.control || self.dv_bridge.external_bypass(job.id);
-        let p = self
-            .peers
-            .iter()
-            .position(|p| p.id == job.peer)
-            .ok_or(Error::Stale)?;
-        if !bypass
-            && job.fresh_offset() == 0
-            && job.preferences & (32 | 256) == 0
-            && let Some(origin) = job.origin.as_ref()
-            && self.jobs.iter().any(|older| {
-                older.id < job.id
-                    && older.peer == job.peer
-                    && older.origin.as_ref() == Some(origin)
-                    && !older.control
-                    && !self.dv_bridge.external_bypass(older.id)
-                    && older.fresh()
-            })
-        {
-            // Resource refusal or a partial first pass must not promote this
-            // submitter's later default-ordered message. Already submitted
-            // spans/retries and control traffic retain independent progress;
-            // remote ACK coverage is not a stream-admission barrier.
-            return Ok(None);
-        }
-        if !bypass
-            && job.fragment.is_none()
-            && self.jobs.iter().any(|j| {
-                j.peer == job.peer
-                    && !j.control
-                    && !self.dv_bridge.external_bypass(j.id)
-                    && j.fragment.is_some()
-                    && j.fresh()
-                    && j.coverage.is_none()
-            })
-        {
-            return Ok(None);
-        }
+        let control = job.traffic.is_control();
+        let bypass = job.traffic.bypasses_flow();
+        let p = job.peer_slot;
+        let peer = self.peers[p].id();
         let attempt_limit = self.limits.messages
-            + if job.control {
+            + if control {
                 self.limits.control_messages
             } else {
                 0
             };
-        if self.attempts.len() >= attempt_limit {
+        if self.callbacks.len() >= attempt_limit {
             return Ok(None);
         }
         // Keep the original first eligible physical communicator. Its queue
@@ -2550,31 +2160,41 @@ impl Engine {
         // transport preference supplied by an unrelated communicator. This
         // lets an ACK-backed UDP BOX queue supersede its KX fallback without
         // crossing owners or retargeting an explicitly route-bound control.
-        let q = self.routes.iter().enumerate().fold(
-            None,
-            |selected: Option<usize>, (index, candidate)| {
-                if let Some(current) = selected
-                    && (job.route.is_some()
-                        || candidate.owner != self.routes[current].owner
-                        || candidate.description.priority
-                            <= self.routes[current].description.priority)
-                {
-                    return selected;
-                }
-                let eligible = candidate.description.peer == job.peer
-                    && self.clients.iter().any(|c| c.id == candidate.owner)
-                    && job.route.is_none_or(|r| r == candidate.serial)
-                    && (candidate.unlimited || candidate.available > 0)
-                    && (!job.control
-                        || job.message.len()
-                            <= (candidate.description.mtu as usize)
-                                .min(communicator::MAX_INCOMING_MESSAGE_LEN))
-                    && (job.control || candidate.valid_until > now);
-                if eligible { Some(index) } else { selected }
-            },
-        );
+        let eligible = |candidate: &Route| {
+            self.clients.iter().any(|c| c.id == candidate.owner)
+                && (candidate.unlimited || candidate.available > 0)
+                && (!control
+                    || job.message.len()
+                        <= (candidate.description.mtu as usize)
+                            .min(communicator::MAX_INCOMING_MESSAGE_LEN))
+                && (control || candidate.valid_until() > now)
+        };
+        let q = if let Some(serial) = job.route {
+            self.routes.position(serial).filter(|&index| {
+                let candidate = &self.routes[index];
+                candidate.description.peer == peer && eligible(candidate)
+            })
+        } else {
+            self.routes
+                .peer_indices(peer)
+                .fold(None, |selected: Option<usize>, index| {
+                    let candidate = &self.routes[index];
+                    if let Some(current) = selected
+                        && (candidate.owner != self.routes[current].owner
+                            || candidate.description.priority
+                                <= self.routes[current].description.priority)
+                    {
+                        return selected;
+                    }
+                    if eligible(candidate) {
+                        Some(index)
+                    } else {
+                        selected
+                    }
+                })
+        };
         let virtual_path = if q.is_none() && job.route.is_none() {
-            self.dv_bridge.virtual_path(job.peer, now)
+            self.virtual_path(p, now)
         } else {
             None
         };
@@ -2586,9 +2206,9 @@ impl Engine {
                 .iter()
                 .any(|c| c.id == self.routes[q].owner && c.reliable)
         });
-        let needs_ack = !job.control && !reliable_direct && job.preferences & 16 == 0;
+        let needs_ack = !control && !reliable_direct && job.preferences & 16 == 0;
         let fresh_offset = job.fresh_offset();
-        let retry = if job.fresh() && (!needs_ack || self.remote_acks.room(job.id, job.peer)) {
+        let retry = if job.fresh() && (!needs_ack || self.remote_acks.room(job.id, p)) {
             None
         } else {
             let Some(c) = job.coverage.as_ref() else {
@@ -2607,23 +2227,27 @@ impl Engine {
             |r| r.span,
         );
         let mtu = q.map_or_else(
-            || virtual_path.as_ref().map_or(0, |(_, mtu)| *mtu),
+            || virtual_path.as_ref().map_or(0, |(_, mtu)| mtu.inner()),
             |q| {
                 (self.routes[q].description.mtu as usize)
                     .min(communicator::MAX_INCOMING_MESSAGE_LEN)
             },
         );
-        let fragmented =
-            job.fragment.is_some() || job.message.len() + if needs_ack { 24 } else { 0 } > mtu;
-        if job.control && fragmented {
+        let reliable_prefix = if needs_ack {
+            p2p::RELIABLE_HEADER_LEN
+        } else {
+            0
+        };
+        let fragmented = job.fragment.is_some() || job.message.len() + reliable_prefix > mtu;
+        if control && fragmented {
             return Ok(None);
         }
-        if fragmented && mtu <= 32 {
+        if fragmented && mtu <= p2p::FRAGMENT_HEADER_LEN {
             return Err(Error::TooLarge);
         }
         let boxed = needs_ack && !fragmented;
         let chunk = if fragmented {
-            candidate.len().min(mtu - 32)
+            candidate.len().min(mtu - p2p::FRAGMENT_HEADER_LEN)
         } else {
             job.message.len()
         };
@@ -2643,11 +2267,9 @@ impl Engine {
         }
         let network_len = chunk
             + if fragmented {
-                32
-            } else if boxed {
-                24
+                p2p::FRAGMENT_HEADER_LEN
             } else {
-                0
+                reliable_prefix
             };
         let debit = if bypass {
             self.peers[p].outbound_used
@@ -2665,7 +2287,7 @@ impl Engine {
             return Ok(None);
         }
         let output_limit = self.limits.messages
-            + if job.control {
+            + if control {
                 self.limits.control_messages
             } else {
                 0
@@ -2679,43 +2301,57 @@ impl Engine {
         {
             return Ok(None);
         }
-        if q.is_none()
-            && (!self.dv_bridge.virtual_room(output_limit)
-                || self.buffered.checked_add(network_len).is_none_or(|n| {
-                    n > self.limits.bytes
-                        + if job.control {
-                            self.limits.control_bytes
-                        } else {
-                            0
-                        }
-                }))
-        {
-            return Ok(None);
-        }
-        let remote_id = if needs_ack {
-            match self.remote_acks.prepare(retry, job.id, job.peer) {
-                Ok(id) => Some(id),
-                Err(Error::WouldBlock) => return Ok(None),
-                Err(e) => return Err(e),
+        let (staging_room, headroom) = if let Some((_, mtu)) = &virtual_path {
+            let limit = self.limits.bytes
+                + if control {
+                    self.limits.control_bytes
+                } else {
+                    0
+                };
+            let room = limit.saturating_sub(self.buffered_bytes());
+            let Some(spare) = room.checked_sub(network_len) else {
+                return Ok(None);
+            };
+            if !self.dv_bridge.virtual_room(output_limit) {
+                return Ok(None);
             }
+            let box_prefix = mtu.overhead();
+            let both = box_prefix + communicator::SEND_PREFIX_LEN;
+            let headroom = if spare >= both {
+                both
+            } else if spare >= box_prefix {
+                box_prefix
+            } else {
+                0
+            };
+            (Some(room), headroom)
         } else {
-            None
+            (None, 0)
         };
-        // Retry bitmaps are finite metadata separate from already promised
-        // payload bytes; a full payload reservation must still progress.
-        let coverage = if needs_ack && job.coverage.is_none() {
-            Some(Coverage::new(job.message.len(), fresh_offset)?)
-        } else {
-            None
+        // Prepare any needed bitmap before publishing the send. This metadata
+        // does not compete with the original's already promised payload bytes.
+        let coverage = match (&job.coverage, needs_ack) {
+            (Some(coverage), _) => coverage.prepare_span(span)?,
+            (None, true) => {
+                let coverage = Coverage::new(job.message.len(), fresh_offset)?;
+                Some(coverage.prepare_span(span)?.unwrap_or(coverage))
+            }
+            (None, false) => None,
         };
+        if !bypass
+            && fragmented
+            && job.fragment.is_none()
+            && !needs_ack
+            && job.coverage.is_none()
+            && span.end < job.message.len()
+        {
+            self.jobs.reserve_fragment()?;
+        }
         let next_mid = self.message_serial.checked_add(1).ok_or(Error::Overflow)?;
         let message_id = next_mid.to_be_bytes();
-        let mut out = message(1209, 48 + network_len)?;
-        if let Some(q) = q {
-            out[4..8].copy_from_slice(&self.routes[q].description.id.to_be_bytes());
-        }
-        out[8..16].copy_from_slice(&message_id);
-        out[16..48].copy_from_slice(&job.peer.0);
+        let prefix = q
+            .map(|q| SendPrefix::new(self.routes[q].description.id, message_id, peer, network_len))
+            .transpose()?;
         let mut seed_to_commit = None;
         let mut serial_to_commit = None;
         let mut state = job.fragment.unwrap_or(FragmentSend {
@@ -2758,28 +2394,49 @@ impl Engine {
         } else {
             [0; 16]
         };
-        if fragmented {
-            p2p::Fragment {
-                offset: u16::try_from(span.start).map_err(|_| Error::Overflow)?,
-                total: u16::try_from(job.message.len()).map_err(|_| Error::TooLarge)?,
-                ack,
-                message_id: state.id,
-                body: &job.message[span.start..span.end],
+        let remote = if needs_ack {
+            match self.remote_acks.prepare(retry, job.id, p, ack, span) {
+                Ok(prepared) => Some(prepared),
+                Err(Error::WouldBlock) => return Ok(None),
+                Err(e) => return Err(e),
             }
-            .encode(&mut out[48..])?;
-        } else if boxed {
-            p2p::Reliable {
-                countdown: 0,
-                uuid: ack,
-                message: &job.message,
-            }
-            .encode(&mut out[48..])?;
         } else {
-            out[48..].copy_from_slice(&job.message);
+            None
+        };
+        let remote_id = remote.as_ref().map(outbound::PreparedRecord::id);
+        let packet = match prefix {
+            Some(prefix) if !fragmented && !boxed => Packet::DirectOriginal(prefix),
+            prefix => Packet::encode(prefix, network_len, headroom, |out| {
+                if fragmented {
+                    p2p::Fragment {
+                        offset: u16::try_from(span.start).map_err(|_| Error::Overflow)?,
+                        total: u16::try_from(job.message.len()).map_err(|_| Error::TooLarge)?,
+                        ack,
+                        message_id: state.id,
+                        body: &job.message[span.start..span.end],
+                    }
+                    .encode(out)?;
+                } else if boxed {
+                    p2p::Reliable {
+                        countdown: 0,
+                        uuid: ack,
+                        message: &job.message,
+                    }
+                    .encode(out)?;
+                } else {
+                    out.copy_from_slice(&job.message);
+                }
+                Ok(())
+            })?,
+        };
+        if let (Some(room), Packet::Encoded(bytes)) = (staging_room, &packet)
+            && bytes.retained_bytes() > room
+        {
+            return Ok(None);
         }
         let credit = if job.core.is_some() {
             let mut bytes = message(364, 40)?;
-            CoreResponse::SendCredit(job.peer).encode(&mut bytes)?;
+            CoreResponse::SendCredit(peer).encode(&mut bytes)?;
             Some(bytes)
         } else {
             None
@@ -2791,53 +2448,65 @@ impl Engine {
             job.expires
         };
         let virtual_prepared = if let Some((path, _)) = virtual_path {
-            Some(self.dv_bridge.prepare_virtual(dv_bridge::VirtualPlan {
-                path,
-                job: job.id,
-                peer: job.peer,
-                mid: message_id,
-                remote: remote_id,
-                expires,
-                control: bypass,
-                origin: job.origin.clone(),
-            })?)
+            Some(self.prepare_virtual(
+                dv_bridge::VirtualPlan {
+                    path,
+                    job: job.id,
+                    mid: message_id,
+                    remote: remote_id,
+                    expires,
+                    control: bypass,
+                    origin: job.origin.clone(),
+                },
+                output_limit,
+            )?)
         } else {
             None
         };
-        let direct_chunk = if let Some(q) = q {
-            self.dv_prepare_chunk(job.id, q, message_id, span)?
+        let direct_chunk = if let Some(q) = q
+            && job.traffic.is_transfer()
+        {
+            Some(self.dv_prepare_chunk(job.id, q, message_id, span)?)
         } else {
             None
         };
+        let attempt_slot = q
+            .map(|_| self.callbacks.reserve(attempt_limit))
+            .transpose()?;
         // This commit can reject only a stale prepared record, before mutation;
         // every later operation is over already reserved original storage.
-        if let Some(id) = remote_id {
-            self.remote_acks.commit(
-                id,
-                retry,
-                job.id,
-                job.peer,
-                span,
-                ack,
-                message_id,
-                now,
-                self.peers[p].rtt,
-                boxed,
-            )?;
+        if let Some(prepared) = remote {
+            self.remote_acks
+                .commit(prepared, message_id, now, self.peers[p].rtt, boxed)?;
         }
         if let Some(coverage) = coverage {
             job.coverage = Some(coverage);
         }
+        if retry.is_none() {
+            if fragmented {
+                state.offset = span.end;
+            } else {
+                job.whole_sent = true;
+            }
+        }
+        if fragmented {
+            job.fragment = Some(state);
+        }
+        if !needs_ack && let Some(c) = job.coverage.as_mut() {
+            c.mark(span);
+            self.remote_acks.settled(job.id, c, span, now);
+        }
+        let complete = job.complete();
+        debug_assert!(complete || !matches!(&packet, Packet::DirectOriginal(_)));
         if let Some(q) = q {
             self.output.push_back(Output::Frame {
                 client: self.routes[q].owner.clone(),
-                bytes: out,
+                bytes: packet.finish(&mut job.message).freeze().into(),
             });
         } else if let Some(prepared) = virtual_prepared {
-            out.copy_within(48.., 0);
-            out.truncate(network_len);
-            self.buffered += network_len;
-            self.dv_bridge.commit_virtual(prepared, out);
+            let bytes = packet.finish(&mut job.message);
+            self.buffered_other += bytes.retained_bytes();
+            let _key = self.dv_bridge.commit_virtual(prepared, bytes);
             job.expires = expires;
         }
         if let Some(bytes) = credit
@@ -2845,20 +2514,22 @@ impl Engine {
         {
             self.output.push_back(Output::Frame {
                 client: core,
-                bytes,
+                bytes: OwnedFrame::new(bytes).into(),
             });
         }
-        if let Some(q) = q {
+        if let Some((q, slot)) = q.zip(attempt_slot) {
             self.routes[q].inflight += 1;
             if !self.routes[q].unlimited {
                 self.routes[q].available -= 1;
             }
-            self.attempts.push(Attempt {
-                owner: self.routes[q].owner.clone(),
-                peer: job.peer,
-                queue: self.routes[q].description.id,
-                route: self.routes[q].serial,
-                message_id,
+            slot.commit(Attempt {
+                key: AttemptKey {
+                    owner: self.routes[q].owner.clone(),
+                    peer_slot: p,
+                    queue: self.routes[q].description.id,
+                    route: self.routes[q].serial,
+                    message_id,
+                },
                 retired: false,
                 remote_record: remote_id,
                 bytes: network_len,
@@ -2883,42 +2554,31 @@ impl Engine {
         if let Some(serial) = ack_to_commit {
             self.ack_serial = serial;
         }
-        if retry.is_none() {
-            if fragmented {
-                state.offset = span.end;
-            } else {
-                job.whole_sent = true;
-            }
-        }
-        if fragmented {
-            job.fragment = Some(state);
-        }
-        if !needs_ack && let Some(c) = job.coverage.as_mut() {
-            c.mark(span);
-            self.remote_acks.settled(job.id, c, span, now);
-        }
         if needs_ack && job.expires == u64::MAX {
             job.expires = now.saturating_add(outbound::RETENTION);
         }
         if retry.is_some() {
             self.retransmissions = self.retransmissions.saturating_add(1);
         }
-        Ok(Some(job.complete()))
+        Ok(Some(complete))
     }
     fn pump_held(&mut self) -> Result<(), Error> {
         let held_count = self.held.len();
         for _ in 0..held_count {
-            let Some(held) = self.held.pop_front() else {
+            let Some(mut held) = self.held.pop_front() else {
                 break;
             };
-            self.buffered -= held.message.len();
+            self.buffered_other -= held.message.len();
             if held.dv.is_some() {
                 match self.dv_stage_inbox(held) {
                     Ok(()) => {}
                     Err(refused) => {
                         let held = refused.value;
-                        if matches!(refused.reason, Error::WouldBlock | Error::NotReady) {
-                            self.buffered += held.message.len();
+                        if matches!(
+                            refused.reason,
+                            Error::WouldBlock | Error::NotReady | Error::Capacity
+                        ) {
+                            self.buffered_other += held.message.len();
                             self.held.push_back(held);
                         } else if let Some(token) = held.token
                             && self.client(&held.owner).is_ok()
@@ -2931,28 +2591,17 @@ impl Engine {
             }
             let result = self
                 .peers
-                .iter()
-                .position(|p| p.id == held.peer)
+                .position(held.peer)
                 .ok_or(Error::Stale)
-                .and_then(|p| self.deliver(p, held.peer, &held.message));
+                .and_then(|p| self.deliver(p, held.peer, &mut held.message.input()?));
             match result {
                 Ok(hold) => {
                     if let Some(token) = held.token {
-                        if hold {
-                            let p = self
-                                .peers
-                                .iter_mut()
-                                .find(|p| p.id == held.peer)
-                                .ok_or(Error::Stale)?;
-                            let last = p.received.back_mut().ok_or(Error::Stale)?;
-                            last.ack = Some((held.owner, token));
-                        } else {
-                            self.ack(held.owner, held.peer, token)?;
-                        }
+                        self.settle_core_input(held.owner, held.peer, token, hold)?;
                     }
                 }
                 Err(Error::WouldBlock | Error::NotReady) => {
-                    self.buffered += held.message.len();
+                    self.buffered_other += held.message.len();
                     self.held.push_back(held);
                 }
                 Err(error) => return Err(error),
@@ -2971,27 +2620,19 @@ impl Engine {
         let count = self.jobs.len();
         let mut first_deferral = None;
         for _ in 0..count {
-            let Some(mut job) = self.jobs.pop_front() else {
-                break;
+            let Some(mut work) = self.jobs.checkout(now, retry) else {
+                continue;
             };
-            // An expired original may retain its CORE credit while the output
-            // FIFO is full. No ordinary receive or explicit retry may send it.
-            if job.expires != u64::MAX && now >= job.expires {
-                self.jobs.push_back(job);
-                continue;
-            }
-            if job.deferred.is_some() && !retry {
-                self.jobs.push_back(job);
-                continue;
-            }
-            job.deferred = None;
-            match self.transmit_job(&mut job, now, entropy) {
+            let job = &mut work.job;
+            let charge = job.charge();
+            match self.transmit_job(job, now, entropy) {
                 Ok(Some(true)) => {
-                    self.buffered -= job.charge();
+                    let job = self.jobs.finish(work);
+                    self.buffered_other -= charge;
                     self.remote_acks.remove_job(job.id);
-                    self.dv_bridge.job_finished(job.id);
+                    self.dv_bridge.job_finished(&job);
                 }
-                Ok(None | Some(false)) => self.jobs.push_back(job),
+                Ok(None | Some(false)) => self.jobs.requeue(work),
                 Err(error) => {
                     // transmit_job's fallible preflight precedes every commit.
                     // Retain the original and rotate it out of the runnable set;
@@ -2999,10 +2640,10 @@ impl Engine {
                     job.deferred = Some(error);
                     let refusal = WorkDeferral {
                         operation: job.id,
-                        peer: job.peer,
+                        peer: self.peers[job.peer_slot].id(),
                         reason: error,
                     };
-                    self.jobs.push_back(job);
+                    self.jobs.requeue(work);
                     first_deferral.get_or_insert(refusal);
                 }
             }
@@ -3014,7 +2655,7 @@ impl Engine {
         self.jobs.iter().filter_map(|j| {
             j.deferred.map(|reason| WorkDeferral {
                 operation: j.id,
-                peer: j.peer,
+                peer: self.peers[j.peer_slot].id(),
                 reason,
             })
         })
@@ -3044,7 +2685,7 @@ impl Engine {
     fn expire_outbound(&mut self, now: u64) -> Result<(), Error> {
         let count = self.jobs.len();
         for _ in 0..count {
-            let Some(job) = self.jobs.pop_front() else {
+            let Some(job) = self.jobs.front() else {
                 break;
             };
             if job.expires != u64::MAX && now >= job.expires {
@@ -3052,50 +2693,44 @@ impl Engine {
                     && self.client(core).is_ok()
                 {
                     if !self.output_room(1) {
-                        self.jobs.push_back(job);
+                        self.jobs.rotate_front();
                         continue;
                     }
-                    if let Err(error) =
-                        self.core_frame(core.clone(), CoreResponse::SendCredit(job.peer))
-                    {
-                        self.jobs.push_front(job);
-                        return Err(error);
-                    }
+                    self.core_frame(
+                        core.clone(),
+                        CoreResponse::SendCredit(self.peers[job.peer_slot].id()),
+                    )?;
                 }
-                self.buffered -= job.charge();
+                let job = self.jobs.remove(0).ok_or(Error::Stale)?;
+                self.buffered_other -= job.charge();
                 self.remote_acks.remove_job(job.id);
-                self.dv_bridge.job_retired(job.id);
+                self.dv_bridge.job_retired(&job);
                 self.expired_messages = self.expired_messages.saturating_add(1);
             } else {
-                self.jobs.push_back(job);
+                self.jobs.rotate_front();
             }
         }
         let mut i = 0;
-        while i < self.attempts.len() {
-            let a = &self.attempts[i];
+        while let Some(a) = self.callbacks.get(i) {
             if a.expires == u64::MAX || now < a.expires {
                 i += 1;
                 continue;
             }
             if !a.retired
-                && let Some(q) = self.routes.iter().find(|q| q.serial == a.route)
+                && let Some(q) = self.routes.by_serial(a.key.route)
                 && q.inflight == 0
             {
                 return Err(Error::Overflow);
             }
-            let a = self.attempts.remove(i);
+            let a = self.callbacks.complete(i)?;
             if !a.retired
-                && let Some(q) = self.routes.iter_mut().find(|q| q.serial == a.route)
+                && let Some(q) = self.routes.by_serial_mut(a.route)
             {
                 q.inflight -= 1;
             }
             if let Some(record) = a.remote_record {
                 self.remote_acks.local_done(record, a.message_id);
             }
-            if self.completed.len() == self.limits.messages {
-                self.completed.pop_front();
-            }
-            self.completed.push_back(a);
             self.expired_attempts = self.expired_attempts.saturating_add(1);
         }
         Ok(())
@@ -3111,13 +2746,17 @@ impl Engine {
             }
             .encode(),
             None,
-            true,
+            Traffic::Control,
         )?;
+        self.note_queued_challenge(route, times);
+        Ok(())
+    }
+    fn note_queued_challenge(&mut self, route: usize, times: Times) {
+        let now = times.monotonic().0;
         // Advance only after the real immutable48B job was locally admitted.
         // Native bytes/ACKs retain their existing separate original owners.
         self.routes[route].challenge_not_before = now.saturating_add(RETRY);
         self.routes[route].schedule_challenge(times, now.saturating_add(RETRY));
-        Ok(())
     }
     /// Advance liveness, validation retransmission and bounded flow updates.
     /// `now` asserts shared coordinates; independent clocks must use tick_at.
@@ -3137,8 +2776,8 @@ impl Engine {
         self.expire_address_creates(now);
         self.retire_signing(now);
         self.expire_outbound(now)?;
-        self.expire_assemblies(now);
-        self.dv_bridge.expire(now);
+        self.callbacks.release_idle_storage();
+        self.assemblies.expire(times.monotonic());
         // Retire reachability once before sending this turn's challenges. An
         // unanswered original challenge keeps its nonce and retry/lifetime
         // bounds; later ticks cannot turn it into a new attempt or invalidate
@@ -3151,19 +2790,7 @@ impl Engine {
                 continue;
             }
             self.peers[p].liveness_expired = true;
-            let peer = self.peers[p].id;
-            for route in self
-                .routes
-                .iter_mut()
-                .filter(|q| q.description.peer == peer)
-            {
-                route.valid_until = 0;
-                if !route.challenge_pending {
-                    route.challenge_first = now;
-                    route.challenge_last = now;
-                    route.schedule_challenge(times, now);
-                }
-            }
+            self.routes.expire_peer(self.peers[p].id(), times);
         }
         for q in 0..self.routes.len() {
             if self.routes[q].challenge_next != u64::MAX && self.routes[q].challenge_next <= now {
@@ -3180,7 +2807,7 @@ impl Engine {
                 if self.routes[q].description.mtu < 48
                     || (!self.routes[q].unlimited && self.routes[q].available == 0)
                     || self.jobs.iter().any(|job| {
-                        job.control
+                        job.traffic.is_control()
                             && job.route == Some(route)
                             && Frame::decode(&job.message)
                                 .is_ok_and(|f| f.header().message_type().value() == 1303)
@@ -3189,7 +2816,7 @@ impl Engine {
                 {
                     continue;
                 }
-                if self.routes[q].valid_until == 0
+                if self.routes[q].valid_until() == 0
                     && now.saturating_sub(self.routes[q].challenge_first) > UNCONFIRMED
                 {
                     continue;
@@ -3204,11 +2831,11 @@ impl Engine {
             }
         }
         for p in 0..self.peers.len() {
-            let peer = self.peers[p].id;
-            if !self.refresh_fits(peer)? {
+            let paths = self.peer_paths(p, now);
+            if !self.output_room(self.refresh_outputs(p, paths)?) {
                 continue;
             }
-            self.refresh(peer)?;
+            self.refresh_peer(p, paths)?;
             if now.saturating_sub(self.peers[p].last_inbound) > LIVENESS {
                 continue;
             }
@@ -3217,12 +2844,12 @@ impl Engine {
                 && (self.peers[p].flow_dirty
                     || now.saturating_sub(self.peers[p].flow_time) >= FLOW_KEEPALIVE)
             {
-                let peer = self.peers[p].id;
-                if !self.control_route_fits(peer, 60)
+                let peer = self.peers[p].id();
+                if !self.control_route_fits(&self.peers[p], 60)
                     || !self.control_room(60)
                     || self.jobs.iter().any(|job| {
-                        job.control
-                            && job.peer == peer
+                        job.traffic.is_control()
+                            && job.peer_slot == p
                             && Frame::decode(&job.message)
                                 .is_ok_and(|f| f.header().message_type().value() == 1221)
                     })
@@ -3245,7 +2872,7 @@ impl Engine {
                     rtt: burst_rtt,
                     sync_ready: burst_ready,
                 };
-                self.enqueue(None, self.peers[p].id, &flow.encode(), None, true)?;
+                self.enqueue(None, peer, &flow.encode(), None, Traffic::Control)?;
                 self.peers[p].flow_sequence = self.peers[p]
                     .flow_sequence
                     .checked_add(1)
@@ -3273,13 +2900,15 @@ impl Engine {
             self.clients.remove(client);
             return Ok(());
         }
+        if self.clients[client].role == Role::Application {
+            self.demands.close(id);
+        }
         self.burst_closed(id);
         self.monitor.close(id);
         self.monitor.invalidate();
         self.dv_bridge.source_lost(id);
         self.clients.retain(|c| &c.id != id);
         self.local_addresses.close(id);
-        self.demands.close(id);
         let mut i = 0;
         while i < self.address_creates.len() {
             if &self.address_creates[i].owner == id {
@@ -3288,15 +2917,14 @@ impl Engine {
                 i += 1;
             }
         }
-        self.routes.retain(|q| &q.owner != id);
+        self.routes.remove_owner(id);
         self.retire_signing(self.last_monotonic);
-        for a in self.attempts.iter().filter(|a| &a.owner == id) {
+        for a in self.callbacks.iter().filter(|a| &a.key.owner == id) {
             if let Some(record) = a.remote_record {
-                self.remote_acks.local_done(record, a.message_id);
+                self.remote_acks.local_done(record, a.key.message_id);
             }
         }
-        self.attempts.retain(|a| &a.owner != id);
-        self.completed.retain(|a| &a.owner != id);
+        self.callbacks.forget(|key| &key.owner == id);
         self.output
             .retain(|o| !matches!(o,Output::Frame{client,..}if client==id));
         for p in 0..self.peers.len() {
@@ -3308,7 +2936,7 @@ impl Engine {
                         .checked_add(1)
                         .ok_or(Error::Overflow)?;
                 }
-                self.peers[p].received[r].capacity_users.retain(|c| c != id);
+                self.peers[p].received[r].capacity_users.remove(id);
                 if self.peers[p].received[r]
                     .ack
                     .as_ref()
@@ -3317,49 +2945,38 @@ impl Engine {
                     self.peers[p].received[r].ack = None;
                 }
                 if self.peers[p].received[r].capacity_users.is_empty() {
-                    let receipt = self.peers[p].received.remove(r).ok_or(Error::Stale)?;
-                    self.buffered -= receipt.size;
-                    self.peers[p].inbound_released = self.peers[p]
-                        .inbound_released
-                        .checked_add(receipt.size as u64)
-                        .ok_or(Error::Overflow)?;
-                    if let Some((owner, token)) = receipt.ack {
-                        self.ack(owner, self.peers[p].id, token)?;
-                    }
-                    self.peers[p].flow_dirty = true;
+                    self.release_receive(p, r)?;
                 } else {
                     r += 1;
                 }
             }
             self.release_callbacks(p)?;
-            self.refresh(self.peers[p].id)?;
+            self.refresh_peer(p, self.peer_paths(p, self.last_monotonic))?;
         }
         let count = self.held.len();
         for _ in 0..count {
             if let Some(held) = self.held.pop_front() {
                 if &held.owner == id {
-                    self.buffered -= held.message.len();
+                    self.buffered_other -= held.message.len();
                 } else {
                     self.held.push_back(held);
                 }
             }
         }
-        let count = self.jobs.len();
-        for _ in 0..count {
-            if let Some(job) = self.jobs.pop_front() {
-                if job.origin.as_ref() == Some(id)
-                    || job
-                        .route
-                        .is_some_and(|r| !self.routes.iter().any(|q| q.serial == r))
-                {
-                    self.buffered -= job.charge();
-                    self.remote_acks.remove_job(job.id);
-                    self.dv_bridge.job_retired(job.id);
-                } else {
-                    self.jobs.push_back(job);
-                }
+        self.jobs.retain(|job| {
+            if job.origin.as_ref() == Some(id)
+                || job
+                    .route
+                    .is_some_and(|serial| self.routes.by_serial(serial).is_none())
+            {
+                self.buffered_other -= job.charge();
+                self.remote_acks.remove_job(job.id);
+                self.dv_bridge.job_retired(job);
+                false
+            } else {
+                true
             }
-        }
+        });
         // Close never invents an entropy source. Original receive/callback
         // release effects are immediate; remaining network jobs resume on the
         // next explicit receive/tick that supplies the real entropy port.
@@ -3368,11 +2985,7 @@ impl Engine {
     fn retire_signing(&mut self, now: u64) {
         let routes = &self.routes;
         self.signing.retire(
-            |owner, route| {
-                routes
-                    .iter()
-                    .any(|q| q.owner == *owner && q.serial == route)
-            },
+            |owner, route| routes.by_serial(route).is_some_and(|q| q.owner == *owner),
             now,
         );
     }
@@ -3432,8 +3045,8 @@ impl Engine {
         )?;
         if !self
             .routes
-            .iter()
-            .any(|q| q.owner == *original.client() && q.serial == original.route)
+            .by_serial(original.route)
+            .is_some_and(|q| q.owner == *original.client())
         {
             return Err(Error::Stale);
         }
@@ -3442,7 +3055,7 @@ impl Engine {
             original.peer(),
             &original.response(signature),
             None,
-            true,
+            Traffic::Control,
         )?;
         self.time_at(times)?;
         self.signing.remove(id)
@@ -3468,7 +3081,7 @@ impl Engine {
             ignored_local_callbacks: self.ignored_local_callbacks,
             clients: self.clients.len(),
             queues: self.routes.len(),
-            connected: self.peers.iter().filter(|p| p.connected).count(),
+            connected: self.peers.iter().filter(|p| p.is_connected()).count(),
             remote_dropped: self.dropped,
             backchannel_dropped: self.backchannel_dropped,
             last_backchannel_drop: self.last_backchannel_drop,
@@ -3479,11 +3092,11 @@ impl Engine {
             application_suggestions: self.demands.len(),
             address_create_bytes: self.address_create_bytes,
             address_creates_issued: self.address_create_serial,
-            attempts: self.attempts.len(),
+            attempts: self.callbacks.len(),
             pending: self.jobs.len() + self.held.len(),
             outputs: self.output.len(),
             reassemblies: self.assemblies.len(),
-            reassembly_bytes: self.assemblies.iter().map(Assembly::charge).sum(),
+            reassembly_bytes: self.assemblies.bytes(),
             pending_fragment_acks: self.peers.iter().map(|p| p.fragment_acks.len()).sum(),
         }
     }
@@ -3504,8 +3117,9 @@ fn replacing_peer_retires_signatures_and_unused_monotime() -> Result<(), Error> 
         origin: challenge.origin,
         validity: 100,
     };
-    engine.enqueue(None, remote, &challenge.encode(), None, true)?;
-    engine.enqueue(None, remote, &validation.encode(), None, true)?;
+    engine.ensure_peer(remote, 0)?;
+    engine.enqueue(None, remote, &challenge.encode(), None, Traffic::Control)?;
+    engine.enqueue(None, remote, &validation.encode(), None, Traffic::Control)?;
     let times = Times::shared_coordinate(1);
     if engine.stamp(times)?.is_some() {
         return Err(Error::Conflict);
@@ -3519,7 +3133,7 @@ fn replacing_peer_retires_signatures_and_unused_monotime() -> Result<(), Error> 
     engine.supply_monotime(&demand, span, times)?;
     engine.replace_local_peer(PeerId([3; 32]))?;
     if engine.jobs.len() != 1
-        || engine.buffered != challenge.encode().len()
+        || engine.buffered_bytes() != challenge.encode().len()
         || Challenge::decode(&engine.jobs[0].message)? != challenge
         || engine.monotime_state().greatest_upper != span.last()
         || engine.stamp(times)?.is_some()

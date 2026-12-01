@@ -11,6 +11,7 @@ use gnunet_native::{
     filesystem::{Directory, Entries, ExclusiveFile, FileIdentity, private_single_file_identity},
 };
 use gnunet_types::Error as ProtocolError;
+pub use object::RecoveryRecord;
 use std::{
     ffi::OsStr,
     fs::{self, File, TryLockError},
@@ -35,14 +36,20 @@ pub(super) struct Files {
     values_id: FileIdentity,
     wal_id: FileIdentity,
     lock_id: FileIdentity,
-    snapshot_pin: Option<File>,
-    snapshot_candidate: Option<File>,
+    snapshot_pin: Option<Snapshot>,
+    snapshot_candidate: Option<Snapshot>,
     garbage: Option<Entries>,
     garbage_root: Option<Entries>,
     garbage_values_done: bool,
     nonce: u64,
     names: Naming,
 }
+
+pub(super) struct Snapshot {
+    pub(super) file: File,
+    identity: FileIdentity,
+}
+
 #[derive(Default)]
 struct Naming {
     parent: Option<DirectorySync>,
@@ -111,6 +118,9 @@ impl Files {
         Ok(files)
     }
     pub(super) fn verify(&self) -> Result<(), Error> {
+        self.verified_snapshot().map(|_| ())
+    }
+    pub(super) fn verified_snapshot(&self) -> Result<Option<Snapshot>, Error> {
         self.root
             .validate_private()
             .map_err(|e| Error::io("root-private", e))?;
@@ -160,40 +170,26 @@ impl Files {
         {
             return Err(Error::protocol("values-authority", ProtocolError::Conflict));
         }
-        let snapshot = self
-            .snapshot()?
-            .as_ref()
-            .map(private_single_file_identity)
-            .transpose()
-            .map_err(|e| Error::io("snapshot-authority", e))?;
-        let selected = self
-            .snapshot_pin
-            .as_ref()
-            // An applied replacement can unlink the old image before returning
-            // an error. Its still-held object continues to pin the old ID.
-            .map(FileIdentity::of)
-            .transpose()
-            .map_err(|e| Error::io("snapshot-held-authority", e))?;
-        let candidate = self
-            .snapshot_candidate
-            .as_ref()
-            .map(FileIdentity::of)
-            .transpose()
-            .map_err(|e| Error::io("snapshot-held-candidate", e))?;
-        if snapshot != selected && !candidate.is_some_and(|id| snapshot == Some(id)) {
+        let snapshot = self.snapshot()?;
+        let named = snapshot_identity(snapshot.as_ref());
+        // The held handles keep these identities pinned even after unlink.
+        let selected = snapshot_identity(self.snapshot_pin.as_ref());
+        let candidate = snapshot_identity(self.snapshot_candidate.as_ref());
+        if named != selected && (named.is_none() || named != candidate) {
             return Err(Error::protocol(
                 "snapshot-authority",
                 ProtocolError::Conflict,
             ));
         }
-        Ok(())
+        Ok(snapshot)
     }
-    pub(super) fn snapshot(&self) -> Result<Option<File>, Error> {
+    fn snapshot(&self) -> Result<Option<Snapshot>, Error> {
         // Windows requires write access for FlushFileBuffers during recovery.
         match self.root.open_file_for_sync(OsStr::new(SNAPSHOT)) {
             Ok(file) => {
-                private_single_file_identity(&file).map_err(|e| Error::io("snapshot-kind", e))?;
-                Ok(Some(file))
+                let identity = private_single_file_identity(&file)
+                    .map_err(|e| Error::io("snapshot-kind", e))?;
+                Ok(Some(Snapshot { file, identity }))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(Error::io("snapshot-open", e)),
@@ -202,12 +198,13 @@ impl Files {
     pub(super) fn install_snapshot(&mut self, temporary: &mut Temporary) -> Result<(), Error> {
         temporary.verify()?;
         self.verify()?;
-        self.snapshot_candidate = Some(
-            temporary
+        self.snapshot_candidate = Some(Snapshot {
+            file: temporary
                 .file
                 .try_clone()
                 .map_err(|e| Error::io("snapshot-pin-candidate", e))?,
-        );
+            identity: temporary.identity,
+        });
         self.dirty(false);
         // A failed native replacement may already have changed the namespace.
         // Never clean up or retry the candidate by name after this point.
@@ -222,10 +219,7 @@ impl Files {
         let installed = self.snapshot()?.ok_or_else(|| {
             Error::protocol("installed-snapshot-missing", ProtocolError::Conflict)
         })?;
-        if private_single_file_identity(&installed)
-            .map_err(|e| Error::io("installed-snapshot-metadata", e))?
-            != temporary.identity
-        {
+        if installed.identity != temporary.identity {
             return Err(Error::protocol(
                 "installed-snapshot-authority",
                 ProtocolError::Conflict,
@@ -236,8 +230,15 @@ impl Files {
         self.snapshot_candidate = None;
         Ok(())
     }
-    pub(super) fn adopt_snapshot(&mut self) -> Result<(), Error> {
-        self.snapshot_pin = self.snapshot()?;
+    pub(super) fn adopt_snapshot(&mut self, selected: Option<Snapshot>) -> Result<(), Error> {
+        let named = self.verified_snapshot()?;
+        if snapshot_identity(named.as_ref()) != snapshot_identity(selected.as_ref()) {
+            return Err(Error::protocol(
+                "recovery-snapshot-authority",
+                ProtocolError::Conflict,
+            ));
+        }
+        self.snapshot_pin = selected;
         self.snapshot_candidate = None;
         Ok(())
     }
@@ -268,6 +269,9 @@ impl Files {
             DirectorySync::Synchronized
         })
     }
+}
+fn snapshot_identity(snapshot: Option<&Snapshot>) -> Option<FileIdentity> {
+    snapshot.map(|snapshot| snapshot.identity)
 }
 fn open_update(directory: &Directory, name: &str) -> Result<File, Error> {
     match directory.open_file_for_update(OsStr::new(name)) {

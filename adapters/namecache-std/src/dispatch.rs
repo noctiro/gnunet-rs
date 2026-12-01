@@ -1,82 +1,125 @@
-//! Synchronous preflight and real memory effects. Native queue credit is reserved
-//! before this effect; no data or mutation can migrate to another MQ.
-use gnunet_namecache::Cache;
+//! Read-only lookup admission and preparation of fixed mutation receipts.
+
+use gnunet_namecache::{Cache, Change};
+use gnunet_service_runtime::framing::{Class, SendQueue};
 use gnunet_types::Error;
-use gnunet_wire::official::namecache::{BLOCK_PREFIX, RESULT_LEN, Request, Response};
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Kind {
+use gnunet_wire::official::{
+    AbsoluteTime, FrameBuffer, FrameParts, FrameView, OwnedFrame,
+    namecache::{BLOCK_PREFIX, QUERY_LEN, RESULT_LEN, Request, Response},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Observation {
     Lookup,
+    Found,
     Cache,
     Delete,
 }
-/// Real handler invocation/result, independent of preflight, queue or write.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Observation {
-    Request(Kind),
-    Found,
+
+pub(super) fn reserve<Origin: Copy>(
+    queue: &mut SendQueue<'_, Origin>,
+    size: usize,
+    frame_limit: usize,
+) -> Result<bool, Error> {
+    if size > frame_limit {
+        return Err(Error::TooLarge);
+    }
+    match queue.reserve(size, Class::Ordinary) {
+        Ok(()) => Ok(true),
+        Err(Error::WouldBlock) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Applied {
-    pub rid: u32,
-    pub kind: Kind,
-    pub result: Option<i32>,
-    pub size: usize,
+
+pub(super) struct Lookup<'a> {
+    rid: u32,
+    expiration: AbsoluteTime,
+    body: FrameView<'a>,
 }
-pub(super) fn response_size(cache: &Cache, input: &[u8]) -> Result<usize, Error> {
-    match Request::decode(input)? {
-        Request::Lookup { query, .. } => {
-            Ok(BLOCK_PREFIX + cache.lookup(query)?.map_or(0, |b| b.as_bytes().len()))
+
+impl<'a> Lookup<'a> {
+    pub(super) fn new(cache: &'a mut Cache, rid: u32, query: &[u8; QUERY_LEN]) -> Self {
+        let (expiration, body) = cache
+            .lookup_frame(query)
+            .unwrap_or((AbsoluteTime::UNIX_EPOCH, FrameView::borrowed(&[])));
+        Self {
+            rid,
+            expiration,
+            body,
         }
-        Request::Cache { .. } | Request::Delete { .. } => Ok(RESULT_LEN),
+    }
+
+    pub(super) fn enqueue<Origin: Copy>(
+        mut self,
+        queue: &mut SendQueue<'_, Origin>,
+        origin: Origin,
+        frame_limit: usize,
+        mut observe: impl FnMut(Observation),
+    ) -> Result<bool, Error> {
+        let response = Response::Lookup {
+            rid: self.rid,
+            expiration: self.expiration,
+            block: self.body.bytes(),
+        };
+        let size = response.encoded_len()?;
+        if !reserve(queue, size, frame_limit)? {
+            return Ok(false);
+        }
+        let found = size > BLOCK_PREFIX;
+        if found {
+            let mut prefix = [0; BLOCK_PREFIX];
+            response.encode_lookup_prefix(&mut prefix)?;
+            // A slow client must not pin spare cache capacity beyond its wire charge.
+            if let Some(body) = self.body.try_share_within(size - BLOCK_PREFIX)? {
+                queue.enqueue_prefixed(&prefix, body, origin, Class::Ordinary)?;
+            } else {
+                let parts = FrameParts::new(&prefix, self.body.bytes())?;
+                queue.enqueue_copy_parts(parts, origin, Class::Ordinary)?;
+            }
+        } else {
+            queue.enqueue_encoded(size, origin, Class::Ordinary, |out| response.encode(out))?;
+        }
+        observe(Observation::Lookup);
+        if found {
+            observe(Observation::Found);
+        }
+        Ok(true)
     }
 }
-pub(super) fn allocate(size: usize) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| Error::Capacity)?;
-    bytes.resize(size, 0);
-    Ok(bytes)
+
+pub(super) struct MutationReply {
+    pub delete: bool,
+    pub result: i32,
+    pub frame: OwnedFrame,
 }
-#[cfg(test)]
-pub(super) fn apply(cache: &mut Cache, input: &[u8], output: &mut [u8]) -> Result<Applied, Error> {
-    apply_observed(cache, input, output, |_| {})
-}
-/// Production dispatch; the existing pure model uses the same implementation.
-/// Observation cannot refuse/alter the original backend operation or result.
-pub(super) fn apply_observed(
+
+/// The caller reserves the queue slot; allocate its fixed receipt before changing
+/// memory. The receipt can then wait for disk without retaining the request.
+pub(super) fn mutate(
     cache: &mut Cache,
-    input: &[u8],
-    output: &mut [u8],
-    mut observe: impl FnMut(Observation),
-) -> Result<Applied, Error> {
-    // Recheck before any effect, even if a caller supplies outdated preflight.
-    if output.len() < response_size(cache, input)? {
-        return Err(Error::Capacity);
-    }
-    let request = Request::decode(input)?;
-    let kind = match request {
-        Request::Lookup { .. } => Kind::Lookup,
-        Request::Cache { .. } => Kind::Cache,
-        Request::Delete { .. } => Kind::Delete,
+    request: Request<'_>,
+    observe: impl FnOnce(Observation),
+) -> Result<(MutationReply, Option<Change>), Error> {
+    let observation = match request {
+        Request::Cache { .. } => Observation::Cache,
+        Request::Delete { .. } => Observation::Delete,
+        Request::Lookup { .. } => return Err(Error::InvalidInput),
     };
-    // Count a real handler invocation before its actual backend result. In
-    // particular CACHE/DELETE refusal/error is not a successful mutation but
-    // still belongs to the official request counter. Preflight never counts.
-    observe(Observation::Request(kind));
-    let response = cache.handle(request)?;
-    if matches!(response, Response::Lookup { block, .. } if !block.is_empty()) {
-        observe(Observation::Found);
-    }
-    let (kind, result) = match response {
-        Response::Lookup { .. } => (Kind::Lookup, None),
-        Response::Cache { result, .. } => (Kind::Cache, Some(result)),
-        Response::Delete { result, .. } => (Kind::Delete, Some(result)),
+    let mut frame = FrameBuffer::zeroed(RESULT_LEN, 0)?;
+    observe(observation);
+    let (response, change) = cache.apply(request)?;
+    let (delete, result) = match response {
+        Response::Cache { result, .. } => (false, result),
+        Response::Delete { result, .. } => (true, result),
+        Response::Lookup { .. } => return Err(Error::InvalidInput),
     };
-    let rid = response.request_id();
-    let size = response.encode(output)?;
-    Ok(Applied {
-        rid,
-        kind,
-        result,
-        size,
-    })
+    response.encode(frame.bytes_mut())?;
+    Ok((
+        MutationReply {
+            delete,
+            result,
+            frame: frame.freeze(),
+        },
+        change,
+    ))
 }

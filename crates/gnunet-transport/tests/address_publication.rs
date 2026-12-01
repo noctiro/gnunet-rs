@@ -168,6 +168,84 @@ fn actual_zero_wire_ids_are_retained_and_bounded_refusal_is_atomic() -> Result<(
     assert_eq!(p.uris().count(), 1);
     Ok(())
 }
+
+#[test]
+fn packed_set_keeps_order_and_charges_each_duplicate_through_slot_reuse() -> Result<(), Error> {
+    let mut e = engine(Limits {
+        control_messages: 8,
+        control_bytes: 120,
+        ..Limits::default()
+    })?;
+    let a = owner(&mut e)?;
+    let b = owner(&mut e)?;
+    let (first_address, middle, after_middle, last) = (
+        b"tcp-000000000a",
+        b"tcp-000000000b",
+        b"tcp-000000000c",
+        b"tcp-000000000d",
+    );
+    add(&mut e, &a, 1, middle, 1)?;
+    add(&mut e, &b, 1, last, 1)?;
+    add(&mut e, &a, 2, first_address, 1)?;
+    let shared = e.address_snapshot()?.id().clone();
+    add(&mut e, &b, 2, middle, 1)?;
+    let snapshot = e.address_snapshot()?;
+    assert_eq!(snapshot.id(), &shared);
+    assert_eq!(snapshot.record_count(), 4);
+    let first = snapshot
+        .records()
+        .next()
+        .ok_or(Error::NotFound)?
+        .lease
+        .clone();
+    let duplicate = snapshot
+        .records()
+        .last()
+        .ok_or(Error::NotFound)?
+        .lease
+        .clone();
+    assert!(matches!(
+        add(&mut e, &a, 3, after_middle, 1)?,
+        gnunet_transport::ReceiveOutcome::AddressRejected(_)
+    ));
+    assert_eq!(e.address_snapshot()?.id(), &shared);
+    delete(&mut e, &a, 1)?;
+    let snapshot = e.address_snapshot()?;
+    assert_eq!(snapshot.id(), &shared);
+    assert!(!snapshot.owns(&first));
+    assert!(snapshot.owns(&duplicate));
+    delete(&mut e, &b, 2)?;
+    add(&mut e, &a, 3, after_middle, 1)?;
+    let snapshot = e.address_snapshot()?;
+    assert_ne!(snapshot.id(), &shared);
+    assert!(!snapshot.owns(&duplicate));
+    assert_eq!(
+        snapshot
+            .records()
+            .map(|record| record.address)
+            .collect::<Vec<_>>(),
+        [last.as_slice(), first_address, after_middle]
+    );
+    let limits = gnunet_hello::Limits {
+        maximum_input_bytes: 51,
+        maximum_address_bytes: 51,
+        maximum_addresses: 3,
+    };
+    let packed = snapshot.addresses(limits)?;
+    assert_eq!(
+        packed.as_bytes(),
+        b"tcp://000000000d\0tcp://000000000c\0tcp://000000000a\0"
+    );
+    assert_eq!(
+        snapshot.addresses(gnunet_hello::Limits {
+            maximum_addresses: 2,
+            ..limits
+        }),
+        Err(Error::Capacity)
+    );
+    Ok(())
+}
+
 #[test]
 fn immutable_handed_snapshot_and_new_physical_owner_never_gain_old_delete_authority()
 -> Result<(), Error> {

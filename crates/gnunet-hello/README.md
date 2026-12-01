@@ -1,8 +1,9 @@
 # Official GNUnet HELLO
 
 Allocation-free, pure Rust HELLO address sets, signing, verification, blocks,
-HELLO_URI/DHT messages and `gnunet://hello/` URLs for GNUnet v0.29.1. The library
-has no default features, no allocator, OS clock, sockets, C FFI or unsafe code. Its only dependencies are the internal types, wire and crypto crates.
+HELLO_URI/DHT messages and `gnunet://hello/` URLs for GNUnet v0.29.1. The default
+build needs no allocator. The library has no OS clock, sockets, C FFI or unsafe
+code. Its dependencies are the internal types, wire and crypto crates.
 
 ## Inputs and verification
 
@@ -22,6 +23,19 @@ storage. Scratch may change on failure; no partially parsed value is returned. B
 fields and computing the address count. Encoding emits zero reserved bits
 and the true count, checks all lengths first, and leaves output unchanged on
 refusal. Raw blocks support caller-bounded sizes beyond a message's 16-bit width.
+
+With the `alloc` feature, `Workspace` checks and borrows canonical binary
+addresses in one pass. For unordered binary input and URLs, it orders bounded
+address records before writing each packed address once. It retains only the
+reusable packed buffer, which grows according to the decoded address lengths.
+Its `WorkspaceError` distinguishes input and limit refusals from allocation
+failure.
+
+`NormalizedMessage` retains a binary message's checked address set without
+holding a workspace. It borrows canonical addresses from the original frame
+or owns a sorted copy. `canonical_block` applies the same borrowing strategy
+to raw blocks. `Scratch` presents the same parser interface over a workspace or
+an allocation-free fixed slice.
 
 ## Time and encoding
 

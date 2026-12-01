@@ -1,14 +1,17 @@
 //! Slot-indexed cursors for an immutable room walk.
 
+mod retained;
+
 use crate::{
     Error,
-    room_history::{HistoryEntry, HistoryId, HistoryRead},
+    room_history::{HistoryEntry, HistoryId, HistoryLayout, HistoryRead},
     storage::Backing,
 };
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use core::num::NonZeroUsize;
 use gnunet_types::Error as Fault;
+pub(super) use retained::RetainedMarks;
 
 /// One caller-supplied history mark. Contents are private to the workspace.
 #[derive(Clone, Copy)]
@@ -26,15 +29,17 @@ impl HistoryCell {
 }
 
 /// Reusable workspace for an immutable room's history walk. It needs one cell
-/// per configured message slot and holds no message payloads.
+/// per backed message slot and detached record, and holds no message payloads.
 pub struct HistoryWorkspace<'memory> {
     cells: Backing<HistoryCell, &'memory mut [HistoryCell]>,
     marks: Marks,
+    #[cfg(feature = "alloc")]
+    grow_to: usize,
 }
 
 #[cfg(feature = "alloc")]
 impl HistoryWorkspace<'static> {
-    /// Allocate a workspace once. Starting or walking history never allocates.
+    /// Allocate a workspace once. Starting or walking history does not grow it.
     pub fn new(message_slots: usize) -> Result<Self, Error> {
         if message_slots == 0 {
             return Err(Fault::InvalidInput.into());
@@ -47,7 +52,19 @@ impl HistoryWorkspace<'static> {
         Ok(Self {
             cells: Backing::Owned(cells),
             marks: Marks::EMPTY,
+            grow_to: message_slots,
         })
+    }
+
+    /// Start with no allocation and grow on the first walk that requires more
+    /// cells, up to the caller's explicit limit. Later walks reuse the cells.
+    #[must_use]
+    pub const fn growable(maximum_cells: usize) -> Self {
+        Self {
+            cells: Backing::Owned(Vec::new()),
+            marks: Marks::EMPTY,
+            grow_to: maximum_cells,
+        }
     }
 
     /// Reserve bounded scratch without charging it as retained history.
@@ -74,6 +91,8 @@ impl<'memory> HistoryWorkspace<'memory> {
         Ok(Self {
             cells: Backing::fixed(cells),
             marks: Marks::EMPTY,
+            #[cfg(feature = "alloc")]
+            grow_to: 0,
         })
     }
 
@@ -89,11 +108,24 @@ impl<'memory> HistoryWorkspace<'memory> {
     }
 
     pub(crate) fn start(&mut self, message_slots: usize, root: usize) -> Result<Walk<'_>, Error> {
+        #[cfg(feature = "alloc")]
+        if let Backing::Owned(cells) = &mut self.cells
+            && cells.len() < message_slots
+            && message_slots <= self.grow_to
+        {
+            let len = message_slots
+                .max(cells.len().saturating_mul(2))
+                .min(self.grow_to);
+            cells
+                .try_reserve_exact(len - cells.len())
+                .map_err(|_| Fault::Capacity)?;
+            cells.resize(len, HistoryCell::EMPTY);
+        }
         let cells = self.cells.as_mut();
         if message_slots > cells.len() {
             return Err(Fault::Capacity.into());
         }
-        self.marks.restart(cells);
+        self.marks.restart(|| cells.fill(HistoryCell::EMPTY));
         let mut walk = Walk {
             cells: &mut cells[..message_slots],
             marks: &mut self.marks,
@@ -107,8 +139,18 @@ impl<'memory> HistoryWorkspace<'memory> {
         history: R,
         root: HistoryId,
     ) -> Result<HistoryWalk<'_, R>, Error> {
-        let walk = self.start(history.limit(), root.index())?;
-        Ok(HistoryWalk { history, walk })
+        let layout = history.layout();
+        let (resident, detached) = layout.widths();
+        let width = resident.checked_add(detached).ok_or(Fault::Overflow)?;
+        let offset = layout
+            .compact_offset(root.index(), resident)
+            .ok_or(Fault::Conflict)?;
+        let walk = self.start(width, offset)?;
+        Ok(HistoryWalk {
+            history,
+            layout,
+            walk,
+        })
     }
 }
 
@@ -116,6 +158,7 @@ impl<'memory> HistoryWorkspace<'memory> {
 /// store indices; the reader owns generation resolution for each pop.
 pub(crate) struct HistoryWalk<'work, R> {
     history: R,
+    layout: HistoryLayout,
     walk: Walk<'work>,
 }
 
@@ -125,14 +168,31 @@ impl<R: HistoryRead> HistoryWalk<'_, R> {
     }
 
     pub(crate) fn schedule(&mut self, id: HistoryId) -> Result<(), Error> {
-        self.walk.schedule(id.index())
+        let (resident, _) = self.layout.widths();
+        self.walk.schedule(
+            self.layout
+                .compact_offset(id.index(), resident)
+                .ok_or(Fault::Conflict)?,
+        )
+    }
+
+    pub(crate) fn contains(&self, id: HistoryId) -> bool {
+        let (resident, _) = self.layout.widths();
+        self.layout
+            .compact_offset(id.index(), resident)
+            .is_some_and(|offset| self.walk.contains(offset))
+    }
+
+    pub(crate) fn discard_top(&mut self) {
+        self.walk.pop();
     }
 
     pub(crate) fn pop(&mut self) -> Result<Option<(HistoryId, HistoryEntry)>, Error> {
-        self.walk
-            .pop()
-            .map(|index| self.history.read(index))
-            .transpose()
+        let Some(offset) = self.walk.pop() else {
+            return Ok(None);
+        };
+        let index = self.layout.logical_index(offset).ok_or(Fault::Conflict)?;
+        self.history.read(index).map(Some)
     }
 }
 
@@ -146,9 +206,9 @@ pub(super) struct Marks {
 impl Marks {
     pub(super) const EMPTY: Self = Self { id: 0, head: None };
 
-    pub(super) fn restart(&mut self, cells: &mut [HistoryCell]) {
+    pub(super) fn restart(&mut self, reset: impl FnOnce()) {
         self.id = self.id.checked_add(1).unwrap_or_else(|| {
-            cells.fill(HistoryCell::EMPTY);
+            reset();
             1
         });
         self.clear();
@@ -166,12 +226,7 @@ impl Marks {
         cells.get(index).is_some_and(|cell| cell.walk == self.id)
     }
 
-    pub(super) fn schedule(
-        &mut self,
-        cells: &mut [HistoryCell],
-        index: usize,
-    ) -> Result<(), Error> {
-        let cell = cells.get_mut(index).ok_or(Fault::Conflict)?;
+    pub(super) fn schedule(&mut self, cell: &mut HistoryCell, index: usize) -> Result<(), Error> {
         if cell.walk != self.id {
             let head = NonZeroUsize::MIN
                 .checked_add(index)
@@ -185,10 +240,8 @@ impl Marks {
         Ok(())
     }
 
-    pub(super) fn pop(&mut self, cells: &[HistoryCell]) -> Option<usize> {
-        let index = self.front()?;
-        self.head = cells[index].previous;
-        Some(index)
+    pub(super) fn pop(&mut self, cell: &HistoryCell) {
+        self.head = cell.previous;
     }
 }
 
@@ -203,11 +256,14 @@ impl Walk<'_> {
     }
 
     pub(crate) fn schedule(&mut self, index: usize) -> Result<(), Error> {
-        self.marks.schedule(self.cells, index)
+        let cell = self.cells.get_mut(index).ok_or(Fault::Conflict)?;
+        self.marks.schedule(cell, index)
     }
 
     pub(crate) fn pop(&mut self) -> Option<usize> {
-        self.marks.pop(self.cells)
+        let index = self.marks.front()?;
+        self.marks.pop(&self.cells[index]);
+        Some(index)
     }
 }
 

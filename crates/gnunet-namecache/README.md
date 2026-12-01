@@ -53,13 +53,12 @@ buffers. It selects the smallest eligible slot, preserves existing entries
 when capacity is exhausted, and serves lookups against explicit qualified
 UTC. The host can borrow retained ciphertexts for a shutdown snapshot.
 
-The explicit `alloc` feature provides real `Cache::{insert,lookup,delete,
-expire_before,handle}`. Queries are sorted for allocation-free binary-search
-lookups. One metadata vector is reserved at construction; moving metadata never
-copies payload bytes. Accounted metadata capacity plus ciphertext-buffer
-capacities cannot exceed `Limits.bytes`. Distinct queries and individual blocks
-also have explicit ceilings. Failed allocation/size admission leaves the cache
-unchanged; no implicit unexpired eviction is hidden behind a successful result.
+The `alloc` feature provides a mutable `Cache` with allocation-free binary-search
+lookups. The index starts empty, grows as queries arrive, and releases capacity
+after sustained deletions. Moving index entries leaves ciphertext buffers in
+place. The index and ciphertext capacities share `Limits.bytes`, with separate
+ceilings for the query count and each block's size. Failed admission preserves
+the cache.
 
 The official SQL backends delete versions with expiration less than or equal to
 the incoming block, then insert it, and select the greatest expiration on lookup. The Rust core retains only that greatest version. A newer version cannot be
@@ -74,6 +73,8 @@ stays valid. The native SQLite implementation schedules cleanup hourly during
 cache calls; PostgreSQL cleans on each cache call. Their raw lookup has no
 expiration predicate and can return a block awaiting cleanup. The allocated
 cache exposes the same raw lookup and leaves cleanup scheduling to its host.
+Hosts with persistent storage can use `expire_batch` to commit a bounded set of
+expired keys before removing the corresponding rows from memory.
 The fixed cache filters each lookup using supplied UTC. UINT64_MAX remains
 the official never value for a block.
 
@@ -81,12 +82,15 @@ As in the service/database boundary, insertion parses structure and derives
 the query/expiry, but treats ciphertext as opaque and does not prove signatures. Native clients check public signatures before accepting results. `handle` replies
 only after the in-memory mutation finishes; resource rejection maps to
 SYSERR, deletion absence to NO, and a hit contains stored
-bytes. Malformed block input is an error for the original native owner to reject,
-not a fabricated success or lookup miss. Memory success is never described as a
-durable disk commit, remote publication, or a future backend receipt.
+bytes. Malformed block input is returned to the original native owner.
+`apply` also reports the actual changed query so a host can persist the matching
+state. Duplicate and older stores acknowledge the retained value without
+reporting a change. These results describe in-memory storage.
 
-A replacement fitting the existing ciphertext capacity reuses that allocation
-after full structural validation, keeping the same accounted capacity. Larger
-replacements allocate fallibly before changing the old entry; allocation failure
-preserves the original block. This bounds retained cache memory; transient growth
-and allocator overhead are separate from that retained-memory budget.
+A validated replacement reuses the existing allocation when it fits and the cache
+holds it exclusively. With `alloc` and `shared-frame`, `lookup_frame` lets a host
+retain the original bytes beyond the lifetime of the entry. A replacement of
+a shared block prepares independent storage before changing the entry, so
+allocation failure preserves the old block and queued replies keep their bytes.
+The cache accounts for its retained buffers and index; the host bounds its own
+retained replies separately.

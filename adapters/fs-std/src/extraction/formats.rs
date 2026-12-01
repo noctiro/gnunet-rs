@@ -18,20 +18,24 @@ mod pdf;
 mod pgf;
 mod photoshop;
 mod png;
+mod probe;
 mod projected;
 mod psd;
 mod raf;
+mod raster;
 mod tiff;
 mod webp;
 mod x3f;
 mod xmp;
 
 use super::{PdfRecipientAuthorization, pdf_streams::DocumentStreams};
+pub(super) use probe::{Detection, Probe};
 use std::num::NonZeroU32;
 
 const IMAGE_DIMENSIONS: u32 = 112;
 const MIME_TYPE: u32 = 1;
 const IMAGE_ORIENTATION: u32 = 110;
+const INITIAL_PREFIX_BYTES: usize = 8;
 const ORIENTATION_LABELS: &[&str] = &[
     "top, left",
     "top, right",
@@ -184,7 +188,7 @@ impl<'a, E, Read: FnMut(u64, &mut [u8]) -> Result<(), E>> Input<'a, Read> {
 
     fn probe(&mut self, cache: &'a mut [u8]) -> Result<Option<Format>, E> {
         let limit = self.extent.min(cache.len() as u64) as usize;
-        let initial = limit.min(8);
+        let initial = limit.min(INITIAL_PREFIX_BYTES);
         let cached = self.prefix.len().min(limit);
         cache[..cached].copy_from_slice(&self.prefix[..cached]);
         if cached < initial {
@@ -234,6 +238,7 @@ pub(super) enum Format {
     Tiff(tiff::Container),
     Raf,
     Mrw,
+    HeaderlessRaster(raster::Profile),
     X3f,
     Psd,
     Pdf,
@@ -272,7 +277,7 @@ impl FieldLimits {
 }
 
 impl Format {
-    pub(super) fn identification_len(prefix: &[u8], limit: usize) -> usize {
+    fn identification_len(prefix: &[u8], limit: usize) -> usize {
         if prefix.starts_with(&jp2::SIGNATURE[..8]) {
             // Read the signature and the brand, allowing an extended box header.
             prefix.len().max(limit.min(jp2::IDENTIFICATION_BYTES))
@@ -291,12 +296,10 @@ impl Format {
             prefix.len().max(limit.min(crw::IDENTIFICATION_BYTES))
         } else if prefix.starts_with(b"RIFF") {
             prefix.len().max(limit.min(webp::HEADER_BYTES))
+        } else if prefix.starts_with(b"GIF87a") || prefix.starts_with(b"GIF89a") {
+            prefix.len().max(limit.min(gif::HEADER_BYTES))
         } else {
-            match Self::detect(prefix) {
-                Some(Self::Gif) => prefix.len().max(limit.min(gif::HEADER_BYTES)),
-                Some(format) if format.uses_positioned_reads() => prefix.len(),
-                _ => limit,
-            }
+            prefix.len()
         }
     }
 
@@ -360,6 +363,7 @@ impl Format {
             Self::Tiff(container) => container.mime(),
             Self::Raf => b"image/x-fuji-raf",
             Self::Mrw => b"image/x-minolta-mrw",
+            Self::HeaderlessRaster(_) => raster::MIME,
             Self::X3f => b"image/x-sigma-x3f",
             Self::Psd => b"image/vnd.adobe.photoshop",
             Self::Pdf => b"application/pdf",
@@ -368,29 +372,6 @@ impl Format {
             Self::Gif => b"image/gif",
             Self::Id3 => b"audio/mpeg",
         }
-    }
-
-    const fn uses_positioned_reads(self) -> bool {
-        matches!(
-            self,
-            Self::Png
-                | Self::Jpeg
-                | Self::Exv
-                | Self::Jpeg2000(_)
-                | Self::JpegXl
-                | Self::CompressedBmff
-                | Self::Cr3
-                | Self::Crw
-                | Self::Heif(_)
-                | Self::Tiff(_)
-                | Self::Raf
-                | Self::Mrw
-                | Self::X3f
-                | Self::Psd
-                | Self::Pdf
-                | Self::Pgf
-                | Self::WebP
-        )
     }
 
     pub(super) fn visit<E>(
@@ -443,6 +424,7 @@ impl Format {
             Self::Tiff(container) => container.visit(input, max_text_bytes, emit),
             Self::Raf => raf::visit(input, max_text_bytes, emit),
             Self::Mrw => mrw::visit(input, max_text_bytes, emit),
+            Self::HeaderlessRaster(profile) => profile.emit(max_text_bytes, emit),
             Self::X3f => x3f::visit(input, max_text_bytes, emit),
             Self::Psd => psd::visit(input, max_text_bytes, emit),
             Self::Pdf => pdf::visit(input, max_text_bytes, emit),

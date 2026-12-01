@@ -44,6 +44,7 @@ pub(super) struct Domain;
 pub struct Client {
     pub(super) domain: Rc<Domain>,
     pub(super) serial: u64,
+    pub(super) slot: gnunet_resources::PackedSlot,
 }
 impl PartialEq for Client {
     fn eq(&self, other: &Self) -> bool {
@@ -131,11 +132,7 @@ impl Default for Limits {
 impl Limits {
     pub(super) fn validate(self) -> Result<(), Fault> {
         self.setu_abi.validate()?;
-        let needed = self
-            .certificates
-            .checked_mul(396)
-            .and_then(|n| n.checked_add(16))
-            .ok_or(Fault::Overflow)?;
+        let needed = crate::inventory::size_for(self.certificates)?;
         if needed > self.snapshot_bytes {
             return Err(Fault::Capacity);
         }
@@ -145,7 +142,6 @@ impl Limits {
             || self.peers > 63
             || self.certificates == 0
             || self.certificates > 131072
-            || self.snapshot_bytes < 16
             || self.snapshot_bytes > 64 * 1024 * 1024
             || self.network_inputs == 0
             || self.network_inputs > 4096

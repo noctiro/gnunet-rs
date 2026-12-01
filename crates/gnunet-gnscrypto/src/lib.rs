@@ -5,27 +5,48 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 use gnunet_crypto::{
     gns::{self, EdkeySecret, PkeySecret},
     hash512, hkdf_gnunet, symmetric,
 };
-use gnunet_gnsrecord::{
-    MAX_BLOCK_SIZE, RecordData, RecordFlags, RecordIter, RecordSet, ZoneKey, ZoneKeyType,
-};
+use gnunet_gnsrecord::{MAX_BLOCK_SIZE, RecordFlags, RecordSet, ZoneKey, ZoneKeyType};
 use gnunet_types::Error;
 use zeroize::{Zeroize, Zeroizing};
+mod authority;
+pub use authority::{Authority, PreparedAuthority};
+#[cfg(feature = "shared-frame")]
+mod frames;
+#[cfg(feature = "shared-frame")]
+pub use frames::{OwnedSignedFrame, SignedFrame};
 mod label;
 mod nfc_data;
-pub use label::Label;
+#[cfg(feature = "alloc")]
+pub use label::LabelBuf;
+pub use label::{Label, LabelArray, LabelStorage};
 mod publication;
 pub use publication::{Publication, prepare_publication_at};
+mod records;
+pub use records::{ApplicableRecords, OpenedRecords};
 
 /// Fixed official header: size/type, derived public key, signature and expiry.
 pub const BLOCK_HEADER_LEN: usize = 112;
+/// Largest supported encrypted block, including the header and authentication tag.
+pub const MAX_WIRE_BLOCK_SIZE: usize =
+    BLOCK_HEADER_LEN + MAX_BLOCK_SIZE + encryption_overhead(ZoneKeyType::Edkey);
 /// Official purpose number for encrypted GNS record blocks.
 pub const RECORD_SIGNATURE_PURPOSE: u32 = 15;
 /// Reference block resolver's maximum number of records.
 pub const MAX_RECORDS: usize = 2048;
+
+const fn encryption_overhead(kind: ZoneKeyType) -> usize {
+    match kind {
+        ZoneKeyType::Pkey => 0,
+        ZoneKeyType::Edkey => 16,
+    }
+}
 
 /// Owner-held typed zone secret, with both official key constructions.
 pub enum ZoneSecret {
@@ -99,12 +120,7 @@ impl ZoneSecret {
             }
         }
         let zone = self.public_key();
-        let overhead = if zone.kind() == ZoneKeyType::Edkey {
-            16
-        } else {
-            0
-        };
-        let size = BLOCK_HEADER_LEN + plaintext.len() + overhead;
+        let size = BLOCK_HEADER_LEN + plaintext.len() + encryption_overhead(zone.kind());
         if output.len() < size {
             return Err(Error::Capacity);
         }
@@ -219,11 +235,7 @@ impl Material {
 /// Derive a DHT query from the original zone and normalized label. The key type
 /// selects the zone construction but is not included in the final SHA512 input.
 pub fn query(zone: ZoneKey, label: Label<'_>) -> Result<[u8; 64], Error> {
-    Ok(hash512(&gns::derive_public(
-        zone.key(),
-        label.as_str(),
-        "gns",
-    )?))
+    Ok(PreparedAuthority::derive(zone, label)?.query())
 }
 
 /// A complete borrowed GNS record block with its exact official zone type.
@@ -252,7 +264,7 @@ impl<'a> Block<'a> {
         if payload > u16::MAX as usize {
             return Err(Error::TooLarge);
         }
-        if kind == ZoneKeyType::Edkey && payload < 16 {
+        if payload < encryption_overhead(kind) {
             return Err(Error::Truncated);
         }
         Ok(Self { bytes, kind })
@@ -319,49 +331,66 @@ impl<'a> Block<'a> {
     /// Verify both the requested zone/name binding and the official purpose
     /// signature. A signature over a block's carried key alone is insufficient.
     pub fn verify_for(self, zone: ZoneKey, label: Label<'_>) -> Result<VerifiedBlock<'a>, Error> {
+        self.authority(zone, label)?.verify(self)
+    }
+
+    fn authority<'label>(
+        self,
+        zone: ZoneKey,
+        label: Label<'label>,
+    ) -> Result<PreparedAuthority<'label>, Error> {
         if zone.kind() != self.kind {
             return Err(Error::Authentication);
         }
-        let expected = gns::derive_public(zone.key(), label.as_str(), "gns")?;
-        let public = self.derived_public_key()?;
-        if public != expected {
-            return Err(Error::Authentication);
-        }
-        self.verify_signature()?;
-        let material = Material::derive(zone, label, self.expiration()?)?;
-        Ok(VerifiedBlock {
-            block: self,
-            material,
-        })
+        PreparedAuthority::derive(zone, label)
     }
 }
 
 /// A signature-checked block bound to one original zone and normalized name.
 pub struct VerifiedBlock<'a> {
-    block: Block<'a>,
+    storage: VerifiedStorage<'a>,
     material: Material,
 }
+
+enum VerifiedStorage<'a> {
+    Borrowed(Block<'a>),
+    #[cfg(feature = "shared-frame")]
+    Owned {
+        frame: gnunet_wire::official::OwnedFrame,
+        kind: ZoneKeyType,
+    },
+}
+
 impl<'a> VerifiedBlock<'a> {
     /// Borrow the authenticated exact wire bytes.
     #[must_use]
-    pub const fn block(&self) -> Block<'a> {
-        self.block
+    pub fn block(&self) -> Block<'_> {
+        match &self.storage {
+            VerifiedStorage::Borrowed(block) => *block,
+            #[cfg(feature = "shared-frame")]
+            VerifiedStorage::Owned { frame, kind } => Block {
+                bytes: frame.bytes(),
+                kind: *kind,
+            },
+        }
+    }
+    /// Plaintext bytes required by this block, including record padding.
+    #[must_use]
+    pub fn plaintext_len(&self) -> usize {
+        let block = self.block();
+        block.ciphertext().len() - encryption_overhead(block.kind())
     }
     /// Decrypt into caller storage and validate all record framing before
     /// exposing a view. No plaintext is released before signature validation.
     /// `now` is trusted absolute UTC microseconds supplied by the owning host.
     /// Refuse expired blocks and erase written plaintext on parse/auth failure.
     pub fn open_at<'b>(&self, now: u64, output: &'b mut [u8]) -> Result<OpenedRecords<'b>, Error> {
-        if self.block.expiration()? < now {
+        let block = self.block();
+        if block.expiration()? < now {
             return Err(Error::Timeout);
         }
-        let ciphertext = self.block.ciphertext();
-        let plain_len = ciphertext.len()
-            - if self.block.kind == ZoneKeyType::Edkey {
-                16
-            } else {
-                0
-            };
+        let ciphertext = block.ciphertext();
+        let plain_len = ciphertext.len() - encryption_overhead(block.kind());
         if plain_len > MAX_BLOCK_SIZE {
             return Err(Error::TooLarge);
         }
@@ -369,7 +398,7 @@ impl<'a> VerifiedBlock<'a> {
             return Err(Error::Capacity);
         }
         let plaintext = &mut output[..plain_len];
-        match self.block.kind {
+        match block.kind {
             ZoneKeyType::Pkey => {
                 plaintext.copy_from_slice(ciphertext);
                 symmetric::aes256ctr(&self.material.key, &self.material.aes_iv(), plaintext)?;
@@ -381,72 +410,11 @@ impl<'a> VerifiedBlock<'a> {
                 plaintext,
             )?,
         }
-        if let Err(error) = RecordSet::parse_padded(plaintext, MAX_RECORDS) {
-            plaintext.zeroize();
-            return Err(error);
-        }
-        let records = RecordSet::parse_padded(plaintext, MAX_RECORDS)?;
-        Ok(OpenedRecords { records, now })
-    }
-}
-/// Fully framed decrypted records. Resolution filters expired/relative records
-/// and suppresses shadows until all active records of their type have expired.
-pub struct OpenedRecords<'a> {
-    records: RecordSet<'a>,
-    now: u64,
-}
-impl<'a> OpenedRecords<'a> {
-    /// Iterate applicable records, preserving unknown flags/types and clearing
-    /// SHADOW only on selected fallback records. Data borrows the caller buffer.
-    #[must_use]
-    pub fn iter(&self) -> ApplicableRecords<'a> {
-        ApplicableRecords {
-            original: self.records,
-            remaining: self.records.iter(),
-            now: self.now,
-        }
-    }
-}
-/// Bounded filtering iterator over an authenticated decrypted record set.
-pub struct ApplicableRecords<'a> {
-    original: RecordSet<'a>,
-    remaining: RecordIter<'a>,
-    now: u64,
-}
-impl<'a> Iterator for ApplicableRecords<'a> {
-    type Item = Result<RecordData<'a>, Error>;
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let mut record = match self.remaining.next()? {
-                Ok(record) => record,
-                Err(error) => return Some(Err(error)),
-            };
-            if record.has_relative_expiration() || record.expiration_time < self.now {
-                continue;
-            }
-            if record.flags.contains(RecordFlags::SHADOW) {
-                let mut suppressed = false;
-                for other in self.original.iter() {
-                    let other = match other {
-                        Ok(other) => other,
-                        Err(error) => return Some(Err(error)),
-                    };
-                    if other.record_type == record.record_type
-                        && !other.has_relative_expiration()
-                        && !other.flags.contains(RecordFlags::SHADOW)
-                        && other.expiration_time >= self.now
-                    {
-                        suppressed = true;
-                        break;
-                    }
-                }
-                if suppressed {
-                    continue;
-                }
-                record.flags = record.flags.without(RecordFlags::SHADOW);
-            }
-            return Some(Ok(record));
-        }
+        let records = RecordSet::parse_padded_mut(plaintext, MAX_RECORDS).map_err(|rejected| {
+            rejected.value.zeroize();
+            rejected.reason
+        })?;
+        Ok(OpenedRecords::new(records, now))
     }
 }
 
@@ -457,7 +425,7 @@ mod tests {
         reason = "Authentication, publication and expiry boundary assertions."
     )]
     use super::*;
-    use gnunet_gnsrecord::{RecordType, serialize};
+    use gnunet_gnsrecord::{RecordData, RecordType, serialize};
     fn record<'a>(
         kind: RecordType,
         expiry: u64,
@@ -489,28 +457,17 @@ mod tests {
         let mut wire = [0; 256];
         let size = serialize(&records, &mut wire)?;
         let set = RecordSet::parse_padded(&wire[..size], MAX_RECORDS)?;
-        let mut at_boundary = OpenedRecords {
-            records: set,
-            now: 10,
-        }
-        .iter();
+        let mut at_boundary = OpenedRecords::new(set, 10).iter();
         assert_eq!(at_boundary.next().ok_or(Error::NotFound)??.data, b"active");
         assert!(at_boundary.next().is_none());
-        let mut after = OpenedRecords {
-            records: set,
-            now: 11,
-        }
-        .iter();
+        let mut after = OpenedRecords::new(set, 11).iter();
         let selected = after.next().ok_or(Error::NotFound)??;
         assert_eq!(selected.data, b"fallback");
         assert!(!selected.flags.contains(RecordFlags::SHADOW));
         assert!(after.next().is_none());
         let sole = [record(RecordType::TXT, 1, RecordFlags::SHADOW, b"expired")];
         let size = serialize(&sole, &mut wire)?;
-        let sole = OpenedRecords {
-            records: RecordSet::parse_padded(&wire[..size], MAX_RECORDS)?,
-            now: 2,
-        };
+        let sole = OpenedRecords::new(RecordSet::parse_padded(&wire[..size], MAX_RECORDS)?, 2);
         assert!(sole.iter().next().is_none());
         Ok(())
     }

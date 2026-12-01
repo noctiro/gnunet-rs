@@ -2,6 +2,7 @@
 //! worker, key, entropy source, Flow implementation or background task. The
 //! caller polls its same actual Server and Runtime, then dispatches their facts.
 #![forbid(unsafe_code)]
+use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_transport::{PeerId, Signer, Times, dv_bridge as engine};
 use gnunet_transport_dv_runtime_host::{self as runtime, Runtime, Token};
 use gnunet_transport_dv_store_host::box_admission;
@@ -9,6 +10,8 @@ use gnunet_transport_host::{Server, dv_bridge as native};
 use gnunet_types::Error as Protocol;
 use std::collections::VecDeque;
 mod delivery;
+mod neighbours;
+mod paths;
 mod task_failure;
 mod transmit;
 pub use task_failure::{TaskFailure, TaskFailureScope};
@@ -58,8 +61,6 @@ pub enum Cause {
     Actor(runtime::Error),
     /// Actual original native enqueue failure plus its independent rollback cause.
     Queue(native::QueueError),
-    /// Actual original private grant refusal.
-    Grant(box_admission::Reason),
 }
 /// Preserve cleanup independently; never overwrite the triggering failure.
 #[derive(Debug)]
@@ -93,24 +94,12 @@ impl From<native::QueueError> for Error {
         }
     }
 }
-impl From<box_admission::Reason> for Error {
-    fn from(e: box_admission::Reason) -> Self {
-        Self {
-            cause: Cause::Grant(e),
-            cleanup: None,
-        }
-    }
-}
 impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "DV bridge: {:?}; cleanup={:?}", self.cause, self.cleanup)
     }
 }
 impl std::error::Error for Error {}
-struct Binding<'id> {
-    queue: engine::DirectQueue,
-    neighbour: runtime::Neighbour<'id>,
-}
 struct Send<'id> {
     actor: Token<'id>,
     native: engine::TransferId,
@@ -122,11 +111,10 @@ struct Send<'id> {
     budget: runtime::Budget,
 }
 struct Path<'id> {
-    target: PeerId,
     id: engine::PathId,
     route: gnunet_transport::dv::routes::RouteId<'id>,
     hard: Instant,
-    mtu: usize,
+    mtu: gnunet_transport::dv::BoxMtu,
     policy: runtime::SendPolicy,
 }
 /// Actual finished original input and the separate unresolved worker debt.
@@ -187,12 +175,12 @@ pub struct SendProgress<'id> {
 pub struct Bridge<'id> {
     source: engine::Source,
     native_epoch: Instant,
-    paths: Vec<Path<'id>>,
-    targets: Vec<PeerId>,
+    paths: paths::Ledger<Path<'id>>,
+    path_revision: Option<runtime::PathRevision<'id>>,
     active: bool,
     closing: bool,
     alarm: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
-    bindings: Vec<Binding<'id>>,
+    neighbours: neighbours::Neighbours<'id>,
     sends: Vec<Send<'id>>,
     finished: VecDeque<runtime::Finished<'id, Origin>>,
     input_cursor: usize,
@@ -201,8 +189,8 @@ pub struct Bridge<'id> {
     limits: Limits,
 }
 impl<'id> Bridge<'id> {
-    /// Bind only the real ready actor's actual local PILS identity. Construction
-    /// reserves bounded metadata and opens no source, socket, task or worker.
+    /// Bind the ready actor's verified local PILS identity to the Engine.
+    /// Validate metadata limits without allocating their storage.
     pub fn adopt_at<const N: usize>(
         server: &mut Server,
         actor: &Actor<'id, '_, '_, '_, '_, N>,
@@ -216,90 +204,54 @@ impl<'id> Bridge<'id> {
         {
             return Err(Protocol::InvalidInput.into());
         }
-        let mut bindings = Vec::new();
-        let mut sends = Vec::new();
-        let mut finished = VecDeque::new();
-        bindings
-            .try_reserve_exact(limits.neighbours)
-            .map_err(|_| Protocol::Capacity)?;
-        sends
-            .try_reserve_exact(limits.outputs)
-            .map_err(|_| Protocol::Capacity)?;
-        finished
-            .try_reserve_exact(limits.finished)
-            .map_err(|_| Protocol::Capacity)?;
-        let mut paths = Vec::new();
-        paths
-            .try_reserve_exact(limits.paths)
-            .map_err(|_| Protocol::Capacity)?;
-        let mut targets = Vec::new();
-        targets
-            .try_reserve_exact(limits.paths)
-            .map_err(|_| Protocol::Capacity)?;
+        let neighbours = neighbours::Neighbours::new(limits.neighbours)?;
+        validate_array_capacity::<Send<'id>>(limits.outputs)?;
+        validate_array_capacity::<runtime::Finished<'id, Origin>>(limits.finished)?;
+        paths::Ledger::<Path<'_>>::validate_limit(limits.paths)?;
         let local = PeerId(*actor.identity().peer().as_bytes());
         let source = server.dv_attach_source(local)?;
         Ok(Self {
             source,
             native_epoch,
-            paths,
-            targets,
+            paths: paths::Ledger::new(),
+            path_revision: None,
             active: true,
             closing: false,
             alarm: None,
-            bindings,
-            sends,
-            finished,
+            neighbours,
+            sends: Vec::new(),
+            finished: VecDeque::new(),
             input_cursor: 0,
             inbox_turn: false,
             send_cursor: 0,
             limits,
         })
     }
-    /// Synchronize exact Engine-minted current validated direct generations.
-    /// The standard QueueSetup describes a bidirectional queue; this does not
-    /// authenticate its remote peer or fabricate an end-to-end DV route.
+    /// Synchronize validated direct queue generations, reporting membership changes.
+    /// Reuse a completed observation until a queue changes or expires.
+    ///
+    /// # Errors
+    ///
+    /// Returns a source, time, capacity or actor error. Successfully applied
+    /// changes remain bound and a refused observation is retried on the next call.
     pub fn sync_neighbours<const N: usize>(
         &mut self,
         server: &Server,
         actor: &mut Actor<'id, '_, '_, '_, '_, N>,
         times: Times,
-    ) -> Result<(), Error> {
-        if !self.active {
+    ) -> Result<bool, Error> {
+        if !self.active || self.closing {
             return Err(Protocol::Closed.into());
         }
-        server.engine().validate_times(times)?;
-        let mut i = 0;
-        while i < self.bindings.len() {
-            if server
-                .dv_direct_queues(times)
-                .any(|q| q == self.bindings[i].queue)
-            {
-                i += 1;
-                continue;
-            }
-            let result = actor.detach(&self.bindings[i].neighbour);
-            if !actor.neighbours().any(|n| n == &self.bindings[i].neighbour) {
-                self.bindings.swap_remove(i);
-            } else {
-                i += 1;
-            }
-            result?;
+        let engine = server.engine();
+        if engine.dv_current_source() != Some(&self.source) || !engine.dv_source_accepting() {
+            return Err(Protocol::Stale.into());
         }
-        for queue in server.dv_direct_queues(times) {
-            if self.bindings.iter().any(|b| b.queue == queue) {
-                continue;
-            }
-            if self.bindings.len() == self.limits.neighbours {
-                return Err(Protocol::Capacity.into());
-            }
-            let neighbour =
-                actor.attach(queue.owner().clone(), queue.peer(), queue.queue(), true)?;
-            self.bindings.push(Binding { queue, neighbour });
-        }
-        Ok(())
+        self.neighbours
+            .reconcile(engine.dv_direct_queue_view(times)?, actor)
     }
-    /// Try one fair retained RX. No payload copy is made by this bridge: Actor
-    /// owns its one fallible copy before Server releases the original frame.
+    /// Try one fair retained RX. Its allocation can move into the Actor only
+    /// after bounded admission; refusal leaves the original available to retry.
     pub fn receive_one<const N: usize>(
         &mut self,
         server: &mut Server,
@@ -335,24 +287,20 @@ impl<'id> Bridge<'id> {
                     .min(identity_until),
                 hard,
             };
-            let result = server.dv_try_inbox_generic(&id, |queue, origin, bytes| {
-                let Some(binding) = self.bindings.iter().find(|b| b.queue == queue) else {
+            self.reserve_input_settlement(actor.input_states().len())?;
+            let result = server.dv_try_inbox(&id, |queue, origin, frame| {
+                let Some(neighbour) = self.neighbours.for_queue(queue) else {
                     return Err(runtime::InputRefused {
                         origin: Origin::Ingress(origin),
                         error: runtime::Error::Protocol(Protocol::NotReady),
                         disposition: runtime::InputRefusalDisposition::Deferred,
                     });
                 };
-                actor.receive_with_budget(
-                    &binding.neighbour,
-                    Origin::Ingress(origin),
-                    bytes,
-                    budget,
-                )
+                actor.receive_with_budget(neighbour, Origin::Ingress(origin), frame, budget)
             })?;
             return match result {
                 Ok(token) => Ok(Receive::Admitted(token)),
-                Err(native::InboxRefusal { original, current }) => {
+                Err(engine::InboxRefusal { original, current }) => {
                     dispose_input_refusal(original, || server.dv_discard_inbox(&current))
                 }
             };
@@ -360,12 +308,13 @@ impl<'id> Bridge<'id> {
         let Some(client) = native_client else {
             return Ok(Receive::Empty);
         };
-        let result = server.dv_try_input_generic(
+        self.reserve_input_settlement(actor.input_states().len())?;
+        let result = server.dv_try_input(
             &self.source,
             &client,
             times,
-            |queue, origin, bytes, budget| {
-                let Some(binding) = self.bindings.iter().find(|b| b.queue == queue) else {
+            |queue, origin, frame, budget| {
+                let Some(neighbour) = self.neighbours.for_queue(&queue) else {
                     return Err(runtime::InputRefused {
                         origin: Origin::Ingress(origin),
                         error: runtime::Error::Protocol(Protocol::NotReady),
@@ -373,9 +322,9 @@ impl<'id> Bridge<'id> {
                     });
                 };
                 actor.receive_with_budget(
-                    &binding.neighbour,
+                    neighbour,
                     Origin::Ingress(origin),
-                    bytes,
+                    frame,
                     runtime::Budget {
                         until: budget.until,
                         hard: budget.hard,
@@ -390,6 +339,15 @@ impl<'id> Bridge<'id> {
                 server.dv_discard_original_input(&self.source, &client, times)
             }),
         }
+    }
+
+    fn reserve_input_settlement(&mut self, actor_inputs: usize) -> Result<(), Protocol> {
+        // Reserve for the Actor's outstanding inputs plus this candidate, up
+        // to the debt queue limit. A full queue still permits Actor admission:
+        // releasing an existing debt makes room for the next finished input.
+        let available = self.limits.finished - self.finished.len();
+        let incoming = actor_inputs.saturating_add(1).min(available);
+        try_reserve_bounded_deque(&mut self.finished, self.limits.finished, incoming)
     }
     /// Consume only the ACTUAL private durable/replay/AEAD/signature grant from
     /// this original actor input. Carrier/FC source stays the original Ingress;
@@ -422,68 +380,67 @@ impl<'id> Bridge<'id> {
         // Borrow only the actual original grant. Route measurement remains
         // optional and cannot establish an authenticated return path.
         let sender = {
-            let granted = actor.delivery(token).map_err(task_failure::actor)?;
-            let binding = granted.binding();
+            let binding = actor.delivery_binding(token).map_err(task_failure::actor)?;
             if binding.target() != local {
                 return Err(TaskFailure::task(Protocol::Stale.into()));
             }
             binding.sender()
         };
-        let estimate = actor
-            .route(sender, true)
-            .map_err(|error| TaskFailure::source(error.into()))?
-            .and_then(|route| route.rtt.map(|rtt| (route.id, rtt)));
-        let measured = match estimate {
-            Some((route, rtt)) => actor
-                .route_life(sender, true)
-                .map_err(|error| TaskFailure::source(error.into()))?
-                .filter(|life| life.route == route)
-                .map(|life| (rtt, life)),
-            None => None,
+        let measured = {
+            let routing = actor
+                .routing()
+                .map_err(|error| TaskFailure::source(error.into()))?;
+            if let Some(candidate) = routing.candidate(sender, runtime::SendPolicy::Confirmed)
+                && let Some(rtt) = candidate.route().rtt
+            {
+                let life = candidate
+                    .life()
+                    .map_err(|error| TaskFailure::source(runtime::Error::from(error).into()))?;
+                Some((rtt, life))
+            } else {
+                None
+            }
         };
-        let granted = actor.delivery(token).map_err(task_failure::actor)?;
-        let binding = granted.binding();
-        if binding.target() != local || binding.sender() != sender {
-            return Err(TaskFailure::task(Protocol::Stale.into()));
+        let (outcome, provider_failure) = actor
+            .try_deliver(
+                token,
+                |runtime::DeliveryInput {
+                     binding,
+                     hard,
+                     frame,
+                 }| {
+                    if binding.target() != local || binding.sender() != sender {
+                        return Err(TaskFailure::task(Protocol::Stale.into()));
+                    }
+                    if Instant::now() >= hard {
+                        return Err(TaskFailure::task(Protocol::Deadline.into()));
+                    }
+                    if let Some((rtt, life)) = measured
+                        && let Ok(left) = life.remaining()
+                    {
+                        match server.burst_dv_path(&self.source, sender, rtt, left, times) {
+                            Ok(()) | Err(Protocol::Capacity | Protocol::Deadline) => {}
+                            Err(error) => return Err(TaskFailure::source(error.into())),
+                        }
+                    }
+                    if Instant::now() >= hard {
+                        return Err(TaskFailure::task(Protocol::Deadline.into()));
+                    }
+                    let mut observed = delivery::ObservedSigner::new(signer, local);
+                    let outcome = server.dv_deliver(&original, sender, frame, times, &mut observed);
+                    let failure = observed.failure();
+                    outcome
+                        .map(|value| (value, failure))
+                        .map_err(|error| delivery::engine_failure(error, failure))
+                },
+            )
+            .map_err(task_failure::actor)??;
+        // The actor has retired the grant before any independent provider
+        // failure can escape from successful engine admission.
+        if let Some(error) = provider_failure {
+            return Err(TaskFailure::source(error.into()));
         }
-        let hard = granted.native_deadline();
-        if Instant::now() >= hard {
-            return Err(TaskFailure::task(Protocol::Deadline.into()));
-        }
-        let bytes = granted.message().map_err(delivery::grant_failure)?;
-        if Instant::now() >= hard {
-            return Err(TaskFailure::task(Protocol::Deadline.into()));
-        }
-        if let Some((rtt, life)) = measured
-            && let Ok(left) = life.remaining()
-        {
-            match server.burst_dv_path(&self.source, sender, rtt, left, times) {
-                Ok(()) | Err(Protocol::Capacity | Protocol::Deadline) => {}
-                Err(error) => return Err(TaskFailure::source(error.into())),
-            }
-        }
-        if Instant::now() >= hard {
-            return Err(TaskFailure::task(Protocol::Deadline.into()));
-        }
-        // Observe the actual provider call separately: Capacity from this
-        // signer is not Engine packet-buffer pressure with the same code.
-        let mut observed = delivery::ObservedSigner::new(signer, local);
-        let outcome = server.dv_deliver(&original, binding.sender(), bytes, times, &mut observed);
-        let provider_failure = observed.failure();
-        match outcome {
-            Err(error) => Err(delivery::engine_failure(error, provider_failure)),
-            Ok(outcome) => {
-                // Store actual admission before any independent failure can
-                // escape. This exact receipt creates no clock or native IO.
-                actor
-                    .delivered(token)
-                    .map_err(|error| TaskFailure::source(error.into()))?;
-                if let Some(error) = provider_failure {
-                    return Err(TaskFailure::source(error.into()));
-                }
-                Ok(outcome)
-            }
-        }
+        Ok(outcome)
     }
     /// Take the real actor's finished J only after reserving its bounded debt
     /// slot. If FC enqueue is blocked, keep the exact same J/debt for retry.
@@ -495,6 +452,7 @@ impl<'id> Bridge<'id> {
         if self.finished.len() == self.limits.finished {
             return Err(Protocol::WouldBlock.into());
         }
+        try_reserve_bounded_deque(&mut self.finished, self.limits.finished, 1)?;
         let original = actor.take_finished(token)?;
         self.finished.push_back(original);
         Ok(())

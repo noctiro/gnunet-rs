@@ -52,15 +52,18 @@ impl MessageHeader {
     }
     /// Decode the first four bytes. This does not establish that a payload is present.
     pub fn decode(input: &[u8]) -> Result<Self, Error> {
-        let bytes: &[u8; HEADER_LEN] = input
-            .get(..HEADER_LEN)
-            .ok_or(Error::Truncated)?
-            .try_into()
-            .map_err(|_| Error::Truncated)?;
-        Self::from_total_size(
-            MessageType::new(u16::from_be_bytes([bytes[2], bytes[3]])),
-            usize::from(u16::from_be_bytes([bytes[0], bytes[1]])),
-        )
+        let header = Self::from_wire_bytes(input.first_chunk().ok_or(Error::Truncated)?);
+        if header.size() < HEADER_LEN {
+            return Err(Error::InvalidInput);
+        }
+        Ok(header)
+    }
+
+    fn from_wire_bytes(bytes: &[u8; HEADER_LEN]) -> Self {
+        Self {
+            size: u16::from_be_bytes([bytes[0], bytes[1]]),
+            message_type: MessageType::new(u16::from_be_bytes([bytes[2], bytes[3]])),
+        }
     }
     /// Encode only the header. A capacity error leaves the output unchanged.
     pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
@@ -144,6 +147,140 @@ impl<'a> Frame<'a> {
     #[must_use]
     pub const fn encoded_len(self) -> usize {
         self.header.size()
+    }
+}
+
+/// A nonempty sequence of complete, immutable GNUnet messages.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct MessageSequence<'a> {
+    bytes: &'a [u8],
+    largest: usize,
+}
+
+impl core::fmt::Debug for MessageSequence<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MessageSequence")
+            .field("len", &self.bytes.len())
+            .field("largest", &self.largest)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> MessageSequence<'a> {
+    /// Validate each frame boundary and record the largest encoded frame size.
+    ///
+    /// # Errors
+    /// Rejects an empty sequence, malformed headers, or an incomplete suffix.
+    pub fn decode(bytes: &'a [u8]) -> Result<Self, Error> {
+        if bytes.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        let mut rest = bytes;
+        let mut largest = 0;
+        while !rest.is_empty() {
+            let header = MessageHeader::decode(rest)?;
+            let size = header.size();
+            largest = largest.max(size);
+            rest = rest.get(size..).ok_or(Error::Truncated)?;
+        }
+        Ok(Self { bytes, largest })
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(super) const fn from_validated(bytes: &'a [u8], largest: usize) -> Self {
+        Self { bytes, largest }
+    }
+
+    /// Borrow the original bytes in wire order.
+    #[must_use]
+    pub const fn bytes(self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Largest complete message size, including its header.
+    #[must_use]
+    pub const fn largest(self) -> usize {
+        self.largest
+    }
+
+    /// Walk the validated frames in wire order.
+    pub fn frames(self) -> impl Iterator<Item = Frame<'a>> {
+        self.split().map(|(header, bytes)| Frame {
+            header,
+            payload: &bytes[HEADER_LEN..],
+        })
+    }
+
+    /// Walk the original encoded bytes of each validated frame.
+    pub fn encoded_frames(self) -> impl Iterator<Item = &'a [u8]> {
+        self.split().map(|(_, bytes)| bytes)
+    }
+
+    fn split(self) -> impl Iterator<Item = (MessageHeader, &'a [u8])> {
+        let mut remaining = self.bytes;
+        core::iter::from_fn(move || {
+            let header = MessageHeader::from_wire_bytes(remaining.first_chunk()?);
+            // Validation guarantees a full frame and a complete header at each split.
+            let (frame, tail) = remaining.split_at(header.size());
+            remaining = tail;
+            Some((header, frame))
+        })
+    }
+}
+
+/// One complete official frame split after its leading bytes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameParts<'a> {
+    prefix: &'a [u8],
+    suffix: &'a [u8],
+    header: MessageHeader,
+}
+
+impl<'a> FrameParts<'a> {
+    /// Check the common header and exact combined extent without joining the slices.
+    ///
+    /// # Errors
+    /// The prefix must contain the common header. The two parts must contain
+    /// exactly the advertised frame, with no missing or trailing bytes.
+    pub fn new(prefix: &'a [u8], suffix: &'a [u8]) -> Result<Self, Error> {
+        let header = MessageHeader::decode(prefix)?;
+        match header.size().checked_sub(prefix.len()) {
+            Some(n) if n == suffix.len() => Ok(Self {
+                prefix,
+                suffix,
+                header,
+            }),
+            Some(n) if n > suffix.len() => Err(Error::Truncated),
+            _ => Err(Error::InvalidInput),
+        }
+    }
+
+    /// The validated common header.
+    #[must_use]
+    pub const fn header(self) -> MessageHeader {
+        self.header
+    }
+
+    /// Complete wire length, including the common header.
+    #[must_use]
+    pub const fn encoded_len(self) -> usize {
+        self.header.size()
+    }
+
+    /// Borrow the exact bytes in wire order.
+    #[must_use]
+    pub const fn slices(self) -> [&'a [u8]; 2] {
+        [self.prefix, self.suffix]
+    }
+
+    /// Copy into final contiguous storage. Insufficient space leaves it unchanged.
+    pub fn encode(self, output: &mut [u8]) -> Result<usize, Error> {
+        let size = self.encoded_len();
+        let output = output.get_mut(..size).ok_or(Error::Capacity)?;
+        let (prefix, suffix) = output.split_at_mut(self.prefix.len());
+        prefix.copy_from_slice(self.prefix);
+        suffix.copy_from_slice(self.suffix);
+        Ok(size)
     }
 }
 

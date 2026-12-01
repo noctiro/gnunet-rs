@@ -61,13 +61,13 @@ DONE. Existing validated peer DONE or an already-written original local DONE,
 original result/output obligations, cancellation and failure determine completion;
 physical destruction never supplies missing protocol evidence or renews a target.
 
-Fixed mapping limits bound local clients, listeners and live/rejected channels. Payloads remain in the shared pure element pool; each operation borrows its chosen
-bitmaps/Bloom/context. Native RX storage is created only for accepted MQs,
-with at most one held outer DATA per channel. One global peer preparation and
-one immutable output per application MQ bound extra frame storage. Two
-read-only pure output-readiness hooks avoid allocating a maximum frame on every
-idle MQ/channel poll. All frame allocations use fallible reservation before core
-output acceptance; final native copies reserve before consuming CADET credit. A permanently refused ordered IPC input/output closes only that original MQ and
+Fixed mapping limits bound local clients, listeners and live/rejected channels.
+Operations reference payloads in the shared [core element pool](../../crates/gnunet-seti/README.md#resources-and-ownership).
+Native RX storage is created only for accepted MQs, with at most one held outer
+DATA per channel. Once queue space and exact frame storage are reserved, SETI
+encodes directly into the application MQ frame or the final CADET DATA envelope.
+Each MQ retains at most one immutable outgoing frame through partial writes. A
+permanently refused ordered IPC input/output closes only that original MQ and
 preserves its loss. If incoming mapping capacity is exhausted, the shared
 CADET MQ is stopped, retiring all of its channels with exact original loss facts;
 no unsupported failure wire or ACK is invented.
@@ -90,22 +90,16 @@ remote effects quiescence. Drop is not a replacement for explicit close/reportin
 The foreground uses official [seti] endpoint/ACL/TOLERANT/USER/UNIX_MATCH_UID/
 UNIX_MATCH_GID, inherited listener activation, UID/GID initialization, signals and
 parent-control bytes. Its one explicit Resolver/context and clock are
-shared with [cadet] endpoint selection; no hidden Resolver is started. It builds
-all bounded backing before physical connection. READY is printed only after an
-CADET MQ attaches; the field says `backend=cadet-client-attached`, not that
-remote peers or application operations have succeeded.
+shared with [cadet] endpoint selection. It reserves slot metadata before
+connecting and allocates element, snapshot, filter, and context bytes on demand.
+READY is printed after a CADET MQ attaches, with
+`backend=cadet-client-attached`.
 
 [seti-rust] settings: MAX_CLIENTS(16), MAX_SETS(8), MAX_LISTENERS(8),
 MAX_OPERATIONS(32), ELEMENT_SLOTS(1024), ELEMENT_BYTES(1024),
 LARGE_ELEMENT_SLOTS(16), LARGE_ELEMENT_BYTES(native RESULT maximum),
 BLOOM_BYTES(64KiB/operation), CONTEXT_BYTES(1024), HASH_ROUNDS(256),
 MAX_EXCHANGES(1024), IO_SLICE_BYTES(65535), optional OPERATION_TIMEOUT,
-SEND_TIMEOUT(30s), CADET_STARTUP_TIMEOUT(15s), SHUTDOWN_GRACE(10s). Shared element bodies are not replicated per channel; the optional large slab
-surplus admits large elements without assigning each ordinary element a 64KiB
-buffer. Foreground validates an aggregate backing ceiling of 128MiB.
-
-The sole added model drives this SETI service and the existing production
-CADET service in own-peer mode over IPC sockets, with three-byte syscall
-slices. It exercises two separate set MQs plus a listen MQ, genuine Bloom/full
-and removal-delta results, and independent close. It is not a C peer or
-remote encrypted-network interoperability claim. No prior C component evidence is relabeled.
+SEND_TIMEOUT(30s), CADET_STARTUP_TIMEOUT(15s), SHUTDOWN_GRACE(10s). The large
+element slots have their own payload limit. The foreground validates a 128 MiB
+aggregate backing ceiling.

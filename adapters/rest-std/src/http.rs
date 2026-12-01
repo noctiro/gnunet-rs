@@ -1,12 +1,16 @@
 //! Actual bounded one-request HTTP connections, with no detached tasks.
 mod cors;
+mod input;
+mod jobs;
+#[cfg(test)]
+mod tests;
 use crate::{
     Context as Handlers, Error, OwnedRequest, Response,
     output::{Json, bytes, copy},
 };
 pub use cors::Cors;
 use gnunet_rest::{
-    http::{self, Expectation, Header, Request, RequestHead},
+    http::{self, Expectation, Header, RequestFramer, RequestProgress},
     route::{self, Endpoint, Family, Resolution},
 };
 use gnunet_service_runtime::{
@@ -17,6 +21,8 @@ use gnunet_service_runtime::{
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
+use input::RequestInput;
+use jobs::Jobs;
 use std::{
     future::{Future, poll_fn},
     pin::Pin,
@@ -27,7 +33,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::{Instant, Sleep},
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 /// Explicit HTTP authorization. Credentials are never printed or retained in RX
 /// after framing. No ambient username, password file or credential is imported.
 pub struct Authorization {
@@ -170,27 +176,22 @@ pub enum Progress {
     /// Acceptance stopped and every original HTTP/native job physically dropped.
     Stopped,
 }
-struct Job<'a> {
-    future: Pin<Box<dyn Future<Output = Report> + 'a>>,
-}
-/// Fixed-capacity owner of accepted connections and their original native jobs.
-/// Constructor starts no task and opens no listener; caller drives Resolver.
+/// Bounded owner of accepted connections and their original native jobs.
+/// Jobs allocate storage on admission and progress on their own readiness.
 pub struct Server<'a, 'id, I: gnunet_dns::Idna> {
     handlers: &'a Handlers<'id, I>,
     policy: &'a Policy,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
-    jobs: Vec<Option<Job<'a>>>,
+    jobs: Jobs<'a>,
     accept: AcceptState,
     stopping: bool,
     closed: bool,
-    cursor: usize,
     alarm: Option<Pin<Box<Sleep>>>,
-    alarm_at: Option<Instant>,
 }
 impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
-    /// Reserve only bounded rows. Actual native endpoints and auth remain explicit.
+    /// Set connection limits. Actual native endpoints and auth remain explicit.
     pub fn new(
         handlers: &'a Handlers<'id, I>,
         policy: &'a Policy,
@@ -206,23 +207,17 @@ impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
         {
             return Err(Fault::InvalidInput.into());
         }
-        let mut jobs = Vec::new();
-        jobs.try_reserve_exact(limits.clients)
-            .map_err(|_| Fault::Capacity)?;
-        jobs.resize_with(limits.clients, || None);
         Ok(Self {
             handlers,
             policy,
             limits,
             options,
             unix,
-            jobs,
+            jobs: Jobs::new(limits.clients)?,
             accept: AcceptState::default(),
             stopping: false,
             closed: false,
-            cursor: 0,
             alarm: None,
-            alarm_at: None,
         })
     }
     /// Actual accepted connection admission. Rejection drops only this original
@@ -244,10 +239,9 @@ impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
             observe(Event::Rejected(peer));
             return Ok(());
         }
-        let Some(row) = self.jobs.iter().position(Option::is_none) else {
-            drop(accepted);
+        if self.jobs.is_full() {
             return Err(Fault::Capacity.into());
-        };
+        }
         let sample = match self.handlers.clock.sample() {
             Ok(sample) => sample,
             Err(error) => {
@@ -283,13 +277,12 @@ impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
         let handlers = self.handlers;
         let policy = self.policy;
         let limits = self.limits;
-        let future = Box::pin(connection_job(
+        self.jobs.insert(connection_job(
             connection, handlers, policy, limits, until, hard, logical,
-        ));
-        self.jobs[row] = Some(Job { future });
+        ))?;
         Ok(())
     }
-    /// Poll every original owner fairly. A clock sampling failure independently
+    /// Poll the ready original owners fairly. A clock sampling failure independently
     /// drops ALL physical HTTP/native MQ owners before returning that same error.
     pub fn poll(
         &mut self,
@@ -306,50 +299,35 @@ impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
             return Poll::Ready(Err(Error::Clock(error)));
         }
         if let Some(target) = until {
-            if self.alarm_at != Some(target) {
-                self.alarm = Some(Box::pin(tokio::time::sleep_until(target)));
-                self.alarm_at = Some(target);
-            }
-            if self
+            let timer = self
                 .alarm
-                .as_mut()
-                .is_some_and(|timer| timer.as_mut().poll(cx).is_ready())
-            {
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(target)));
+            if timer.deadline() != target {
+                timer.as_mut().reset(target);
+            }
+            if timer.as_mut().poll(cx).is_ready() {
                 return Poll::Ready(Ok(Progress::WaitDeadline));
             }
         } else {
             self.alarm = None;
-            self.alarm_at = None;
         }
         let mut activity = false;
-        let count = self.jobs.len();
-        for offset in 0..count {
-            let row = (self.cursor + offset) % count;
-            let ready =
-                self.jobs[row]
-                    .as_mut()
-                    .and_then(|job| match job.future.as_mut().poll(cx) {
-                        Poll::Ready(report) => Some(report),
-                        Poll::Pending => None,
-                    });
-            if let Some(report) = ready {
-                self.jobs[row] = None;
-                self.accept.client_closed();
-                let clock_failure = report.failure.as_ref().and_then(Error::clock_failure);
-                observe(Event::Closed(report));
-                if let Some(error) = clock_failure {
-                    self.close_all();
-                    return Poll::Ready(Err(Error::Clock(error)));
-                }
-                activity = true;
+        self.jobs.begin(cx.waker());
+        while let Some(report) = self.jobs.next_completed() {
+            self.accept.client_closed();
+            let clock_failure = report.failure.as_ref().and_then(Error::clock_failure);
+            observe(Event::Closed(report));
+            if let Some(error) = clock_failure {
+                self.close_all();
+                return Poll::Ready(Err(Error::Clock(error)));
             }
+            activity = true;
         }
-        self.cursor = (self.cursor + 1) % count;
-        if self.stopping && self.jobs.iter().all(Option::is_none) {
-            self.closed = true;
+        if self.stopping && self.jobs.is_empty() {
+            self.close_all();
             return Poll::Ready(Ok(Progress::Stopped));
         }
-        if !self.stopping && self.accept.ready() && self.jobs.iter().any(Option::is_none) {
+        if !self.stopping && self.accept.ready() && !self.jobs.is_full() {
             for listener in listeners {
                 match listener.poll_canonical_connection(cx) {
                     Poll::Ready(Ok(accepted)) => {
@@ -371,10 +349,13 @@ impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
         if activity {
             Poll::Ready(Ok(Progress::Activity))
         } else {
+            if self.jobs.has_ready() {
+                cx.waker().wake_by_ref();
+            }
             Poll::Pending
         }
     }
-    /// Drive without replacing any cursor if this observation future is canceled.
+    /// Drive without losing native jobs or their readiness on cancellation.
     pub async fn drive(
         &mut self,
         listeners: &[Listener<'_>],
@@ -393,19 +374,14 @@ impl<'a, 'id, I: gnunet_dns::Idna> Server<'a, 'id, I> {
     /// Clock-independent physical cancellation. Return the number of original jobs
     /// dropped; exposed native mutations may still have committed remotely.
     pub fn close_all(&mut self) -> usize {
-        let mut count = 0;
-        for job in &mut self.jobs {
-            if job.take().is_some() {
-                count += 1;
-            }
-        }
+        let count = self.jobs.close_all();
         self.closed = true;
         self.stopping = true;
         self.alarm = None;
-        self.alarm_at = None;
         count
     }
 }
+
 async fn connection_job<I: gnunet_dns::Idna>(
     mut connection: Connection,
     handlers: &Handlers<'_, I>,
@@ -424,65 +400,66 @@ async fn connection_job<I: gnunet_dns::Idna>(
     let mut original = None;
     let result = {
         let work = async {
-            let mut input = bytes(limits.framing.wire_bytes)?;
-            let mut used = 0;
-            let mut path = bytes(limits.framing.target_bytes)?;
-            let mut preflight = false;
+            let mut input = RequestInput::new(limits);
+            let mut framing = RequestFramer::new(limits.framing)?;
+            let mut path = None;
             let mut rejection = None;
             let mut rejected_cause = None;
             let mut header_response = None;
             let mut origin = None;
             let (owned, endpoint, allow, origin) = loop {
-                if !preflight {
-                    match RequestHead::parse(&input[..used], limits.framing) {
-                        Ok(head) => {
-                            if !policy.authorization.allows(head.headers())? {
-                                rejection = Some(401);
-                                break (None, None, None, None);
-                            }
-                            origin = matched_origin(head.headers(), policy)?;
-                            if head.expectation() == Expectation::Unsupported {
-                                rejection = Some(417);
-                                rejected_cause = Some(Error::Core(Fault::Unsupported));
-                                break (None, None, None, origin);
-                            }
-                            match route::resolve_head(&head, &mut path)? {
-                                Resolution::Found(route) => {
-                                    if let Endpoint::Options(family) = route.endpoint() {
-                                        let response = match handlers.options(family) {
-                                            Ok(response) => response,
-                                            Err(error) => {
-                                                let response = error_response(
-                                                    &error,
-                                                    Some(route.endpoint()),
-                                                    handlers.limits.output_bytes,
-                                                )?;
-                                                rejected_cause = Some(error);
-                                                response
-                                            }
-                                        };
-                                        header_response = Some(response);
-                                        break (
-                                            None,
-                                            Some(route.endpoint()),
-                                            Some(allow_methods(family)),
-                                            origin,
-                                        );
-                                    }
-                                }
-                                Resolution::NotFound => {
-                                    break (None, None, Some(b"404".as_slice()), origin);
-                                }
-                                Resolution::MethodNotAllowed(family) => {
-                                    break (None, None, Some(allow_methods(family)), origin);
+                let request = match framing.advance(input.received()) {
+                    Ok(RequestProgress::NeedInput) => {
+                        input.read_more(&mut connection).await?;
+                        continue;
+                    }
+                    Ok(RequestProgress::Head(head)) => {
+                        if !policy.authorization.allows(head.headers())? {
+                            rejection = Some(401);
+                            break (None, None, None, None);
+                        }
+                        origin = matched_origin(head.headers(), policy)?;
+                        if head.expectation() == Expectation::Unsupported {
+                            rejection = Some(417);
+                            rejected_cause = Some(Error::Core(Fault::Unsupported));
+                            break (None, None, None, origin);
+                        }
+                        let mut scratch = bytes(head.target().len())?;
+                        match route::resolve_head(&head, &mut scratch)? {
+                            Resolution::Found(route) => {
+                                if let Endpoint::Options(family) = route.endpoint() {
+                                    let response = match handlers.options(family) {
+                                        Ok(response) => response,
+                                        Err(error) => {
+                                            let response = error_response(
+                                                &error,
+                                                Some(route.endpoint()),
+                                                handlers.limits.output_bytes,
+                                            )?;
+                                            rejected_cause = Some(error);
+                                            response
+                                        }
+                                    };
+                                    header_response = Some(response);
+                                    break (
+                                        None,
+                                        Some(route.endpoint()),
+                                        Some(allow_methods(family)),
+                                        origin,
+                                    );
                                 }
                             }
-                            // Header admission happens once. No body byte was
-                            // already received, and the original framing says
-                            // actual content will follow on HTTP/1.1.
-                            let send_continue =
-                                head.continue_expected() && used == head.header_len();
-                            preflight = true;
+                            Resolution::NotFound => {
+                                break (None, None, Some(b"404".as_slice()), origin);
+                            }
+                            Resolution::MethodNotAllowed(family) => {
+                                break (None, None, Some(allow_methods(family)), origin);
+                            }
+                        }
+                        let send_continue =
+                            head.continue_expected() && input.received().len() == head.header_len();
+                        path = Some(scratch);
+                        let Some(request) = head.buffered_request() else {
                             if send_continue {
                                 write_continue(
                                     &mut connection,
@@ -492,69 +469,32 @@ async fn connection_job<I: gnunet_dns::Idna>(
                                 )
                                 .await?;
                             }
-                        }
-                        Err(Fault::Truncated) => {}
-                        Err(Fault::TooLarge | Fault::Capacity) => {
-                            rejection = Some(413);
-                            rejected_cause = Some(Error::Core(Fault::TooLarge));
-                            break (None, None, None, None);
-                        }
-                        Err(error) => return Err(Error::Core(error)),
+                            continue;
+                        };
+                        request
                     }
-                }
-                if preflight {
-                    match Request::parse(&input[..used], limits.framing) {
-                        Ok(request) => {
-                            // Exactly the same method/target/header parser and
-                            // route resolver are used after the body completes.
-                            let Resolution::Found(route) = route::resolve(&request, &mut path)?
-                            else {
-                                return Err(Fault::Conflict.into());
-                            };
-                            let endpoint = route.endpoint();
-                            let mut body = bytes(request.body().len())?;
-                            request.body().decode(&mut body)?;
-                            let mut owned = OwnedRequest::new(route, &body, handlers.limits.bytes)?
-                                .with_headers(&request, handlers.limits.bytes)?;
-                            if policy.authorization.expected.is_some() {
-                                owned.authorization = None;
-                            }
-                            break (
-                                Some(owned),
-                                Some(endpoint),
-                                match endpoint {
-                                    Endpoint::Options(family) => Some(allow_methods(family)),
-                                    _ => None,
-                                },
-                                origin,
-                            );
-                        }
-                        Err(Fault::Truncated) => {}
-                        Err(error) => return Err(Error::Core(error)),
+                    Ok(RequestProgress::Complete(request)) => request,
+                    Err(Fault::TooLarge | Fault::Capacity) if path.is_none() => {
+                        rejection = Some(413);
+                        rejected_cause = Some(Error::Core(Fault::TooLarge));
+                        break (None, None, None, None);
                     }
+                    Err(error) => return Err(Error::Core(error)),
+                };
+                let path = path.as_mut().ok_or(Fault::Conflict)?;
+                let Resolution::Found(route) = route::resolve(&request, path)? else {
+                    return Err(Fault::Conflict.into());
+                };
+                let endpoint = route.endpoint();
+                let mut owned = OwnedRequest::from_http(route, &request, handlers.limits.bytes)?;
+                if policy.authorization.expected.is_some() {
+                    owned.authorization = None;
                 }
-                if used == input.len() {
-                    return Err(Fault::TooLarge.into());
-                }
-                let end = (used + limits.io_bytes).min(input.len());
-                let n = poll_fn(|cx| {
-                    let mut buf = ReadBuf::new(&mut input[used..end]);
-                    match Pin::new(&mut connection).poll_read(cx, &mut buf) {
-                        Poll::Ready(Ok(())) => {
-                            Poll::Ready(Ok::<usize, std::io::Error>(buf.filled().len()))
-                        }
-                        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-                        Poll::Pending => Poll::Pending,
-                    }
-                })
-                .await?;
-                if n == 0 {
-                    return Err(Fault::Closed.into());
-                }
-                used += n;
+                break (Some(owned), Some(endpoint), None, origin);
             };
-            // Erase headers/auth/body before awaiting native service completion.
-            input.zeroize();
+            // Erase and release wire bytes and decoded target before native work.
+            drop(input);
+            drop(path);
             let unauthorized = rejection == Some(401);
             let mut failure = rejected_cause;
             let response = if let Some(response) = header_response {

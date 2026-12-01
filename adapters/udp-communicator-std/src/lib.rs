@@ -5,6 +5,8 @@
 pub mod driver;
 #[cfg(feature = "pils-client")]
 pub mod identity;
+#[cfg(feature = "transport")]
+mod plaintext;
 pub mod replay;
 pub mod socket;
 #[cfg(feature = "transport")]

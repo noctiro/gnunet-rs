@@ -9,6 +9,10 @@ use poly1305::{
 };
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
+
+mod payload;
+pub use payload::Payload;
+
 type Core = ChaChaCore<R20, Ietf>;
 /// Maximum official IETF payload: counters1 through2^32-1,64 bytes each.
 pub const MAX_PLAINTEXT_BYTES: u64 = (u32::MAX as u64) * 64;
@@ -19,6 +23,7 @@ pub(crate) fn preflight(len: usize, aad: usize) -> Result<(), Error> {
     u64::try_from(aad).map_err(|_| Error::Overflow)?;
     Ok(())
 }
+
 fn quarter(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
     s[a] = s[a].wrapping_add(s[b]);
     s[d] = (s[d] ^ s[a]).rotate_left(16);
@@ -70,17 +75,6 @@ fn initial(key: &[u8; 32], nonce: &[u8; 12]) -> (Core, Zeroizing<[u8; 32]>) {
     poly.copy_from_slice(&block[..32]);
     (core, poly)
 }
-fn apply(core: &mut Core, bytes: &mut [u8]) {
-    let mut block = Zeroizing::new([0; 64]);
-    // Preflight guarantees no call after the final u32 counter wraps. Direct
-    // one-block API includes the legal final counter, unlike a reused wrapper.
-    for chunk in bytes.chunks_mut(64) {
-        core.write_keystream_block((&mut *block).into());
-        for (byte, key) in chunk.iter_mut().zip(block.iter()) {
-            *byte ^= *key;
-        }
-    }
-}
 fn tag(key: &[u8; 32], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
     let mut poly = Poly1305::new(key.into());
     poly.update_padded(aad);
@@ -99,10 +93,7 @@ pub fn chacha20poly1305_seal(
     aad: &[u8],
     bytes: &mut [u8],
 ) -> Result<[u8; 16], Error> {
-    preflight(bytes.len(), aad.len())?;
-    let (mut core, poly) = initial(key, nonce);
-    apply(&mut core, bytes);
-    Ok(tag(&poly, aad, bytes))
+    seal(key, nonce, aad, Payload::in_place(bytes))
 }
 /// Check the tag before decryption; bad authentication erases the output range.
 /// Resource refusal leaves the complete input/output unchanged.
@@ -113,17 +104,9 @@ pub fn chacha20poly1305_open(
     bytes: &mut [u8],
     expected: &[u8; 16],
 ) -> Result<(), Error> {
-    preflight(bytes.len(), aad.len())?;
-    let (mut core, poly) = initial(key, nonce);
-    let computed = tag(&poly, aad, bytes);
-    if !bool::from(computed.ct_eq(expected)) {
-        bytes.zeroize();
-        return Err(Error::Authentication);
-    }
-    apply(&mut core, bytes);
-    Ok(())
+    open(key, nonce, aad, Payload::in_place(bytes), expected).map(|_| ())
 }
-fn subkey_nonce(key: &[u8; 32], nonce: &[u8; 24]) -> (Zeroizing<[u8; 32]>, [u8; 12]) {
+pub(crate) fn subkey_nonce(key: &[u8; 32], nonce: &[u8; 24]) -> (Zeroizing<[u8; 32]>, [u8; 12]) {
     let mut prefix = [0; 16];
     prefix.copy_from_slice(&nonce[..16]);
     let subkey = hchacha(key, &prefix);
@@ -132,16 +115,15 @@ fn subkey_nonce(key: &[u8; 32], nonce: &[u8; 24]) -> (Zeroizing<[u8; 32]>, [u8; 
     (subkey, iv)
 }
 /// Official XChaCha IETF nonce24, detached tag16. This is distinct from the
-/// existing GNS XSalsa20 secretbox tag-first layout.
+/// existing GNS XSalsa20 secretbox tag-first layout. Size errors leave the
+/// plaintext unchanged.
 pub fn xchacha20poly1305_seal(
     key: &[u8; 32],
     nonce: &[u8; 24],
     aad: &[u8],
     bytes: &mut [u8],
 ) -> Result<[u8; 16], Error> {
-    preflight(bytes.len(), aad.len())?;
-    let (subkey, iv) = subkey_nonce(key, nonce);
-    chacha20poly1305_seal(&subkey, &iv, aad, bytes)
+    seal_xchacha(key, nonce, aad, Payload::in_place(bytes))
 }
 /// Authenticate exact AAD/tag before releasing any XChaCha plaintext.
 pub fn xchacha20poly1305_open(
@@ -151,7 +133,71 @@ pub fn xchacha20poly1305_open(
     bytes: &mut [u8],
     tag: &[u8; 16],
 ) -> Result<(), Error> {
-    preflight(bytes.len(), aad.len())?;
-    let (subkey, iv) = subkey_nonce(key, nonce);
-    chacha20poly1305_open(&subkey, &iv, aad, bytes, tag)
+    open_xchacha(key, nonce, aad, Payload::in_place(bytes), tag).map(|_| ())
 }
+
+pub(crate) fn seal(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    mut payload: Payload<'_, '_>,
+) -> Result<[u8; 16], Error> {
+    preflight(payload.input().len(), aad.len())?;
+    let (core, poly) = initial(key, nonce);
+    payload.apply(core);
+    Ok(tag(&poly, aad, payload.into_output()))
+}
+
+pub(crate) fn open<'output>(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    mut payload: Payload<'_, 'output>,
+    expected: &[u8; 16],
+) -> Result<&'output mut [u8], Error> {
+    preflight(payload.input().len(), aad.len())?;
+    let (core, poly) = initial(key, nonce);
+    let computed = tag(&poly, aad, payload.input());
+    if !bool::from(computed.ct_eq(expected)) {
+        payload.into_output().zeroize();
+        return Err(Error::Authentication);
+    }
+    payload.apply(core);
+    Ok(payload.into_output())
+}
+
+/// Write XChaCha20-Poly1305 ciphertext directly into the payload destination
+/// and return its detached tag. Both in-place and disjoint buffers are supported.
+///
+/// # Errors
+/// Size refusal leaves the destination unchanged.
+pub fn seal_xchacha(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    payload: Payload<'_, '_>,
+) -> Result<[u8; 16], Error> {
+    preflight(payload.input().len(), aad.len())?;
+    let (subkey, iv) = subkey_nonce(key, nonce);
+    seal(&subkey, &iv, aad, payload)
+}
+
+/// Verify the XChaCha20-Poly1305 tag before decrypting into the payload destination.
+/// The returned slice lets callers perform and enforce any higher-layer checks.
+///
+/// # Errors
+/// Authentication failure erases the destination. Size refusal leaves it unchanged.
+pub fn open_xchacha<'output>(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    aad: &[u8],
+    payload: Payload<'_, 'output>,
+    expected: &[u8; 16],
+) -> Result<&'output mut [u8], Error> {
+    preflight(payload.input().len(), aad.len())?;
+    let (subkey, iv) = subkey_nonce(key, nonce);
+    open(&subkey, &iv, aad, payload, expected)
+}
+
+#[cfg(test)]
+mod tests;

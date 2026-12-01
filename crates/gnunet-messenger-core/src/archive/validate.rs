@@ -3,12 +3,13 @@
 //! checksum and an ArchivedFact are never described as new network signatures.
 mod dag;
 mod pages;
+mod sessions;
 
-use super::{MessageRecord, has_client_message_state};
+use super::{MessageRecord, has_client_message_state, sessions::TransitionProof};
 use crate::{
-    Core, Error, Hash, MessagePhase, OriginalLayout, SessionPhase, Slot, SourceObservation,
+    Core, Error, Hash, MessagePhase, OriginalLayout, Slot, SourceObservation,
     SourceRole, crypto,
-    epoch::EpochMutation,
+    epoch::{EpochMutation, members::MemberSet},
     state::{Authentication, PeerRow, RoomRow},
     wire,
 };
@@ -62,7 +63,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         &self,
         historical_peer: Option<[u8; 32]>,
         mut graph: DagWorkspace<'_>,
-        archive: &[u8],
+        paged_image: Option<&[u8]>,
         pages: CommittedGraphPages<'_, '_>,
     ) -> Result<(), Error> {
         let own_signers = self.own_signers.peers();
@@ -72,7 +73,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         {
             return Err(Fault::Authentication.into());
         }
-        pages.check_directory(historical_peer, &self.rooms)?;
+        pages.check_directory(&self.rooms)?;
         for (room_slot, room) in self.rooms.iter() {
             if room.sources.len() != 0
                 || room.operations.len() != 0
@@ -83,71 +84,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 return Err(Fault::Malformed.into());
             }
             let history = RoomGraph::new(room, pages)?;
-            graph.check_unique_sequences(history.sequences())?;
-            for (slot, s) in room.sessions.iter() {
-                self.contacts.get(s.contact)?;
-                if !s.archived || s.phase != SessionPhase::Completed {
-                    return Err(Fault::Malformed.into());
-                }
-                if s.first_bound != [0; 64] {
-                    let first = room
-                        .nodes
-                        .get(room.find_node(&s.first_bound).ok_or(Fault::Malformed)?)?;
-                    if first.auth.and_then(|a| a.owner).is_none_or(|o| {
-                        o.contact != s.contact
-                            || o.lineage != s.lineage
-                            || o.generation > s.generation
-                    }) || first.kind != wire::envelope::Kind::JOIN
-                        || !first.semantic_applied
-                        || !room
-                            .find_epoch(&first.hash)
-                            .and_then(|slot| room.epochs.get(slot).ok())
-                            .is_some_and(|epoch| epoch.complete)
-                    {
-                        return Err(Fault::Authentication.into());
-                    }
-                }
-                if s.last_bound != [0; 64] {
-                    let last = room
-                        .nodes
-                        .get(room.find_node(&s.last_bound).ok_or(Fault::Malformed)?)?;
-                    if last.auth.and_then(|a| a.owner).is_none_or(|o| {
-                        o.contact != s.contact
-                            || o.lineage != s.lineage
-                            || o.generation > s.generation
-                    }) {
-                        return Err(Fault::Authentication.into());
-                    }
-                }
-                if s.completed_at
-                    .is_some_and(|at| at < s.known_from || at > room.sequence)
-                {
-                    return Err(Fault::Malformed.into());
-                }
-                let mut next = s.successor;
-                let mut ended = false;
-                for _ in 0..=self.limits.sessions_per_room {
-                    let Some(at) = next else {
-                        ended = true;
-                        break;
-                    };
-                    if at == slot {
-                        return Err(Fault::Malformed.into());
-                    }
-                    let row = room.sessions.get(at)?;
-                    if row.contact != s.contact
-                        || row.lineage != s.lineage
-                        || row.generation <= s.generation
-                    {
-                        return Err(Fault::Malformed.into());
-                    }
-                    next = row.successor;
-                }
-                if !ended {
-                    return Err(Fault::Malformed.into());
-                }
-            }
-            for (_, n) in room.nodes.iter() {
+            graph.check_unique_sequences(history.width(), history.sequences())?;
+            self.check_sessions(room, &history, paged_image)?;
+            history.check_indexed_authors()?;
+            for (_, n) in room.history.iter() {
                 if has_client_message_state(n) {
                     return Err(Fault::Malformed.into());
                 }
@@ -157,9 +97,11 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 if !n.origin.is_archived() || !n.epoch_indexed || n.parents.contains(&n.hash) {
                     return Err(Fault::Malformed.into());
                 }
+                if auth.owner.is_some() {
+                    room.historical_signer(auth, history.sessions())?;
+                }
                 self.check_archive_attribution(
                     room_slot,
-                    room,
                     auth,
                     n.layout,
                     n.origin.provenance(),
@@ -178,7 +120,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     if !n.can_archive_original() {
                         return Err(Fault::Malformed.into());
                     }
-                    Some(range.in_image(archive)?)
+                    Some(range.in_image(paged_image.ok_or(Fault::Malformed)?)?)
                 } else {
                     n.original(&self.frames)?
                 };
@@ -200,71 +142,31 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 } else if n.phase != MessagePhase::Deleted {
                     return Err(Fault::Malformed.into());
                 }
-                if crate::graph::discourse_kind(n.kind) {
-                    if n.frame.is_some()
-                        || n.phase != MessagePhase::Deleted
-                        || !n.semantic_applied
-                        || !n.frontier_applied
-                        || n.discourse.is_some()
-                        || n.epoch != [0; 64]
-                        || n.meta.epoch != [0; 64]
-                        || n.meta.flags != 0
-                        || n.meta.requested
-                        || n.meta.sender_hash.is_some()
-                        || n.meta.context.is_some()
-                        || n.requested
-                        || n.local_sent
-                        || n.delete_at.is_some()
-                        || n.deleted_by.is_some()
-                        || n.transcript.is_some()
-                        || n.private_recipient.is_some()
-                        || n.references != [[0; 64]; 3]
-                        || n.parents[1] != [0; 64]
-                        || n.semantic_kind != n.kind
-                        || n.cipher_layout.is_some()
-                        || n.plain_layout.is_some()
-                        || n.transcript_layout.is_some()
-                        || n.identifier_order.is_some()
-                        || room.alias(&n.hash).is_some()
-                    {
-                        return Err(Fault::Malformed.into());
-                    }
-                } else if room.alias(&n.hash) != Some(n.epoch) {
+                let expected_alias = (!crate::graph::discourse_kind(n.kind)).then_some(n.epoch);
+                if room.alias(&n.hash) != expected_alias {
                     return Err(Fault::Malformed.into());
                 }
             }
-            for record in history.detached_rows() {
-                let (_, row) = record?;
-                self.check_detached_record(room_slot, room, &row)?;
+            for record in history.borrowed_rows() {
+                let record = record?;
+                if record.owner.is_some() {
+                    room.historical_signer(record.auth(), history.sessions())?;
+                }
+                self.check_detached_record(room_slot, room, &record)?;
             }
             // Linear bounded adjacency/Kahn walk. Missing ancestors remain
             // lookup targets; known-node and epoch cycles are refused independently.
             graph.check(history.width(), history.edges())?;
-            graph.check(
-                room.epochs.limit(),
-                room.epochs.iter().map(|(slot, epoch)| {
-                    Ok((
-                        slot.index,
-                        epoch
-                            .parents
-                            .map(|hash| room.find_epoch(&hash).map(|at| at.index)),
-                    ))
-                }),
-            )?;
-            for hash in &room.queues.frontier {
-                if *hash == [0; 64]
-                    || room.find_node(hash).is_none()
-                    || room
-                        .find_node(hash)
-                        .and_then(|s| room.nodes.get(s).ok())
-                        .is_some_and(|n| crate::graph::discourse_kind(n.kind))
-                {
+            graph.check(history.width(), history.epoch_edges())?;
+            for hash in room.history.frontier() {
+                let at = room.find_node(hash).ok_or(Fault::Malformed)?;
+                if *hash == [0; 64] || crate::graph::discourse_kind(room.history.get(at)?.kind) {
                     return Err(Fault::Malformed.into());
                 }
             }
             for (_, e) in room.epochs.iter() {
                 let node = room
-                    .nodes
+                    .history
                     .get(room.find_node(&e.hash).ok_or(Fault::Malformed)?)?;
                 if !crate::graph::epoch_kind(node.kind) || e.parents.contains(&e.hash) {
                     return Err(Fault::Malformed.into());
@@ -330,9 +232,19 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                         _ => return Err(Fault::Malformed.into()),
                     }
                 }
-                if e.complete {
-                    room.validate_epoch_members(e, self.limits.sessions_per_room)?;
+                if let Some(members) = &e.members {
+                    room.validate_epoch_members(e.parents, e.mutation, MemberSet::Cells(room.member_arena.cells(members)), self.limits.sessions_per_room, history.epochs())?;
                 }
+            }
+            for epoch in history.epochs().facts() {
+                let epoch = epoch?;
+                if let EpochMutation::Join(contact) | EpochMutation::Leave(contact) = epoch.mutation {
+                    self.contacts.check_issued(contact)?;
+                }
+                for contact in epoch.members.contacts() {
+                    self.contacts.check_issued(contact)?;
+                }
+                room.validate_epoch_members(epoch.parents, epoch.mutation, epoch.members, self.limits.sessions_per_room, history.epochs())?;
             }
             if room.subscriptions.len() != 0 {
                 return Err(Fault::Malformed.into());
@@ -347,28 +259,15 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     fn check_archive_attribution(
         &self,
         room_slot: Slot,
-        room: &RoomRow<'_>,
         auth: Authentication,
         layout: OriginalLayout,
         provenance: SourceObservation,
         sender: Option<&Hash>,
     ) -> Result<(), Error> {
         if let Some(o) = auth.owner {
-            self.contacts.get(o.contact)?;
-            if o.lineage == 0 || o.generation == 0 {
-                return Err(Fault::Malformed.into());
-            }
-        }
-        if let Some(at) = auth.session {
-            let s = room.sessions.get(at)?;
-            let owner = auth.owner.ok_or(Fault::Malformed)?;
-            if owner.contact != s.contact
-                || owner.lineage != s.lineage
-                || owner.generation != s.generation
-                || auth.public != s.public
-            {
-                return Err(Fault::Authentication.into());
-            }
+            self.contacts.check_issued(o.contact)?;
+        } else if auth.session.is_some() {
+            return Err(Fault::Malformed.into());
         }
         if let Some(peer) = auth.peer
             && (auth.owner.is_some()
@@ -400,43 +299,39 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         Ok(())
     }
 
-    fn check_detached_record(
+    pub(super) fn check_detached_record(
         &self,
         room_slot: Slot,
         room: &RoomRow<'_>,
         row: &MessageRecord<'_>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<TransitionProof>, Error> {
         if room
             .alias(&row.hash)
-            .is_some_and(|epoch| epoch != row.epoch)
+            .is_some_and(|epoch| crate::graph::discourse_kind(row.kind) || epoch != row.epoch)
         {
             return Err(Fault::Malformed.into());
         }
-        let auth = Authentication {
-            owner: row.owner,
-            session: row.session,
-            public: row.public,
-            peer: row.peer,
-        };
+        let auth = row.auth();
         self.check_archive_attribution(
             room_slot,
-            room,
             auth,
             row.layout,
             row.provenance,
             row.meta.sender_hash.as_ref(),
         )?;
-        if let Some((_, raw)) = row.frame {
-            let message = wire::message::Message::decode_with_profiles(
-                raw,
-                row.layout.body_profile(row.kind)?,
-                row.layout.padding,
-                row.padding,
-            )?;
-            if let wire::body::Body::Peer { peer } = message.body()
-                && auth.peer.as_ref() != Some(peer)
-            {
-                return Err(Fault::Authentication.into());
+        if let Some(message) = row.decode_original()? {
+            match message.body() {
+                wire::body::Body::Peer { peer }
+                    if row.semantic_applied && auth.peer.as_ref() != Some(peer) =>
+                {
+                    return Err(Fault::Authentication.into());
+                }
+                wire::body::Body::Join { public_key, .. }
+                    if public_key.as_bytes() != &auth.public =>
+                {
+                    return Err(Fault::Authentication.into());
+                }
+                _ => (),
             }
             check_original(
                 message,
@@ -449,7 +344,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 },
                 auth,
             )?;
+            return Ok(TransitionProof::from_message(message));
         }
-        Ok(())
+        Ok(None)
     }
 }

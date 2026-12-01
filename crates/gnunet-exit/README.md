@@ -29,10 +29,10 @@ private Rc identity and checked generations; numeric values are diagnostic only.
 Internet TCP-start/UDP/ICMP requests select an allowed target and allocate a
 collision-checked six-tuple using explicit caller entropy inside the configured
 TUN subnet. Source ports use the reference32768..61000 exclusive range,
-or the original explicit UDP source port. ICMP ignores ports as in C. Configured
-service targets remain pinned to their address/protocol/port; a peer-supplied
-service destination field cannot retarget the service. Existing flows preserve
-their tuple instead of changing destination behind an old hash-table entry.
+or the original explicit UDP source port. ICMP ignores ports as in C.
+Channel admission resolves the configured service port once. Forwarding selects
+the transport endpoint directly from that binding and preserves the original NAT
+tuple. A peer-supplied destination field cannot retarget the service.
 
 A configured service hash may contain one TCP_REDIRECTS target and one
 UDP_REDIRECTS target with different endpoints. Engine construction rejects
@@ -68,13 +68,16 @@ expected acknowledgment records that observed handshake. FIN/RST are observed
 without substituting a private TCP implementation or prematurely declaring all
 original IO closed.
 
-DNS193/194 is optional and has an explicit external DNS/socket request
-port. A bounded query receives an entropy-derived unique transaction ID and an
-original Dns job/absolute deadline. dns_admitted grants no write receipt;
-dns_written is required before its original processing receipt becomes ready. Only an response supplied by the original selected socket/server operation
-with matching transaction/QR restores the client's original ID. The native DNS
-port must really validate socket/server ownership before calling dns_reply. No timeout manufactures NXDOMAIN or another DNS response. Cancellation retains
-an issued original DNS job until dns_retired; it never creates a fake socket.
+Optional DNS forwarding (messages 193 and 194) uses an external socket port.
+The engine assigns each active job a unique transaction ID and retains its
+immutable wire query and original deadline. The port can borrow the query by
+calling `dns_query` with the issued job token. Only `dns_written` makes the
+original processing receipt ready.
+
+The port validates the response against the original socket and resolver before
+calling `dns_reply`, which restores the client's transaction ID. An issued job
+stays live during cancellation until the port closes it and calls `dns_retired`.
+Timeouts do not create DNS responses.
 
 ## Original output and lifecycle ports
 
@@ -82,19 +85,30 @@ an issued original DNS job until dns_retired; it never creates a fake socket.
 with Write, Flow and its original expiry. Reborrowing preserves the same token
 and bytes. The native host must retain that scope across pending/cancelled
 futures, and use its original deadline instead of restarting a relative timeout.
+`submit_peer` moves a leased frame with CADET envelope headroom to the original
+port. `tun_attached` records the packet writer's required headroom, and
+`submit_tun` offers the original IP allocation to that writer. Refusal keeps the
+frame at the queue head. After admission the write token, frame count and full
+allocation charge stay in EXIT until the port reports a terminal outcome.
 
-- tun_written means an whole packet write completed on that original
+- tun_written means a whole packet write completed on that original
   device. peer_written means the original native MQ frame completed.
   Neither proves remote delivery or processing.
 - tun_unsent/peer_unsent require the native port's proof of zero exposure.
   A Book timeout alone is insufficient. A positive short TUN write must really
   close the old device and call tun_lost with the uncertain original Write.
   An admitted MQ suffix must drain on its old socket or that socket must close.
-- Processed is emitted only after forwarding write completion. The host
-  aggregates original nested frame receipts for the CADET outer Delivery,
-  then acknowledged is called only after the receive_done write. An issued
-  processing/ACK effect retains debt through close; processing_retired is valid
-  only after the native owner actually drained/closed that original action.
+- `begin_batch` reserves the declared inner frame count for one outer CADET
+  delivery and sets one deadline for the batch. The engine keeps one batch
+  record per flow and one current inner receipt. It emits `Processed` after
+  each forwarding write completes; `processing_batched` consumes that receipt
+  before the next inner frame can enter.
+- The host calls `batch_acknowledged` after writing the complete original ACK.
+  This settles every frame in the batch at once, including if the flow has
+  begun closing. Without an ACK, `batch_retired` requires actual channel
+  retirement and settlement of any native ACK write; `source_lost` retires all
+  batches on the physically detached source. The direct `receive` API uses
+  `acknowledged` or `processing_retired` for its single receipt.
 - Close requests original channel closure. closed records native
   channel retirement, while original leased packet/ACK/DNS debts remain until
   their own callbacks. source_lost requires physical MQ detachment first
@@ -111,14 +125,25 @@ slot before retirement. After all debts settle, next_closed reports
 the original result once. A bounded memory-only tuple tombstone remains until
 an explicit valid clock sample starts/completes configured reuse quarantine. No stale callback can select a subsequently allocated flow generation.
 
+Flow storage grows with admission. Handles check the engine and original
+generation at their slot. The exact tuple index includes quarantined mappings
+for collision checks but routes replies only to live peers. Receive credit
+remains with its original flow. The flow table updates its deadline index
+when a flow changes state. Clock advancement selects due flows from that index.
+Polling effects and settled closes visits only ready slots, in slot order.
+A queued TUN packet shares its input's deadline even when interleaved batches
+put an earlier deadline behind a later packet. Once physical debts settle,
+the engine requests a fresh clock sample to start quarantine.
+
 `peer_ended` records an original channel destruction while its native
 owner still holds earlier DATA. It uses the existing peer_closed fact without
 cancelling that original forwarding work. TUN returns no longer match that
 peer; a valid late DNS response is discarded without creating peer output. Only a caller-proven never-admitted borrowed peer Write can be explicitly
 released; a leased native suffix keeps its exact write/loss debt. The native
 adapter admits no new input on that channel, drains only its already held
-packet through Processed receipts, then calls closed and retires the
-gone outer locally. This is neither a processing ACK nor a new channel/source. Local close and original deadlines retain their existing cancellation policy.
+packet through `Processed` receipts, then calls `closed` and retires the
+batch without sending an ACK. Local close and the original deadline can cancel
+the remaining work.
 
 All time is supplied through explicit MonoInstant. Backward samples return
 TimeUncertain and do not create fake now; physical cleanup still works. Original
@@ -127,11 +152,12 @@ expiry, as genuine activity. Native adapters must additionally enforce their
 own finite original physical drain/retirement budgets rather than reporting a
 logical deadline as IO quiescence.
 
-Default independent bounds are256 flow/tombstone records,512 immutable outputs/
-8MiB,65535 raw-IP bytes, official64348-byte peer frames,4096 DNS bytes per flow,
-64 entropy/collision attempts,300s idle,30s original input/output target and120s
-NAT reuse quarantine. Allocations follow bounded content. No registry
-versions are added. Service/rule slices are explicit caller-owned configuration.
+Default bounds are 256 flow or tombstone records, 16,384 inner frames reserved
+across unsettled deliveries, 512 outputs totaling up to 8 MiB, 65,535 raw IP
+bytes, 64,348 bytes per CADET application frame, and 4,096 DNS bytes per flow.
+The default idle timeout is 300 s, the input and output lifetime is 30 s, and
+the NAT reuse quarantine is 120 s. NAT allocation allows 64 entropy draws by
+default. Service and policy rule slices are supplied by the caller.
 
 ## Deliberate internal corrections and limits
 

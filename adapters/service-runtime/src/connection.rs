@@ -150,6 +150,12 @@ impl Connection {
         }
     }
 
+    /// Check for a readable byte without consuming the stream. Returns false
+    /// on observed EOF and stays pending if no byte is available yet.
+    pub fn poll_has_input(&self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        self.stream.poll_has_input(cx)
+    }
+
     /// Poll physical write readiness. Retain the original write cursor and
     /// re-check readiness after WouldBlock; readiness does not transfer bytes.
     pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -209,6 +215,28 @@ mod tests {
         io::Write,
         sync::{Arc, Mutex},
     };
+    #[tokio::test]
+    async fn local_input_probe_preserves_bytes_and_distinguishes_eof() -> io::Result<()> {
+        use std::{future::poll_fn, time::Duration};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (socket, mut writer) = tokio::net::UnixStream::pair()?;
+        let mut socket = Connection::from_unix(socket);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let idle = poll_fn(|cx| Poll::Ready(socket.poll_has_input(cx))).await;
+            assert!(idle.is_pending());
+            writer.write_all(b"ab").await?;
+            assert!(poll_fn(|cx| socket.poll_has_input(cx)).await?);
+            let mut bytes = [0; 2];
+            socket.read_exact(&mut bytes).await?;
+            assert_eq!(&bytes, b"ab");
+            writer.shutdown().await?;
+            assert!(!poll_fn(|cx| socket.poll_has_input(cx)).await?);
+            Ok(())
+        })
+        .await?
+    }
+
     struct Lease {
         peer: std::os::unix::net::UnixStream,
         result: Arc<Mutex<Option<bool>>>,

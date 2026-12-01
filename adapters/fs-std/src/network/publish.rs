@@ -179,7 +179,7 @@ pub(crate) struct Answer<'id> {
 }
 
 pub(super) async fn execute<'id>(
-    store: &mut Client<'id, '_, '_>,
+    store: &mut Client<'id, '_>,
     time: &mut TimeLimit,
     request: Request<'_>,
     reservation: Option<Reservation<'id>>,
@@ -194,7 +194,7 @@ pub(super) async fn execute<'id>(
 /// Observation ticks retain the same pending drive future and original deadline.
 /// An Ok Answer is an actual terminal completion, not an assertion of PUT success.
 pub(crate) async fn execute_controlled<'id>(
-    store: &mut Client<'id, '_, '_>,
+    store: &mut Client<'id, '_>,
     time: &mut TimeLimit,
     request: Request<'_>,
     reservation: Option<Reservation<'id>>,
@@ -204,7 +204,7 @@ pub(crate) async fn execute_controlled<'id>(
     execute_inner(store, time, request, reservation, query, control, true).await
 }
 async fn execute_inner<'id>(
-    store: &mut Client<'id, '_, '_>,
+    store: &mut Client<'id, '_>,
     time: &mut TimeLimit,
     request: Request<'_>,
     reservation: Option<Reservation<'id>>,
@@ -343,7 +343,7 @@ enum DriveObservation<'id> {
     Cancel,
 }
 async fn drive_controlled<'id>(
-    store: &mut Client<'id, '_, '_>,
+    store: &mut Client<'id, '_>,
     time: &mut TimeLimit,
     control: &mut impl FnMut() -> bool,
     observe: bool,
@@ -370,7 +370,7 @@ async fn drive_controlled<'id>(
     .await
 }
 fn retire_execution<'id>(
-    store: &mut Client<'id, '_, '_>,
+    store: &mut Client<'id, '_>,
     operation: gnunet_datastore_host::Operation<'id>,
     query: Option<[u8; 64]>,
     fallback: Outcome,
@@ -599,8 +599,8 @@ impl IndexedGuard {
         self.stable().await
     }
 }
-struct Run<'a, 'id, 'slots, 'buffers> {
-    store: &'a mut Client<'id, 'slots, 'buffers>,
+struct Run<'a, 'id, 'slots> {
+    store: &'a mut Client<'id, 'slots>,
     time: &'a mut TimeLimit,
     options: PublishOptions,
     indexed: Option<&'a mut IndexedGuard>,
@@ -692,7 +692,7 @@ impl Buffers {
         &mut self,
         input: &mut (impl AsyncRead + Unpin),
         size: u64,
-        store: Client<'id, '_, '_>,
+        store: Client<'id, '_>,
         options: PublishOptions,
         control: impl FnMut(Progress) -> Control,
     ) -> Result<StoredFile, Error> {
@@ -720,7 +720,7 @@ impl Buffers {
         &mut self,
         input: &mut (impl AsyncRead + Unpin),
         size: u64,
-        mut store: Client<'id, '_, '_>,
+        mut store: Client<'id, '_>,
         options: PublishOptions,
         progress: &mut Progress,
         stored_bytes: &mut u128,
@@ -734,14 +734,7 @@ impl Buffers {
             return Err(ProtocolError::NotReady.into());
         }
         let mut time = TimeLimit::new(store.clock(), options.deadline, options.native_deadline)?;
-        self.prepare(
-            Content {
-                key: [0; 64],
-                query: [0; 64],
-                size,
-            },
-            options.limits,
-        )?;
+        self.prepare(size, options.limits)?;
         self.store_prepared(
             input,
             size,
@@ -774,7 +767,7 @@ impl Buffers {
         input: &mut File,
         filename: &Path,
         fs_source: EndpointSource,
-        mut store: Client<'id, '_, '_>,
+        mut store: Client<'id, '_>,
         options: PublishOptions,
         mut control: impl FnMut(Progress) -> Control,
     ) -> Result<IndexedFile, Box<IndexPublishError>> {
@@ -796,14 +789,7 @@ impl Buffers {
             let metadata_file = time.during(input.try_clone()).await??;
             let metadata_file = time.during(metadata_file.into_std()).await?;
             let original = crate::input::file_info(&metadata_file)?;
-            self.prepare(
-                Content {
-                    key: [0; 64],
-                    query: [0; 64],
-                    size: original.bytes,
-                },
-                options.limits,
-            )?;
+            self.prepare(original.bytes, options.limits)?;
             let path = time.during(tokio::fs::canonicalize(filename)).await??;
             let alias = crate::input::named_info(&path)?;
             if original != alias {
@@ -815,8 +801,8 @@ impl Buffers {
                 if control(progress) == Control::Cancel {
                     return Err(Error::Cancelled(progress).into());
                 }
-                let length = (original.bytes - hashed_bytes).min(self.plain.len() as u64) as usize;
-                let read = match time.during(input.read(&mut self.plain[..length])).await? {
+                let length = (original.bytes - hashed_bytes).min(self.block.len() as u64) as usize;
+                let read = match time.during(input.read(&mut self.block[..length])).await? {
                     Ok(0) => {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
@@ -828,7 +814,7 @@ impl Buffers {
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => return Err(error.into()),
                 };
-                hash.update(&self.plain[..read]);
+                hash.update(&self.block[..read]);
                 hashed_bytes += read as u64;
             }
             let mut extra = [0];
@@ -917,7 +903,7 @@ impl Buffers {
         &mut self,
         input: &mut (impl AsyncRead + Unpin),
         size: u64,
-        run: Run<'_, 'id, '_, '_>,
+        run: Run<'_, 'id, '_>,
         control: &mut impl FnMut(Progress) -> Control,
     ) -> Result<StoredFile, Error> {
         let Run {
@@ -968,14 +954,14 @@ impl Buffers {
             }
             let encoded = if node.level() == 0 {
                 let length = node.plaintext_bytes();
-                time.during(read_exact(input, &mut self.plain[..length]))
+                time.during(read_exact(input, &mut self.block[..length]))
                     .await??;
                 if let Some(guard) = indexed.as_deref_mut() {
-                    guard.hash.update(&self.plain[..length]);
+                    guard.hash.update(&self.block[..length]);
                 }
-                encoder.push_data(&self.plain[..length], &mut self.encoded)?
+                encoder.push_data_in_place(&mut self.block)?
             } else {
-                encoder.emit_index(&mut self.index, &mut self.encoded)?
+                encoder.emit_index(&mut self.block)?
             };
             if encoder.next().is_none() {
                 let mut extra = [0];

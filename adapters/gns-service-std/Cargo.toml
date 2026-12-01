@@ -17,15 +17,18 @@ gnunet-crypto.workspace = true
 gnunet-client-host.workspace = true
 gnunet-dht-client-host.workspace = true
 gnunet-namecache-client-host.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"] }
 gnunet-revocation-client-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-wire.workspace = true
-gnunet-dns = { workspace = true, features = ["dnssec-crypto"] }
+gnunet-dns = { workspace = true, features = ["alloc", "dnssec-crypto"] }
 gnunet-dns-client-host.workspace = true
 gnunet-config.workspace = true
 gnunet-idna.workspace = true
 gnunet-resolver-broker.workspace = true
 getrandom.workspace = true
 tokio = { workspace = true, features = ["time", "net", "io-util", "sync"] }
+[dev-dependencies]
+gnunet-gnscrypto.workspace = true
 [lints]
 workspace = true

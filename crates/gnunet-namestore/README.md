@@ -54,9 +54,24 @@ The wire codecs live in `gnunet-wire::official::namestore`; native clients live 
 a service. Native durable service source is supplied by `gnunet-namestore-host`; current
 official C interoperability qualification remains open. Pure models use published mock bytes only.
 
-Allocated after-images share immutable unchanged payloads and copy only row
-metadata; a changed record/hint gets independent storage. Raw reverse queries can
-retain the same payload allocation. Budgets still charge each retained logical
-image conservatively, including shared allocation headers and capacities. Host record owners keep Send/Sync via Arc, with an Rc fallback on atomics-free
-allocated targets. Row-directory scans/copy/sort and whole-snapshot persistence
-remain; no new physical benchmark or hard process-RSS ceiling is claimed.
+Allocated snapshots keep durable rows in serial order and index both labels
+and serial positions by zone. An incoming private key is compared against one
+owner per zone. Label lookups use binary search. Scoped iteration and initial
+monitor reads visit only the selected zone, and reverse lookup stops at the
+first matching serial. All-zone streams use the durable order directly. Each
+cursor borrows its order from its retained snapshot without copying the index.
+Monitor changes refer to rows in their original snapshots.
+
+Fixed and allocated reads apply the same record selection rules. Allocated
+reads borrow record descriptors and retain the original body when the selected
+records already match the canonical reply. Changed replies encode directly
+into their own zeroizing body.
+
+STORE stages the touched labels, shares unchanged payloads, and builds new row
+metadata and a compact index. Hint edits share the existing index. STORE derives
+the previous public expiry directly from stored records and reuses normalization
+scratch across the batch. Budgets charge each retained logical image, including
+shared allocation headers and index capacity. With pointer atomics, a `Snapshot`
+reference carries its retention credit to the disk worker; allocated targets
+without pointer atomics use local reference counting. Native persistence writes
+the whole snapshot.

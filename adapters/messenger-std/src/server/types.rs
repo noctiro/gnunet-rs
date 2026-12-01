@@ -103,7 +103,8 @@ pub struct Limits {
     pub client_rooms: usize,
     /// Actual CADET channel metadata entries.
     pub tunnels: usize,
-    /// Global small delivery relations; frames remain in bounded Core history.
+    /// Bounds pending fanout, delivery tasks and retrievals in separate pools.
+    /// Retained history is governed by the Core limits.
     pub deliveries: usize,
     /// Actual outstanding purpose12 jobs, at most the PILS Client O.
     pub signatures: usize,
@@ -330,6 +331,14 @@ pub enum Event {
     PeerRefused {
         /// Exact original protocol/authentication refusal.
         reason: Error,
+    },
+    /// A room yielded to the other work classes and still cannot advance at
+    /// this wait. The same reason is reported once until the room settles.
+    RoomBlocked {
+        /// Local diagnostic coordinates, without private room data.
+        room: core::HandleObservation,
+        /// The original retryable Core refusal.
+        reason: core::Error,
     },
     /// Real original PILS job accepted locally, no signature completion yet.
     SignAdmitted {

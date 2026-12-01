@@ -10,11 +10,10 @@ use gnunet_cadet_host::{
     ChannelSlot as CadetChannelSlot, Client as CadetClient, Instance as CadetInstance,
     Limits as CadetLimits, PortSlot as CadetPortSlot,
 };
-use gnunet_client::datastore as ds;
 use gnunet_client_host::EndpointSource;
 use gnunet_config::Configuration;
 use gnunet_core_client_host::Instance as CoreInstance;
-use gnunet_datastore_host::{Client as DatastoreClient, Limits as DatastoreLimits};
+use gnunet_datastore_host as ds;
 use gnunet_dht_client_host::Instance as DhtInstance;
 use gnunet_fs::gap as gap_pure;
 use gnunet_fs::service::{self as pure, ClientSlot, QuerySlot};
@@ -175,29 +174,27 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
     // One explicit one-slot DATASTORE source selects only actual anonymity0
     // type9 rows for background DHT advertisement. No index worker is needed.
     let mut dht_publication_ds_instance = ds::Instance::new();
-    let mut dht_publication_ds_buffer =
-        [0_u8; gnunet_fs_host::server::dht::publication::DATASTORE_REQUEST_BYTES];
-    let mut dht_publication_ds_slots = [ds::Slot::new(&mut dht_publication_ds_buffer)];
+    let mut dht_publication_ds_slots = [ds::Slot::new()];
     let mut dht_publication_ds_reservations = [];
-    let dht_publication_protocol = ds::Client::new(
+    let dht_publication_protocol = ds::ProtocolClient::new(
         &mut dht_publication_ds_instance,
         &mut dht_publication_ds_slots,
         &mut dht_publication_ds_reservations,
-        ds::Limits {
+        ds::ProtocolLimits {
             max_pending: 1,
             max_lifetime: settings.datastore_timeout,
-            ..ds::Limits::default()
+            ..ds::ProtocolLimits::default()
         },
     )?;
     let dht_publication_source = GapStorage::Datastore::new(
-        DatastoreClient::new(
+        ds::Client::new(
             dht_publication_protocol,
             EndpointSource::live(live.clone(), b"datastore", context.resolution_context()),
-            DatastoreLimits {
+            ds::Limits {
                 reply_frames: 1,
                 reply_bytes: 65535,
                 io_slice_bytes: settings.native.io_slice_bytes,
-                ..DatastoreLimits::default()
+                ..ds::Limits::default()
             },
         )?,
         settings.datastore_timeout,
@@ -231,14 +228,14 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         settings.gap.enabled_len(settings.gap.neighbors),
         gap_pure::NeighborSlot::default(),
     )?;
-    let mut gap_results = filled(settings.gap.result_bytes()?, 0_u8)?;
     let mut gap_routes = Vec::new();
+    let route_count = settings.gap.enabled_len(settings.gap.routes);
     gap_routes
-        .try_reserve_exact(settings.gap.enabled_len(settings.gap.routes))
+        .try_reserve_exact(route_count)
         .map_err(|_| ProtocolError::Capacity)?;
-    for bytes in gap_results.chunks_exact_mut(settings.gap.frame_bytes) {
-        gap_routes.push(gap_pure::RouteSlot::new(bytes));
-    }
+    gap_routes.resize_with(route_count, || {
+        gap_pure::RouteSlot::with_result_limit(settings.gap.frame_bytes)
+    });
     let mut gap_paths = filled(
         settings.gap.enabled_len(settings.gap.paths),
         gap_pure::PathSlot::default(),
@@ -280,29 +277,28 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
     let respect_endpoint =
         EndpointSource::live(live.clone(), b"peerstore", context.resolution_context());
     let mut gap_ds_instance = ds::Instance::new();
-    let mut gap_ds_buffer = filled(settings.gap.enabled_len(65535), 0_u8)?;
-    let mut gap_ds_slots = [ds::Slot::new(&mut gap_ds_buffer)];
+    let mut gap_ds_slots = [ds::Slot::new()];
     let mut gap_ds_reservations = [];
     let gap_datastore = if settings.gap.enabled {
-        let protocol = ds::Client::new(
+        let protocol = ds::ProtocolClient::new(
             &mut gap_ds_instance,
             &mut gap_ds_slots,
             &mut gap_ds_reservations,
-            ds::Limits {
+            ds::ProtocolLimits {
                 max_pending: 1,
                 max_lifetime: settings.datastore_timeout,
-                ..ds::Limits::default()
+                ..ds::ProtocolLimits::default()
             },
         )?;
         Some(Datastore::new(
-            DatastoreClient::new(
+            ds::Client::new(
                 protocol,
                 EndpointSource::live(live.clone(), b"datastore", context.resolution_context()),
-                DatastoreLimits {
+                ds::Limits {
                     reply_frames: 1,
                     reply_bytes: 65535,
                     io_slice_bytes: settings.native.io_slice_bytes,
-                    ..DatastoreLimits::default()
+                    ..ds::Limits::default()
                 },
             )?,
             settings.datastore_timeout,
@@ -317,32 +313,20 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         settings.gap.storage_len(settings.gap.native.peer_records),
         gap_pure::storage::PeerSlot::new(),
     )?;
-    let cache_bytes = settings
-        .gap
-        .cache_len()
-        .checked_mul(settings.gap.frame_bytes)
-        .ok_or(ProtocolError::Capacity)?;
-    let migration_bytes = settings
-        .gap
-        .migration_len()
-        .checked_mul(settings.gap.frame_bytes)
-        .ok_or(ProtocolError::Capacity)?;
-    let mut gap_cache_bytes = filled(cache_bytes, 0_u8)?;
-    let mut gap_migration_bytes = filled(migration_bytes, 0_u8)?;
     let mut gap_cache_rows = Vec::new();
     gap_cache_rows
         .try_reserve_exact(settings.gap.cache_len())
         .map_err(|_| ProtocolError::Capacity)?;
-    for bytes in gap_cache_bytes.chunks_exact_mut(settings.gap.frame_bytes) {
-        gap_cache_rows.push(gap_pure::storage::CacheSlot::new(bytes));
-    }
+    gap_cache_rows.resize_with(settings.gap.cache_len(), || {
+        gap_pure::storage::CacheSlot::with_frame_limit(settings.gap.frame_bytes)
+    });
     let mut gap_migration_rows = Vec::new();
     gap_migration_rows
         .try_reserve_exact(settings.gap.migration_len())
         .map_err(|_| ProtocolError::Capacity)?;
-    for bytes in gap_migration_bytes.chunks_exact_mut(settings.gap.frame_bytes) {
-        gap_migration_rows.push(gap_pure::storage::MigrationSlot::new(bytes));
-    }
+    gap_migration_rows.resize_with(settings.gap.migration_len(), || {
+        gap_pure::storage::MigrationSlot::with_frame_limit(settings.gap.frame_bytes)
+    });
     let gap_storage_owner = if settings.gap.storage_enabled() {
         Some(gap_pure::storage::Owner::new(
             &mut gap_storage_instance,
@@ -355,30 +339,29 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         None
     };
     let mut gap_storage_ds_instance = ds::Instance::new();
-    let mut gap_storage_ds_bytes = filled(settings.gap.storage_len(65535), 0_u8)?;
-    let mut gap_storage_ds_slots = [ds::Slot::new(&mut gap_storage_ds_bytes)];
+    let mut gap_storage_ds_slots = [ds::Slot::new()];
     let mut gap_storage_ds_reservations = [];
     let gap_storage_port = if settings.gap.storage_enabled() {
-        let protocol = ds::Client::new(
+        let protocol = ds::ProtocolClient::new(
             &mut gap_storage_ds_instance,
             &mut gap_storage_ds_slots,
             &mut gap_storage_ds_reservations,
-            ds::Limits {
+            ds::ProtocolLimits {
                 max_pending: 1,
                 max_lifetime: settings.datastore_timeout,
-                ..ds::Limits::default()
+                ..ds::ProtocolLimits::default()
             },
         )?;
         Some(
             GapStorage::Datastore::new(
-                DatastoreClient::new(
+                ds::Client::new(
                     protocol,
                     EndpointSource::live(live.clone(), b"datastore", context.resolution_context()),
-                    DatastoreLimits {
+                    ds::Limits {
                         reply_frames: 1,
                         reply_bytes: 65535,
                         io_slice_bytes: settings.native.io_slice_bytes,
-                        ..DatastoreLimits::default()
+                        ..ds::Limits::default()
                     },
                 )?,
                 settings.datastore_timeout,
@@ -394,28 +377,27 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         _ => return Err(ProtocolError::Conflict.into()),
     };
     let mut ds_instance = ds::Instance::new();
-    let mut ds_buffer = filled(65535, 0_u8)?;
-    let mut ds_slots = [ds::Slot::new(&mut ds_buffer)];
+    let mut ds_slots = [ds::Slot::new()];
     let mut ds_reservations = [];
-    let ds_protocol = ds::Client::new(
+    let ds_protocol = ds::ProtocolClient::new(
         &mut ds_instance,
         &mut ds_slots,
         &mut ds_reservations,
-        ds::Limits {
+        ds::ProtocolLimits {
             max_pending: 1,
             max_lifetime: settings.datastore_timeout,
-            ..ds::Limits::default()
+            ..ds::ProtocolLimits::default()
         },
     )?;
     let datastore = Datastore::new(
-        DatastoreClient::new(
+        ds::Client::new(
             ds_protocol,
             datastore_source,
-            DatastoreLimits {
+            ds::Limits {
                 reply_frames: 1,
                 reply_bytes: 65535,
                 io_slice_bytes: settings.native.io_slice_bytes,
-                ..DatastoreLimits::default()
+                ..ds::Limits::default()
             },
         )?,
         settings.datastore_timeout,
@@ -453,29 +435,28 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
         CadetChannelSlot::new(),
     )?;
     let mut serving_ds_id = ds::Instance::new();
-    let mut serving_ds_buffer = filled(if settings.serve_cadet { 65535 } else { 0 }, 0_u8)?;
-    let mut serving_ds_slots = [ds::Slot::new(&mut serving_ds_buffer)];
+    let mut serving_ds_slots = [ds::Slot::new()];
     let mut serving_ds_reservations = [];
     let serving_parts = if settings.serve_cadet {
-        let protocol = ds::Client::new(
+        let protocol = ds::ProtocolClient::new(
             &mut serving_ds_id,
             &mut serving_ds_slots,
             &mut serving_ds_reservations,
-            ds::Limits {
+            ds::ProtocolLimits {
                 max_pending: 1,
                 max_lifetime: settings.datastore_timeout,
-                ..ds::Limits::default()
+                ..ds::ProtocolLimits::default()
             },
         )?;
         let datastore = Datastore::new(
-            DatastoreClient::new(
+            ds::Client::new(
                 protocol,
                 EndpointSource::live(live.clone(), b"datastore", context.resolution_context()),
-                DatastoreLimits {
+                ds::Limits {
                     reply_frames: 1,
                     reply_bytes: 65535,
                     io_slice_bytes: settings.native.io_slice_bytes,
-                    ..DatastoreLimits::default()
+                    ..ds::Limits::default()
                 },
             )?,
             settings.datastore_timeout,
@@ -496,18 +477,13 @@ pub(super) async fn run<Ready: Future<Output = Result<(), crate::Cause>>>(
     };
     let mut fs_instance = pure::Instance::new();
     let mut clients = filled(settings.clients, ClientSlot::default())?;
-    let count = settings
-        .queries
-        .checked_mul(settings.seen_per_query)
-        .ok_or(ProtocolError::Capacity)?;
-    let mut seen = filled(count, [0_u8; 64])?;
     let mut queries = Vec::new();
     queries
         .try_reserve_exact(settings.queries)
         .map_err(|_| ProtocolError::Capacity)?;
-    for hashes in seen.chunks_exact_mut(settings.seen_per_query) {
-        queries.push(QuerySlot::new(hashes));
-    }
+    queries.resize_with(settings.queries, || {
+        QuerySlot::lazy(settings.seen_per_query)
+    });
     let protocol = pure::Service::new(
         &mut fs_instance,
         &mut clients,

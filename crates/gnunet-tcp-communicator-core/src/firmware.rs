@@ -11,6 +11,9 @@ use crate::{
 use core::num::NonZeroU64;
 use gnunet_crypto::{EddsaPublicKey, Entropy};
 use gnunet_types::{AbsoluteTime, Duration, Error, MonoInstant, Rejected, monotime::Window};
+use gnunet_wire::official::FrameParts;
+
+pub use crate::session::receive::Delivery;
 
 #[cfg(test)]
 mod tests;
@@ -54,17 +57,6 @@ pub trait Clock: Entropy {
     }
 }
 
-/// The completed result of passing one authenticated BOX to local TRANSPORT.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Delivery {
-    /// The original message was consumed within the call.
-    Consumed,
-    /// The local engine discarded this message.
-    Dropped,
-    /// The local engine has no receiving owner.
-    Unavailable,
-}
-
 /// One actual sample and durable stamp used to drive the local queue owner.
 pub struct TransportContext<'a, E> {
     /// Qualified absolute time and monotonic elapsed time from the board.
@@ -103,11 +95,11 @@ impl TransportDeadlines {
 #[derive(Clone, Copy, Debug)]
 pub enum Outgoing<'a> {
     /// Ordinary BOX with the ordered-ciphertext completion only.
-    Buffered(&'a [u8]),
+    Buffered(FrameParts<'a>),
     /// BOX also requiring an observation of physical socket acceptance.
     ObserveNative {
         /// Complete original GNUnet frame.
-        message: &'a [u8],
+        message: FrameParts<'a>,
         /// Identifier owned by the local queue until `outgoing_written`.
         id: NonZeroU64,
     },
@@ -125,11 +117,13 @@ pub trait Transport {
     ) -> Result<(), Error>;
     /// Retire only the queue created by `add_queue`.
     fn remove_queue(&mut self);
-    /// Handle one complete, MAC-verified transport message during this call.
+    /// Consume one complete, MAC-verified message in its original BOX storage.
+    /// The callback may open inner ciphertext in place. The driver erases the
+    /// BOX and settles the original receive before offering another effect.
     fn receive(
         &mut self,
         peer: EddsaPublicKey,
-        message: &[u8],
+        message: &mut [u8],
         context: &mut TransportContext<'_, impl Entropy>,
     ) -> Result<Delivery, Error>;
     /// Advance local timers and offer at most one complete frame through the
@@ -472,22 +466,33 @@ impl<'a, S: Stream, B: Backend, C: Clock, T: Transport> Driver<'a, S, B, C, T> {
             {
                 return Ok(Turn::Service);
             }
-            if matches!(
-                session.effect(ticket).map_err(Fault::Session)?,
-                Effect::Close
-            ) {
-                self.pump
-                    .close(ticket, time, &mut self.clock)
-                    .map_err(Fault::Stream)?;
-                return Ok(Turn::Closed);
-            }
-            let outcome = transport_effect(
-                &mut self.queue,
-                &mut self.transport,
-                self.local,
-                session.effect(ticket).map_err(Fault::Session)?,
-                &mut context(time, self.last_elapsed, &mut self.clock).map_err(Fault::Session)?,
-            );
+            let outcome = match session.effect(ticket).map_err(Fault::Session)? {
+                Effect::Close => {
+                    self.pump
+                        .close(ticket, time, &mut self.clock)
+                        .map_err(Fault::Stream)?;
+                    return Ok(Turn::Closed);
+                }
+                Effect::Receive { .. } => {
+                    let registered = !matches!(self.queue, Queue::Absent);
+                    let mut context = context(time, self.last_elapsed, &mut self.clock)
+                        .map_err(Fault::Session)?;
+                    let transport = &mut self.transport;
+                    session
+                        .consume_receive(ticket, |peer, message| {
+                            if registered {
+                                transport.receive(peer, message, &mut context)
+                            } else {
+                                Ok(Delivery::Unavailable)
+                            }
+                        })
+                        .map_err(Fault::Session)?;
+                    return Ok(Turn::Service);
+                }
+                effect => {
+                    transport_effect(&mut self.queue, &mut self.transport, self.local, effect)
+                }
+            };
             let verdict = outcome.as_ref().copied().unwrap_or(ResultKind::Failed);
             session
                 .acknowledge(ticket, verdict, time, &mut self.clock)
@@ -508,13 +513,13 @@ impl<'a, S: Stream, B: Backend, C: Clock, T: Transport> Driver<'a, S, B, C, T> {
                 |outgoing| {
                     let length = match outgoing {
                         Outgoing::Buffered(message) => {
-                            session.send(message)?;
-                            message.len()
+                            session.send_parts(message)?;
+                            message.encoded_len()
                         }
                         Outgoing::ObserveNative { message, id } => {
                             session.send_observed(message)?;
                             self.native_write_id = Some(id);
-                            message.len()
+                            message.encoded_len()
                         }
                     };
                     admitted = Some(length);
@@ -632,7 +637,6 @@ fn transport_effect(
     transport: &mut impl Transport,
     local: EddsaPublicKey,
     effect: Effect<'_, '_>,
-    context: &mut TransportContext<'_, impl Entropy>,
 ) -> Result<ResultKind, Error> {
     match effect {
         Effect::QueueAdd(peer, role) if matches!(queue, Queue::Absent) => {
@@ -645,17 +649,6 @@ fn transport_effect(
         Effect::SendContinue if matches!(queue, Queue::Sending { .. }) => {
             transport.outgoing_complete(Ok(()));
             *queue = Queue::Registered;
-        }
-        Effect::Receive { peer, message, .. } => {
-            return Ok(if matches!(queue, Queue::Absent) {
-                ResultKind::Unavailable
-            } else {
-                match transport.receive(peer, message, context)? {
-                    Delivery::Consumed => ResultKind::Consumed,
-                    Delivery::Dropped => ResultKind::Dropped,
-                    Delivery::Unavailable => ResultKind::Unavailable,
-                }
-            });
         }
         _ => return Err(Error::Conflict),
     }

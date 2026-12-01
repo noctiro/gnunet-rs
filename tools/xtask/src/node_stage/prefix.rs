@@ -1,6 +1,6 @@
 //! Stage fixed configuration and exact build artifacts into a fresh prefix.
 use super::{
-    Result, Target,
+    Platform, Result, Target,
     build::{Artifacts, Plan},
     catalog::{Availability, Location},
     service,
@@ -182,6 +182,14 @@ impl Data {
             b"# Overrides for the staged GNUnet node.\n",
         )?;
         service.stage(&data.join("service"))?;
+        if matches!(target.platform(), Platform::Linux | Platform::FreeBsd) {
+            let applications = output.join("share/applications");
+            fs::create_dir_all(&applications)?;
+            write_new(
+                &applications.join("gnunet-uri.desktop"),
+                include_bytes!("../../../../apps/gnunet-uri/gnunet-uri.desktop"),
+            )?;
+        }
         for (locale, catalog) in self.catalogs {
             let messages = output.join("share/locale").join(locale).join("LC_MESSAGES");
             fs::create_dir_all(&messages)?;
@@ -344,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn staged_service_recipe_matches_the_selected_target() -> Result<()> {
+    fn staged_desktop_assets_match_the_selected_target() -> Result<()> {
         let scratch = std::env::temp_dir().join(format!(
             "gnunet-node-service-{}-{}",
             std::process::id(),
@@ -384,6 +392,17 @@ mod tests {
                         );
                     }
                 }
+            }
+            let handler = output.join("share/applications/gnunet-uri.desktop");
+            if matches!(os, "linux" | "freebsd") {
+                let entry = fs::read_to_string(handler)?;
+                for field in ["Exec=gnunet-uri %u", "MimeType=x-scheme-handler/gnunet;"] {
+                    if !entry.lines().any(|line| line == field) {
+                        return Err(format!("missing {field} in the {os} URI handler").into());
+                    }
+                }
+            } else if handler.try_exists()? {
+                return Err(format!("unexpected XDG URI handler staged for {os}").into());
             }
         }
         Ok(())

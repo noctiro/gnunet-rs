@@ -21,8 +21,8 @@ use gnunet_session_crypto::{elligator, exchange::EcdheSecret};
 use gnunet_tcp_communicator_core::{
     initial,
     session::{
-        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, PROTO_US, Phase, Policy, Scope,
-        Session, Time,
+        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, PROTO_US, Phase, Policy,
+        REPLAY_CAPACITY, ReplaySlot, Scope, Session, Time,
     },
     wire,
 };
@@ -135,23 +135,15 @@ async fn logical_revision_rebases_native_wait_and_closes_original_carrier_at_dea
     let key = EddsaPrivateKey::from_seed([2; 32]);
     let ex = EcdheSecret::from_eddsa_seed([2; 32]);
     let mut scope = Scope::new();
-    let (mut rx, mut tx, mut pl) = (
-        vec![0; wire::MAX_RECORD],
-        vec![0; CIPHERTEXT_CAPACITY],
-        vec![0; wire::MAX_RECORD],
-    );
+    let (mut rx, mut tx) = (vec![0; wire::MAX_RECORD], vec![0; CIPHERTEXT_CAPACITY]);
     let mut callbacks = [CompletionSlot::default()];
+    let mut replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
     let mut r = Random(33);
     let core = Session::new(
         &mut scope,
         Identity::new(&key, &ex)?,
         None,
-        Buffers {
-            receive: &mut rx,
-            transmit: &mut tx,
-            plaintext: &mut pl,
-            completions: &mut callbacks,
-        },
+        Buffers::borrowed(&mut rx, &mut tx, &mut callbacks, &mut replay),
         policy()?,
         time(100),
         &mut r,
@@ -215,24 +207,16 @@ async fn cancel_virtual_query_before_reconnect_does_not_send_a_ghost_start()
     let bob = EddsaPrivateKey::from_seed([2; 32]);
     let ex = EcdheSecret::from_eddsa_seed([2; 32]);
     let mut scope = Scope::new();
-    let (mut rx, mut tx, mut pl) = (
-        vec![0; wire::MAX_RECORD],
-        vec![0; CIPHERTEXT_CAPACITY],
-        vec![0; wire::MAX_RECORD],
-    );
+    let (mut rx, mut tx) = (vec![0; wire::MAX_RECORD], vec![0; CIPHERTEXT_CAPACITY]);
     let mut callbacks = [CompletionSlot::default()];
+    let mut replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
     let mut r = Random(34);
     let p = policy()?;
     let core = Session::new(
         &mut scope,
         Identity::new(&bob, &ex)?,
         None,
-        Buffers {
-            receive: &mut rx,
-            transmit: &mut tx,
-            plaintext: &mut pl,
-            completions: &mut callbacks,
-        },
+        Buffers::borrowed(&mut rx, &mut tx, &mut callbacks, &mut replay),
         p,
         time(0),
         &mut r,
@@ -288,23 +272,15 @@ async fn continuously_ready_peerstore_cannot_starve_original_native_deadline_clo
     let key = EddsaPrivateKey::from_seed([2; 32]);
     let ex = EcdheSecret::from_eddsa_seed([2; 32]);
     let mut scope = Scope::new();
-    let (mut rx, mut tx, mut pl) = (
-        vec![0; wire::MAX_RECORD],
-        vec![0; CIPHERTEXT_CAPACITY],
-        vec![0; wire::MAX_RECORD],
-    );
+    let (mut rx, mut tx) = (vec![0; wire::MAX_RECORD], vec![0; CIPHERTEXT_CAPACITY]);
     let mut callbacks = [CompletionSlot::default()];
+    let mut replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
     let mut random = Random(35);
     let core = Session::new(
         &mut scope,
         Identity::new(&key, &ex)?,
         None,
-        Buffers {
-            receive: &mut rx,
-            transmit: &mut tx,
-            plaintext: &mut pl,
-            completions: &mut callbacks,
-        },
+        Buffers::borrowed(&mut rx, &mut tx, &mut callbacks, &mut replay),
         policy()?,
         time(0),
         &mut random,

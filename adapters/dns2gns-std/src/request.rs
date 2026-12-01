@@ -12,7 +12,7 @@ use gnunet_vpn_client_host as vpn;
 use std::{
     cell::Cell,
     future::poll_fn,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     rc::Rc,
     sync::Arc,
 };
@@ -20,38 +20,48 @@ use tokio::time::Instant;
 
 pub(crate) struct Completion {
     pub(crate) report: RequestReport,
-    pub(crate) reply: Option<Vec<u8>>,
-    pub(crate) budget: Option<Budget>,
+    pub(crate) reply: Option<Reply>,
+}
+
+pub(crate) struct Reply {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) budget: Budget,
+}
+
+pub(crate) struct Routes {
+    pub(crate) ports: Ports,
+    pub(crate) datagrams: stub::DatagramScratch,
 }
 
 pub(crate) async fn run(
     raw: Vec<u8>,
-    ports: Arc<Ports>,
+    routes: Arc<Routes>,
     limits: Limits,
     until: u64,
     hard: Instant,
     cancel: Rc<Cell<Option<StopReason>>>,
     mut report: RequestReport,
 ) -> Completion {
-    let mut budget = match Budget::new(ports.clock.clone(), until, hard, cancel) {
+    let mut budget = match Budget::new(routes.ports.clock.clone(), until, hard, cancel) {
         Ok(budget) => budget,
         Err(error) => {
             report.error = Some(error);
             return Completion {
                 report,
                 reply: None,
-                budget: None,
             };
         }
     };
-    let result = execute(raw, &ports, limits, &mut budget, &mut report).await;
+    let result = execute(raw, &routes, limits, &mut budget, &mut report).await;
     match result {
         Ok(reply) => {
             report.reply_bytes = reply.len();
             Completion {
                 report,
-                reply: Some(reply),
-                budget: Some(budget),
+                reply: Some(Reply {
+                    bytes: reply,
+                    budget,
+                }),
             }
         }
         Err(error) => {
@@ -59,18 +69,18 @@ pub(crate) async fn run(
             Completion {
                 report,
                 reply: None,
-                budget: Some(budget),
             }
         }
     }
 }
 async fn execute(
     raw: Vec<u8>,
-    ports: &Ports,
+    routes: &Routes,
     limits: Limits,
     budget: &mut Budget,
     report: &mut RequestReport,
 ) -> Result<Vec<u8>, RequestError> {
+    let ports = &routes.ports;
     let now = budget.now()?;
     let query = {
         // Backend/Workspace are gone before the first await. Query owns only
@@ -81,19 +91,12 @@ async fn execute(
             gnunet_idna::Limits::GNUNET,
             limits.idna_profile,
         );
-        packet::Query::parse(
-            &raw,
-            AbsoluteTime::from_micros(now),
-            limits.packet,
-            &backend,
-        )
-        .map_err(RequestError::Packet)?
+        packet::Query::parse_owned(raw, AbsoluteTime::from_micros(now), limits.packet, &backend)
+            .map_err(RequestError::Packet)?
     };
-    // Query now retains the only original packet copy across awaits.
-    drop(raw);
     budget.now()?;
     match select(&query, ports, limits, budget, report).await? {
-        Selected::Dns => upstream(&query, ports, limits, budget, report).await,
+        Selected::Dns => upstream(&query, routes, limits, budget, report).await,
         Selected::Gns(mut response) => {
             // Reserve bounded diagnostic rows before any allocation request.
             while let Some(need) = response.next_vpn() {
@@ -260,15 +263,27 @@ async fn select(
 
 async fn upstream(
     query: &packet::Query,
-    ports: &Ports,
+    routes: &Routes,
     limits: Limits,
     budget: &mut Budget,
     report: &mut RequestReport,
 ) -> Result<Vec<u8>, RequestError> {
-    // One original bounded request, one server and no shared-slot eviction.
-    let mut owner = stub::DnsStub::<1, 65507, 1>::start(1, limits.packet.maximum_packet_bytes)
-        .map_err(RequestError::Protocol)?;
-    let result = upstream_owned(&mut owner, query, ports, limits, budget, report).await;
+    // Share receive bytes only; each request owns its original socket and retry.
+    let mut owner = stub::DnsStub::<1, 65507, 1>::start_with_datagram_scratch(
+        1,
+        routes.datagrams.clone(),
+        Default::default(),
+    )
+    .map_err(RequestError::Protocol)?;
+    let result = upstream_owned(
+        &mut owner,
+        query,
+        routes.ports.upstream,
+        limits,
+        budget,
+        report,
+    )
+    .await;
     report.dns_stop = Some(owner.stop());
     report.dns_stopped = true;
     result
@@ -276,15 +291,13 @@ async fn upstream(
 async fn upstream_owned(
     owner: &mut stub::DnsStub<1, 65507, 1>,
     query: &packet::Query,
-    ports: &Ports,
+    server: SocketAddr,
     limits: Limits,
     budget: &mut Budget,
     report: &mut RequestReport,
 ) -> Result<Vec<u8>, RequestError> {
     budget.now()?;
-    owner
-        .add_dns_sa(ports.upstream)
-        .map_err(RequestError::Protocol)?;
+    owner.add_dns_sa(server).map_err(RequestError::Protocol)?;
     budget.now()?;
     let admitted = owner.resolve(query.raw()).map_err(RequestError::Dns)?;
     report.dns_admitted = true;
@@ -314,7 +327,11 @@ async fn upstream_owned(
                         return stub::Flow::Return;
                     }
                     match event {
-                        stub::Event::Datagram(datagram) if datagram.request == request => {
+                        stub::Event::Datagram(datagram) => {
+                            let datagram = datagram.as_unverified();
+                            if datagram.request != request {
+                                return stub::Flow::Continue;
+                            }
                             let now = match clock.sample() {
                                 Ok(sample) => sample.now.as_micros(),
                                 Err(error) => {
@@ -334,7 +351,7 @@ async fn upstream_owned(
                                 query,
                                 datagram.bytes,
                                 datagram.source,
-                                ports.upstream,
+                                server,
                                 expected_id,
                                 AbsoluteTime::from_micros(now),
                                 limits.packet,

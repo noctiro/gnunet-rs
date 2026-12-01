@@ -5,7 +5,7 @@ use gnunet_types::Error;
 /// The shared primitive owns no SETU or generic SET protocol state.
 pub struct Zlib(gnunet_compression::Zlib);
 impl Zlib {
-    /// Allocate the same fixed compression state once, without native IO.
+    /// Create a codec that allocates its fixed workspace on first compression.
     #[must_use]
     pub fn new() -> Self {
         Self(gnunet_compression::Zlib::new())

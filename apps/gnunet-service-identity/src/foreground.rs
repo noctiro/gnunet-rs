@@ -6,7 +6,7 @@ use crate::{
 };
 use gnunet_config::Configuration;
 use gnunet_identity_host::{
-    backend::{Namespace, Store},
+    Error as IdentityError, database,
     server::{self, Progress, Server},
     worker::Worker,
 };
@@ -280,10 +280,10 @@ pub(super) async fn run(
     let outcome = async {
         before_start(&mut signals, &reports).await?;
         gnunet_service_runtime::private_parents(&settings.directory)?;
-        let (mut store, loaded) =
-            Store::open(Namespace::Identity, &settings.directory, settings.backend)?;
-        let recovered = loaded.recovered_temporaries();
-        let (core, generation) = Server::recover(&mut store, loaded, settings.core)?;
+        let database = database::recover(&settings.directory, settings.backend, settings.core)?;
+        let recovered = database.recovered_temporaries();
+        let (core, store) = database.into_parts();
+        let generation = store.generation();
         let egos = core.snapshot().egos().len();
         before_start(&mut signals, &reports).await?;
         let mut worker = Worker::start(store)?;
@@ -360,7 +360,7 @@ pub(super) async fn run(
                 &reports,
             )
             .await;
-            terminal.constructor_worker = Some(stopped.map_err(server::Error::from));
+            terminal.constructor_worker = Some(stopped.map_err(IdentityError::from));
         }
         Ok::<(), Failure>(())
     }

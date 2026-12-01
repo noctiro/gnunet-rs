@@ -1,11 +1,12 @@
-//! Explicit fallible backing storage; the caller borrows two independent stores.
+//! Fallible backing storage for each Resolver owner and its transaction scratch.
 use gnunet_resolver_service_core::{
-    cache::{BucketMeta, CacheBuffers, RecordEntry, RecordMeta},
-    owner::{self, Buffers},
-    pool::BlobSlot,
+    cache::{BucketSlot, CacheBuffers, HostSlot, RecordSlot},
+    owner::{self, Buffers, QUERY_BYTES, QuestionBuffers},
+    pool::{BlobSlot, BlobStorage, ByteStorage},
+    storage::BoundedStorage,
 };
 use gnunet_types::Error;
-/// Metadata capacities and one aggregate byte pool, independently of record width.
+/// Metadata capacities and a cache/reply byte budget independent of record width.
 #[derive(Clone, Copy, Debug)]
 pub struct Geometry {
     /// Client metadata slots.
@@ -20,7 +21,7 @@ pub struct Geometry {
     pub records: usize,
     /// Ordinary pinned output/query effect slots.
     pub effects: usize,
-    /// Initialized aggregate bytes for variable-length names and record payloads.
+    /// Aggregate byte limit for names, cached records, and variable reply data.
     pub byte_pool: usize,
 }
 impl Default for Geometry {
@@ -42,21 +43,61 @@ fn vec_with<T>(n: usize, f: impl FnMut() -> T) -> Result<Vec<T>, Error> {
     v.resize_with(n, f);
     Ok(v)
 }
-/// Owns only initialized vectors. Never stores a borrow into itself.
+
+struct QuestionStore {
+    slots: Vec<BlobSlot>,
+    bytes: Vec<u8>,
+    slot_limit: usize,
+    byte_limit: usize,
+}
+
+impl QuestionStore {
+    fn new(geometry: Geometry) -> Result<Self, Error> {
+        let slot_limit = QuestionBuffers::slots_for(geometry.lookups, geometry.effects);
+        let byte_limit = slot_limit.checked_mul(QUERY_BYTES).ok_or(Error::Overflow)?;
+        Ok(Self {
+            slots: Vec::new(),
+            bytes: Vec::new(),
+            slot_limit,
+            byte_limit,
+        })
+    }
+
+    fn buffers(&mut self) -> QuestionBuffers<'_> {
+        QuestionBuffers {
+            slots: BlobStorage::growable(&mut self.slots, self.slot_limit),
+            bytes: ByteStorage::growable(&mut self.bytes, self.byte_limit),
+        }
+    }
+}
+
+/// Host-owned backing borrowed by a live Resolver or its transaction scratch.
 pub struct Store {
+    geometry: Geometry,
     clients: Vec<owner::ClientSlot>,
     lookups: Vec<owner::LookupSlot>,
-    hosts: Vec<Option<RecordMeta>>,
-    buckets: Vec<Option<BucketMeta>>,
-    records: Vec<Option<RecordEntry>>,
+    hosts: Vec<HostSlot>,
+    buckets: Vec<BucketSlot>,
+    records: Vec<RecordSlot>,
     effects: Vec<owner::EffectSlot>,
+    questions: Option<QuestionStore>,
     cleanups: Vec<Option<owner::QueryCancellation>>,
     blobs: Vec<BlobSlot>,
+    blob_limit: usize,
     bytes: Vec<u8>,
 }
 impl Store {
-    /// Allocate all metadata and initialized bytes fallibly without borrowing self.
+    /// Allocate datagram service slots. Lookups, effects, questions and cache grow on demand.
     pub fn new(g: Geometry) -> Result<Self, Error> {
+        Self::with_questions(g, Some(QuestionStore::new(g)?))
+    }
+
+    /// Allocate service slots for native system DNS with no datagram question pool.
+    pub fn new_system(g: Geometry) -> Result<Self, Error> {
+        Self::with_questions(g, None)
+    }
+
+    fn with_questions(g: Geometry, questions: Option<QuestionStore>) -> Result<Self, Error> {
         let objects = g
             .records
             .checked_mul(3)
@@ -67,31 +108,35 @@ impl Store {
             .and_then(|n| n.checked_add(64))
             .ok_or(Error::Overflow)?;
         Ok(Self {
+            geometry: g,
             clients: vec_with(g.clients, || owner::ClientSlot::EMPTY)?,
-            lookups: vec_with(g.lookups, || owner::LookupSlot::EMPTY)?,
-            hosts: vec_with(g.hosts, || None)?,
-            buckets: vec_with(g.buckets, || None)?,
-            records: vec_with(g.records, || None)?,
-            effects: vec_with(g.effects, || owner::EffectSlot::EMPTY)?,
+            lookups: Vec::new(),
+            hosts: Vec::new(),
+            buckets: Vec::new(),
+            records: Vec::new(),
+            effects: Vec::new(),
+            questions,
             cleanups: vec_with(g.lookups, || None)?,
-            blobs: vec_with(objects, || BlobSlot::EMPTY)?,
-            bytes: vec_with(g.byte_pool, || 0)?,
+            blobs: Vec::new(),
+            blob_limit: objects,
+            bytes: Vec::new(),
         })
     }
     /// Borrow the complete live or staging geometry; the Store must outlive it.
     pub fn buffers(&mut self) -> Buffers<'_> {
         Buffers {
             clients: &mut self.clients,
-            lookups: &mut self.lookups,
+            lookups: BoundedStorage::growable(&mut self.lookups, self.geometry.lookups),
             cache: CacheBuffers {
-                hosts: &mut self.hosts,
-                buckets: &mut self.buckets,
-                records: &mut self.records,
+                hosts: BoundedStorage::growable(&mut self.hosts, self.geometry.hosts),
+                buckets: BoundedStorage::growable(&mut self.buckets, self.geometry.buckets),
+                records: BoundedStorage::growable(&mut self.records, self.geometry.records),
             },
-            effects: &mut self.effects,
+            effects: BoundedStorage::growable(&mut self.effects, self.geometry.effects),
+            questions: self.questions.as_mut().map(QuestionStore::buffers),
             cleanups: &mut self.cleanups,
-            blobs: &mut self.blobs,
-            bytes: &mut self.bytes,
+            blobs: BlobStorage::growable(&mut self.blobs, self.blob_limit),
+            bytes: ByteStorage::growable(&mut self.bytes, self.geometry.byte_pool),
         }
     }
 }

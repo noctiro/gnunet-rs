@@ -5,8 +5,9 @@
     reason = "Native regressions assert independent original-object, cursor and lifetime observations"
 )]
 use gnunet_native::filesystem::{
-    Directory, EntryInfo, ExclusiveFile, FileIdentity, FileInfo, FileReader, file_info, file_links,
-    private_data_file_info, private_single_file_identity, publication, validate_readonly,
+    BoundDirectory, Directory, EntryInfo, ExclusiveFile, FileIdentity, FileInfo, FileReader,
+    file_info, file_links, private_data_file_info, private_single_file_identity, publication,
+    validate_readonly,
 };
 use std::{
     ffi::OsStr,
@@ -358,6 +359,85 @@ fn private_file_identity_refuses_hard_link_aliases_and_native_lock_release_is_ob
     assert_eq!(FileIdentity::of(&inherited)?, original);
     Ok(())
 }
+
+#[test]
+fn bound_directory_requires_the_original_selection() -> Result {
+    let scratch = Scratch::create()?;
+    let parent = Directory::open(&scratch.0)?;
+    let live = scratch.0.join("live");
+    let moved = scratch.0.join("moved");
+    drop(parent.create_private_directory(OsStr::new("live"))?);
+    let bound = BoundDirectory::open(&live)?;
+    fs::rename(&live, &moved)?;
+    drop(parent.create_private_directory(OsStr::new("live"))?);
+    assert!(bound.verify().is_err());
+    fs::remove_dir(&live)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&moved, &live)?;
+        assert!(bound.verify().is_err());
+        fs::remove_file(&live)?;
+    }
+    fs::rename(&moved, &live)?;
+    bound.verify()?;
+    Ok(())
+}
+
+#[test]
+fn writer_namespace_requires_the_original_private_single_link_lock() -> Result {
+    let scratch = Scratch::create()?;
+    let name = OsStr::new("writer.lock");
+    let selected = scratch.0.join(name);
+    let moved = scratch.0.join("saved.lock");
+    let alias = scratch.0.join("alias");
+    let writer = BoundDirectory::open(&scratch.0)?.lock_writer(name.to_owned())?;
+    fs::hard_link(&selected, &alias)?;
+    assert_eq!(
+        writer.verify().err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidData)
+    );
+    fs::remove_file(&alias)?;
+    writer.verify()?;
+
+    fs::rename(&selected, &moved)?;
+    drop(writer.directory().create_private_file(name)?);
+    assert!(writer.verify().is_err());
+    fs::remove_file(&selected)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&moved, &selected)?;
+        assert!(writer.verify().is_err());
+        fs::remove_file(&selected)?;
+    }
+    fs::rename(&moved, &selected)?;
+    writer.verify()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_namespace_rechecks_directory_and_lock_permissions() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = Scratch::create()?;
+    let lock = scratch.0.join("writer.lock");
+    let writer = BoundDirectory::open(&scratch.0)?.lock_writer("writer.lock".into())?;
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o770))?;
+    assert_eq!(
+        writer.verify().err().map(|error| error.kind()),
+        Some(io::ErrorKind::PermissionDenied)
+    );
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o750))?;
+    writer.verify()?;
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o640))?;
+    assert_eq!(
+        writer.verify().err().map(|error| error.kind()),
+        Some(io::ErrorKind::PermissionDenied)
+    );
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o600))?;
+    writer.verify()?;
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn mutation_directories_and_source_sharing_fences_have_distinct_native_roles() -> Result {

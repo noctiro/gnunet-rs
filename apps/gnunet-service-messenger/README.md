@@ -50,19 +50,25 @@ configured UID/GID; it refuses existing unmarked, foreign or replaced ownership.
 `<configured-path>.rust-history-v1`, or `${GNUNET_DATA_HOME}/messenger-rust-v1`
 is used. Neither fallback opens the C path. Explicit `VOLATILE=YES` disables the
 store. A previously marked generation-zero directory missing its canonical image
-fails closed; a truly new store commits an initial empty image before READY. Committed history retains original authors and bounded own-signer provenance,
-never a current private key, live source or write capability. A fresh actual
-PILS observation supplies current authority, including after cold restoration
-under a different PID; this does not claim those identities share a master. Its new historical checkpoint must actually commit before new output or READY. `OWN_SIGNER_IDENTITIES=256` bounds retained local signer metadata (max65536),
-which is charged to Core's retained-byte budget. The new private archive format
-is `GMSHIS06`; earlier private bodies are refused without a migration or reset.
+fails closed; a new store commits an initial empty image before READY.
+Committed history retains original authors and bounded own-signer provenance.
+A fresh PILS observation supplies current authority after recovery and enables
+history timers. Its checkpoint must commit before new output or READY. `OWN_SIGNER_IDENTITIES`
+defaults to 256 (maximum 65536) and is charged to the retained-byte budget.
+The private root selects one working checkpoint and its archive pages. The
+service refuses earlier [private formats](../../crates/gnunet-messenger-core/ARCHIVE.md#live-instance-and-image-format).
 
 `HISTORY_IMAGE_BYTES=16MiB` (max64MiB), `HISTORY_BATCH_EVENTS=32` and
-`HISTORY_BATCH_DELAY=16ms` bound one full immutable snapshot and the gather cut. The image cap must cover configured RETAINED_BYTES in durable mode. Actual
-serialization may still refuse a too-small image; it never truncates history. A single explicit storage worker performs file/directory sync. A worker admission
-is not commit. New notifications, relay payloads and CADET receive_done are held
-until the original cut is actually committed; already queued original partial
-writes still drain. Unknown storage results latch failure and are not replayed.
+`HISTORY_BATCH_DELAY=16ms` bound the working checkpoint and its gather interval.
+The image cap must cover configured `RETAINED_BYTES` in durable mode. The archive
+allows up to 1024 pages, 4 MiB per page and 1 GiB across pages, including space
+reserved for deletion metadata. Settled messages and epochs and completed
+sessions can release working slots after the new root and page commit. A
+contact and its name are released when the last working session that uses it
+is removed by that commit.
+Filesystems without directory sync cannot publish new pages. See the
+[history contract](../../adapters/messenger-std/README.md#owned-history-and-producer-layouts)
+for read, commit and shutdown behavior.
 
 ## Resource policy
 
@@ -73,8 +79,10 @@ MESSAGES_PER_ROOM128, EPOCHS_PER_ROOM64, GROUPS_PER_EPOCH8,
 SUBSCRIPTIONS_PER_ROOM64, MISSING_PER_ROOM64, NONCES_PER_EPOCH128,
 RETAINED_BYTES8MiB, WORK_PER_TURN32. INPUT_LIFETIME30s,
 OPERATION_LIFETIME60s, RETIREMENT_GRACE5s, SHUTDOWN_GRACE10s and
-PILS_STARTUP_TIMEOUT30s use ordinary GNUnet time syntax. Archived room slots stay
-bounded and are not silently evicted; exhaustion is an explicit resource refusal.
+PILS_STARTUP_TIMEOUT30s use ordinary GNUnet time syntax. `CONTACTS` limits
+the shared working contact table. Room and archive limits still apply;
+exhaustion is an explicit resource refusal. `VOLATILE=YES` uses the working
+limits without storage-backed reclamation.
 
 The official listener/ACL and MESSENGER_AUTO_CONNECTING/AUTO_ROUTING/GROUP_KEYS,
 MIN_ROUTERS/LOCAL_REQUEST settings remain under `[messenger]`. `[cadet]` and

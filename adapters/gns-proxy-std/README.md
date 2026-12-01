@@ -44,8 +44,10 @@ is used only for bind preparation. Each accepted session captures a fresh
 finite whole-session budget (default300s); GNS, DNS, VPN, connect, crypto and HTTP
 phases reuse its unchanged targets. Default single-operation GNS/IDENTITY/VPN
 profiles retain required reply/debt capacity without allocating64 rows per
-session. GNS configuration mapping is shared read-only across sessions. Body
-buffers grow only with stream traffic. Diagnostic metadata is separate
+session. Sessions share the configuration, endpoint selectors and policy. The
+runtime polls ready sessions and arms the earliest native deadline. Lookup,
+TLS and HTTP state is allocated when a session reaches the relevant phase.
+Body buffers grow with stream traffic. Diagnostic metadata is separate
 from IO authority and original native byte counts are separate from body yields.
 
 Stop/timeout/Reporter failure drives finally paths. A once-captured

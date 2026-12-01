@@ -1,7 +1,8 @@
 //! Native FS local transitions over original owners.
 use super::*;
-enum Delivery {
+enum Delivery<'id> {
     Done,
+    Reply(PreparedReply<'id>),
     Resolve(Pending),
     Cleanup,
 }
@@ -228,23 +229,13 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 original
             };
             let result = (|| {
-                let mut output = bytes(32 + data.value.len())?;
+                let now = self.now()?;
                 let prepared = self
                     .protocol
-                    .prepare_local(local.lookup, data, &mut output, self.now()?)
+                    .prepare_local(local.lookup, data, now)
                     .map_err(|e| Arc::new(Error::Protocol(e)))?;
                 match prepared {
-                    LocalResult::Reply(reply) => {
-                        output.truncate(reply.bytes());
-                        self.queue(reply.client(), OwnedFrame::new(output))?;
-                        let query = reply.query_id();
-                        self.protocol
-                            .commit_reply(reply)
-                            .map_err(|e| Arc::new(Error::Protocol(e)))?;
-                        self.report.local_results = self.report.local_results.saturating_add(1);
-                        self.release_done(query, observe)?;
-                        Ok(Delivery::Done)
-                    }
+                    LocalResult::Reply(reply) => Ok(Delivery::Reply(reply)),
                     LocalResult::Skip(advance) => {
                         observe(Event::Skipped {
                             query: advance.query_id().value(),
@@ -279,25 +270,39 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                     }
                 }
             })();
-            match result {
+            let client = local.lookup.client();
+            let delivered = match result {
+                Ok(Delivery::Reply(reply)) => {
+                    let (frame, prefix) = match local.resolved {
+                        Some(block) => (OwnedFrame::new(block), 0),
+                        None => (local.frame, DATA_LEN),
+                    };
+                    self.queue_reply(reply, frame, prefix).and_then(|()| {
+                        self.report.local_results = self.report.local_results.saturating_add(1);
+                        self.release_done(reply.query_id(), observe)
+                    })
+                }
                 Ok(Delivery::Resolve(job)) => {
                     local.resolve = Some(job);
                     self.local = Some(local);
                     cx.waker().wake_by_ref();
+                    Ok(())
                 }
-                Ok(Delivery::Done) => {}
+                Ok(Delivery::Done) => Ok(()),
                 Ok(Delivery::Cleanup) => {
                     self.cleanup = Some(Cleanup {
-                        client: local.lookup.client().value(),
+                        client: client.value(),
                         frame: local.frame,
                         pending: false,
                     });
                     cx.waker().wake_by_ref();
+                    Ok(())
                 }
-                Err(error) => {
-                    self.fault(Some(local.lookup.client().value()), error, observe);
-                    self.close_client(local.lookup.client(), observe);
-                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = delivered {
+                self.fault(Some(client.value()), error, observe);
+                self.close_client(client, observe);
             }
             return Poll::Ready(());
         }
@@ -377,61 +382,49 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         if self.closing {
             return Poll::Pending;
         }
-        // Rotate past output-blocked clients without starting another datastore
-        // operation or making their slow socket block all other local queries.
-        for _ in 0..self.protocol.query_capacity() {
-            let lookup = match self.protocol.next_local() {
-                Ok(Some(v)) => v,
-                Ok(None) => return Poll::Pending,
-                Err(e) => {
-                    self.fault(None, Arc::new(Error::Protocol(e)), observe);
-                    self.closing = true;
-                    return Poll::Ready(());
-                }
-            };
-            if !self.ready(lookup.client()) {
-                match self.protocol.local_failed(lookup) {
-                    Ok(()) => {}
+        let clients = &self.clients;
+        let lookup = match self
+            .protocol
+            .next_local_if(|client| clients.output_available(client))
+        {
+            Ok(Some(lookup)) => lookup,
+            Ok(None) => return Poll::Pending,
+            Err(e) => {
+                self.fault(None, Arc::new(Error::Protocol(e)), observe);
+                self.closing = true;
+                return Poll::Ready(());
+            }
+        };
+        let query = ports::Lookup {
+            key: *lookup.key(),
+            kind: lookup.block_type().value(),
+            next_uid: lookup.next_uid(),
+        };
+        match self.store.start(query) {
+            Ok(()) => {
+                self.lookup = Some(lookup);
+                cx.waker().wake_by_ref();
+            }
+            Err(e) => {
+                self.fault(
+                    Some(lookup.client().value()),
+                    Arc::new(Error::Port(e)),
+                    observe,
+                );
+                match self.protocol.local_unavailable(lookup) {
+                    Ok(()) => {
+                        if let Err(error) = self.release_done(lookup.query_id(), observe) {
+                            self.fault(Some(lookup.client().value()), error, observe);
+                        }
+                    }
                     Err(e) => self.fault(
                         Some(lookup.client().value()),
                         Arc::new(Error::Protocol(e)),
                         observe,
                     ),
                 }
-                continue;
             }
-            let query = ports::Lookup {
-                key: *lookup.key(),
-                kind: lookup.block_type().value(),
-                next_uid: lookup.next_uid(),
-            };
-            match self.store.start(query) {
-                Ok(()) => {
-                    self.lookup = Some(lookup);
-                    cx.waker().wake_by_ref();
-                }
-                Err(e) => {
-                    self.fault(
-                        Some(lookup.client().value()),
-                        Arc::new(Error::Port(e)),
-                        observe,
-                    );
-                    match self.protocol.local_unavailable(lookup) {
-                        Ok(()) => {
-                            if let Err(error) = self.release_done(lookup.query_id(), observe) {
-                                self.fault(Some(lookup.client().value()), error, observe);
-                            }
-                        }
-                        Err(e) => self.fault(
-                            Some(lookup.client().value()),
-                            Arc::new(Error::Protocol(e)),
-                            observe,
-                        ),
-                    }
-                }
-            }
-            return Poll::Ready(());
         }
-        Poll::Pending
+        Poll::Ready(())
     }
 }

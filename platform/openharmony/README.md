@@ -38,10 +38,10 @@ Build messages go to standard error. The binary contains a static C++ runtime.
 Use the same runtime linking mode across the application's native libraries.
 Set `GNUNET_OHOS_BUILD_JOBS` to select build concurrency. [OpenHarmony C++ linking modes](https://gitcode.com/openharmony/docs/blob/master/zh-cn/application-dev/napi/build-with-ndk-overview.md)
 
-The [native SDK workflow](../../.github/workflows/openharmony-sdk.yml) verifies
-the downloaded or cached archive against the [pinned SDK release](sdk-release.json)
-before extraction. The quality gate runs it on Linux for pull requests and
-release tags. It also supports manual runs and uploads the linked source module.
+The [SDK workflow](../../.github/workflows/openharmony-sdk.yml) verifies the
+[pinned SDK and application tools](sdk-release.json) before extraction. The
+Linux quality gate uploads the linked source module, then builds an independent
+application from that artifact. It also supports manual runs.
 
 ## App integration
 
@@ -77,6 +77,22 @@ Select only application ABIs present in the library. The library declares
 `ohos.permission.INTERNET`; the app declares `ohos.permission.GET_NETWORK_INFO`
 for VPN startup or default-network observation. Build and sign the app's HAP
 in its own project for device installation. [HAR libraries](https://github.com/openharmony/docs/blob/master/en/application-dev/quick-start/har-package.md) · [Hvigor build commands](https://developer.huawei.com/consumer/en/doc/HarmonyOS-Guides/ide-command-line-building-app/) · [HAP signing](https://github.com/openharmony/docs/blob/master/en/application-dev/quick-start/hap-package.md)
+
+## Package checks
+
+With OHPM, Hvigor, JDK 17 and Python 3.11 or later, verify a source module
+downloaded from the workflow. The OpenHarmony SDK home must contain the
+`23` API directory with its application build components and `ark_disasm`.
+
+```sh
+python3 platform/openharmony/verify_consumer.py /path/to/source-har \
+    --sdk-home /path/to/openharmony-sdk
+```
+
+The verifier requires the full [ABI profile](abis.tsv). It builds an unsigned
+HAP and checks the unchanged native library for each ABI, the entry ability,
+the SDK facade and the SDK worker. See [release qualification](../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification)
+for signed application and device checks.
 
 ## Optional trusted bootstrap HELLOs
 

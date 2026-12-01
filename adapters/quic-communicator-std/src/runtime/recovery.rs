@@ -14,6 +14,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         self.register_queued = false;
         self.register_written = false;
         self.ready = false;
+        self.rows.discard_publications();
         self.restored = false;
         self.local_advertised = false;
         self.local_address_wire = 0;
@@ -25,8 +26,12 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
         // Ipc already detached the physical source and retired every original
         // input/output tag. Native reliable-stream prefixes cannot be canceled
         // and then submitted again; keep that exact send until it really drains.
-        for row in self.rows.iter_mut().flatten() {
-            capture_send(row)?;
+        let mut position = 0;
+        while let Some(mut edit) = self.rows.edit(position) {
+            position += 1;
+            let row = &mut *edit.row;
+            let link = row.link().and_then(|slot| self.links.get_mut(slot));
+            capture_send(row, link.as_deref())?;
             if let Some(send) = &mut row.send
                 && !send.orphaned
             {
@@ -48,44 +53,43 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             if row.send.as_ref().is_some_and(Sending::queued) {
                 row.send = None;
             }
-            if let Some(incoming) = row.incoming.take() {
+            let incoming = edit.take_incoming();
+            let row = &mut *edit.row;
+            if let Some(incoming) = incoming {
                 // This is local retirement of failed callback authority, not a
                 // successful Received and not a message replay on the new MQ.
-                row.link
-                    .as_mut()
-                    .ok_or(Protocol::Stale)?
-                    .release_frame(incoming.frame)?;
+                link.ok_or(Protocol::Stale)?.release_frame(incoming.frame)?;
                 self.incoming_lost += 1;
                 row.input = None;
+                row.request_application();
                 observe(Event::IncomingRetired {
                     generation: facts.generation,
-                    flow_id: incoming.id,
+                    flow_id: incoming.id(),
                     written: incoming.written,
                 });
             }
             if row.advertised {
                 observe(Event::QueueRetired {
                     epoch: self.epoch,
-                    queue: row.id,
+                    queue: row.id(),
                 });
             }
             row.advertised = false;
             row.queue_written = false;
             row.admission = AdmissionCredit::Available;
-            if row.closing {
+            if row.is_closing() {
                 // Its old DOWN/SENT debt is retired with that physical MQ.
                 // The original native driver must still actually finish.
                 row.send = None;
                 row.down = true;
                 row.down_written = true;
             } else {
-                let fresh = self.next_queue.checked_add(1).ok_or(Protocol::Overflow)?;
-                self.next_queue = fresh;
-                row.id = fresh;
                 row.down = false;
                 row.down_written = true;
+                edit.renew_queue()?;
             }
         }
+        self.rows.reclaim();
         observe(Event::TransportLost { facts, cause });
         Ok(())
     }
@@ -121,7 +125,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
                 let Some(socket) = advert.socket.filter(|_| advert.wire == 0) else {
                     continue;
                 };
-                let canonical = Address::new(self.profile, socket)?.canonical()?;
+                let canonical = Address::new(self.links.profile(), socket)?.canonical()?;
                 if !self.ipc.room(1, 21 + canonical.as_bytes().len()) {
                     return Ok(false);
                 }
@@ -156,7 +160,7 @@ impl<'id, 'pils, 'pool, 'slots, 'buf> Runtime<'id, 'pils, 'pool, 'slots, 'buf> {
             self.local_address_written = true;
             return Ok(true);
         }
-        let canonical = Address::new(self.profile, socket)?.canonical()?;
+        let canonical = Address::new(self.links.profile(), socket)?.canonical()?;
         if !self.ipc.room(1, 21 + canonical.as_bytes().len()) {
             return Ok(false);
         }

@@ -222,24 +222,30 @@ impl Profiles {
         hash: Option<Hash>,
         profile: Profile,
     ) -> Result<(), Error> {
-        profile.validate()?;
-        wire::PublicKey::new(&zone)?;
+        let record = RecordProfile {
+            zone,
+            kind,
+            hash,
+            profile,
+        };
+        self.check_record(&record)?;
+        self.records.push(record);
+        Ok(())
+    }
+
+    fn check_record(&self, record: &RecordProfile) -> Result<(), Error> {
+        record.profile.validate()?;
+        wire::PublicKey::new(&record.zone)?;
         if self.records.len() == self.maximum {
             return Err(Fault::Capacity.into());
         }
         if self
             .records
             .iter()
-            .any(|r| r.zone == zone && r.kind == kind && r.hash == hash)
+            .any(|r| r.zone == record.zone && r.kind == record.kind && r.hash == record.hash)
         {
             return Err(Fault::Conflict.into());
         }
-        self.records.push(RecordProfile {
-            zone,
-            kind,
-            hash,
-            profile,
-        });
         Ok(())
     }
     pub(crate) fn body(&self, room: &Hash, hash: &Hash, sender: &Hash) -> Option<ClientLayout> {
@@ -275,20 +281,31 @@ impl Profiles {
             .find(|r| r.room == *room && r.epoch == *epoch && r.id == *id)
             .map(|r| r.order)
     }
-    pub(crate) fn produced_record(
+    pub(crate) fn submit_record<T>(
         &mut self,
         zone: PublicKey,
         kind: gnunet_gnsrecord::RecordType,
         raw: &[u8],
         profile: Profile,
-    ) -> Result<(), Error> {
+        submit: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, Error> {
         if self
             .record_profile(&zone, kind, raw)
             .is_some_and(|known| known.endian == profile.endian)
         {
-            return Ok(());
+            return submit();
         }
-        self.record(zone, kind, Some(gnunet_crypto::hash512(raw)), profile)
+        let record = RecordProfile {
+            zone,
+            kind,
+            hash: Some(gnunet_crypto::hash512(raw)),
+            profile,
+        };
+        self.check_record(&record)?;
+        // A rejected STORE must leave room for the next ciphertext attempt.
+        let result = submit()?;
+        self.records.push(record);
+        Ok(result)
     }
     pub(crate) fn record_profile(
         &self,
@@ -313,6 +330,37 @@ impl Profiles {
             .or(self.default_record)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gnunet_gnsrecord::RecordType;
+
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "A capacity refusal must not consume a record profile slot"
+    )]
+    fn refused_store_leaves_room_for_the_next_record_profile() -> Result<(), Error> {
+        let profile = Profile::LITTLE_255;
+        let mut profiles = Profiles::new(1, profile, None, None, None)?;
+        let zone = gnunet_identity::SecretKey::anonymous().public_key()?;
+        let kind = RecordType::MESSENGER_ENCRYPTION_KEY;
+        let refused = profiles.submit_record(zone, kind, b"first", profile, || {
+            Err::<(), _>(Fault::Capacity.into())
+        });
+        assert!(matches!(refused, Err(Error::Local(Fault::Capacity))));
+
+        profiles.submit_record(zone, kind, b"retry", profile, || Ok(()))?;
+        assert!(profiles.record_profile(&zone, kind, b"first").is_none());
+        assert_eq!(
+            profiles.record_profile(&zone, kind, b"retry"),
+            Some(profile)
+        );
+        Ok(())
+    }
+}
+
 pub(crate) enum Selection {
     Ready(ClientLayout),
     Need {

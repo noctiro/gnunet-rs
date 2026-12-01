@@ -2,7 +2,10 @@ use crate::{
     Error,
     output::{bytes, copy},
 };
-use gnunet_rest::route::{Endpoint, Route};
+use gnunet_rest::{
+    http::Request,
+    route::{Endpoint, Route},
+};
 use gnunet_service_runtime::clock::{Deadline, RuntimeClock};
 use gnunet_types::Error as Fault;
 use std::{
@@ -83,11 +86,37 @@ impl OwnedRequest {
     /// Copy a complete original route and decoded HTTP body once. This performs no
     /// client admission, key generation, resolution or native I/O.
     pub fn new(route: Route<'_>, body: &[u8], limit: usize) -> Result<Self, Error> {
+        Self::build(route, body.len(), limit, || copy(body))
+    }
+
+    pub(crate) fn from_http(
+        route: Route<'_>,
+        request: &Request<'_>,
+        limit: usize,
+    ) -> Result<Self, Error> {
+        let body = request.body();
+        Self::build(route, body.len(), limit, || {
+            if let Some(contiguous) = body.contiguous() {
+                return copy(contiguous);
+            }
+            let mut output = bytes(body.len())?;
+            body.decode(&mut output)?;
+            Ok(output)
+        })?
+        .with_headers(request, limit)
+    }
+
+    fn build(
+        route: Route<'_>,
+        body_len: usize,
+        limit: usize,
+        body: impl FnOnce() -> Result<Zeroizing<Vec<u8>>, Error>,
+    ) -> Result<Self, Error> {
         let total = route
             .suffix()
             .len()
             .checked_add(route.query().expose_raw().len())
-            .and_then(|n| n.checked_add(body.len()))
+            .and_then(|n| n.checked_add(body_len))
             .ok_or(Fault::Overflow)?;
         if total > limit {
             return Err(Fault::TooLarge.into());
@@ -96,7 +125,7 @@ impl OwnedRequest {
             endpoint: route.endpoint(),
             suffix: copy(route.suffix())?,
             query: copy(route.query().expose_raw())?,
-            body: copy(body)?,
+            body: body()?,
             content_type: None,
             authorization: None,
             cookie: None,
@@ -104,11 +133,7 @@ impl OwnedRequest {
     }
     /// Preserve only the selected original HTTP fields required by actual form,
     /// OAuth and cookie contracts. Duplicates are rejected before native admission.
-    pub fn with_headers(
-        mut self,
-        request: &gnunet_rest::http::Request<'_>,
-        limit: usize,
-    ) -> Result<Self, Error> {
+    pub fn with_headers(mut self, request: &Request<'_>, limit: usize) -> Result<Self, Error> {
         let mut used = self
             .suffix
             .len()

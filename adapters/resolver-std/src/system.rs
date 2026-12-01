@@ -1,8 +1,8 @@
 //! Bounded native policy lookup owners and their original core generations.
 use gnunet_client::resolver::Family;
 use gnunet_dns::{Idna, MAX_NAME_LENGTH};
-use gnunet_resolver_service_core::owner::{LookupId, SystemAnswer, SystemQuery, SystemQuestion};
-use gnunet_types::{Error, MonoInstant};
+use gnunet_resolver_service_core::owner::{SystemAnswer, SystemQuestion};
+use gnunet_types::Error;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -10,6 +10,9 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::sync::Semaphore;
+
+mod queries;
+pub(super) use queries::{Delivery, Queries};
 
 #[cfg(any(
     all(target_os = "linux", not(target_env = "ohos")),
@@ -40,7 +43,7 @@ mod native {
     use super::{Answer, Context, Poll, Question, io};
     use tokio::sync::OwnedSemaphorePermit;
 
-    pub(super) enum Request {}
+    pub(crate) enum Request {}
 
     pub(super) fn start(_: Question<'_>, _: usize, _: OwnedSemaphorePermit) -> io::Result<Request> {
         Err(io::ErrorKind::Unsupported.into())
@@ -68,13 +71,21 @@ pub struct SystemDns {
 }
 
 impl SystemDns {
+    /// Whether this target has a native system-policy backend.
+    pub const SUPPORTED: bool = cfg!(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "freebsd",
+        target_os = "macos",
+        windows
+    ));
+
     /// Select the system resolver on macOS or Windows.
     #[cfg(not(any(
         all(target_os = "linux", not(target_env = "ohos")),
         target_os = "freebsd"
     )))]
     pub fn new() -> io::Result<Self> {
-        if cfg!(any(target_os = "macos", windows)) {
+        if Self::SUPPORTED {
             Ok(Self { _private: () })
         } else {
             Err(io::Error::new(
@@ -234,18 +245,22 @@ static NATIVE_SLOTS: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(MAX_OPERATIONS)));
 const ANSWERS_PER_QUESTION: usize = 32;
 
-struct Flight {
-    lookup: LookupId,
-    deadline: MonoInstant,
-    requests: [Option<native::Request>; 2],
+type Outcome = io::Result<Vec<Answer>>;
+
+struct Flight<R> {
+    requests: [Option<R>; 2],
     answers: [Vec<Answer>; 2],
     failed: bool,
 }
 
-impl Flight {
-    fn start(query: SystemQuery<'_>, idna: &impl Idna, provider: &SystemDns) -> io::Result<Self> {
+impl Flight<native::Request> {
+    fn start(
+        question: SystemQuestion<'_>,
+        idna: &impl Idna,
+        provider: &SystemDns,
+    ) -> io::Result<Self> {
         let mut text = [0; MAX_NAME_LENGTH + 1];
-        let questions = match query.question {
+        let questions = match question {
             SystemQuestion::Forward { family, hostname } => {
                 let hostname = ascii_question(hostname, idna, &mut text)?;
                 match family {
@@ -280,19 +295,23 @@ impl Flight {
             }
         }
         Ok(Self {
-            lookup: query.lookup,
-            deadline: query.deadline,
             requests,
             answers: [Vec::new(), Vec::new()],
             failed,
         })
     }
+}
 
-    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+impl<R> Flight<R> {
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        poll_request: &mut impl FnMut(&mut R, &mut Context<'_>) -> Poll<Outcome>,
+    ) -> Poll<()> {
         let mut pending = false;
         for (slot, answers) in self.requests.iter_mut().zip(&mut self.answers) {
             if let Some(request) = slot {
-                match request.poll(cx) {
+                match poll_request(request, cx) {
                     Poll::Pending => pending = true,
                     Poll::Ready(result) => {
                         *slot = None;
@@ -327,121 +346,6 @@ fn ascii_question<'a>(name: &str, idna: &impl Idna, output: &'a mut [u8]) -> io:
         return Err(io::ErrorKind::InvalidInput.into());
     }
     std::str::from_utf8(bytes).map_err(io::Error::other)
-}
-
-pub(super) struct Queries {
-    provider: SystemDns,
-    flights: Vec<Option<Flight>>,
-    cursor: usize,
-    pub(super) completed: Option<Completed>,
-}
-
-pub(super) struct Completed(Flight);
-
-impl Completed {
-    pub(super) fn lookup(&self) -> LookupId {
-        self.0.lookup
-    }
-
-    pub(super) fn failed(&self) -> bool {
-        self.0.failed
-    }
-
-    pub(super) fn answers(&self) -> impl Iterator<Item = SystemAnswer<'_>> {
-        self.0.answers.iter().flatten().map(Answer::as_core)
-    }
-}
-
-impl Queries {
-    pub(super) fn new(capacity: usize, provider: SystemDns) -> Result<Self, Error> {
-        let mut flights = Vec::new();
-        flights
-            .try_reserve_exact(capacity)
-            .map_err(|_| Error::Capacity)?;
-        flights.resize_with(capacity, || None);
-        Ok(Self {
-            provider,
-            flights,
-            cursor: 0,
-            completed: None,
-        })
-    }
-
-    pub(super) fn start(&mut self, query: SystemQuery<'_>, idna: &impl Idna) -> io::Result<()> {
-        let slot = self
-            .flights
-            .get_mut(query.lookup.resource_id().index as usize)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::WouldBlock))?;
-        if slot.is_some() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        *slot = Some(Flight::start(query, idna, &self.provider)?);
-        Ok(())
-    }
-
-    pub(super) fn cancel(&mut self, lookup: LookupId) {
-        if let Some(slot) = self.flights.get_mut(lookup.resource_id().index as usize)
-            && slot.as_ref().is_some_and(|flight| flight.lookup == lookup)
-        {
-            *slot = None;
-        }
-        if self
-            .completed
-            .as_ref()
-            .is_some_and(|result| result.lookup() == lookup)
-        {
-            self.completed = None;
-        }
-    }
-
-    pub(super) fn expire(&mut self, now: MonoInstant) {
-        for slot in &mut self.flights {
-            if slot.as_ref().is_some_and(|flight| flight.deadline <= now) {
-                *slot = None;
-            }
-        }
-        if self
-            .completed
-            .as_ref()
-            .is_some_and(|result| result.0.deadline <= now)
-        {
-            self.completed = None;
-        }
-    }
-
-    pub(super) fn next_deadline(&self) -> Option<MonoInstant> {
-        self.flights
-            .iter()
-            .flatten()
-            .map(|flight| flight.deadline)
-            .chain(self.completed.iter().map(|result| result.0.deadline))
-            .min()
-    }
-
-    pub(super) fn poll(&mut self, cx: &mut Context<'_>, deliver: bool) -> Poll<()> {
-        if deliver && self.completed.is_some() {
-            return Poll::Ready(());
-        }
-        let count = self.flights.len();
-        for offset in 0..count {
-            let index = (self.cursor + offset) % count;
-            let slot = &mut self.flights[index];
-            if let Some(flight) = slot
-                && flight.poll(cx).is_ready()
-                && deliver
-            {
-                self.cursor = (index + 1) % count;
-                self.completed = slot.take().map(Completed);
-                return Poll::Ready(());
-            }
-        }
-        Poll::Pending
-    }
-
-    pub(super) fn stop(&mut self) {
-        self.flights.fill_with(|| None);
-        self.completed = None;
-    }
 }
 
 #[cfg(test)]

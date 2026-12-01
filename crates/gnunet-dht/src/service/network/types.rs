@@ -1,10 +1,10 @@
 //! Original peer/work capabilities and finite network resource policies.
-use super::super::{Brand, ClientId, QueryId};
-use crate::routing::Estimate;
-use gnunet_block::bloom::NativeEndian;
+use super::super::{Brand, ClientId};
+use crate::routing::{Estimate, peer_key};
+use alloc::vec::Vec;
 use gnunet_types::Error;
 use gnunet_wire::official::{
-    HEADER_LEN, core as core_wire,
+    FrameParts, HEADER_LEN, core as core_wire,
     dht::{PUT_FIXED_LEN, RouteOptions},
 };
 
@@ -104,9 +104,55 @@ pub enum JobKind {
     /// Locally produced or forwarded response; highest DHT transmission class.
     Result,
 }
+
+/// One complete official peer frame borrowed from the original outbound job.
+/// GET jobs may share the complete frame. PUT jobs may share an unsigned
+/// prefix, and both PUT and RESULT jobs may share the payload independently.
+#[derive(Clone, Copy, Debug)]
+pub struct PeerFrame<'a> {
+    pub(super) prefix: &'a [u8],
+    pub(super) payload: &'a [u8],
+    pub(super) options: RouteOptions,
+}
+
+impl<'a> PeerFrame<'a> {
+    /// The total wire length, whether the frame borrows one or two buffers.
+    #[must_use]
+    pub const fn encoded_len(self) -> usize {
+        self.prefix.len() + self.payload.len()
+    }
+
+    /// The exact encoded routing options of the original job.
+    #[must_use]
+    pub const fn options(self) -> RouteOptions {
+        self.options
+    }
+
+    /// Borrow the original buffers in wire order. The second may be empty.
+    #[must_use]
+    pub const fn slices(self) -> [&'a [u8]; 2] {
+        [self.prefix, self.payload]
+    }
+
+    /// Borrow the frame as validated wire parts before native admission.
+    pub fn wire(self) -> Result<FrameParts<'a>, Error> {
+        FrameParts::new(self.prefix, self.payload)
+    }
+
+    /// Materialize exact bytes for callers that require a single allocation.
+    pub fn to_vec(self) -> Result<Vec<u8>, Error> {
+        let mut bytes = super::super::reserved(self.encoded_len())?;
+        bytes.extend_from_slice(self.prefix);
+        bytes.extend_from_slice(self.payload);
+        Ok(bytes)
+    }
+}
+
 /// Native handoff, not wire transmission, remote processing or replication ACK.
 pub enum Work<'a, 'id> {
-    /// Sign exact purpose6 material using the original local PILS identity.
+    /// Sign the original job using the local PILS identity. Obtain the
+    /// purpose-6 bytes with [`NetworkOwner::signing_material`](super::NetworkOwner::signing_material)
+    /// once its original carrier and the signer are ready.
     Sign {
         /// Original job.
         job: Job<'id>,
@@ -115,8 +161,6 @@ pub enum Work<'a, 'id> {
         /// Exact complete original P2P frame length, allowing the host to bind
         /// a suitable actual carrier before it admits this signature.
         frame_bytes: usize,
-        /// Exact144-byte purpose header/time/hash/predecessor/successor material.
-        material: &'a [u8; crate::path::SIGNED_LEN],
         /// Original finite target; native/canonical gates must precede admission.
         until: u64,
     },
@@ -131,7 +175,7 @@ pub enum Work<'a, 'id> {
         /// selection without decoding or changing the frame.
         kind: JobKind,
         /// Complete official P2P frame, without a private envelope.
-        frame: &'a [u8],
+        frame: PeerFrame<'a>,
         /// Original finite target, never refreshed by a repeated peek.
         until: u64,
     },
@@ -225,7 +269,8 @@ pub struct Limits {
     pub routes: usize,
     /// Complete original frames/signing debts, including issued tombstones.
     pub output_frames: usize,
-    /// Total bytes of those original complete frames.
+    /// Total wire bytes of those original complete frames, charged per job
+    /// even when their payload is stored in a shared allocation.
     pub output_bytes: usize,
     /// Exact maximum individual PUT frame; path fitting never uses `output_bytes`.
     pub put_frame_limit: PutFrameLimit,
@@ -233,11 +278,12 @@ pub struct Limits {
     pub monitor_fanouts: usize,
     /// Held recipient frames across those fanouts, separate from local results.
     pub monitor_frames: usize,
-    /// Actual held monitor-frame allocation capacities, not per-peer payload copies.
+    /// Held monitor-frame allocation capacity charged per original recipient,
+    /// even when recipients share the same allocation.
     pub monitor_bytes: usize,
     /// Original accepted PUT intents waiting for their first native admission.
     pub unrouted_puts: usize,
-    /// Actual total retained payload capacities of those intents.
+    /// Payload capacity charged to those intents, independent of the cache.
     pub unrouted_put_bytes: usize,
     /// Fixed retention from original local acceptance, capped by block expiry.
     pub unrouted_put_lifetime_micros: u64,
@@ -245,7 +291,8 @@ pub struct Limits {
     pub unrouted_put_retry_micros: u64,
     /// Per-route extended query bytes.
     pub extended_query_bytes: usize,
-    /// Per-route filter byte bound, including unchanged opaque serialized bytes.
+    /// Received result-filter byte bound, also used for the builtin group's
+    /// bit storage. A builtin group's serialization adds its native nonce.
     pub filter_bytes: usize,
     /// Initial filter byte policy when no serialized peer group is supplied.
     pub initial_filter_bytes: usize,
@@ -267,8 +314,6 @@ pub struct Limits {
     pub retry_micros: u64,
     /// Eligible original sources per XOR bucket.
     pub bucket_size: usize,
-    /// Explicit native BLOCK group serialization profile.
-    pub group_profile: NativeEndian,
     /// Cache validated incoming results as well as ordinary PUT blocks.
     pub cache_results: bool,
 }
@@ -297,7 +342,6 @@ impl Default for Limits {
             operation_lifetime_micros: 30 * 1_000_000,
             retry_micros: 1_000_000,
             bucket_size: 4,
-            group_profile: NativeEndian::native(),
             cache_results: true,
         }
     }
@@ -387,7 +431,8 @@ pub struct Snapshot {
     pub routes: usize,
     /// Retained original outbound/signature debts.
     pub jobs: usize,
-    /// Complete retained frame charge.
+    /// Complete wire byte charge of the retained jobs, including shared payload
+    /// bytes once per job.
     pub bytes: usize,
     /// Actual retained cache path allocation capacities, independently bounded.
     pub cache_path_bytes: usize,
@@ -395,64 +440,35 @@ pub struct Snapshot {
     pub monitor_fanouts: usize,
     /// Their held original recipient-frame count.
     pub monitor_frames: usize,
-    /// Their actual retained frame allocation capacities.
+    /// Their per-recipient allocation capacity charge.
     pub monitor_bytes: usize,
     /// Original local PUT intents that have not entered any native FIFO.
     pub unrouted_puts: usize,
-    /// Their actual retained payload allocation capacities.
+    /// Payload allocation capacity charged to those intents.
     pub unrouted_put_bytes: usize,
     /// Already issued signature jobs requiring real terminal callbacks.
     pub issued: usize,
     /// Permanent stop forbids new work.
     pub closed: bool,
 }
-pub(super) struct PeerRow<'id> {
-    pub token: Peer<'id>,
-    pub identity: [u8; 32],
-}
-pub(super) struct Retry<'id> {
-    pub client: ClientId<'id>,
-    pub query: QueryId<'id>,
-    pub at: u64,
-}
-pub(super) struct Route<'id> {
-    pub peer: Peer<'id>,
-    pub key: [u8; 64],
-    pub kind: u32,
-    pub options: RouteOptions,
-    pub xquery: alloc::vec::Vec<u8>,
-    pub filter: super::Filter,
-    pub until: u64,
+pub(super) struct RoutingIdentity {
+    public: [u8; 32],
+    key: [u8; 64],
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct PutBlocked {
-    pub frames: usize,
-    pub bytes: usize,
-    pub revision: u64,
-}
-pub(super) struct UnroutedPut<'id> {
-    pub id: PutId<'id>,
-    pub client: ClientId<'id>,
-    pub accepted: u64,
-    pub until: u64,
-    pub expiration: u64,
-    pub at: u64,
-    pub blocked: Option<PutBlocked>,
-    pub key: [u8; 64],
-    pub kind: u32,
-    pub options: RouteOptions,
-    pub replication: u32,
-    pub payload: alloc::vec::Vec<u8>,
-}
-impl<'id> UnroutedPut<'id> {
-    pub fn info(&self) -> PutInfo<'id> {
-        PutInfo {
-            put: self.id,
-            client: self.client,
-            accepted: self.accepted,
-            expiration: self.expiration,
-            until: self.until,
+impl RoutingIdentity {
+    pub(super) fn new(public: [u8; 32]) -> Self {
+        Self {
+            key: peer_key(&public),
+            public,
         }
+    }
+
+    pub(super) const fn public(&self) -> &[u8; 32] {
+        &self.public
+    }
+
+    pub(super) const fn key(&self) -> &[u8; 64] {
+        &self.key
     }
 }

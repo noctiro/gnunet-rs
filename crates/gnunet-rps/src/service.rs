@@ -1,11 +1,22 @@
-use crate::sampler::{add, bytes, copied, reserve, shuffled};
+use crate::sampler::{add, bytes, reserve};
 use crate::{Group, Peer, Random, Rank, Sampler};
 use alloc::vec::Vec;
-use core::{fmt, mem::size_of};
+use core::{fmt, mem::size_of, num::NonZeroU64};
 use gnunet_types::Error;
 use gnunet_wire::official::rps::{
     ClientRequest, ClientResponse, MAX_PULL_REPLY_PEERS, MAX_VIEW_REPLY_PEERS, PeerMessage,
 };
+
+mod effects;
+mod expiry;
+mod input;
+mod peers;
+mod resize;
+mod round;
+mod storage;
+
+use effects::{Backlog, Batch, Growth as EffectGrowth, Slot as EffectSlot};
+use peers::{PeerState, PeerTable, Seed, Slot};
 
 /// An external non-movable lifetime brand for one service.
 #[derive(Debug, Default)]
@@ -25,7 +36,7 @@ macro_rules! id {
         #[derive(Clone, Copy)]
         pub struct $name<'i> {
             brand: &'i Instance,
-            serial: u64,
+            serial: NonZeroU64,
         }
         impl PartialEq for $name<'_> {
             fn eq(&self, other: &Self) -> bool {
@@ -47,10 +58,57 @@ id!(
     "Original instance-branded group generation; never a wire hash."
 );
 id!(Client, "Original local IPC client generation.");
-id!(
-    EffectId,
-    "Once-only original effect token retained until actual completion."
-);
+
+impl GroupId<'_> {
+    /// Diagnostic generation for indexing within one service. Check the full
+    /// branded handle when resolving a numeric key.
+    #[must_use]
+    pub const fn value(self) -> u64 {
+        self.serial.get()
+    }
+}
+
+/// Position of a host's observation of original retirement actions.
+#[derive(Debug, Default)]
+pub struct RetirementCursor<'i> {
+    brand: Option<&'i Instance>,
+    through: u64,
+}
+
+/// Native ownership to revoke before the next I/O, even if close admission waits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Retirement<'i> {
+    /// Retire all channels and the port of this original group.
+    Group(GroupId<'i>),
+    /// Retire all channels of this original group and peer.
+    Peer {
+        /// Original group generation.
+        group: GroupId<'i>,
+        /// Peer identity within the group.
+        peer: Peer,
+    },
+}
+
+/// Once-only original effect token retained until actual completion.
+#[derive(Clone, Copy)]
+pub struct EffectId<'i> {
+    brand: &'i Instance,
+    serial: NonZeroU64,
+    slot: EffectSlot,
+}
+impl PartialEq for EffectId<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self.brand, other.brand)
+            && self.serial == other.serial
+            && self.slot == other.slot
+    }
+}
+impl Eq for EffectId<'_> {}
+impl fmt::Debug for EffectId<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.debug_tuple("EffectId").field(&self.serial).finish()
+    }
+}
 
 /// Actual protocol sizes and round timing; microseconds use a monotonic clock.
 #[derive(Clone, Copy, Debug)]
@@ -138,7 +196,7 @@ impl Limits {
             .ok_or(Error::Overflow)?;
         let minimum = add(
             Sampler::minimum_bytes(config.sampler_size)?,
-            add(size_of::<State<'_>>(), size_of::<Effect<'_>>())?,
+            add(size_of::<State<'_>>(), Backlog::initial_bytes()?)?,
         )?;
         if minimum > self.retained_bytes {
             return Err(Error::Capacity);
@@ -171,12 +229,6 @@ impl PeerOutput {
             Self::Push => PeerMessage::Push,
             Self::PullRequest => PeerMessage::PullRequest,
             Self::PullReply { peers } => PeerMessage::PullReply { peers },
-        }
-    }
-    fn bytes(&self) -> Result<usize, Error> {
-        match self {
-            Self::PullReply { peers } => bytes(peers),
-            _ => Ok(0),
         }
     }
 }
@@ -247,11 +299,15 @@ impl Action<'_> {
             _ => None,
         }
     }
-    fn bytes(&self) -> Result<usize, Error> {
+    fn payload_bytes(&self) -> usize {
         match self {
-            Self::ClientView { peers, .. } | Self::ClientStream { peers, .. } => bytes(peers),
-            Self::PeerSend { message, .. } => message.bytes(),
-            _ => Ok(0),
+            Self::ClientView { peers, .. }
+            | Self::ClientStream { peers, .. }
+            | Self::PeerSend {
+                message: PeerOutput::PullReply { peers },
+                ..
+            } => peers.capacity() * size_of::<Peer>(),
+            _ => 0,
         }
     }
     fn group(&self) -> Option<GroupId<'_>> {
@@ -263,6 +319,9 @@ impl Action<'_> {
             | Self::PeerSend { group, .. } => Some(*group),
             _ => None,
         }
+    }
+    fn is_client_output(&self, client: Client<'_>) -> bool {
+        matches!(self, Self::ClientView { client: owner, .. } | Self::ClientStream { client: owner, .. } if *owner == client)
     }
 }
 /// Original effect still owned by the core until a real host terminal event.
@@ -300,61 +359,23 @@ pub struct Terminal<'i> {
     pub completion: Completion,
 }
 
-#[derive(Clone, Copy)]
-struct PeerState<'i> {
-    peer: Peer,
-    online: bool,
-    seeded: bool,
-    seed_pending: bool,
-    pull_discovered: bool,
-    probing_until: Option<u64>,
-    pull: Option<(EffectId<'i>, bool)>,
-    pull_until: Option<u64>,
-}
 struct State<'i> {
     id: GroupId<'i>,
     hash: Group,
     config: Config,
     next_round: u64,
-    peers: Vec<PeerState<'i>>,
+    peers: PeerTable,
     view: Vec<Peer>,
     pushes: Vec<Peer>,
     pulls: Vec<Peer>,
     sampler: Sampler,
 }
 impl State<'_> {
-    fn copy(&self) -> Result<Self, Error> {
-        Ok(Self {
-            id: self.id,
-            hash: self.hash,
-            config: self.config,
-            next_round: self.next_round,
-            peers: copied(&self.peers)?,
-            view: copied(&self.view)?,
-            pushes: copied(&self.pushes)?,
-            pulls: copied(&self.pulls)?,
-            sampler: self.sampler.copy()?,
-        })
-    }
     fn bytes(&self) -> Result<usize, Error> {
         add(
             add(
-                add(bytes(&self.peers)?, bytes(&self.view)?)?,
+                add(self.peers.bytes()?, bytes(&self.view)?)?,
                 add(bytes(&self.pushes)?, bytes(&self.pulls)?)?,
-            )?,
-            self.sampler.retained_bytes()?,
-        )
-    }
-    fn copy_bound(&self) -> Result<usize, Error> {
-        add(
-            add(
-                self.peers
-                    .len()
-                    .checked_mul(size_of::<PeerState<'_>>())
-                    .ok_or(Error::Overflow)?,
-                add(self.view.len(), add(self.pushes.len(), self.pulls.len())?)?
-                    .checked_mul(size_of::<Peer>())
-                    .ok_or(Error::Overflow)?,
             )?,
             self.sampler.retained_bytes()?,
         )
@@ -368,53 +389,42 @@ struct ClientState<'i> {
     view: Option<u32>,
 }
 struct Stage<'i> {
-    brand: &'i Instance,
-    next: u64,
-    effects: Vec<Effect<'i>>,
-    payload_bytes: usize,
+    next: NonZeroU64,
+    effects: Batch<'i>,
     views: Vec<(Client<'i>, Option<u32>)>,
     max_effects: usize,
     max_bytes: usize,
-    state_budget: usize,
+    budget: usize,
 }
 const PROBE_EFFECTS: usize = 3;
 
-fn effect_table_bytes(count: usize) -> Result<usize, Error> {
-    count
-        .checked_mul(size_of::<Effect<'_>>())
-        .ok_or(Error::Overflow)
-}
-
 impl<'i> Stage<'i> {
-    fn push(&mut self, action: Action<'i>) -> Result<EffectId<'i>, Error> {
-        if self.effects.len() >= self.max_effects {
-            return Err(Error::Capacity);
-        }
-        let serial = self.next;
-        let next = serial.checked_add(1).ok_or(Error::Overflow)?;
-        let payload_bytes = add(self.payload_bytes, action.bytes()?)?;
-        reserve(&mut self.effects, 1)?;
-        if add(
-            add(bytes(&self.effects)?, bytes(&self.views)?)?,
-            payload_bytes,
-        )? > self.max_bytes
-        {
-            return Err(Error::Capacity);
-        }
-        let id = EffectId {
-            brand: self.brand,
-            serial,
-        };
-        self.effects.push(Effect {
-            id,
-            action,
-            admitted: false,
-        });
-        self.next = next;
-        self.payload_bytes = payload_bytes;
-        Ok(id)
+    fn reserve_effects(&mut self, count: usize) -> Result<(), Error> {
+        self.reserve_effects_with_payload(count, 0)
     }
-    fn probe(&mut self, group: GroupId<'i>, peer: Peer) -> Result<EffectId<'i>, Error> {
+
+    fn reserve_effects_with_payload(&mut self, count: usize, payload: usize) -> Result<(), Error> {
+        let required = add(self.effects.len(), count)?;
+        if required > self.max_effects {
+            return Err(Error::Capacity);
+        }
+        let minimum = add(
+            add(self.bytes()?, payload)?,
+            self.effects.growth_bytes(count)?,
+        )?;
+        let mut spare = self.max_bytes.checked_sub(minimum).ok_or(Error::Capacity)?;
+        self.effects.reserve_staging(required, required, &mut spare)
+    }
+
+    fn push(&mut self, action: Action<'i>) -> Result<NonZeroU64, Error> {
+        self.reserve_effects_with_payload(1, action.payload_bytes())?;
+        let serial = self.next;
+        self.next = serial.checked_add(1).ok_or(Error::Overflow)?;
+        self.effects.push(serial, action);
+        Ok(serial)
+    }
+    fn probe(&mut self, group: GroupId<'i>, peer: Peer) -> Result<NonZeroU64, Error> {
+        self.reserve_effects(PROBE_EFFECTS)?;
         self.push(Action::Connect { group, peer })?;
         self.push(Action::PeerSend {
             group,
@@ -428,33 +438,58 @@ impl<'i> Stage<'i> {
         })
     }
     fn copy_peers(&self, peers: &[Peer]) -> Result<Vec<Peer>, Error> {
-        let minimum = peers
-            .len()
-            .checked_mul(size_of::<Peer>())
-            .ok_or(Error::Overflow)?;
-        if add(add(self.bytes()?, minimum)?, size_of::<Effect<'i>>())? > self.max_bytes {
+        self.collect_peers(peers.len(), peers.iter().copied())
+    }
+    fn collect_peers(
+        &self,
+        len: usize,
+        peers: impl Iterator<Item = Peer>,
+    ) -> Result<Vec<Peer>, Error> {
+        let minimum = len.checked_mul(size_of::<Peer>()).ok_or(Error::Overflow)?;
+        let remaining = self
+            .max_bytes
+            .checked_sub(add(self.bytes()?, self.effects.growth_bytes(1)?)?)
+            .ok_or(Error::Capacity)?;
+        if minimum > remaining {
             return Err(Error::Capacity);
         }
-        let out = copied(peers)?;
-        if add(add(self.bytes()?, bytes(&out)?)?, size_of::<Effect<'i>>())? > self.max_bytes {
+        let mut out = Vec::new();
+        reserve(&mut out, len)?;
+        if bytes(&out)? > remaining {
             return Err(Error::Capacity);
         }
+        out.extend(peers);
         Ok(out)
     }
     fn bytes(&self) -> Result<usize, Error> {
-        add(
-            add(bytes(&self.effects)?, bytes(&self.views)?)?,
-            self.payload_bytes,
-        )
+        add(self.effects.bytes()?, bytes(&self.views)?)
     }
-    fn sync_state(&mut self, state: &State<'i>) -> Result<(), Error> {
-        self.max_bytes = self
-            .state_budget
-            .checked_sub(state.bytes()?)
-            .ok_or(Error::Capacity)?;
-        if self.bytes()? > self.max_bytes {
+    fn remaining_bytes(&self) -> Result<usize, Error> {
+        self.max_bytes
+            .checked_sub(self.bytes()?)
+            .ok_or(Error::Capacity)
+    }
+    fn charge_scratch(&mut self, bytes: usize) -> Result<(), Error> {
+        if bytes > self.remaining_bytes()? {
             return Err(Error::Capacity);
         }
+        self.max_bytes -= bytes;
+        Ok(())
+    }
+    fn scratch_vec<T>(&mut self, len: usize) -> Result<Vec<T>, Error> {
+        if storage::table_bytes::<T>(len)? > self.remaining_bytes()? {
+            return Err(Error::Capacity);
+        }
+        let mut storage = Vec::new();
+        reserve(&mut storage, len)?;
+        self.charge_scratch(bytes(&storage)?)?;
+        Ok(storage)
+    }
+    fn release_scratch<T>(&mut self, storage: Vec<T>) -> Result<(), Error> {
+        let used = bytes(&storage)?;
+        drop(storage);
+        self.max_bytes += used;
+        debug_assert!(self.max_bytes <= self.budget);
         Ok(())
     }
 }
@@ -466,12 +501,12 @@ pub struct Service<'i> {
     main: GroupId<'i>,
     config: Config,
     limits: Limits,
-    next: u64,
+    next: NonZeroU64,
     now: u64,
     closed: bool,
     groups: Vec<State<'i>>,
     clients: Vec<ClientState<'i>>,
-    effects: Vec<Effect<'i>>,
+    effects: Backlog<'i>,
 }
 impl<'i> Service<'i> {
     /// Construct the main group and retain its actual OpenPort action.
@@ -485,28 +520,22 @@ impl<'i> Service<'i> {
         random: &mut impl Random,
     ) -> Result<Self, Error> {
         limits.validate(config)?;
-        let main = GroupId { brand, serial: 1 };
+        let main = GroupId {
+            brand,
+            serial: NonZeroU64::MIN,
+        };
         let state = Self::new_state(main, main_hash, config, now, random)?;
         let mut groups = Vec::new();
         reserve(&mut groups, 1)?;
         groups.push(state);
-        let mut effects = Vec::new();
-        reserve(&mut effects, 1)?;
-        effects.push(Effect {
-            id: EffectId { brand, serial: 2 },
-            action: Action::OpenPort {
-                group: main,
-                hash: main_hash,
-            },
-            admitted: false,
-        });
+        let effects = Backlog::with_open_port(main, main_hash, NonZeroU64::MIN.saturating_add(1))?;
         let service = Self {
             brand,
             local,
             main,
             config,
             limits,
-            next: 3,
+            next: NonZeroU64::MIN.saturating_add(2),
             now,
             closed: false,
             groups,
@@ -528,7 +557,7 @@ impl<'i> Service<'i> {
             hash,
             config,
             next_round: jitter(now, config.round_interval, random)?,
-            peers: Vec::new(),
+            peers: PeerTable::default(),
             view: Vec::new(),
             pushes: Vec::new(),
             pulls: Vec::new(),
@@ -565,46 +594,34 @@ impl<'i> Service<'i> {
             .retained_bytes
             .saturating_sub(self.retained_bytes().unwrap_or(usize::MAX));
         Stage {
-            brand: self.brand,
             next: self.next,
-            effects: Vec::new(),
-            payload_bytes: 0,
+            effects: Batch::default(),
             views: Vec::new(),
             max_effects: self.limits.effects - self.effects.len(),
             max_bytes: available,
-            state_budget: available,
+            budget: available,
         }
     }
-    fn stage_for(&self, state: &State<'i>, temporary: usize) -> Result<Stage<'i>, Error> {
-        let mut stage = self.stage();
-        stage.state_budget = stage
-            .state_budget
-            .checked_sub(temporary)
-            .ok_or(Error::Capacity)?;
-        stage.sync_state(state)?;
-        Ok(stage)
-    }
-    fn candidate_fits(
+    fn candidate_space(
         &self,
         stage: &Stage<'i>,
         bytes_to_add: usize,
         effects_to_add: usize,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<usize>, Error> {
         let effects = add(stage.effects.len(), effects_to_add)?;
         if effects > stage.max_effects {
-            return Ok(false);
+            return Ok(None);
         }
-        let count = add(self.effects.len(), effects)?;
-        let queue = if count > self.effects.capacity() {
-            effect_table_bytes(count)?
-        } else {
-            0
-        };
-        let staged_effects = effect_table_bytes(effects.saturating_sub(stage.effects.capacity()))?;
-        Ok(add(
+        let queue = self.queue_growth_bytes(effects, stage.effects.closings())?;
+        let staged_effects = stage.effects.growth_bytes(effects_to_add)?;
+        let required = add(
             add(stage.bytes()?, bytes_to_add)?,
             add(queue, staged_effects)?,
-        )? <= stage.max_bytes)
+        )?;
+        Ok(stage.max_bytes.checked_sub(required))
+    }
+    fn queue_growth_bytes(&self, additional: usize, closes: usize) -> Result<usize, Error> {
+        self.effects.growth_for(additional, closes)?.minimum()
     }
     fn budget(&self, extra: usize) -> Result<(), Error> {
         if add(self.retained_bytes()?, extra)? > self.limits.retained_bytes {
@@ -632,71 +649,39 @@ impl<'i> Service<'i> {
     pub fn retained_bytes(&self) -> Result<usize, Error> {
         let mut total = add(
             add(bytes(&self.groups)?, bytes(&self.clients)?)?,
-            bytes(&self.effects)?,
+            self.effects.bytes()?,
         )?;
         for group in &self.groups {
             total = add(total, group.bytes()?)?;
         }
-        for effect in &self.effects {
-            total = add(total, effect.action.bytes()?)?;
-        }
         Ok(total)
     }
-    fn copy_group(&self, index: usize) -> Result<State<'i>, Error> {
-        self.budget(self.groups[index].copy_bound()?)?;
-        let copy = self.groups[index].copy()?;
-        self.budget(copy.bytes()?)?;
-        Ok(copy)
-    }
-    fn prepare(
-        &self,
-        stage: &Stage<'i>,
-        transient: usize,
-    ) -> Result<Option<Vec<Effect<'i>>>, Error> {
+    fn prepare(&self, stage: &Stage<'i>, transient: usize) -> Result<EffectGrowth<'i>, Error> {
         let required = add(self.effects.len(), stage.effects.len())?;
         if required > self.limits.effects {
             return Err(Error::Capacity);
         }
         let extra = add(stage.bytes()?, transient)?;
-        self.budget(extra)?;
-        if required <= self.effects.capacity() {
-            return Ok(None);
-        }
-        // Old immutable originals remain owned while a new metadata table is
-        // reserved. No allocation error can strand a grown live table.
-        self.budget(add(extra, effect_table_bytes(required)?)?)?;
-        let mut queue = Vec::new();
-        reserve(&mut queue, required)?;
-        self.budget(add(extra, bytes(&queue)?)?)?;
-        Ok(Some(queue))
+        let growth = self
+            .effects
+            .growth_for(stage.effects.len(), stage.effects.closings())?;
+        let spare = stage
+            .budget
+            .checked_sub(add(extra, growth.minimum()?)?)
+            .ok_or(Error::Capacity)?;
+        growth.reserve(self.limits.effects, spare)
     }
-    fn append(&mut self, stage: Stage<'i>, queue: Option<Vec<Effect<'i>>>) {
+    fn prepare_staged(&self, stage: &Stage<'i>) -> Result<EffectGrowth<'i>, Error> {
+        self.prepare(stage, stage.budget - stage.max_bytes)
+    }
+    fn append(&mut self, stage: Stage<'i>, queue: EffectGrowth<'i>) {
         self.next = stage.next;
         for (client, view) in stage.views {
             if let Some(state) = self.clients.iter_mut().find(|state| state.id == client) {
                 state.view = view;
             }
         }
-        if let Some(mut queue) = queue {
-            queue.append(&mut self.effects);
-            queue.extend(stage.effects);
-            self.effects = queue;
-        } else {
-            self.effects.extend(stage.effects);
-        }
-    }
-    fn commit_group(
-        &mut self,
-        index: usize,
-        state: State<'i>,
-        stage: Stage<'i>,
-        now: u64,
-    ) -> Result<(), Error> {
-        let queue = self.prepare(&stage, state.bytes()?)?;
-        self.groups[index] = state;
-        self.append(stage, queue);
-        self.now = now;
-        Ok(())
+        self.effects.append(self.brand, queue, stage.effects);
     }
     /// Stable main generation, independent of its wire hash.
     #[must_use]
@@ -713,7 +698,38 @@ impl<'i> Service<'i> {
     /// checked separately by group_hash/actual input admission.
     #[must_use]
     pub fn peer_closing(&self, group: GroupId<'i>, peer: Peer) -> bool {
-        self.effects.iter().any(|effect| matches!(effect.action,Action::ClosePeer { group:g,peer:p } if g == group && p == peer))
+        core::ptr::eq(self.brand, group.brand) && self.effects.closing(group, &peer)
+    }
+    /// Visit newly published, still-outstanding retirements, including those
+    /// waiting behind other actions. Admission and terminal ownership stay with
+    /// the original effects. The cursor advances only if every visit succeeds;
+    /// a retry after a visitor error can observe some of the same retirements.
+    /// The order of visits does not indicate the order of effect admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error from `visit`.
+    pub fn visit_retirements<E>(
+        &self,
+        cursor: &mut RetirementCursor<'i>,
+        mut visit: impl FnMut(Retirement<'i>) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let after = if cursor
+            .brand
+            .is_some_and(|brand| core::ptr::eq(brand, self.brand))
+        {
+            cursor.through
+        } else {
+            0
+        };
+        for retirement in self.effects.retirements_since(after) {
+            visit(retirement)?;
+        }
+        *cursor = RetirementCursor {
+            brand: Some(self.brand),
+            through: self.effects.last_retirement(),
+        };
+        Ok(())
     }
     /// Current selected group of an original native client.
     pub fn client_group(&self, client: Client<'i>) -> Result<GroupId<'i>, Error> {
@@ -761,20 +777,11 @@ impl<'i> Service<'i> {
     /// Oldest unadmitted original action; admitting it never marks a peer live.
     #[must_use]
     pub fn effect(&self) -> Option<&Effect<'i>> {
-        self.effects.iter().find(|effect| !effect.admitted)
+        self.effects.first()
     }
     /// Transfer the exact original effect to the actual host sink once.
     pub fn admit_effect(&mut self, id: EffectId<'i>) -> Result<(), Error> {
-        let effect = self
-            .effects
-            .iter_mut()
-            .find(|effect| effect.id == id)
-            .ok_or(Error::StaleGeneration)?;
-        if effect.admitted {
-            return Err(Error::Replay);
-        }
-        effect.admitted = true;
-        Ok(())
+        self.effects.admit(id)
     }
     /// Retire an unadmitted effect with a provably unsent cause.
     pub fn reject_effect(
@@ -782,15 +789,8 @@ impl<'i> Service<'i> {
         id: EffectId<'i>,
         reason: Error,
     ) -> Result<Terminal<'i>, Error> {
-        let index = self
-            .effects
-            .iter()
-            .position(|effect| effect.id == id)
-            .ok_or(Error::StaleGeneration)?;
-        if self.effects[index].admitted {
-            return Err(Error::Conflict);
-        }
-        self.finish(index, Completion::Unsent(reason))
+        let effect = self.effects.reject(id)?;
+        Ok(self.finish(effect, Completion::Unsent(reason)))
     }
     /// Apply the actual original terminal disposition, never a peer ACK.
     pub fn complete_effect(
@@ -798,45 +798,31 @@ impl<'i> Service<'i> {
         id: EffectId<'i>,
         completion: Completion,
     ) -> Result<Terminal<'i>, Error> {
-        let index = self
-            .effects
-            .iter()
-            .position(|effect| effect.id == id)
-            .ok_or(Error::StaleGeneration)?;
-        if !self.effects[index].admitted {
-            return Err(Error::NotReady);
-        }
-        self.finish(index, completion)
+        let effect = self.effects.complete(id)?;
+        Ok(self.finish(effect, completion))
     }
-    fn finish(&mut self, index: usize, completion: Completion) -> Result<Terminal<'i>, Error> {
-        let effect = self.effects.remove(index);
+    fn finish(&mut self, effect: Effect<'i>, completion: Completion) -> Terminal<'i> {
         if let Action::PeerSend {
             group,
             peer,
             message: PeerOutput::PullRequest,
         } = &effect.action
             && let Ok(group_index) = self.group_index(*group)
-            && let Some(state) = self.groups[group_index]
-                .peers
-                .iter_mut()
-                .find(|state| state.peer == *peer)
-            && state.pull.is_some_and(|(id, _)| id == effect.id)
         {
-            if completion != Completion::Written {
-                state.pull_until = None;
-            }
-            state.pull = if completion == Completion::Written {
-                Some((effect.id, true))
-            } else {
-                None
-            };
+            self.groups[group_index]
+                .peers
+                .finish_pull(peer, effect.id, completion);
         }
-        Ok(Terminal { effect, completion })
+        Terminal { effect, completion }
     }
-    fn notify_view(&self, state: &State<'i>, stage: &mut Stage<'i>) -> Result<(), Error> {
-        stage.sync_state(state)?;
+    fn stage_view(
+        &self,
+        group: GroupId<'i>,
+        stage: &mut Stage<'i>,
+        copy_view: impl Fn(&Stage<'i>) -> Result<Vec<Peer>, Error>,
+    ) -> Result<(), Error> {
         for client in &self.clients {
-            if client.group != state.id {
+            if client.group != group {
                 continue;
             }
             let Some(updates) = client.view else {
@@ -845,7 +831,7 @@ impl<'i> Service<'i> {
             stage.push(Action::ClientView {
                 client: client.id,
                 id: [0; 4],
-                peers: stage.copy_peers(&state.view)?,
+                peers: copy_view(stage)?,
             })?;
             if updates > 0 {
                 reserve(&mut stage.views, 1)?;
@@ -876,346 +862,6 @@ impl<'i> Service<'i> {
             }
         }
         Ok(())
-    }
-    fn insert_view(
-        &self,
-        state: &mut State<'i>,
-        peer: Peer,
-        stage: &mut Stage<'i>,
-    ) -> Result<bool, Error> {
-        if state.view.contains(&peer) || state.view.len() >= state.config.view_size {
-            return Ok(false);
-        }
-        self.budget(add(
-            add(state.bytes()?, stage.bytes()?)?,
-            size_of::<Peer>(),
-        )?)?;
-        reserve(&mut state.view, 1)?;
-        state.view.push(peer);
-        stage.sync_state(state)?;
-        self.notify_stream(state.id, peer, stage)?;
-        Ok(true)
-    }
-    fn qualify(
-        &self,
-        state: &mut State<'i>,
-        peer: Peer,
-        stage: &mut Stage<'i>,
-        rank: &mut impl Rank,
-    ) -> Result<bool, Error> {
-        if peer == self.local {
-            return Ok(false);
-        }
-        self.budget(add(
-            add(state.bytes()?, stage.bytes()?)?,
-            size_of::<PeerState<'i>>(),
-        )?)?;
-        let index = peer_index(state, peer, self.limits.peers_per_group)?;
-        stage.sync_state(state)?;
-        let was_online = state.peers[index].online;
-        state.peers[index].online = true;
-        state.peers[index].probing_until = None;
-        if state.peers[index].pull_discovered {
-            unique(&mut state.pulls, peer, self.limits.peers_per_group)?;
-            state.peers[index].pull_discovered = false;
-        }
-        if state.peers[index].seed_pending && !state.peers[index].seeded {
-            state.sampler.observe(peer, rank)?;
-            state.peers[index].seeded = true;
-            state.peers[index].seed_pending = false;
-            if self.insert_view(state, peer, stage)? {
-                self.notify_view(state, stage)?;
-            }
-        }
-        Ok(!was_online)
-    }
-    fn discover_in(
-        &self,
-        state: &mut State<'i>,
-        peer: Peer,
-        now: u64,
-        stage: &mut Stage<'i>,
-        seed: bool,
-        from_pull: bool,
-    ) -> Result<(), Error> {
-        if peer == self.local {
-            return Ok(());
-        }
-        if self.peer_closing(state.id, peer) {
-            return Err(Error::WouldBlock);
-        }
-        self.stage_discovery(state, peer, now, stage, seed, from_pull)
-    }
-    fn stage_discovery(
-        &self,
-        state: &mut State<'i>,
-        peer: Peer,
-        now: u64,
-        stage: &mut Stage<'i>,
-        seed: bool,
-        from_pull: bool,
-    ) -> Result<(), Error> {
-        if add(
-            add(state.bytes()?, stage.bytes()?)?,
-            size_of::<PeerState<'i>>(),
-        )? > stage.state_budget
-        {
-            return Err(Error::Capacity);
-        }
-        let index = peer_index(state, peer, self.limits.peers_per_group)?;
-        stage.sync_state(state)?;
-        state.peers[index].seed_pending |= seed && !state.peers[index].seeded;
-        state.peers[index].pull_discovered |= from_pull;
-        if state.peers[index].online || state.peers[index].probing_until.is_some() {
-            return Ok(());
-        }
-        let until = now
-            .checked_add(state.config.probe_timeout)
-            .ok_or(Error::Overflow)?;
-        let pull = stage.probe(state.id, peer)?;
-        state.peers[index].probing_until = Some(until);
-        state.peers[index].pull = Some((pull, false));
-        state.peers[index].pull_until = Some(until);
-        Ok(())
-    }
-    /// Seed one real public candidate, with bounded real PULL probing.
-    pub fn discover(
-        &mut self,
-        group: GroupId<'i>,
-        peer: Peer,
-        now: u64,
-        _random: &mut impl Random,
-        rank: &mut impl Rank,
-    ) -> Result<(), Error> {
-        self.guard(now)?;
-        let index = self.group_index(group)?;
-        if self.peer_closing(group, peer) {
-            return Err(Error::WouldBlock);
-        }
-        if peer == self.local
-            || self.groups[index]
-                .peers
-                .iter()
-                .any(|entry| entry.peer == peer && entry.seeded)
-        {
-            self.now = now;
-            return Ok(());
-        }
-        let mut state = self.copy_group(index)?;
-        let mut stage = self.stage_for(&state, 0)?;
-        self.discover_in(&mut state, peer, now, &mut stage, true, false)?;
-        if state
-            .peers
-            .iter()
-            .any(|entry| entry.peer == peer && entry.online)
-        {
-            self.qualify(&mut state, peer, &mut stage, rank)?;
-        }
-        self.commit_group(index, state, stage, now)
-    }
-    /// Grant online qualification only after actual authenticated remote evidence.
-    pub fn peer_connected(
-        &mut self,
-        group: GroupId<'i>,
-        peer: Peer,
-        now: u64,
-        _random: &mut impl Random,
-        rank: &mut impl Rank,
-    ) -> Result<(), Error> {
-        self.guard(now)?;
-        let index = self.group_index(group)?;
-        if self.peer_closing(group, peer) {
-            return Err(Error::WouldBlock);
-        }
-        let mut state = self.copy_group(index)?;
-        let mut stage = self.stage_for(&state, 0)?;
-        self.qualify(&mut state, peer, &mut stage, rank)?;
-        self.commit_group(index, state, stage, now)
-    }
-    /// Handle an already framed authenticated same-group peer message.
-    ///
-    /// Return success before the host releases its actual receive delivery.
-    /// An unsolicited/old pull reply grants neither online nor sampler credit.
-    pub fn peer_message(
-        &mut self,
-        group: GroupId<'i>,
-        peer: Peer,
-        message: PeerMessage<'_>,
-        now: u64,
-        random: &mut impl Random,
-        rank: &mut impl Rank,
-    ) -> Result<(), Error> {
-        self.guard(now)?;
-        if peer == self.local {
-            return Err(Error::InvalidInput);
-        }
-        let index = self.group_index(group)?;
-        if self.peer_closing(group, peer) {
-            return Err(Error::WouldBlock);
-        }
-        if let PeerMessage::PullReply { peers } = message {
-            self.validate_pull_reply(index, peer, peers)?;
-        }
-        let mut state = self.copy_group(index)?;
-        let mut stage = self.stage_for(&state, 0)?;
-        self.qualify(&mut state, peer, &mut stage, rank)?;
-        match message {
-            PeerMessage::CheckLive => {}
-            PeerMessage::Push => {
-                unique(&mut state.pushes, peer, self.limits.peers_per_group)?;
-            }
-            PeerMessage::PullRequest => {
-                let mut peers = stage.copy_peers(&state.view)?;
-                if peers.len() > MAX_PULL_REPLY_PEERS {
-                    crate::sampler::shuffle(&mut peers, random)?;
-                }
-                peers.truncate(MAX_PULL_REPLY_PEERS);
-                stage.push(Action::PeerSend {
-                    group,
-                    peer,
-                    message: PeerOutput::PullReply { peers },
-                })?;
-            }
-            PeerMessage::PullReply { peers } => {
-                self.consume_pull_reply(&mut state, peer, peers, now, &mut stage, false)?;
-            }
-        }
-        self.commit_group(index, state, stage, now)
-    }
-    fn validate_pull_reply(&self, index: usize, peer: Peer, peers: &[Peer]) -> Result<(), Error> {
-        if peers.len() > MAX_PULL_REPLY_PEERS {
-            return Err(Error::TooLarge);
-        }
-        if !self.groups[index]
-            .peers
-            .iter()
-            .any(|entry| entry.peer == peer && entry.pull.is_some_and(|(_, written)| written))
-        {
-            return Err(Error::Replay);
-        }
-        Ok(())
-    }
-    fn consume_pull_reply(
-        &self,
-        state: &mut State<'i>,
-        peer: Peer,
-        peers: &[Peer],
-        now: u64,
-        stage: &mut Stage<'i>,
-        sender_gone: bool,
-    ) -> Result<(), Error> {
-        let sender = state
-            .peers
-            .iter_mut()
-            .find(|entry| entry.peer == peer)
-            .ok_or(Error::StaleGeneration)?;
-        sender.pull = None;
-        sender.pull_until = None;
-        // PULL handling can stage channel opens, but never a ClosePeer. A
-        // round's staged closes are a different turn and cannot overlap this.
-        let pending_close = self.effects.iter().any(
-            |effect| matches!(effect.action, Action::ClosePeer { group, .. } if group == state.id),
-        );
-        for &candidate in peers {
-            if candidate == self.local
-                || (sender_gone && candidate == peer)
-                || (pending_close && self.peer_closing(state.id, candidate))
-            {
-                continue;
-            }
-            let existing = state.peers.iter().position(|entry| entry.peer == candidate);
-            if let Some(index) = existing {
-                if state.peers[index].online {
-                    if state.pulls.len() < self.limits.peers_per_group
-                        && !state.pulls.contains(&candidate)
-                        && self.candidate_fits(stage, size_of::<Peer>(), 0)?
-                    {
-                        unique(&mut state.pulls, candidate, self.limits.peers_per_group)?;
-                        stage.sync_state(state)?;
-                    }
-                    continue;
-                }
-                if state.peers[index].probing_until.is_some() {
-                    state.peers[index].pull_discovered = true;
-                    continue;
-                }
-            } else if state.peers.len() >= self.limits.peers_per_group {
-                continue;
-            }
-            // A new discovery schedules a connect, CHECK_LIVE and PULL. A full
-            // local budget drops this hint, not the correlated wire reply.
-            if self.candidate_fits(stage, size_of::<PeerState<'i>>(), PROBE_EFFECTS)? {
-                self.stage_discovery(state, candidate, now, stage, false, true)?;
-            }
-        }
-        Ok(())
-    }
-    fn remove_peer_state(
-        &self,
-        state: &mut State<'i>,
-        peer: Peer,
-        stage: &mut Stage<'i>,
-    ) -> Result<(), Error> {
-        state.peers.retain(|entry| entry.peer != peer);
-        state.pushes.retain(|entry| *entry != peer);
-        state.pulls.retain(|entry| *entry != peer);
-        let old_len = state.view.len();
-        state.view.retain(|entry| *entry != peer);
-        if state.view.len() != old_len {
-            self.notify_view(state, stage)?;
-        }
-        Ok(())
-    }
-    fn commit_peer_removal(
-        &mut self,
-        index: usize,
-        state: State<'i>,
-        stage: Stage<'i>,
-        peer: Peer,
-    ) -> Result<(), Error> {
-        let group = state.id;
-        let queue = self.prepare(&stage, state.bytes()?)?;
-        // Admitted original sends remain until the host supplies their terminal.
-        self.effects.retain(|effect| effect.admitted || !matches!(&effect.action, Action::Connect { group: g, peer: p } | Action::PeerSend { group: g, peer: p, .. } if *g == group && *p == peer));
-        self.groups[index] = state;
-        self.append(stage, queue);
-        Ok(())
-    }
-    /// Consume an already authenticated original PULL reply after the last
-    /// same-group peer channel actually closed. The original PULL must have
-    /// really written; only third-party hints survive, with ordinary probes.
-    /// The gone sender gains no online, stream or sampler qualification.
-    pub fn peer_pull_reply_after_close(
-        &mut self,
-        group: GroupId<'i>,
-        peer: Peer,
-        peers: &[Peer],
-        now: u64,
-    ) -> Result<(), Error> {
-        self.guard(now)?;
-        if peer == self.local {
-            return Err(Error::InvalidInput);
-        }
-        let index = self.group_index(group)?;
-        if self.peer_closing(group, peer) {
-            return Err(Error::WouldBlock);
-        }
-        self.validate_pull_reply(index, peer, peers)?;
-        let mut state = self.copy_group(index)?;
-        let mut stage = self.stage_for(&state, 0)?;
-        self.consume_pull_reply(&mut state, peer, peers, now, &mut stage, true)?;
-        self.remove_peer_state(&mut state, peer, &mut stage)?;
-        self.commit_peer_removal(index, state, stage, peer)?;
-        self.now = now;
-        Ok(())
-    }
-    /// Retire one original channel's qualification and original outstanding pull.
-    pub fn peer_lost(&mut self, group: GroupId<'i>, peer: Peer) -> Result<(), Error> {
-        let index = self.group_index(group)?;
-        let mut state = self.copy_group(index)?;
-        let mut stage = self.stage_for(&state, 0)?;
-        self.remove_peer_state(&mut state, peer, &mut stage)?;
-        self.commit_peer_removal(index, state, stage, peer)
     }
     /// Apply one actual IPC request. There is no fictitious per-request wire ACK.
     pub fn client_request(
@@ -1270,7 +916,9 @@ impl<'i> Service<'i> {
                     peers: stage.copy_peers(&self.groups[group].view)?,
                 })?;
                 let queue = self.prepare(&stage, 0)?;
-                self.effects.retain(|effect| effect.admitted || !matches!(&effect.action, Action::ClientView { client: c, .. } if *c == client));
+                self.effects.retain_queued(|action| {
+                    !matches!(action, Action::ClientView { client: c, .. } if *c == client)
+                });
                 self.clients[index].view = if updates == 1 {
                     None
                 } else {
@@ -1280,12 +928,16 @@ impl<'i> Service<'i> {
             }
             ClientRequest::ViewCancel => {
                 self.clients[index].view = None;
-                self.effects.retain(|effect| effect.admitted || !matches!(&effect.action, Action::ClientView { client: c, .. } if *c == client));
+                self.effects.cancel_queued(|action| {
+                    !matches!(action, Action::ClientView { client: c, .. } if *c == client)
+                });
             }
             ClientRequest::StreamRequest => self.clients[index].stream = true,
             ClientRequest::StreamCancel => {
                 self.clients[index].stream = false;
-                self.effects.retain(|effect| effect.admitted || !matches!(&effect.action, Action::ClientStream { client: c, .. } if *c == client));
+                self.effects.cancel_queued(|action| {
+                    !matches!(action, Action::ClientStream { client: c, .. } if *c == client)
+                });
             }
         }
         self.now = now;
@@ -1363,7 +1015,7 @@ impl<'i> Service<'i> {
         }
         let transient = fresh.as_ref().map_or(Ok(0), State::bytes)?;
         let queue = self.prepare(&stage, transient)?;
-        let queue_bytes = queue.as_ref().map_or(Ok(0), bytes)?;
+        let queue_bytes = queue.bytes()?;
         let group_transient = add(transient, queue_bytes)?;
         let group_table =
             if fresh.is_some() && !retire_old && self.groups.len() == self.groups.capacity() {
@@ -1382,7 +1034,9 @@ impl<'i> Service<'i> {
                 None
             };
         // Original admitted writes retain their old client/group identity.
-        self.effects.retain(|effect| effect.admitted || (!matches!(&effect.action, Action::ClientView { client: c, .. } | Action::ClientStream { client: c, .. } if *c == client) && !(retire_old && effect.action.group() == Some(old))));
+        self.effects.retain_queued(|action| {
+            !(action.is_client_output(client) || (retire_old && action.group() == Some(old)))
+        });
         if retire_old {
             self.groups.retain(|group| group.id != old);
         }
@@ -1409,232 +1063,14 @@ impl<'i> Service<'i> {
             self.close_group_actions(group, &mut stage)?;
         }
         let queue = self.prepare(&stage, 0)?;
-        self.effects.retain(|effect| effect.admitted || (!matches!(&effect.action, Action::ClientView { client: c, .. } | Action::ClientStream { client: c, .. } if *c == client) && !(retire && effect.action.group() == Some(group))));
+        self.effects.retain_queued(|action| {
+            !(action.is_client_output(client) || (retire && action.group() == Some(group)))
+        });
         self.clients.remove(index);
         if retire {
             self.groups.retain(|state| state.id != group);
         }
         self.append(stage, queue);
-        Ok(())
-    }
-    /// Adapt this group's bounded view/history targets using actual NSE input.
-    pub fn resize(
-        &mut self,
-        group: GroupId<'i>,
-        view_size: usize,
-        sampler_size: usize,
-        now: u64,
-        random: &mut impl Random,
-    ) -> Result<(), Error> {
-        self.guard(now)?;
-        if view_size == 0
-            || view_size > self.limits.view
-            || sampler_size == 0
-            || sampler_size > self.limits.sampler
-        {
-            return Err(Error::InvalidInput);
-        }
-        let index = self.group_index(group)?;
-        let mut state = self.copy_group(index)?;
-        let mut stage = self.stage_for(&state, 0)?;
-        if sampler_size > state.sampler.len() {
-            self.budget(add(state.bytes()?, Sampler::minimum_bytes(sampler_size)?)?)?;
-        }
-        state.sampler.resize(sampler_size, random)?;
-        state.config.view_size = view_size;
-        state.config.sampler_size = sampler_size;
-        if state.view.len() > view_size {
-            state.view = shuffled(&state.view, random)?;
-            state.view.truncate(view_size);
-            self.notify_view(&state, &mut stage)?;
-        }
-        self.commit_group(index, state, stage, now)
-    }
-    /// Adapt every active group and the initial sizes of future subgroups.
-    pub fn resize_all(
-        &mut self,
-        view_size: usize,
-        sampler_size: usize,
-        now: u64,
-        random: &mut impl Random,
-    ) -> Result<(), Error> {
-        self.guard(now)?;
-        for index in 0..self.groups.len() {
-            let group = self.groups[index].id;
-            self.resize(group, view_size, sampler_size, now, random)?;
-        }
-        self.config.view_size = view_size;
-        self.config.sampler_size = sampler_size;
-        Ok(())
-    }
-    /// Earliest original round or live discovery deadline.
-    #[must_use]
-    pub fn next_deadline(&self) -> Option<u64> {
-        if self.closed {
-            return None;
-        }
-        self.groups
-            .iter()
-            .flat_map(|state| {
-                core::iter::once(state.next_round)
-                    .chain(state.peers.iter().filter_map(|peer| deadline(peer)))
-            })
-            .min()
-    }
-    /// Process due original timers without assigning a new deadline to old work.
-    pub fn round_due(
-        &mut self,
-        now: u64,
-        random: &mut impl Random,
-        rank: &mut impl Rank,
-    ) -> Result<(), Error> {
-        self.guard(now)?;
-        // IDs are copied one at a time; a round does not create/destroy groups.
-        for index in 0..self.groups.len() {
-            let group = self.groups[index].id;
-            if self.groups[index].next_round <= now
-                || self.groups[index]
-                    .peers
-                    .iter()
-                    .any(|peer| deadline(peer).is_some_and(|until| until <= now))
-            {
-                self.round(group, now, random, rank)?;
-            }
-        }
-        self.now = now;
-        Ok(())
-    }
-    /// Run one Brahms round, preserving its push/pull/history and flooding bound.
-    pub fn round(
-        &mut self,
-        group: GroupId<'i>,
-        now: u64,
-        random: &mut impl Random,
-        rank: &mut impl Rank,
-    ) -> Result<(), Error> {
-        self.guard(now)?;
-        let index = self.group_index(group)?;
-        let mut state = self.copy_group(index)?;
-        let temporary = add(
-            state.peers.len(),
-            add(
-                state.view.len().checked_mul(2).ok_or(Error::Overflow)?,
-                add(state.pushes.len(), state.pulls.len())?,
-            )?,
-        )?
-        .checked_mul(size_of::<Peer>())
-        .ok_or(Error::Overflow)?;
-        let mut stage = self.stage_for(&state, temporary)?;
-        let mut expired = Vec::new();
-        for peer in &state.peers {
-            if deadline(peer).is_some_and(|until| until <= now) {
-                reserve(&mut expired, 1)?;
-                expired.push(peer.peer);
-                stage.push(Action::ClosePeer {
-                    group,
-                    peer: peer.peer,
-                })?;
-            }
-        }
-        state.peers.retain(|peer| !expired.contains(&peer.peer));
-        state.pushes.retain(|peer| !expired.contains(peer));
-        state.pulls.retain(|peer| !expired.contains(peer));
-        let previous = copied(&state.view)?;
-        state.view.retain(|peer| !expired.contains(peer));
-        if state.next_round <= now {
-            let permutation = shuffled(&state.view, random)?;
-            let push_count = fraction_ceil(permutation.len(), 45)?;
-            let pull_count = fraction_ceil(permutation.len(), 45)?;
-            for peer in permutation.iter().take(push_count) {
-                stage.push(Action::PeerSend {
-                    group,
-                    peer: *peer,
-                    message: PeerOutput::Push,
-                })?;
-            }
-            let pull_start = push_count.min(permutation.len().saturating_sub(pull_count));
-            for peer in permutation.iter().skip(pull_start).take(pull_count) {
-                let Some(peer_state) = state.peers.iter_mut().find(|entry| entry.peer == *peer)
-                else {
-                    continue;
-                };
-                if peer_state.pull.is_none() {
-                    let id = stage.push(Action::PeerSend {
-                        group,
-                        peer: *peer,
-                        message: PeerOutput::PullRequest,
-                    })?;
-                    peer_state.pull = Some((id, false));
-                    peer_state.pull_until = Some(
-                        now.checked_add(state.config.probe_timeout)
-                            .ok_or(Error::Overflow)?,
-                    );
-                }
-            }
-            // Reject push flooding before admitting a new view. Qualification
-            // alone never inserts an unsolicited PUSH sender into the view.
-            let push_threshold = state
-                .config
-                .view_size
-                .checked_mul(45)
-                .ok_or(Error::Overflow)?;
-            if !state.pushes.is_empty()
-                && state.pushes.len().checked_mul(100).ok_or(Error::Overflow)? <= push_threshold
-                && !state.pulls.is_empty()
-            {
-                let push = shuffled(&state.pushes, random)?;
-                let pull = shuffled(&state.pulls, random)?;
-                state.view.clear();
-                let push_target = fraction_ceil(state.config.view_size, 45)?;
-                let pull_target = state
-                    .config
-                    .view_size
-                    .checked_mul(45)
-                    .ok_or(Error::Overflow)?
-                    / 100;
-                for peer in push
-                    .iter()
-                    .take(push_target)
-                    .chain(pull.iter().take(pull_target))
-                {
-                    self.insert_view(&mut state, *peer, &mut stage)?;
-                }
-                let history_target = fraction_ceil(state.config.view_size, 10)?;
-                for _ in 0..history_target {
-                    if let Some(peer) = state.sampler.sample(random)? {
-                        if state
-                            .peers
-                            .iter()
-                            .any(|entry| entry.peer == peer && entry.online)
-                        {
-                            self.insert_view(&mut state, peer, &mut stage)?;
-                        } else if !self.peer_closing(group, peer) && !expired.contains(&peer) {
-                            self.discover_in(&mut state, peer, now, &mut stage, true, false)?;
-                        }
-                    }
-                }
-            }
-            // Feed both unique streams even when flooding blocks view update.
-            for peer in state.pushes.iter().chain(&state.pulls) {
-                state.sampler.observe(*peer, rank)?;
-            }
-            state.pushes.clear();
-            state.pulls.clear();
-            state.next_round = jitter(now, state.config.round_interval, random)?;
-        }
-        if previous != state.view {
-            self.notify_view(&state, &mut stage)?;
-        }
-        let queue = self.prepare(
-            &stage,
-            add(state.bytes()?, add(bytes(&expired)?, bytes(&previous)?)?)?,
-        )?;
-        // Timer expiry retires unsent probes. Admitted originals are never
-        // recycled as new probes; the host closes and returns each actual fact.
-        self.effects.retain(|effect| effect.admitted || !matches!(&effect.action, Action::Connect { group: g, peer } | Action::PeerSend { group: g, peer, .. } if *g == group && expired.contains(peer)));
-        self.groups[index] = state;
-        self.append(stage, queue);
-        self.now = now;
         Ok(())
     }
     /// Stop admission and retain concrete close actions for every real group.
@@ -1649,7 +1085,7 @@ impl<'i> Service<'i> {
         self.closed = true;
         self.clients.clear();
         self.effects
-            .retain(|effect| effect.admitted || matches!(effect.action, Action::ClosePort { .. }));
+            .cancel_queued(|action| matches!(action, Action::ClosePort { .. }));
         let mut stage = self.stage();
         for state in &self.groups {
             self.close_group_actions(state.id, &mut stage)?;
@@ -1662,57 +1098,11 @@ impl<'i> Service<'i> {
     }
 }
 
-fn peer_index<'i>(state: &mut State<'i>, peer: Peer, maximum: usize) -> Result<usize, Error> {
-    if let Some(index) = state.peers.iter().position(|entry| entry.peer == peer) {
-        return Ok(index);
-    }
-    if state.peers.len() >= maximum {
-        return Err(Error::Capacity);
-    }
-    reserve(&mut state.peers, 1)?;
-    let index = state.peers.len();
-    state.peers.push(PeerState {
-        peer,
-        online: false,
-        seeded: false,
-        seed_pending: false,
-        pull_discovered: false,
-        probing_until: None,
-        pull: None,
-        pull_until: None,
-    });
-    Ok(index)
-}
-fn unique(values: &mut Vec<Peer>, peer: Peer, maximum: usize) -> Result<(), Error> {
-    if values.contains(&peer) {
-        return Ok(());
-    }
-    if values.len() >= maximum {
-        return Err(Error::Capacity);
-    }
-    reserve(values, 1)?;
-    values.push(peer);
-    Ok(())
-}
-fn fraction_ceil(value: usize, percent: usize) -> Result<usize, Error> {
-    value
-        .checked_mul(percent)
-        .and_then(|n| n.checked_add(99))
-        .map(|n| n / 100)
-        .ok_or(Error::Overflow)
-}
 fn jitter(now: u64, interval: u64, random: &mut impl Random) -> Result<u64, Error> {
     let extra = crate::sampler::uniform_u64(random, interval)?;
     now.checked_add(interval / 2)
         .and_then(|n| n.checked_add(extra))
         .ok_or(Error::Overflow)
-}
-
-fn deadline(peer: &PeerState<'_>) -> Option<u64> {
-    match (peer.probing_until, peer.pull_until) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
 }
 
 #[cfg(test)]
@@ -1722,6 +1112,10 @@ fn deadline(peer: &PeerState<'_>) -> Option<u64> {
 )]
 mod tests {
     use super::*;
+    mod deadlines;
+    mod effect_backlog;
+    mod round_transactions;
+
     struct Entropy(u8);
     impl Random for Entropy {
         fn fill(&mut self, out: &mut [u8]) -> Result<(), Error> {
@@ -1782,7 +1176,13 @@ mod tests {
         );
         written(&mut service)?;
         assert!(service.groups[0].view.is_empty());
-        assert!(!service.groups[0].peers[0].online);
+        assert!(
+            !service.groups[0]
+                .peers
+                .get(&[3; 32])
+                .ok_or(Error::NotFound)?
+                .is_online()
+        );
         service.peer_message(
             group,
             [3; 32],
@@ -1838,7 +1238,7 @@ mod tests {
         service.peer_message(group, sender, reply, 1, &mut random, &mut rank)?;
         assert_eq!(service.groups[0].view, [sender]);
         assert_eq!(service.groups[0].peers.len(), 2);
-        assert_eq!(service.groups[0].peers[1].peer, [4; 32]);
+        assert!(service.groups[0].peers.get(&[4; 32]).is_some());
         assert_eq!(service.pending_effects(), 3);
         assert_eq!(
             service.peer_message(group, sender, reply, 1, &mut random, &mut rank),
@@ -1925,9 +1325,169 @@ mod tests {
             ),
             Err(Error::Io)
         );
-        assert!(!service.groups[0].peers[0].online);
+        assert!(
+            !service.groups[0]
+                .peers
+                .get(&[3; 32])
+                .ok_or(Error::NotFound)?
+                .is_online()
+        );
         assert!(service.groups[0].view.is_empty());
         assert_eq!(service.pending_effects(), pending);
+        Ok(())
+    }
+    #[test]
+    fn full_output_queue_leaves_the_original_pull_and_group_available_for_retry()
+    -> Result<(), Error> {
+        let mut brand = Instance::new();
+        let mut random = Entropy(0);
+        let mut rank = TestRank(false);
+        let mut service = Service::new(
+            &mut brand,
+            [1; 32],
+            [2; 64],
+            Config::default(),
+            Limits {
+                groups: 1,
+                effects: 3,
+                ..Limits::default()
+            },
+            0,
+            &mut random,
+        )?;
+        let group = service.main_group();
+        let sender = [3; 32];
+        written(&mut service)?;
+        service.discover(group, sender, 0, &mut random, &mut rank)?;
+        written(&mut service)?;
+        for _ in 0..2 {
+            let client = service.attach_client()?;
+            service.client_request(
+                client,
+                ClientRequest::ViewRequest { updates: 2 },
+                0,
+                &mut random,
+                &mut rank,
+            )?;
+        }
+        let retained = service.retained_bytes()?;
+        let reply = PeerMessage::PullReply { peers: &[] };
+        assert_eq!(
+            service.peer_message(group, sender, reply, 1, &mut random, &mut rank),
+            Err(Error::Capacity)
+        );
+        assert_eq!(service.retained_bytes()?, retained);
+        assert_eq!(service.now, 0);
+        assert_eq!(service.pending_effects(), 2);
+        assert!(service.groups[0].view.is_empty());
+        assert!(
+            !service.groups[0]
+                .peers
+                .get(&sender)
+                .ok_or(Error::NotFound)?
+                .is_online()
+        );
+
+        written(&mut service)?;
+        service.peer_message(group, sender, reply, 1, &mut random, &mut rank)?;
+        assert_eq!(service.groups[0].view, [sender]);
+        assert_eq!(service.pending_effects(), 2);
+        assert!(service.effects.iter().all(|effect| matches!(&effect.action, Action::ClientView { peers, .. } if peers == &[sender])));
+        assert_eq!(
+            service.peer_message(group, sender, reply, 1, &mut random, &mut rank),
+            Err(Error::Replay)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reply_after_close_keeps_first_hint_order_and_original_admitted_work() -> Result<(), Error> {
+        let mut brand = Instance::new();
+        let mut random = Entropy(0);
+        let mut rank = TestRank(false);
+        let local = [1; 32];
+        let sender = [3; 32];
+        let probing = [4; 32];
+        let first = [10; 32];
+        let second = [9; 32];
+        let mut service = Service::new(
+            &mut brand,
+            local,
+            [2; 64],
+            Config::default(),
+            Limits::default(),
+            0,
+            &mut random,
+        )?;
+        written(&mut service)?;
+        let group = service.main_group();
+        service.discover(group, sender, 0, &mut random, &mut rank)?;
+        let connect = service.effect().ok_or(Error::NotFound)?.id;
+        service.admit_effect(connect)?;
+        service.complete_effect(connect, Completion::Written)?;
+        let check = service.effect().ok_or(Error::NotFound)?.id;
+        service.admit_effect(check)?;
+        written(&mut service)?;
+        service.peer_message(
+            group,
+            sender,
+            PeerMessage::CheckLive,
+            1,
+            &mut random,
+            &mut rank,
+        )?;
+        assert_eq!(service.groups[0].view, [sender]);
+        let client = service.attach_client()?;
+        service.client_request(
+            client,
+            ClientRequest::ViewRequest { updates: 0 },
+            1,
+            &mut random,
+            &mut rank,
+        )?;
+        written(&mut service)?;
+        service.discover(group, probing, 1, &mut random, &mut rank)?;
+
+        service.peer_pull_reply_after_close(
+            group,
+            sender,
+            &[sender, first, local, second, first, probing],
+            2,
+        )?;
+        let state = &service.groups[0];
+        assert!(state.view.is_empty());
+        assert_eq!(state.peers.len(), 3);
+        assert!(state.peers.get(&sender).is_none());
+        assert!(state.peers.get(&first).is_some() && state.peers.get(&second).is_some());
+        assert!(
+            state
+                .peers
+                .get(&probing)
+                .ok_or(Error::NotFound)?
+                .pull_discovered
+        );
+        assert_eq!(
+            service
+                .effects
+                .iter()
+                .filter_map(|effect| match effect.action {
+                    Action::Connect { peer, .. } => Some(peer),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [probing, first, second]
+        );
+        assert!(
+            matches!(service.effects.iter().next_back().map(|effect| &effect.action), Some(Action::ClientView { peers, .. }) if peers.is_empty())
+        );
+        assert_eq!(
+            service.peer_pull_reply_after_close(group, sender, &[], 2),
+            Err(Error::Replay)
+        );
+        let terminal = service.complete_effect(check, Completion::Lost(Error::Io))?;
+        assert!(
+            matches!(terminal.effect.action, Action::PeerSend { peer, message: PeerOutput::CheckLive, .. } if peer == sender)
+        );
         Ok(())
     }
     #[test]
@@ -1963,11 +1523,12 @@ mod tests {
             &mut rank,
         )?;
         written(&mut service)?;
-        for state in &mut service.groups {
+        for index in 0..service.groups.len() {
+            let group = service.groups[index].id;
             for value in 0..64 {
                 let mut peer = [0; 32];
                 peer[0] = value;
-                peer_index(state, peer, 64)?;
+                service.peer_connected(group, peer, 0, &mut random, &mut rank)?;
             }
         }
         service.shutdown()?;
@@ -2101,17 +1662,18 @@ mod tests {
             Err(Error::WouldBlock)
         );
         service.peer_lost(group, peer)?;
-        assert!(
-            service.groups[0]
-                .peers
-                .iter()
-                .all(|state| state.peer != peer)
-        );
+        assert!(service.groups[0].peers.get(&peer).is_none());
         written(&mut service)?;
         assert!(!service.peer_closing(group, peer));
         service.discover(group, peer, 30_000_000, &mut random, &mut rank)?;
         assert_eq!(service.groups[0].peers.len(), 1);
-        assert!(!service.groups[0].peers[0].online);
+        assert!(
+            !service.groups[0]
+                .peers
+                .get(&peer)
+                .ok_or(Error::NotFound)?
+                .is_online()
+        );
         Ok(())
     }
 }

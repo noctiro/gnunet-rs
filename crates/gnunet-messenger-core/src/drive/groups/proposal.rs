@@ -16,7 +16,7 @@ enum ProposalStep {
     },
 }
 
-fn contains_member(group: &GroupRow, contact: Slot) -> bool {
+fn contains_member(group: &GroupRow, contact: ContactKey) -> bool {
     group
         .confirmations
         .iter()
@@ -32,7 +32,7 @@ fn can_claim_members(group: &GroupRow) -> bool {
 }
 
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
-    fn local_cohort(&self, epoch: &EpochRow, contact: Slot) -> Option<Slot> {
+    fn local_cohort(&self, epoch: &EpochRow, contact: ContactKey) -> Option<Slot> {
         epoch
             .groups
             .iter()
@@ -87,7 +87,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 && attempt.expires > now
                 && !room
                     .find_node(&attempt.event)
-                    .and_then(|slot| room.nodes.get(slot).ok())
+                    .and_then(|slot| room.history.get(slot).ok())
                     .is_some_and(|node| {
                         matches!(node.phase, MessagePhase::Deleted | MessagePhase::Rejected)
                     })
@@ -110,7 +110,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             group
                 .proposal
                 .and_then(|event| room.find_node(&event))
-                .and_then(|slot| room.nodes.get(slot).ok())
+                .and_then(|slot| room.history.get(slot).ok())
                 .is_some_and(|node| {
                     node.local_sent
                         && node.complete
@@ -136,7 +136,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         &self,
         room: &RoomRow<'id>,
         epoch: &EpochRow,
-        contact: Slot,
+        contact: ContactKey,
         now: u64,
     ) -> Option<ProposalStep> {
         let announcement = epoch.groups.get(epoch.best_announcement?).ok()?;
@@ -187,7 +187,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         epoch: &EpochRow,
         local: &GroupRow,
         (level, next_level): (u32, u32),
-        contact: Slot,
+        contact: ContactKey,
         now: u64,
     ) -> Option<ProposalStep> {
         let own = local

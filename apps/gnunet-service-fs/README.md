@@ -164,7 +164,9 @@ anonymity algorithm changed in this entry refactor.
 ## Resource settings
 
 Internal `[fs-rust]` bounds include `MAX_CLIENTS=64`, `MAX_QUERIES=128`,
-`SEEN_HASHES_PER_QUERY=256`, `INDEX_QUEUE=16` and `IO_SLICE_BYTES=65535`. `DATASTORE_TIMEOUT=10 s`, `RESCAN_INTERVAL=10 s`, `CADET_TIMEOUT=30 s` and
+`SEEN_HASHES_PER_QUERY=256`, `INDEX_QUEUE=16` and `IO_SLICE_BYTES=65535`.
+Queries allocate digest storage as they receive seen hashes or prepare replies.
+`DATASTORE_TIMEOUT=10 s`, `RESCAN_INTERVAL=10 s`, `CADET_TIMEOUT=30 s` and
 `DHT_QUERY_TIMEOUT=30 s` must be finite and nonzero. `DIRECT_CADET` defaults to YES;
 its channel/route capacity is
 `MAX_QUERIES`, with no whole-file network buffer. Index defaults are
@@ -182,12 +184,11 @@ and fanout 4. `GAP_RESIDENCE=60 s`, `GAP_QUERY_TIMEOUT=30 s` and
 `GAP_SEND_TIMEOUT=10 s` are finite independent local bounds. Configurable
 `GAP_NEIGHBORS`, `GAP_ROUTES`, `GAP_RETURN_PATHS`, `GAP_BLOCK_BYTES`,
 `GAP_SOURCE_RECORDS`, `GAP_INPUT_PACKETS`, `GAP_FANOUT` and `GAP_PRIORITY`
-have checked limits. Small group filters use 1024 inline bytes per route;
-`GAP_FILTER_BYTES=1 MiB` bounds aggregate extra capacity for larger incoming
-filters. Result bytes, inline filters, that extra budget and configured
-cache/migration payload queues share the 64 MiB ceiling. The complete incoming
-C nonce/filter is retained up to 32768 filter bytes, with allocation deferred
-until a new route actually needs it.
+have checked limits. Routes allocate bytes when they retain a result and release
+them when the result retires. Small group filters use 1024 inline bytes per
+route; `GAP_FILTER_BYTES=1 MiB` bounds additional storage for larger incoming
+filters up to 32768 bytes each. Route result limits, inline filters, the extra
+filter budget and cache and migration queues share a 64 MiB capacity ceiling.
 
 `GAP_COVER_CLASSES=256` bounds equivalent relay buckets; `GAP_MIX_QUEUE` defaults
 to routes times fanout plus return paths, capped at 16384. Cover/release metadata
@@ -236,8 +237,8 @@ durations pause only unsolicited traffic for their original peer generation.
 
 `[fs] MIN_MIGRATION_DELAY=100 ms` bounds selection frequency. An empty datastore
 waits at least 5 s before another selection. `[fs-rust] GAP_CACHE_QUEUE=4` and
-`GAP_MIGRATION_QUEUE=8` each allow 1 through 64 rows; a disabled feature allocates
-no corresponding payload queue. `GAP_CACHE_BUSY_PAUSE=5 s` is finite and positive. Cache/route/migration byte regions share the 64 MiB ceiling. Pushing requires at
+`GAP_MIGRATION_QUEUE=8` each allow 1 through 64 rows. Enabled queues allocate
+frame bytes only for admitted work. `GAP_CACHE_BUSY_PAUSE=5 s` is finite and positive. Pushing requires at
 least two route/path rows so ordinary queries retain capacity. Local cache
 admission caps expiry at one year and uses explicit cache policy anonymity1 and
 replication0; these are not inferred original peer metadata. Actual selected

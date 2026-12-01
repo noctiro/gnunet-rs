@@ -1,10 +1,14 @@
-//! One public framing/scheduling model. No signature, hashing, keys, files or I/O.
-use crate::*;
-#[test]
-#[expect(
+//! Public framing, inventory, and scheduling tests.
+#![expect(
     clippy::panic_in_result_fn,
-    reason = "Public framing and scheduling assertions must fail the model while propagating setup errors"
+    reason = "State assertions fail the model while setup errors propagate"
 )]
+
+use crate::*;
+use gnunet_crypto::EddsaPrivateKey;
+use gnunet_hello::{AbsoluteTime, HelloBuilder, SignatureProfile};
+
+#[test]
 fn public_framing_and_failed_test_preserves_history() -> Result<(), Error> {
     let ad = Advertisement::new(b"https://host.invalid/list")?;
     let mut encoded = [0; 128];
@@ -75,5 +79,139 @@ fn public_framing_and_failed_test_preserves_history() -> Result<(), Error> {
         Some(new.bytes())
     );
     assert_eq!(core.restore_retry_delay(u64::MAX), Err(Error::InvalidInput));
+    Ok(())
+}
+
+const SECOND: u64 = 1_000_000;
+
+fn signed_frame(seed: u8, checked: u64, expires: u64) -> Result<HelloFrame, Error> {
+    const LIMITS: gnunet_hello::Limits = gnunet_hello::Limits {
+        maximum_input_bytes: 512,
+        maximum_address_bytes: 64,
+        maximum_addresses: 1,
+    };
+    const PROFILE: SignatureProfile = SignatureProfile::Gnunet029;
+    let key = EddsaPrivateKey::from_seed([seed; 32]);
+    let mut scratch = [0; 64];
+    let mut builder = HelloBuilder::new(&mut scratch, LIMITS);
+    let _ = builder.add_address(b"tcp://127.0.0.1:2086")?;
+    let hello = builder.sign(&key, AbsoluteTime::from_micros(expires), PROFILE)?;
+    let mut frame = [0; 512];
+    let length = hello.encode_message(&mut frame)?;
+    HelloFrame::verify(&frame[..length], &mut scratch, LIMITS, PROFILE, checked)
+}
+
+#[test]
+fn expiry_tracks_replacement_and_removal_in_publication_order() -> Result<(), Error> {
+    let now = 10 * SECOND;
+    let earliest = 20 * SECOND;
+    let tied = 30 * SECOND;
+    let latest = 40 * SECOND;
+    let mut core = Core::new(
+        Limits {
+            hellos: 3,
+            ..Limits::default()
+        },
+        Modes::default(),
+        &[],
+        now,
+    )?;
+    let first = signed_frame(1, now, earliest)?;
+    let second = signed_frame(2, now, tied)?;
+    let third = signed_frame(3, now, tied)?;
+    let peers = [first.peer(), second.peer(), third.peer()];
+    for frame in [first, second, third] {
+        assert!(core.accept(frame, now)?);
+    }
+    assert_eq!(core.next_expiry(), Some(earliest));
+    let revision = core.revision();
+    assert!(!core.accept(signed_frame(1, now, earliest)?, now)?);
+    assert!(matches!(
+        core.accept(signed_frame(4, now, earliest - 1)?, now),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(core.revision(), revision);
+    assert_eq!(core.next_expiry(), Some(earliest));
+
+    assert!(core.accept(signed_frame(1, now + 1, latest)?, now + 1)?);
+    assert_eq!(core.next_expiry(), Some(tied));
+    assert!(core.hellos(now + 1).map(HelloFrame::peer).eq(peers));
+    assert!(
+        core.hellos(now)
+            .map(HelloFrame::peer)
+            .eq(peers[1..].iter().copied())
+    );
+    assert!(core.remove(peers[1])?);
+    assert_eq!(core.next_expiry(), Some(tied));
+    assert!(!core.expire(tied - 1)?);
+    assert_eq!(core.revision(), revision + 2);
+    assert!(core.expire(tied)?);
+    assert_eq!(core.revision(), revision + 3);
+    assert_eq!(core.next_expiry(), Some(latest));
+    assert!(core.hellos(tied - 1).map(HelloFrame::peer).eq([peers[0]]));
+
+    assert!(core.accept(signed_frame(3, tied, u64::MAX)?, tied)?);
+    assert!(core.expire(latest)?);
+    assert_eq!(core.next_expiry(), Some(u64::MAX));
+    assert!(core.expire(u64::MAX)?);
+    assert_eq!(core.next_expiry(), None);
+    assert_eq!(core.hello_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn learned_append_keeps_configured_and_learned_rotation() -> Result<(), Error> {
+    let first = Uri::copy_from(b"https://first.invalid/")?;
+    let second = Uri::copy_from(b"https://second.invalid/")?;
+    let configured = [
+        first.clone(),
+        first.clone(),
+        second.clone(),
+        Uri::copy_from(b"https://third.invalid/")?,
+        Uri::copy_from(b"https://fourth.invalid/")?,
+    ];
+    let mut core = Core::new(
+        Limits {
+            urls: configured.len(),
+            learned: 1,
+            ..Limits::default()
+        },
+        Modes {
+            bootstrap: true,
+            learning: true,
+            ..Modes::default()
+        },
+        &configured,
+        0,
+    )?;
+    let uri = Uri::copy_from(b"https://learned.invalid/")?;
+    let origin = Advertiser {
+        source: 9,
+        peer: [0x2a; 32],
+    };
+    let deadline = 60 * SECOND;
+    assert!(core.advertise(uri.clone(), origin, true, 3 * SECOND)?);
+    assert!(core.learned().next().is_none());
+    let candidate = core.next(3 * SECOND, 0, deadline)?.ok_or(Error::NotReady)?;
+    assert_eq!(candidate.advertiser, Some(origin));
+    let success = DownloadOutcome {
+        complete: true,
+        verified: 2,
+        ..DownloadOutcome::default()
+    };
+    core.finish(&candidate.job, success, 4 * SECOND)?;
+    let learned = core.learned().next().ok_or(Error::NotReady)?;
+    assert_eq!(learned.uri.bytes(), uri.bytes());
+    assert_eq!(learned.hello_count, 2);
+    assert_eq!(learned.times_used, 1);
+
+    for (now, expected) in [(4, first), (5, uri), (7, second)] {
+        let fetch = core
+            .next(now * SECOND, 0, deadline)?
+            .ok_or(Error::NotReady)?;
+        assert_eq!(fetch.advertiser, None);
+        assert_eq!(fetch.uri.bytes(), expected.bytes());
+        core.finish(&fetch.job, success, now * SECOND)?;
+    }
     Ok(())
 }

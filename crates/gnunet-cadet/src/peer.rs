@@ -4,6 +4,7 @@
 //! Its external tunnel port must authenticate/decrypt before receive and retain
 //! each original immutable encryption/CORE attempt until explicit settlement.
 //! It performs no KX, ratchet, discovery, CORE IO or invented fragmentation.
+use crate::payload::Payload;
 use core::{cell::Cell, fmt, ptr};
 use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::cadet_peer::ChannelMessage;
@@ -360,7 +361,6 @@ enum SendState {
 struct SendRecord {
     serial: u64,
     mid: u32,
-    length: usize,
     state: SendState,
     exposed: bool,
     emissions: u32,
@@ -370,17 +370,27 @@ struct SendRecord {
     retry_at: MonoInstant,
     delay: u64,
 }
-/// One caller-provided fixed send buffer; data is copied before admission.
+/// One send slot with bounded storage for its original reliable payload.
 pub struct SendSlot<'bytes> {
-    bytes: &'bytes mut [u8],
+    bytes: Payload<'bytes>,
     record: Option<SendRecord>,
 }
 impl<'bytes> SendSlot<'bytes> {
     /// Wrap empty caller storage without allocation.
     #[must_use]
-    pub fn new(bytes: &'bytes mut [u8]) -> Self {
+    pub const fn new(bytes: &'bytes mut [u8]) -> Self {
         Self {
-            bytes,
+            bytes: Payload::borrowed(bytes),
+            record: None,
+        }
+    }
+
+    /// Allocate storage for an admitted payload and release it at retirement.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub const fn lazy(limit: usize) -> Self {
+        Self {
+            bytes: Payload::lazy(limit),
             record: None,
         }
     }
@@ -389,20 +399,29 @@ impl<'bytes> SendSlot<'bytes> {
 struct ReceiveRecord {
     serial: u64,
     mid: u32,
-    length: usize,
     delivered: bool,
 }
-/// One caller-provided fixed out-of-order/application delivery buffer.
+/// One bounded receive slot for out-of-order data or application delivery.
 pub struct ReceiveSlot<'bytes> {
-    bytes: &'bytes mut [u8],
+    bytes: Payload<'bytes>,
     record: Option<ReceiveRecord>,
 }
 impl<'bytes> ReceiveSlot<'bytes> {
     /// Wrap empty caller storage without allocation.
     #[must_use]
-    pub fn new(bytes: &'bytes mut [u8]) -> Self {
+    pub const fn new(bytes: &'bytes mut [u8]) -> Self {
         Self {
-            bytes,
+            bytes: Payload::borrowed(bytes),
+            record: None,
+        }
+    }
+
+    /// Allocate storage for an admitted payload and release it at retirement.
+    #[cfg(feature = "alloc")]
+    #[must_use]
+    pub const fn lazy(limit: usize) -> Self {
+        Self {
+            bytes: Payload::lazy(limit),
             record: None,
         }
     }
@@ -466,11 +485,11 @@ impl Buffers<'_, '_> {
             .sends
             .iter()
             .take(usize::from(limits.window))
-            .any(|s| s.bytes.len() < limits.payload_bytes)
+            .any(|s| s.bytes.limit() < limits.payload_bytes)
             || self
                 .receives
                 .iter()
-                .map(|s| s.bytes.len())
+                .map(|s| s.bytes.limit())
                 .max()
                 .unwrap_or(0)
                 < limits.payload_bytes
@@ -711,20 +730,20 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
     pub fn application_matches(&self, application: Application<'id>) -> bool {
         self.application_claimed && application.scope == self.scope
     }
-    /// Largest complete payload this actual fixed send storage can ever admit.
+    /// Largest complete payload this actual send storage can ever admit.
     #[must_use]
     pub fn send_capacity(&self) -> usize {
         self.sends
             .iter()
-            .map(|slot| slot.bytes.len())
+            .map(|slot| slot.bytes.limit())
             .max()
             .unwrap_or(0)
             .min(self.limits.payload_bytes)
     }
     /// Borrow the exact original admitted bytes; stale/foreign send tokens refuse.
     pub fn send_payload(&self, send: Send<'id>) -> Result<&[u8], Error> {
-        let record = self.send_record(send)?;
-        Ok(&self.sends[send.slot].bytes[..record.length])
+        self.send_record(send)?;
+        Ok(self.sends[send.slot].bytes.as_slice())
     }
     /// Original attempt that must finish or retire on its actual external owner.
     #[must_use]
@@ -801,6 +820,25 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
     /// Copy one complete APP_DATA payload before committing a send generation.
     /// No physical emission or peer acceptance is inferred by this admission.
     pub fn queue_send(&mut self, payload: &[u8], now: MonoInstant) -> Result<Send<'id>, Error> {
+        self.queue_with(payload.len(), now, |target| target.copy_from(payload))
+    }
+
+    pub(crate) fn queue_retained(
+        &mut self,
+        payload: &mut Payload<'_>,
+        now: MonoInstant,
+    ) -> Result<Send<'id>, Error> {
+        self.queue_with(payload.as_slice().len(), now, |target| {
+            payload.move_to(target)
+        })
+    }
+
+    fn queue_with(
+        &mut self,
+        length: usize,
+        now: MonoInstant,
+        retain: impl FnOnce(&mut Payload<'bytes>) -> Result<(), Error>,
+    ) -> Result<Send<'id>, Error> {
         self.time(now)?;
         if self.reopening {
             return Err(Error::WouldBlock);
@@ -811,20 +849,19 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         if self.available_send() == 0 {
             return Err(Error::WouldBlock);
         }
-        if payload.len() > self.limits.payload_bytes {
+        if length > self.limits.payload_bytes {
             return Err(Error::Capacity);
         }
         let slot = self
             .sends
             .iter()
-            .position(|slot| slot.record.is_none() && slot.bytes.len() >= payload.len())
+            .position(|slot| slot.record.is_none() && slot.bytes.limit() >= length)
             .ok_or(Error::Capacity)?;
         let serial = self.serial.checked_add(1).ok_or(Error::Overflow)?;
         let mid = self.next_send.wrapping_add(1);
         let record = SendRecord {
             serial,
             mid,
-            length: payload.len(),
             state: SendState::Outstanding,
             exposed: false,
             emissions: 0,
@@ -834,21 +871,21 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
             retry_at: now,
             delay: self.limits.retry_micros,
         };
-        self.sends[slot].bytes[..payload.len()].copy_from_slice(payload);
+        retain(&mut self.sends[slot].bytes)?;
         self.sends[slot].record = Some(record);
         self.application_used = true;
         self.serial = serial;
         self.next_send = mid;
         Ok(self.send_id(slot, record))
     }
-    /// Effective local receive-payload policy, capped by the largest fixed
-    /// receive buffer. A larger expected-base packet returns TooLarge, a
+    /// Effective local receive-payload policy, capped by the largest slot.
+    /// A larger expected-base packet returns TooLarge, a
     /// permanent local limit rather than retryable temporary buffer pressure.
     #[must_use]
     pub fn receive_capacity(&self) -> usize {
         self.receives
             .iter()
-            .map(|slot| slot.bytes.len())
+            .map(|slot| slot.bytes.limit())
             .max()
             .unwrap_or(0)
             .min(self.limits.payload_bytes)
@@ -885,13 +922,29 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
                 .filter(|record| !record.delivered && record.mid == self.next_receive)
                 .map(|record| Incoming {
                     received: self.receive_id(slot, record),
-                    payload: &buffer.bytes[..record.length],
+                    payload: buffer.bytes.as_slice(),
                 })
         })
     }
     /// Commit actual local application handoff only after any required copy.
     /// This advances channel ACK base; it does not imply application processing.
     pub fn deliver(&mut self, received: Received<'id>) -> Result<Delivery<'id>, Error> {
+        self.deliver_with(received, |_| Ok(()))
+    }
+
+    pub(crate) fn deliver_to(
+        &mut self,
+        received: Received<'id>,
+        destination: &mut Payload<'_>,
+    ) -> Result<Delivery<'id>, Error> {
+        self.deliver_with(received, |source| source.move_to(destination))
+    }
+
+    fn deliver_with(
+        &mut self,
+        received: Received<'id>,
+        handoff: impl FnOnce(&mut Payload<'bytes>) -> Result<(), Error>,
+    ) -> Result<Delivery<'id>, Error> {
         let record = *self.receive_record(received)?;
         if record.delivered || record.mid != self.next_receive {
             return Err(Error::StaleGeneration);
@@ -901,11 +954,10 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         }
         let serial = self.delivery_serial.checked_add(1).ok_or(Error::Overflow)?;
         let revision = self.ack_revision.checked_add(1).ok_or(Error::Overflow)?;
-        self.receives[received.slot]
-            .record
-            .as_mut()
-            .ok_or(Error::StaleGeneration)?
-            .delivered = true;
+        let entry = &mut self.receives[received.slot];
+        let record = entry.record.as_mut().ok_or(Error::StaleGeneration)?;
+        handoff(&mut entry.bytes)?;
+        record.delivered = true;
         self.application_used = true;
         self.next_receive = self.next_receive.wrapping_add(1);
         self.ack_revision = revision;
@@ -920,8 +972,8 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         if self.delivery != Some(delivery) || self.phase != Phase::Ready {
             return Err(Error::StaleGeneration);
         }
-        let record = *self.receive_record(delivery.received)?;
-        self.receives[delivery.received.slot].bytes[..record.length].fill(0);
+        self.receive_record(delivery.received)?;
+        self.receives[delivery.received.slot].bytes.clear();
         self.receives[delivery.received.slot].record = None;
         self.delivery = None;
         Ok(())
@@ -1055,7 +1107,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
                     self.receives
                         .iter()
                         .enumerate()
-                        .max_by_key(|(_, slot)| slot.bytes.len())
+                        .max_by_key(|(_, slot)| slot.bytes.limit())
                         .map(|(index, _)| index)
                 } else {
                     None
@@ -1063,7 +1115,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
                 let available = self.receives.iter().enumerate().position(|(index, slot)| {
                     Some(index) != reserved
                         && slot.record.is_none()
-                        && slot.bytes.len() >= payload.len()
+                        && slot.bytes.limit() >= payload.len()
                 });
                 let Some(slot) = available else {
                     if mid != self.next_receive {
@@ -1084,10 +1136,9 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
                 let record = ReceiveRecord {
                     serial,
                     mid,
-                    length: payload.len(),
                     delivered: false,
                 };
-                self.receives[slot].bytes[..payload.len()].copy_from_slice(payload);
+                self.receives[slot].bytes.copy_from(payload)?;
                 self.receives[slot].record = Some(record);
                 self.serial = serial;
                 self.ack_revision = revision;
@@ -1200,7 +1251,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
                 ChannelMessage::Data {
                     mid: record.mid,
                     channel: self.scope.channel,
-                    payload: &self.sends[slot].bytes[..record.length],
+                    payload: self.sends[slot].bytes.as_slice(),
                 },
             )
         } else {
@@ -1363,7 +1414,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         Ok(Completion {
             send,
             outcome,
-            payload: &self.sends[send.slot].bytes[..record.length],
+            payload: self.sends[send.slot].bytes.as_slice(),
             latency,
         })
     }
@@ -1387,7 +1438,7 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         {
             return Err(Error::WouldBlock);
         }
-        self.sends[send.slot].bytes[..record.length].fill(0);
+        self.sends[send.slot].bytes.clear();
         self.sends[send.slot].record = None;
         Ok(())
     }
@@ -1399,8 +1450,8 @@ impl<'id, 'slots, 'bytes> ChannelOwner<'id, 'slots, 'bytes> {
         self.ack_finished = self.ack_revision;
         self.delivery = None;
         for slot in self.receives.iter_mut() {
-            if let Some(record) = slot.record.take() {
-                slot.bytes[..record.length].fill(0);
+            if slot.record.take().is_some() {
+                slot.bytes.clear();
             }
         }
         for slot in self.sends.iter_mut() {
@@ -1494,13 +1545,13 @@ mod tests;
 impl Drop for ChannelOwner<'_, '_, '_> {
     fn drop(&mut self) {
         for slot in self.sends.iter_mut() {
-            if let Some(record) = slot.record.take() {
-                slot.bytes[..record.length].fill(0);
+            if slot.record.take().is_some() {
+                slot.bytes.clear();
             }
         }
         for slot in self.receives.iter_mut() {
-            if let Some(record) = slot.record.take() {
-                slot.bytes[..record.length].fill(0);
+            if slot.record.take().is_some() {
+                slot.bytes.clear();
             }
         }
     }

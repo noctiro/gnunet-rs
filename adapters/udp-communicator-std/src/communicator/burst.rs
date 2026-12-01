@@ -102,19 +102,11 @@ impl<'id> Communicator<'id> {
         {
             return Err(Error::InvalidInput.into());
         }
-        let slots = self
-            .defaults
-            .checked_add(self.configuration.endpoints)
-            .ok_or(Error::Overflow)?;
-        self.sockets
-            .try_reserve_exact(slots - self.sockets.len())
-            .map_err(|_| Error::Capacity)?;
-        self.completions
-            .try_reserve_exact(slots - self.completions.len())
-            .map_err(|_| Error::Capacity)?;
+        let scans = super::sockets::Scans::new(self.configuration.endpoints)?;
         let frame = frozen(16, |out| transport::register(true, out))?;
         // Same original registration envelope/sequence, still wholly unexposed.
         self.effects.front_mut().ok_or(Error::Stale)?.frame = frame;
+        self.sockets.enable_scans(scans);
         self.burst = Some(Port {
             instance,
             clock,
@@ -179,13 +171,12 @@ impl<'id> Communicator<'id> {
             if peer == self.configuration.local || rtt == u64::MAX {
                 return Err(Error::InvalidInput.into());
             }
-            let default = self
-                .sockets
+            let defaults = self.sockets.defaults();
+            let default = defaults
                 .iter()
-                .take(self.defaults)
                 .position(|socket| socket.local_address().is_ipv4() == ip.is_ipv4())
                 .ok_or(Error::Unsupported)?;
-            let remote = SocketAddr::new(ip, self.sockets[default].local_address().port());
+            let remote = SocketAddr::new(ip, defaults[default].local_address().port());
             let serial = port.serial.checked_add(1).ok_or(Error::Overflow)?;
             let command = Command {
                 serial,
@@ -252,13 +243,18 @@ impl<'id> Communicator<'id> {
             until,
             hard: command.hard,
         };
+        let default = self
+            .sockets
+            .defaults()
+            .get(command.default)
+            .ok_or(Error::Stale)?;
         let result = Burst::start_ready_with_socket_policy(
             port.instance,
-            self.sockets[command.default].shared()?,
+            default.shared()?,
             parameters,
             port.policy.scan,
             port.clock.clone(),
-            self.sockets[command.default].socket_policy().clone(),
+            default.socket_policy().clone(),
         );
         match result {
             Ok(owner) => {
@@ -314,12 +310,17 @@ impl<'id> Communicator<'id> {
         if owner.report().datagrams_written == 0 {
             return Ok(Probe::Pending);
         }
+        let socket = self
+            .sockets
+            .defaults_mut()
+            .get_mut(socket)
+            .ok_or(Error::Stale)?;
         let id = owner.default_socket();
         let selected = owner
-            .on_datagram(id, receipt.address(), self.sockets[socket].bytes(receipt)?)
+            .on_datagram(id, receipt.address(), socket.bytes(receipt)?)
             .map_err(super::Failure::BurstStart)?;
         if selected == native::Disposition::Selected {
-            self.sockets[socket].consume(receipt)?;
+            socket.consume(receipt)?;
             Ok(Probe::Selected)
         } else {
             Ok(Probe::Unrelated)

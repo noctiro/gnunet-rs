@@ -7,7 +7,7 @@ use gnunet_service_runtime::{
     service::{ServiceOptions, ShutdownMode},
     service_options,
 };
-use gnunet_statistics::ResourceLimits;
+use gnunet_statistics::{ResourceLimits, Set};
 use gnunet_statistics_store::Limits as StoreLimits;
 use std::{
     path::{Path, PathBuf},
@@ -62,14 +62,18 @@ fn yes(c: &Configuration, key: &[u8]) -> Result<bool, Failure> {
         .unwrap_or(false))
 }
 pub(crate) struct Settings {
-    pub(crate) database: Option<PathBuf>,
+    pub(crate) database: Option<Database>,
     pub(crate) core: ResourceLimits,
     pub(crate) host: HostLimits,
-    pub(crate) store: StoreLimits,
     pub(crate) options: ServiceOptions,
     pub(crate) access: UnixAccess,
     pub(crate) shutdown_grace: Duration,
 }
+pub(crate) struct Database {
+    pub(crate) path: PathBuf,
+    pub(crate) limits: StoreLimits,
+}
+
 impl Settings {
     pub(crate) fn read(c: &Configuration) -> Result<Self, Failure> {
         let rows = usize::try_from(number(c, b"MAX_ROWS", 65536)?)?;
@@ -77,8 +81,10 @@ impl Settings {
         let watches = usize::try_from(number(c, b"MAX_WATCHES", 65536)?)?;
         let events = usize::try_from(number(c, b"MAX_EVENTS", 262144)?)?;
         let retained = size(c, b"MAX_RETAINED_BYTES", 64 * 1024 * 1024)?;
-        let frame = usize::try_from(size(c, b"MAX_FRAME_BYTES", 65535)?)?;
-        let names_default = u64::try_from(frame.saturating_sub(16).min(65519))?;
+        let max_frame = usize::from(u16::MAX);
+        let frame = usize::try_from(size(c, b"MAX_FRAME_BYTES", u64::from(u16::MAX))?)?;
+        let max_names = frame.min(max_frame).saturating_sub(Set::FIXED_SIZE);
+        let names_default = u64::try_from(max_names)?;
         let names = usize::try_from(size(c, b"MAX_NAME_BYTES", names_default)?)?;
         let pending = usize::try_from(size(c, b"MAX_PENDING_BYTES", 1024 * 1024)?)?;
         let file = size(c, b"MAX_DATABASE_BYTES", 16 * 1024 * 1024)?;
@@ -91,9 +97,9 @@ impl Settings {
             || !(1..=1_048_576).contains(&events)
             || retained == 0
             || retained > 4_294_967_296
-            || !(18..=65535).contains(&frame)
+            || !(Set::FIXED_SIZE + 2..=max_frame).contains(&frame)
             || names < 2
-            || names > frame.saturating_sub(16)
+            || names > max_names
             || pending < frame
             || pending > 16 * 1024 * 1024
             || file == 0
@@ -124,7 +130,17 @@ impl Settings {
             },
             database: c
                 .get(b"statistics", b"DATABASE")
-                .map(|_| c.get_filename(b"statistics", b"DATABASE", &ProcessEnvironment))
+                .map(|_| {
+                    c.get_filename(b"statistics", b"DATABASE", &ProcessEnvironment)
+                        .map(|path| Database {
+                            path,
+                            limits: StoreLimits {
+                                max_file_bytes: file,
+                                max_records: records,
+                                max_frame_bytes: frame,
+                            },
+                        })
+                })
                 .transpose()?,
             host: HostLimits {
                 max_connections: clients,
@@ -135,11 +151,6 @@ impl Settings {
                 } else {
                     Duration::from_micros(idle)
                 },
-            },
-            store: StoreLimits {
-                max_file_bytes: file,
-                max_records: records,
-                max_frame_bytes: 65535,
             },
             options: service_options(c, b"statistics", ShutdownMode::Soft)?,
             access: UnixAccess {

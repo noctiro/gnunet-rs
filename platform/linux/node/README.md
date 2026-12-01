@@ -30,8 +30,9 @@ numeric DNS upstream options.
 
 `systemctl start` waits for the node's readiness barrier. For shutdown use
 `sudo systemctl stop gnunet-node.service`. The manager sends SIGTERM and allows
-the node up to 30 seconds to retire. Use the journal for service transitions
-and process diagnostics. Increase the corresponding unit timeout if you
-increase the node's startup or drain budget.
+the node up to 30 seconds to retire. The journal includes service transitions,
+the node's `READY` and `STOPPED` messages, and process diagnostics. Increase
+the corresponding unit timeout if you increase the node's startup or drain
+budget.
 [systemd service lifecycle](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html) ·
 [systemd directory ownership](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)

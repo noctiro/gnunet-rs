@@ -243,30 +243,9 @@ impl Session {
         label: &[u8],
         records: &[RecordData<'_>],
     ) -> Result<()> {
-        if records.len() > self.limits.records {
-            return Err("NAMESTORE record count exceeds the configured bound".into());
-        }
-        let length = gnsrecord::serialized_len(records)?;
-        if length > self.limits.frame_bytes {
-            return Err("NAMESTORE record set exceeds one official store frame".into());
-        }
-        let mut data = storage(length)?;
-        gnsrecord::serialize(records, &mut data)?;
-        let set = [ipc::StoreSet {
-            label: ipc::CString::new(label)?,
-            records: ipc::Records::new(&data, u16::try_from(records.len())?)?,
-            reserved: 0,
-        }];
-        let length = ipc::encoded_sets_len(&set)?;
-        if length + ipc::STORE_PREFIX + crate::namestore::KEY_BYTES > self.limits.frame_bytes {
-            return Err(
-                "NAMESTORE record set and request headers exceed one official store frame".into(),
-            );
-        }
-        let mut encoded = storage(length)?;
-        ipc::encode_sets(&set, &mut encoded)?;
-        self.store_sets(client, key, ipc::RecordSets::new(&encoded, 1)?)
-            .await
+        self.control.gate().await?;
+        let operation = client.store_records(key, label, records, true, self.until)?;
+        self.store_reply(client, operation).await
     }
 
     async fn store_sets(
@@ -277,6 +256,14 @@ impl Session {
     ) -> Result<()> {
         self.control.gate().await?;
         let operation = client.store(key, sets, true, self.until)?;
+        self.store_reply(client, operation).await
+    }
+
+    async fn store_reply<'id>(
+        &mut self,
+        client: &mut Client<'id>,
+        operation: Ticket<'id>,
+    ) -> Result<()> {
         match self.reply(client, operation).await?.view()? {
             ipc::Response::Generic { code: 0, .. } => Ok(()),
             ipc::Response::Generic { code, .. } => {

@@ -12,24 +12,22 @@ use gnunet_client_host::{
     ConnectGuard, ConnectionAttempt, Endpoint,
     resolution::{PortError, ResolutionTimer},
 };
+use gnunet_hello::{AddressSet, Scratch, Workspace};
 use gnunet_pils::{
     ActiveIdentity, HelloLimits, MasterKey, Profile,
     client::{
-        Epoch, HeapClient as Core, Identity, Inbound, Instance, KeyTarget, LocalKeyStatus,
-        LossReport, OperationId, Outbound, TransmitId, Written,
+        Announcement, Epoch, Identity, Inbound, Instance, KeyTarget, LocalKeyStatus, LossReport,
+        OperationId, Outbound, SharedClient as Core, Written,
     },
 };
 /// Canonical clock and subscription types for caller-defined process ports.
 pub use gnunet_service_runtime::clock;
 use gnunet_service_runtime::{
     clock::{ClockSample, ClockSubscription, RuntimeClock},
-    framing::{
-        Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep,
-        WriteProgress,
-    },
+    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep, WriteProgress},
 };
 use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::AbsoluteTime;
+use gnunet_wire::official::{AbsoluteTime, pils::feed_request_len};
 use std::{
     future::{Future, poll_fn},
     io,
@@ -111,7 +109,7 @@ pub enum Progress<'a, const O: usize = 32> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Origin<'a> {
     epoch: Epoch<'a>,
-    transmit: TransmitId<'a>,
+    operation: OperationId<'a>,
 }
 /// Movable, caller-driven native PILS owner. O bounds only small operation
 /// metadata; variable requests and public announcement use optional heap backing.
@@ -136,7 +134,7 @@ pub struct Client<'a, const O: usize = 32> {
     port_error: Option<PortError>,
     wait: Option<Pin<Box<Sleep>>>,
     output: Option<Outbound<'a>>,
-    scratch: Vec<u8>,
+    hello: Workspace,
     read_first: bool,
     connect_guard: Option<ConnectGuard>,
     closed: bool,
@@ -148,13 +146,6 @@ fn clock_error(error: ProtocolError) -> Error {
         io::ErrorKind::Other
     };
     Error::Io(PortError::mark(io::Error::new(kind, error)))
-}
-fn bytes(len: usize) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(len)
-        .map_err(|_| ProtocolError::Capacity)?;
-    out.resize(len, 0);
-    Ok(out)
 }
 impl<'a, const O: usize> Client<'a, O> {
     /// Reserve one independent canonical-clock listener without starting I/O.
@@ -197,7 +188,6 @@ impl<'a, const O: usize> Client<'a, O> {
         }
         let clock = source.clock();
         let subscription = clock.subscribe().map_err(clock_error)?;
-        let scratch = bytes(hello.maximum_address_bytes)?;
         let core = Core::new(instance, profile, hello)?;
         Ok(Self {
             connecting: None,
@@ -217,7 +207,7 @@ impl<'a, const O: usize> Client<'a, O> {
             port_error: None,
             wait: None,
             output: None,
-            scratch,
+            hello: Workspace::default(),
             read_first: true,
             connect_guard,
             closed: false,
@@ -243,10 +233,12 @@ impl<'a, const O: usize> Client<'a, O> {
         self.core.hello_limits()
     }
     /// Current owned buffer capacities plus an explicit allowance for all
-    /// configured pending request frames and future RX/TX/announcement frames.
+    /// configured pending request frames, RX/TX/announcement frames and HELLO
+    /// normalization. Normalization storage is allocated only as needed.
     /// This fixed-endpoint handoff reservation includes shared selector storage
-    /// once; fixed Client layout, clock/Resolver/native allocations and RSS are
-    /// separate. A nonfixed selector cannot claim this fixed-profile bound.
+    /// once. The core and queue each charge a shared request's byte capacity.
+    /// Fixed layout, reference counts, clock/Resolver/native allocations and RSS
+    /// are separate. A nonfixed selector cannot claim this bound.
     pub fn storage_reservation_bytes(&self) -> Result<usize, Error> {
         let source = self
             .source
@@ -256,10 +248,15 @@ impl<'a, const O: usize> Client<'a, O> {
             .framed
             .as_ref()
             .map_or(Ok(0), Framed::retained_storage_bytes)?;
+        let normalizing = self
+            .core
+            .hello_limits()
+            .maximum_address_bytes
+            .max(self.hello.retained_bytes());
         let current = self
             .core
             .retained_storage_bytes()?
-            .checked_add(self.scratch.capacity())
+            .checked_add(normalizing)
             .and_then(|n| n.checked_add(framed))
             .and_then(|n| n.checked_add(source))
             .ok_or(ProtocolError::Overflow)?;
@@ -278,10 +275,10 @@ impl<'a, const O: usize> Client<'a, O> {
     pub fn identity(&self) -> Option<Identity<'a>> {
         self.core.identity()
     }
-    /// Exact latest public announcement only while that MQ remains current.
+    /// Borrow the exact verified announcement only while its original MQ remains current.
     #[must_use]
-    pub fn announcement(&self) -> Option<&[u8]> {
-        self.core.identity().map(|_| self.core.last_announcement())
+    pub fn announcement(&self) -> Option<Announcement<'_, 'a>> {
+        self.core.announcement()
     }
     /// Original shared process clock. Duplicates only the Arc; creates no
     /// subscription, network operation, key access or implicit clock domain.
@@ -299,7 +296,7 @@ impl<'a, const O: usize> Client<'a, O> {
     pub fn pending(&self) -> usize {
         self.core.pending()
     }
-    /// No tracked local logical operation or copied output lease remains. This
+    /// No tracked local logical operation or admitted output lease remains. This
     /// is neither remote quiescence nor an acknowledgment of earlier requests.
     #[must_use]
     pub fn is_idle(&self) -> bool {
@@ -368,27 +365,20 @@ impl<'a, const O: usize> Client<'a, O> {
     }
     /// One connected-MQ unsigned address feed. No desired-state persistence or
     /// remote ACK is inferred; caller must explicitly re-feed after reconnect.
-    pub fn feed_addresses(
-        &mut self,
-        builder: &gnunet_hello::HelloBuilder<'_>,
-    ) -> Result<OperationId<'a>, Error> {
+    pub fn feed_addresses(&mut self, addresses: AddressSet<'_>) -> Result<OperationId<'a>, Error> {
         self.capacity()?;
         let epoch = self.core.epoch().ok_or(ProtocolError::NotReady)?;
-        let length = builder.block_len()?;
-        if length.checked_add(8).ok_or(ProtocolError::Overflow)? > self.limits.frame_bytes {
+        if feed_request_len(addresses.block_len()?)? > self.limits.frame_bytes {
             return Err(ProtocolError::TooLarge.into());
         }
         let now = self.clock.sample().map_err(clock_error)?.now;
-        let mut scratch = bytes(length)?;
-        Ok(self
-            .core
-            .feed_addresses(epoch, builder, now, &mut scratch)?)
+        Ok(self.core.feed_addresses(epoch, addresses, now)?)
     }
-    /// Suppress only the original logical operation; copied/partial bytes drain.
+    /// Suppress only the original logical operation; admitted output drains.
     pub fn cancel(&mut self, operation: OperationId<'a>) -> Result<(), Error> {
         Ok(self.core.cancel(operation)?)
     }
-    /// Original-operation quiescence includes the native copied-frame cursor.
+    /// Original-operation quiescence includes the native output cursor.
     /// A logical cancellation may still require the original frame to drain or
     /// its physical MQ to retire. This says nothing about remote side effects.
     pub fn operation_quiescent(&self, operation: OperationId<'a>) -> Result<bool, Error> {
@@ -403,6 +393,7 @@ impl<'a, const O: usize> Client<'a, O> {
         if let Some(mut framed) = self.framed.take() {
             framed.retire();
         }
+        self.hello = Workspace::default();
         self.output = None;
         self.endpoint = None;
         self.socket_round = 0;
@@ -521,24 +512,12 @@ impl<'a, const O: usize> Client<'a, O> {
         if self.output.is_some() {
             return Ok(());
         }
-        let Some(length) = self.core.next_request_len(epoch)? else {
-            return Ok(());
-        };
         let framed = self.framed.as_mut().ok_or(ProtocolError::NotReady)?;
-        framed.reserve(length, Class::Ordinary)?;
-        let mut body = bytes(length)?;
-        let outbound = self
-            .core
-            .next_request(epoch, &mut body)?
-            .ok_or(ProtocolError::NotReady)?;
-        let origin = Origin {
-            epoch,
-            transmit: outbound.transmit,
-        };
-        framed
-            .enqueue_owned(OwnedFrame::new(body), origin, Class::Ordinary)
-            .map_err(|rejected| rejected.reason)?;
-        self.output = Some(outbound);
+        self.output = self.core.admit_next_shared(epoch, |operation, frame| {
+            framed
+                .enqueue_frame(frame.into(), Origin { epoch, operation }, Class::Ordinary)
+                .map_err(|rejected| rejected.reason)
+        })?;
         Ok(())
     }
     fn dispatch_frame(&mut self, epoch: Epoch<'a>) -> Result<Progress<'a, O>, Error> {
@@ -547,7 +526,9 @@ impl<'a, const O: usize> Client<'a, O> {
         let now = self.clock.sample().map_err(clock_error)?.now;
         let framed = self.framed.as_mut().ok_or(ProtocolError::NotReady)?;
         let frame = framed.frame_mut().ok_or(ProtocolError::NotReady)?;
-        let result = self.core.receive(epoch, frame, &mut self.scratch, now);
+        let result =
+            self.core
+                .receive_with_scratch(epoch, frame, Scratch::Growable(&mut self.hello), now);
         let released = framed.release_frame();
         if !released {
             return Err(ProtocolError::NotReady.into());
@@ -584,14 +565,14 @@ impl<'a, const O: usize> Client<'a, O> {
                 if origin
                     != (Origin {
                         epoch,
-                        transmit: original.transmit,
+                        operation: original.operation,
                     })
                 {
                     return Poll::Ready(self.retire(LossCause::Protocol(ProtocolError::Stale)));
                 }
                 self.read_first = true;
                 if complete {
-                    let written = self.core.written(epoch, origin.transmit)?;
+                    let written = self.core.written(epoch, original.transmit)?;
                     self.output = None;
                     Poll::Ready(Ok(Progress::Written(written)))
                 } else {

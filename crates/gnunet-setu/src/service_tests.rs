@@ -44,17 +44,22 @@ fn incoming(service: &mut Service) -> Result<(Client, Client, Operation, u32), E
             data: b"original",
         }),
     )?;
+    let context = [0, 4, 0, 99];
     let first = peer(
         Peer::Operation {
             count: 17,
             app: [4; 64],
-            context: None,
+            context: Some(&context),
         },
         service.abi,
     )?;
     let operation = service.incoming(&listener, [5; 32], &first, 1, 100)?;
     let notice = service.next_incoming()?.ok_or(Error::NotReady)?;
     check(notice.operation == operation)?;
+    check(
+        matches!(notice.response(), Response::Incoming { context: Some(actual), .. } if actual == context),
+    )?;
+    check(service.next_incoming()?.is_none())?;
     Ok((listener, client, operation, notice.incoming))
 }
 fn close_sources(service: &mut Service, listener: &Client, client: &Client) -> Result<(), Error> {
@@ -64,6 +69,59 @@ fn close_sources(service: &mut Service, listener: &Client, client: &Client) -> R
         matches!(service.next_effect(), Some(Effect::Unlisten { client: original, .. }) if original == *listener),
     )?;
     service.listener_closed(listener)?;
+    check(service.is_quiescent())
+}
+
+#[test]
+fn reused_slots_reject_original_handles_and_keep_effect_order() -> Result<(), Error> {
+    let limits = Limits {
+        clients: 2,
+        operations: 2,
+        ..Limits::default()
+    };
+    let mut service = Service::new(limits, Abi::native())?;
+    let old_client = service.connect()?;
+    let client = service.connect()?;
+    let mut foreign = Service::new(limits, Abi::native())?;
+    let foreign_client = foreign.connect()?;
+    foreign.create(&foreign_client)?;
+    check(service.create(&foreign_client) == Err(Error::Stale))?;
+    service.client_closed(&old_client)?;
+    let new_client = service.connect()?;
+    check(service.client_closed(&old_client) == Err(Error::Stale))?;
+    service.create(&new_client)?;
+    service.create(&client)?;
+    let open = |service: &mut Service, client: &Client, request| {
+        service.evaluate(
+            client,
+            request,
+            [5; 32],
+            [4; 64],
+            Options::default(),
+            None,
+            1,
+            100,
+        )
+    };
+    let old = open(&mut service, &client, 1)?;
+    let other = open(&mut service, &client, 2)?;
+    let foreign_op = open(&mut foreign, &foreign_client, 1)?;
+    check(service.cancel(&foreign_op) == Err(Error::Stale))?;
+    service.cancel(&old)?;
+    let replacement = open(&mut service, &client, 3)?;
+    check(service.cancel(&old) == Err(Error::Stale))?;
+    for expected in [replacement.clone(), other.clone()] {
+        check(
+            matches!(service.next_effect(), Some(Effect::Open { operation, .. }) if operation == expected),
+        )?;
+        service.connect_failed(&expected, Error::Io)?;
+    }
+    for expected in [replacement, other] {
+        let result = service.next_result().ok_or(Error::NotReady)?;
+        check(result.operation == expected && result.result.status == Status::Failure)?;
+    }
+    service.client_closed(&new_client)?;
+    service.client_closed(&client)?;
     check(service.is_quiescent())
 }
 
@@ -104,16 +162,17 @@ fn conflicting_force_options_preserve_request_and_original_incoming_admission() 
             ) == Err(Error::InvalidInput),
         )?;
     }
-    check(service.next_operation == before && service.operations.iter().flatten().count() == 1)?;
-    let entry = service.operations[service.op_index(&operation)?]
-        .as_ref()
+    check(service.next_operation == before && service.operations.len() == 1)?;
+    let entry = service
+        .operations
+        .get(service.op_slot(&operation)?)
         .ok_or(Error::Stale)?;
     check(entry.client == listener && entry.request == 0 && entry.expires == 100)?;
     check(matches!(
         entry.state,
         State::Incoming {
             count: 17,
-            reported: true,
+            notice: IncomingNotice::Taken,
             ..
         }
     ))?;
@@ -134,7 +193,7 @@ fn conflicting_force_options_preserve_request_and_original_incoming_admission() 
         matches!(service.next_effect(), Some(Effect::Close { operation: original }) if original == operation),
     )?;
     service.retired(&operation)?;
-    check(service.next_result().is_none() && service.op_index(&operation) == Err(Error::Stale))?;
+    check(service.next_result().is_none() && service.op_slot(&operation) == Err(Error::Stale))?;
     close_sources(&mut service, &listener, &client)?;
 
     // Actual empty-set wire exchange must obey the same local forced-delta
@@ -146,7 +205,7 @@ fn conflicting_force_options_preserve_request_and_original_incoming_admission() 
         ..Options::default()
     };
     let mut left = Union::initiate(
-        empty.snapshot()?,
+        empty.snapshot(),
         options,
         union::Limits::default(),
         [4; 64],
@@ -159,7 +218,7 @@ fn conflicting_force_options_preserve_request_and_original_incoming_admission() 
     };
     check(count == 0)?;
     left.sent(&token)?;
-    let mut right = Union::accept(empty.snapshot()?, options, union::Limits::default(), count)?;
+    let mut right = Union::accept(empty.snapshot(), options, union::Limits::default(), count)?;
     let mut codec = Zlib::new();
     let mut saw_ibf = false;
     for _ in 0..256 {
@@ -273,8 +332,8 @@ fn forced_peer_mode_conflicts_preserve_leased_strata_and_cancel_original_scope()
         };
         let bytes = peer(incompatible, service.abi)?;
         check(service.receive(&operation, &bytes, &mut Zlib::new()) == Err(Error::Unsupported))?;
-        let index = service.op_index(&operation)?;
-        let entry = service.operations[index].as_mut().ok_or(Error::Stale)?;
+        let slot = service.op_slot(&operation)?;
+        let entry = service.operations.get_mut(slot).ok_or(Error::Stale)?;
         check(entry.expires == 100 && entry.request == 23)?;
         let State::Running(union) = &mut entry.state else {
             return Err(Error::Conflict);
@@ -289,9 +348,7 @@ fn forced_peer_mode_conflicts_preserve_leased_strata_and_cancel_original_scope()
         )?;
         service.sent(&operation, &transmission)?;
         service.retired(&operation)?;
-        check(
-            service.next_result().is_none() && service.op_index(&operation) == Err(Error::Stale),
-        )?;
+        check(service.next_result().is_none() && service.op_slot(&operation) == Err(Error::Stale))?;
         close_sources(&mut service, &listener, &client)?;
     }
     Ok(())

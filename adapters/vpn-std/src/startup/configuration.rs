@@ -89,7 +89,7 @@ pub struct ServiceSettings {
     pub(super) small_bytes: usize,
     pub(super) large_count: usize,
     pub(super) large_bytes: usize,
-    backing_bytes: usize,
+    packet_backing_limit: usize,
     /// Effective pure VPN limits and device plan.
     pub core: core::Limits,
     /// Native local VPN IPC bounds.
@@ -180,7 +180,7 @@ impl ServiceSettings {
         let small_bytes = size(c, b"PACKET_SLOT_BYTES", 2048)?;
         let large_count = n(c, LOCAL, b"LARGE_PACKET_SLOTS", 4)?;
         let large_bytes = size(c, b"LARGE_PACKET_BYTES", 65575)?;
-        let backing_bytes = small_count
+        let packet_backing_limit = small_count
             .checked_mul(small_bytes)
             .and_then(|n| {
                 large_count
@@ -207,7 +207,7 @@ impl ServiceSettings {
             || small_bytes > 65575
             || large_bytes < minimum
             || large_bytes > 65575
-            || backing_bytes > 64 * 1024 * 1024
+            || packet_backing_limit > 64 * 1024 * 1024
         {
             return Err("invalid bounded VPN pool sizes (shared payload ceiling64MiB)".into());
         }
@@ -304,7 +304,7 @@ impl ServiceSettings {
             small_bytes,
             large_count,
             large_bytes,
-            backing_bytes,
+            packet_backing_limit,
             core,
             native,
             cadet,
@@ -318,15 +318,15 @@ impl ServiceSettings {
         })
     }
 
-    /// Reserve fixed raw packet backing and original VPN/CADET slot pools.
+    /// Reserve VPN and CADET slots. IPC requests and packet bodies grow on demand.
     pub fn allocate(&self) -> Result<Pools, std::collections::TryReserveError> {
         Pools::new(self)
     }
 
-    /// Total reserved raw packet backing in bytes.
+    /// Sum of the configured packet slot byte limits.
     #[must_use]
-    pub const fn backing_bytes(&self) -> usize {
-        self.backing_bytes
+    pub const fn packet_backing_limit(&self) -> usize {
+        self.packet_backing_limit
     }
 }
 

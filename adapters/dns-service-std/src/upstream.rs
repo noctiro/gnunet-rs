@@ -1,9 +1,7 @@
 //! One DNSSTUB interface over standard sockets or original provider connections.
 use crate::{UPSTREAM_SOCKETS, core};
-use gnunet_dnsstub_host::{
-    Admission, HostError, RequestId, ServerId, SocketId, Stopped, UnverifiedDatagram,
-};
 pub use gnunet_dnsstub_host::{Discard, Flow, Progress};
+use gnunet_dnsstub_host::{HostError, RequestId, ServerId, SocketId, Stopped, UnverifiedDatagram};
 use gnunet_types::Error;
 use std::{
     io,
@@ -131,41 +129,43 @@ pub enum Event<'a> {
         error: io::Error,
     },
 }
-impl<'a> From<gnunet_dnsstub_host::Event<'a>> for Event<'a> {
-    fn from(event: gnunet_dnsstub_host::Event<'a>) -> Self {
-        use gnunet_dnsstub_host::Event as StandardEvent;
-        match event {
-            StandardEvent::SocketOpened { socket, result } => Self::SocketOpened {
-                socket,
-                result: result.map(|_| ()),
-            },
-            StandardEvent::Sent {
-                request,
-                socket,
-                destination,
-                result,
-            } => Self::Sent {
-                request,
-                socket,
-                destination,
-                result,
-            },
-            StandardEvent::Datagram(data) => Self::Datagram(data),
-            StandardEvent::Discarded {
-                socket,
-                source,
-                reason,
-            } => Self::Discarded {
-                socket,
-                source,
-                reason,
-            },
-            StandardEvent::ReceiveRejected { socket, error } => {
-                Self::ReceiveRejected { socket, error }
-            }
-            StandardEvent::ReceiveFailed { socket, error } => Self::ReceiveFailed { socket, error },
+fn with_standard_event(
+    event: gnunet_dnsstub_host::Event<'_>,
+    callback: impl FnOnce(Event<'_>) -> Flow,
+) -> Flow {
+    use gnunet_dnsstub_host::Event as StandardEvent;
+    let event = match event {
+        StandardEvent::SocketOpened { socket, result } => Event::SocketOpened {
+            socket,
+            result: result.map(|_| ()),
+        },
+        StandardEvent::Sent {
+            request,
+            socket,
+            destination,
+            result,
+        } => Event::Sent {
+            request,
+            socket,
+            destination,
+            result,
+        },
+        StandardEvent::Datagram(data) => return callback(Event::Datagram(data.as_unverified())),
+        StandardEvent::Discarded {
+            socket,
+            source,
+            reason,
+        } => Event::Discarded {
+            socket,
+            source,
+            reason,
+        },
+        StandardEvent::ReceiveRejected { socket, error } => {
+            Event::ReceiveRejected { socket, error }
         }
-    }
+        StandardEvent::ReceiveFailed { socket, error } => Event::ReceiveFailed { socket, error },
+    };
+    callback(event)
 }
 /// Original upstream shutdown observations, independently from interception source.
 #[derive(Debug, Default)]
@@ -292,15 +292,22 @@ impl Upstream {
             Backend::Provider(owner) => owner.is_stopped(),
         }
     }
-    /// Admit a query without network I/O using unbiased operating-system entropy.
+    /// Admit a query into an empty slot without network I/O or replacement.
     /// # Errors
-    /// Preserves query, clock, capacity and entropy failures before admission.
-    #[must_use = "Inspect evicted to retire the original replaced resolver callback."]
-    pub fn resolve(&mut self, bytes: &[u8]) -> Result<Admission, HostError> {
+    /// Preserves a temporary capacity wait or another refusal before admission.
+    pub fn resolve_vacant(&mut self, bytes: &[u8]) -> Result<RequestId, HostError> {
         match &mut self.backend {
-            Backend::Standard(owner) => owner.resolve(bytes),
+            Backend::Standard(owner) => owner.resolve_vacant(bytes),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            Backend::Provider(owner) => owner.resolve(bytes),
+            Backend::Provider(owner) => owner.resolve_vacant(bytes),
+        }
+    }
+    /// Whether a live request must retire before admission can progress.
+    pub(crate) fn vacant_admission_blocked(&self) -> bool {
+        match &self.backend {
+            Backend::Standard(owner) => owner.vacant_admission_blocked(),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            Backend::Provider(owner) => owner.vacant_admission_blocked(),
         }
     }
     /// Cancel only the exact original callback; cached native owners remain live.
@@ -374,7 +381,9 @@ impl Upstream {
         match &mut self.backend {
             Backend::Standard(owner) => {
                 owner
-                    .drive(deadline, |event, _| callback(event.into()))
+                    .drive(deadline, |event, _| {
+                        with_standard_event(event, &mut callback)
+                    })
                     .await
             }
             #[cfg(any(target_os = "macos", target_os = "ios"))]

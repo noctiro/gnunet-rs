@@ -3,7 +3,7 @@
 //! identity or a cryptographic proof. No test-server ACK/cancel message exists.
 #![forbid(unsafe_code)]
 mod sockets;
-use gnunet_client_host::channel::{Channel, ConnectionStep};
+mod submissions;
 pub use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution};
 /// Actual native-client PROGRAM command-line implementations.
 #[cfg(feature = "program")]
@@ -14,12 +14,10 @@ use gnunet_nat_client_host::{
 };
 pub use gnunet_nat_client_host::{AddressId, Epoch, Instance, Profiles, Session};
 use gnunet_nat_host::deadline::{Bounds, Gate};
-use gnunet_service_runtime::{
-    clock::RuntimeClock,
-    framing::{Accounting, Budget, Class, Limits as FrameLimits},
-};
+use gnunet_native::network::isolated_datagram_receive_error;
+use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
-use gnunet_wire::official::nat::{self, Address, AddressWriter, RawAddress};
+use gnunet_wire::official::nat::{self, Address, AddressWriter};
 use std::{
     future::{Future, poll_fn},
     net::SocketAddr,
@@ -28,6 +26,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use submissions::Targets;
 use tokio::{
     io::{AsyncRead, ReadBuf},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -195,7 +194,7 @@ pub enum Progress<'id> {
         /// Original NAT address allocation.
         address: AddressId<'id>,
     },
-    /// One original native/source failure while other original targets can continue.
+    /// Terminal failure of one target; no request will be retried for it.
     TargetFailed {
         /// Original target.
         target: u64,
@@ -210,26 +209,19 @@ pub enum Progress<'id> {
     Closed,
 }
 #[derive(Clone, Copy)]
-struct Tag {
-    target: u64,
+enum Turn {
+    Registration,
+    Receive,
+    Submit,
 }
-enum State {
-    Prepared,
-    Attached,
-    Queued,
-    Written,
-    Failed,
-    Retired,
-}
-struct Target<'id> {
-    serial: u64,
-    address: AddressId<'id>,
-    epoch: Epoch<'id>,
-    challenge: [u8; 2],
-    channel: Option<Channel<Tag>>,
-    packet: [u8; 16],
-    state: State,
-    bytes: usize,
+impl Turn {
+    const fn next(self) -> Self {
+        match self {
+            Self::Registration => Self::Submit,
+            Self::Submit => Self::Receive,
+            Self::Receive => Self::Registration,
+        }
+    }
 }
 struct Incoming {
     stream: TcpStream,
@@ -238,30 +230,28 @@ struct Incoming {
     used: usize,
     until: Instant,
 }
+enum Listener {
+    Tcp(TcpListener),
+    Udp(UdpSocket),
+}
 /// Retained original registration, real challenge listener, target MQ cursors,
 /// accepted streams and hard timers. No task or implicit Resolver is created.
 pub struct Test<'id> {
     registration: Registration<'id>,
-    source: EndpointSource,
+    server: EndpointSource,
     clock: Arc<dyn RuntimeClock>,
     gate: Gate,
     transport: Transport,
     profiles: Profiles,
     port: u16,
-    tcp: Option<TcpListener>,
-    udp: Option<UdpSocket>,
-    targets: Vec<Target<'id>>,
+    listener: Option<Listener>,
+    targets: Targets<'id>,
     incoming: Vec<Incoming>,
     limits: Limits,
-    next: u64,
-    challenge: u16,
     network_events: usize,
-    timer: Pin<Box<Sleep>>,
     wait: Pin<Box<Sleep>>,
-    cursor: usize,
-    nat_first: bool,
+    turn: Turn,
     ended: bool,
-    end_targets: Vec<TargetEnd<'id>>,
     yield_due: bool,
 }
 impl<'id> Test<'id> {
@@ -277,7 +267,7 @@ impl<'id> Test<'id> {
         if !matches!(request.transport.protocol(), 6 | 17)
             || request.section.contains(&0)
             || limits.targets == 0
-            || limits.targets > 65535
+            || limits.targets > Targets::LIMIT
             || limits.incoming == 0
             || limits.network_events == 0
             || limits.incoming_lifetime.is_zero()
@@ -293,24 +283,24 @@ impl<'id> Test<'id> {
         {
             return Err(Fault::TooLarge.into());
         }
+        gnunet_resources::validate_array_capacity::<Incoming>(limits.incoming)?;
         let [nat_source, server_source] =
             EndpointSource::snapshot_all([&sources.nat, &sources.test_server])?;
         let clock = nat_source.clock();
         if !Arc::ptr_eq(&clock, &server_source.clock()) {
             return Err(Fault::InvalidInput.into());
         }
+        let server = server_source.fixed_endpoint()?;
         let mut gate = Gate::new(clock.clone(), request.bounds)?;
         let local = SocketAddr::from(([0, 0, 0, 0], request.port));
-        let (tcp, udp, port) = if request.transport == Transport::Tcp
-            || matches!(request.transport, Transport::Reversal { protocol: 6 })
-        {
+        let (listener, port) = if request.transport.protocol() == 6 {
             let listener = gate.run(async { sockets::tcp(local) }).await?;
             let port = listener.local_addr()?.port();
-            (Some(listener), None, port)
+            (Listener::Tcp(listener), port)
         } else {
             let socket = gate.run(async { sockets::udp(local) }).await?;
             let port = socket.local_addr()?.port();
-            (None, Some(socket), port)
+            (Listener::Udp(socket), port)
         };
         let mut storage = [0; 16];
         let mut addresses = AddressWriter::new(&mut storage, request.profiles.request);
@@ -338,43 +328,24 @@ impl<'id> Test<'id> {
             },
             limits.registration,
         )?;
-        let mut targets = Vec::new();
-        targets
-            .try_reserve_exact(limits.targets)
-            .map_err(|_| Fault::Capacity)?;
-        let mut end_targets = Vec::new();
-        end_targets
-            .try_reserve_exact(limits.targets)
-            .map_err(|_| Fault::Capacity)?;
-        let mut incoming = Vec::new();
-        incoming
-            .try_reserve_exact(limits.incoming)
-            .map_err(|_| Fault::Capacity)?;
         let mut seed = [0; 2];
         getrandom::fill(&mut seed)?;
-        let challenge = u16::from_be_bytes(seed);
         Ok(Self {
             registration,
-            source: server_source,
+            server,
             clock,
             gate,
             transport: request.transport,
             profiles: request.profiles,
             port,
-            tcp,
-            udp,
-            targets,
-            incoming,
+            listener: Some(listener),
+            targets: Targets::new(u16::from_be_bytes(seed), limits.targets),
+            incoming: Vec::new(),
             limits,
-            next: 1,
-            challenge,
             network_events: 0,
-            timer: Box::pin(tokio::time::sleep_until(request.bounds.hard())),
             wait: Box::pin(tokio::time::sleep_until(request.bounds.hard())),
-            cursor: 0,
-            nat_first: false,
+            turn: Turn::Registration,
             ended: false,
-            end_targets,
             yield_due: false,
         })
     }
@@ -439,115 +410,58 @@ impl<'id> Test<'id> {
         )
         .await
     }
-    fn nonce(&mut self) -> Result<[u8; 2], Fault> {
-        for _ in 0..=self.limits.targets {
-            self.challenge = self.challenge.wrapping_add(1);
-            if self.challenge != 0 {
-                let n = self.challenge.to_be_bytes();
-                if !self.targets.iter().any(|t| t.challenge == n) {
-                    return Ok(n);
-                }
-            }
-        }
-        Err(Fault::Capacity)
-    }
-    fn framing() -> FrameLimits {
-        FrameLimits {
-            frame_bytes: 16,
-            ordinary: Budget {
-                frames: 1,
-                bytes: 16,
-            },
-            reserved: Budget::default(),
-            accounting: Accounting::Retained,
-            io_slice_bytes: 16,
-        }
-    }
     fn add(
         &mut self,
         address: AddressId<'id>,
         epoch: Epoch<'id>,
-        raw: RawAddress<'_>,
-    ) -> Result<(), Failure> {
-        let Address::V4 { ip, port } = raw.address() else {
-            return Ok(());
-        };
-        if self.targets.len() >= self.limits.targets {
-            return Err(Fault::Capacity.into());
-        }
+        ip: [u8; 4],
+        port: u16,
+    ) -> Result<Progress<'id>, Failure> {
         self.gate.check()?;
-        let challenge = self.nonce()?;
-        let dport = if matches!(self.transport, Transport::Reversal { .. }) {
+        let port = if matches!(self.transport, Transport::Reversal { .. }) {
             0
         } else if port == 0 {
             self.port
         } else {
             port
         };
-        let packet = nat::TestRequest {
-            destination: ip,
-            port: dport,
-            data: challenge,
-            is_tcp: i32::from(self.transport.protocol() == 6),
-        };
-        let mut bytes = [0; 16];
-        packet.encode(&mut bytes)?;
-        let source = self.source.duplicate()?;
-        let channel = Channel::new(source, Self::framing())?;
-        let serial = self.next;
-        self.next = serial.checked_add(1).ok_or(Fault::Overflow)?;
-        self.targets.push(Target {
-            serial,
+        Ok(self.targets.add(
             address,
             epoch,
-            challenge,
-            channel: Some(channel),
-            packet: bytes,
-            state: State::Prepared,
-            bytes: 0,
-        });
-        Ok(())
+            &self.server,
+            nat::TestRequest {
+                destination: ip,
+                port,
+                data: [0; 2],
+                is_tcp: i32::from(self.transport.protocol() == 6),
+            },
+        )?)
     }
-    fn live(&self, target: &Target<'id>) -> bool {
-        self.registration.is_current(target.epoch)
-            && self.registration.address(target.address).is_ok()
-            && !matches!(target.state, State::Retired | State::Failed)
-    }
+
     fn matched(&self, challenge: [u8; 2], remote: SocketAddr) -> Option<Observation<'id>> {
-        self.targets
-            .iter()
-            .find(|t| t.challenge == challenge && matches!(t.state, State::Written) && self.live(t))
-            .map(|t| Observation {
+        let target = self.targets.matched(challenge)?;
+        // Target retirement follows registration notifications on this owner.
+        self.registration
+            .is_current(target.epoch)
+            .then(|| Observation {
                 session: self.registration.session(),
-                epoch: t.epoch,
-                address: t.address,
-                target: t.serial,
+                epoch: target.epoch,
+                address: target.address,
+                target: target.target,
                 transport: self.transport,
                 remote,
             })
     }
+
     fn finish(&mut self, outcome: Outcome<'id>) -> End<'id> {
         self.ended = true;
-        self.tcp = None;
-        self.udp = None;
-        self.incoming.clear();
-        for mut t in self.targets.drain(..) {
-            if let Some(mut channel) = t.channel.take() {
-                channel.detach();
-            }
-            self.end_targets.push(TargetEnd {
-                target: t.serial,
-                address: t.address,
-                epoch: t.epoch,
-                bytes: t.bytes,
-                written: t.bytes == 16,
-                retired: matches!(t.state, State::Retired),
-            });
-        }
+        self.listener = None;
+        self.incoming = Vec::new();
+        let targets = self.targets.finish();
         End {
             outcome,
             registration: self.registration.close(),
-            targets: core::mem::take(&mut self.end_targets),
+            targets,
         }
     }
     /// Physically cancel actual original sockets/MQs. No CANCEL packet or
@@ -560,14 +474,23 @@ impl<'id> Test<'id> {
         }
     }
     fn native(&mut self, cx: &mut Context<'_>, until: Option<Instant>) -> Result<(), Failure> {
-        if Instant::now() >= self.gate.bounds().hard() {
+        let now = Instant::now();
+        let hard = self.gate.bounds().hard();
+        if now >= hard {
             return Err(Fault::Deadline.into());
         }
-        let _alarm = self.timer.as_mut().poll(cx);
-        let now = Instant::now();
-        self.incoming.retain(|r| now < r.until);
-        if let Some(due) = self.incoming.iter().map(|r| r.until).chain(until).min() {
-            self.wait.as_mut().reset(due.min(self.gate.bounds().hard()));
+        let mut due = until.filter(|until| *until < hard);
+        self.incoming.retain(|r| {
+            if now >= r.until {
+                return false;
+            }
+            due = Some(due.map_or(r.until, |due| due.min(r.until)));
+            true
+        });
+        if let Some(due) = due {
+            if self.wait.deadline() != due {
+                self.wait.as_mut().reset(due);
+            }
             let _alarm = self.wait.as_mut().poll(cx);
         }
         Ok(())
@@ -593,7 +516,7 @@ impl<'id> Test<'id> {
             }
             Poll::Ready(Ok(NatProgress::Notification { epoch, .. })) => {
                 enum Change<'id> {
-                    Add(AddressId<'id>, [u8; 28], usize, nat::Profile),
+                    Add(AddressId<'id>, [u8; 4], u16),
                     Remove(AddressId<'id>),
                     Reverse([u8; 4], u16),
                     None,
@@ -608,16 +531,10 @@ impl<'id> Test<'id> {
                             add_remove: 1,
                             address,
                             ..
-                        } => {
-                            if let Some(id) = notice.address_id {
-                                let mut b = [0; 28];
-                                let n = address.as_bytes().len();
-                                b[..n].copy_from_slice(address.as_bytes());
-                                Change::Add(id, b, n, address.profile())
-                            } else {
-                                Change::None
-                            }
-                        }
+                        } => match (notice.address_id, address.address()) {
+                            (Some(id), Address::V4 { ip, port }) => Change::Add(id, ip, port),
+                            _ => Change::None,
+                        },
                         nat::Response::AddressChange { .. } => {
                             notice.address_id.map_or(Change::None, Change::Remove)
                         }
@@ -629,19 +546,10 @@ impl<'id> Test<'id> {
                 };
                 self.registration.release_notification()?;
                 match change {
-                    Change::Add(id, raw, n, profile) => {
-                        self.add(id, epoch, RawAddress::decode(&raw[..n], profile)?)?
+                    Change::Add(id, ip, port) => {
+                        return Poll::Ready(self.add(id, epoch, ip, port));
                     }
-                    Change::Remove(id) => {
-                        for t in &mut self.targets {
-                            if t.address == id && t.epoch == epoch {
-                                if let Some(mut c) = t.channel.take() {
-                                    c.detach();
-                                }
-                                t.state = State::Retired;
-                            }
-                        }
-                    }
+                    Change::Remove(id) => self.targets.retire(id, epoch),
                     Change::Reverse(ip, port) => {
                         if matches!(self.transport, Transport::Reversal { .. })
                             && let Some(o) =
@@ -660,100 +568,30 @@ impl<'id> Test<'id> {
             Poll::Ready(Ok(_)) => Poll::Ready(Ok(Progress::Activity)),
         }
     }
-    fn target(&mut self, cx: &mut Context<'_>, i: usize) -> Poll<Result<Progress<'id>, Failure>> {
-        if !self.live(&self.targets[i]) {
-            let t = &mut self.targets[i];
-            if let Some(mut c) = t.channel.take() {
-                c.detach();
-            }
-            t.state = State::Retired;
-            return Poll::Pending;
+    fn record_network_event(&mut self) -> Result<(), Fault> {
+        if self.network_events >= self.limits.network_events {
+            return Err(Fault::Capacity);
         }
-        let t = &mut self.targets[i];
-        if matches!(t.state, State::Written | State::Failed | State::Retired) {
-            return Poll::Pending;
-        }
-        let channel = t.channel.as_mut().ok_or(Fault::Stale)?;
-        match channel.poll_clock(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
-            Poll::Ready(Ok(())) => {}
-        }
-        if matches!(t.state, State::Prepared) {
-            match channel.poll_connect(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
-                Poll::Ready(Ok(ConnectionStep::Attached)) => t.state = State::Attached,
-                Poll::Ready(Ok(ConnectionStep::Retry { error, .. })) => {
-                    return Poll::Ready(Ok(Progress::TargetFailed {
-                        target: t.serial,
-                        error: error.into(),
-                    }));
-                }
-                Poll::Ready(Ok(ConnectionStep::Unavailable(error))) => {
-                    return Poll::Ready(Ok(Progress::TargetFailed {
-                        target: t.serial,
-                        error: error.into(),
-                    }));
-                }
-            }
-        }
-        if matches!(t.state, State::Attached) {
-            channel.framing_mut().ok_or(Fault::NotReady)?.enqueue_copy(
-                &t.packet,
-                Tag { target: t.serial },
-                Class::Ordinary,
-            )?;
-            t.state = State::Queued;
-            return Poll::Ready(Ok(Progress::Activity));
-        }
-        match channel.framing_mut().ok_or(Fault::NotReady)?.poll_write(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => {
-                channel.detach();
-                t.channel = None;
-                t.state = State::Failed;
-                Poll::Ready(Ok(Progress::TargetFailed {
-                    target: t.serial,
-                    error: error.into(),
-                }))
-            }
-            Poll::Ready(Ok(progress)) => {
-                if progress.origin.target != t.serial {
-                    return Poll::Ready(Err(Fault::StaleGeneration.into()));
-                }
-                t.bytes = t.bytes.checked_add(progress.bytes).ok_or(Fault::Overflow)?;
-                if progress.complete {
-                    channel.detach();
-                    t.channel = None;
-                    t.state = State::Written;
-                    Poll::Ready(Ok(Progress::RequestWritten {
-                        target: t.serial,
-                        address: t.address,
-                    }))
-                } else {
-                    Poll::Ready(Ok(Progress::Activity))
-                }
-            }
-        }
+        self.network_events += 1;
+        Ok(())
     }
+
     fn receive(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress<'id>, Failure>> {
         if matches!(self.transport, Transport::Reversal { .. }) {
             return Poll::Pending;
         }
-        if let Some(socket) = &self.udp
-            && !matches!(self.transport, Transport::Reversal { .. })
-        {
+        if let Some(Listener::Udp(socket)) = &self.listener {
             let mut bytes = [0; 3];
             let mut buf = ReadBuf::new(&mut bytes);
             match socket.poll_recv_from(cx, &mut buf) {
                 Poll::Pending => {}
+                Poll::Ready(Err(error)) if isolated_datagram_receive_error(&error) => {
+                    self.record_network_event()?;
+                    return Poll::Ready(Ok(Progress::Activity));
+                }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
                 Poll::Ready(Ok(peer)) => {
-                    self.network_events += 1;
-                    if self.network_events > self.limits.network_events {
-                        return Poll::Ready(Err(Fault::Capacity.into()));
-                    }
+                    self.record_network_event()?;
                     if buf.filled().len() == 2
                         && let Some(o) = self.matched([buf.filled()[0], buf.filled()[1]], peer)
                     {
@@ -791,16 +629,18 @@ impl<'id> Test<'id> {
                 }
             }
         }
-        if let Some(listener) = &self.tcp {
+        if let Some(Listener::Tcp(listener)) = &self.listener {
             match listener.poll_accept(cx) {
                 Poll::Pending => {}
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
                 Poll::Ready(Ok((stream, peer))) => {
-                    self.network_events += 1;
-                    if self.network_events > self.limits.network_events {
-                        return Poll::Ready(Err(Fault::Capacity.into()));
-                    }
+                    self.record_network_event()?;
                     if self.incoming.len() < self.limits.incoming {
+                        gnunet_resources::try_reserve_bounded(
+                            &mut self.incoming,
+                            self.limits.incoming,
+                            1,
+                        )?;
                         let until = Instant::now()
                             .checked_add(self.limits.incoming_lifetime)
                             .ok_or(Fault::Overflow)?
@@ -839,25 +679,17 @@ impl<'id> Test<'id> {
         if until.is_some_and(|t| Instant::now() >= t) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        for n in 0..2 {
-            if (n == 0) == self.nat_first {
-                if let Poll::Ready(r) = self.nat(cx) {
-                    self.nat_first = false;
-                    return Poll::Ready(r);
-                }
-            } else {
-                if let Poll::Ready(r) = self.receive(cx) {
-                    self.nat_first = true;
-                    return Poll::Ready(r);
-                }
-                for n in 0..self.targets.len() {
-                    let i = (self.cursor + n) % self.targets.len();
-                    if let Poll::Ready(r) = self.target(cx, i) {
-                        self.cursor = (i + 1) % self.targets.len();
-                        self.nat_first = true;
-                        return Poll::Ready(r);
-                    }
-                }
+        let mut turn = self.turn;
+        for _ in 0..3 {
+            let step = match turn {
+                Turn::Registration => self.nat(cx),
+                Turn::Receive => self.receive(cx),
+                Turn::Submit => self.targets.poll(cx).map(Ok),
+            };
+            turn = turn.next();
+            if let Poll::Ready(result) = step {
+                self.turn = turn;
+                return Poll::Ready(result);
             }
         }
         Poll::Pending

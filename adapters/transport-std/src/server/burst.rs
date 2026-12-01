@@ -58,7 +58,7 @@ impl Server {
             .filter(|r| r.id == *id)
             .ok_or(Error::Stale)?;
         let owner = request.selected.clone().ok_or(Error::NotReady)?;
-        if !self.clients.iter().any(|c| c.id == owner) {
+        if self.clients.slot_of(&owner).is_none() {
             return Err(Error::Stale);
         }
         if let Some(original) = &mut self.burst_deadline
@@ -137,9 +137,8 @@ impl Server {
                 && Instant::now() < g.hard
                 && g.queued_end.is_some_and(|end| {
                     self.clients
-                        .iter()
-                        .find(|c| c.id == *owner)
-                        .is_some_and(|c| c.io.written_cursor() >= end)
+                        .slot_of(owner)
+                        .is_some_and(|index| self.clients[index].io.written_cursor() >= end)
                 })
                 && self
                     .engine

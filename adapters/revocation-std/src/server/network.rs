@@ -1,12 +1,14 @@
 //! Actual shared CORE flooding and SETU reconciliation. Only durable inventory
 //! creates new outgoing knowledge intents; no old IPC mutation is replayed.
-use super::{Candidate, Error, Event, Limits, Metrics, Origin};
+use super::{Error, Event, Limits, Metrics, Origin};
 use crate::Inventory;
 use gnunet_client_host::EndpointSource;
 use gnunet_core_client_host as core;
+use gnunet_resources::try_reserve_bounded;
 use gnunet_revocation::{Certificate, ipc, replication};
 use gnunet_setu_client_host as setu;
 use gnunet_types::Error as Fault;
+use gnunet_wire::official::message_type::REVOCATION_REVOKE;
 use std::{
     cmp::Ordering,
     future::Future,
@@ -15,8 +17,10 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
-const TYPES: &[u16] = &[638];
+const TYPES: &[u16] = &[REVOCATION_REVOKE.value()];
 const ELEMENT: u16 = replication::ELEMENT_TYPE;
+#[cfg(test)]
+mod tests;
 #[derive(Clone, Copy)]
 struct Send<'id> {
     id: core::SendId<'id>,
@@ -41,6 +45,15 @@ struct Peer<'id> {
     retry: Instant,
     sync_due: Option<Instant>,
     sync: [Option<Sync<'id>>; 2],
+}
+impl Peer<'_> {
+    fn has_owner(&self) -> bool {
+        self.core.is_some() || self.send.is_some() || self.sync.iter().any(Option::is_some)
+    }
+}
+pub(super) struct NetworkInput<'id> {
+    pub(super) certificate: Certificate,
+    pub(super) origin: Origin<'id>,
 }
 /// Actual network-source diagnostics; no variant asserts remote receipt.
 #[derive(Debug)]
@@ -168,10 +181,6 @@ impl<'id> Network<'id> {
                 .map_err(|_| Fault::Overflow)?,
             ..Default::default()
         };
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.peers)
-            .map_err(|_| Fault::Capacity)?;
         let now = Instant::now();
         Ok(Self {
             core,
@@ -185,7 +194,7 @@ impl<'id> Network<'id> {
             order,
             app: gnunet_crypto::hash512(replication::APPLICATION_LABEL),
             local: None,
-            peers,
+            peers: Vec::new(),
             set_epoch: None,
             listener_epoch: None,
             set_ready: false,
@@ -210,34 +219,69 @@ impl<'id> Network<'id> {
         self.metrics
     }
     fn retire_core_peers(&mut self) {
-        for peer in &mut self.peers {
+        self.peers.retain_mut(|peer| {
             if peer.core.take().is_some() {
                 self.metrics.add(1);
             }
             peer.sync_due = None;
-        }
+            peer.has_owner()
+        });
     }
     fn event(observe: &mut impl FnMut(Event<'id>), event: NetworkEvent<'id>) {
         observe(Event::Network(event))
     }
-    fn peer_index(&mut self, id: [u8; 32]) -> Result<usize, Error> {
+    /// Reserve a new row without publishing it before its first owner exists.
+    fn reserve_peer(&mut self, id: [u8; 32]) -> Result<Option<usize>, Fault> {
         if let Some(i) = self.peers.iter().position(|p| p.id == id) {
-            return Ok(i);
+            return Ok(Some(i));
         }
-        if self.peers.len() == self.limits.peers {
-            return Err(Fault::Capacity.into());
+        try_reserve_bounded(&mut self.peers, self.limits.peers, 1)?;
+        Ok(None)
+    }
+    fn attach_peer(
+        &mut self,
+        existing: Option<usize>,
+        id: [u8; 32],
+        at: Instant,
+    ) -> &mut Peer<'id> {
+        let index = match existing {
+            Some(index) => index,
+            None => {
+                let index = self.peers.len();
+                self.peers.push(Peer {
+                    id,
+                    core: None,
+                    cursor: 0,
+                    send: None,
+                    retry: at,
+                    sync_due: None,
+                    sync: [None; 2],
+                });
+                index
+            }
+        };
+        &mut self.peers[index]
+    }
+    fn retire_peer_if_idle(&mut self, index: usize) -> bool {
+        if self.peers[index].has_owner() {
+            return false;
         }
-        let at = Instant::now();
-        self.peers.push(Peer {
-            id,
-            core: None,
-            cursor: 0,
-            send: None,
-            retry: at,
-            sync_due: None,
-            sync: [None; 2],
-        });
-        Ok(self.peers.len() - 1)
+        self.peers.swap_remove(index);
+        true
+    }
+    fn union_location(&self, operation: setu::Operation<'_>) -> Option<(usize, usize, Sync<'id>)> {
+        self.peers.iter().enumerate().find_map(|(i, peer)| {
+            peer.sync.iter().enumerate().find_map(|(j, sync)| {
+                sync.filter(|sync| sync.id == operation)
+                    .map(|sync| (i, j, sync))
+            })
+        })
+    }
+    fn retire_union(&mut self, index: usize, slot: usize, retry_at: Instant) {
+        let peer = &mut self.peers[index];
+        peer.sync[slot] = None;
+        peer.sync_due = peer.core.map(|_| retry_at);
+        self.retire_peer_if_idle(index);
     }
     fn initiate(&self, id: [u8; 32]) -> bool {
         let Some(local) = self.local else {
@@ -279,12 +323,11 @@ impl<'id> Network<'id> {
         self.add_pending = None;
         self.set_hard = None;
         self.set_retry = later(Instant::now(), self.limits.retry)?;
-        for peer in &mut self.peers {
+        self.peers.retain_mut(|peer| {
             peer.sync = [None; 2];
-            if peer.core.is_some() {
-                peer.sync_due = Some(self.set_retry)
-            }
-        }
+            peer.sync_due = peer.core.map(|_| self.set_retry);
+            peer.has_owner()
+        });
         Ok(())
     }
     fn stop_listener(&mut self, observe: &mut impl FnMut(Event<'id>)) -> Result<(), Error> {
@@ -317,7 +360,9 @@ impl<'id> Network<'id> {
         let mut reset_core = false;
         let mut reset_set = self.set_hard.is_some_and(|h| now >= h && !self.set_ready)
             || self.add_pending.is_some_and(|(_, _, _, hard)| now >= hard);
-        for peer in &mut self.peers {
+        let mut index = 0;
+        while let Some(peer) = self.peers.get_mut(index) {
+            let mut flood_settled = false;
             if let Some(send) = &mut peer.send {
                 if send.drain.is_some_and(|h| now >= h) {
                     reset_core = true
@@ -334,7 +379,8 @@ impl<'id> Network<'id> {
                                 ),
                             );
                             peer.send = None;
-                            peer.retry = later(now, self.limits.retry)?
+                            peer.retry = later(now, self.limits.retry)?;
+                            flood_settled = true;
                         }
                         Ok(None) => {
                             send.drain = Some(later(send.hard, self.limits.retirement_grace)?)
@@ -360,6 +406,9 @@ impl<'id> Network<'id> {
                         }
                     }
                 }
+            }
+            if !flood_settled || !self.retire_peer_if_idle(index) {
+                index += 1;
             }
         }
         if reset_core {
@@ -439,9 +488,9 @@ impl<'id> Network<'id> {
             return Ok(false);
         }
         if self.set_ready && self.add_pending.is_none() && self.add_cursor < inventory.len() {
-            let fact = inventory.records.get(self.add_cursor).ok_or(Fault::Stale)?;
+            let fact = inventory.fact(self.add_cursor).ok_or(Fault::Stale)?;
             let mut frame = [0u8; ipc::REVOKE_BYTES];
-            replication::encode(fact.certificate().proof()?, &mut frame)?;
+            replication::encode(fact.proof()?, &mut frame)?;
             let set = self.set.as_mut().ok_or(Fault::Stale)?;
             match set.add(ELEMENT, &frame, until(now, self.limits.operation_lifetime)?) {
                 Ok(write) => {
@@ -460,16 +509,15 @@ impl<'id> Network<'id> {
             }
         }
         let at = Instant::now();
-        for index in 0..self.peers.len() {
-            let peer = &mut self.peers[index];
+        for peer in &mut self.peers {
             if let Some(token) = peer.core
                 && peer.send.is_none()
                 && peer.cursor < inventory.len()
                 && at >= peer.retry
             {
                 let mut frame = [0u8; ipc::REVOKE_BYTES];
-                ipc::Request::Revoke(inventory.records[peer.cursor].certificate().proof()?)
-                    .encode(&mut frame)?;
+                let fact = inventory.fact(peer.cursor).ok_or(Fault::Stale)?;
+                ipc::Request::Revoke(fact.proof()?).encode(&mut frame)?;
                 if self
                     .core
                     .request_available(token, frame.len(), frame.len())?
@@ -531,7 +579,7 @@ impl<'id> Network<'id> {
         cx: &mut Context<'_>,
         wait: Option<Instant>,
         observe: &mut impl FnMut(Event<'id>),
-    ) -> Poll<Result<Option<Candidate<'id>>, Error>> {
+    ) -> Poll<Result<Option<NetworkInput<'id>>, Error>> {
         let step = match self.core.poll(cx, wait) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(r) => r?,
@@ -551,22 +599,30 @@ impl<'id> Network<'id> {
             } => {
                 let id = token.identity().0;
                 if Some(id) != self.local {
-                    let initiate = self.initiate(id);
-                    let index = self.peer_index(id)?;
-                    let peer = &mut self.peers[index];
-                    if peer.send.is_some() && peer.core != Some(token) {
-                        return Poll::Ready(Err(Fault::Stale.into()));
+                    let index = self.reserve_peer(id)?;
+                    if let Some(peer) = index.map(|i| &self.peers[i]) {
+                        if peer.core == Some(token) {
+                            return Poll::Ready(Ok(None));
+                        }
+                        if peer.send.is_some() {
+                            return Poll::Ready(Err(Fault::Stale.into()));
+                        }
                     }
-                    if peer.core != Some(token) {
-                        if peer.core.is_none() {
-                            self.metrics.add(0);
-                        }
-                        peer.cursor = 0;
-                        peer.core = Some(token);
-                        peer.retry = Instant::now();
-                        if initiate {
-                            peer.sync_due = Some(later(Instant::now(), Duration::from_secs(1))?)
-                        }
+                    let at = Instant::now();
+                    let due = self
+                        .initiate(id)
+                        .then(|| later(at, Duration::from_secs(1)))
+                        .transpose()?;
+                    let peer = self.attach_peer(index, id, at);
+                    let new_connection = peer.core.is_none();
+                    peer.cursor = 0;
+                    peer.core = Some(token);
+                    peer.retry = at;
+                    if due.is_some() {
+                        peer.sync_due = due;
+                    }
+                    if new_connection {
+                        self.metrics.add(0);
                     }
                 }
             }
@@ -575,12 +631,11 @@ impl<'id> Network<'id> {
                 ..
             }
             | core::Progress::PeerLost { peer: token, .. } => {
-                for peer in &mut self.peers {
-                    if peer.core == Some(token) {
-                        peer.core = None;
-                        peer.sync_due = None;
-                        self.metrics.add(1);
-                    }
+                if let Some(index) = self.peers.iter().position(|peer| peer.core == Some(token)) {
+                    self.peers[index].core = None;
+                    self.peers[index].sync_due = None;
+                    self.metrics.add(1);
+                    self.retire_peer_if_idle(index);
                 }
             }
             core::Progress::Inbound {
@@ -597,14 +652,12 @@ impl<'id> Network<'id> {
                     Ok(ipc::Request::Revoke(proof)) => Certificate::copy(proof),
                     _ => return Poll::Ready(Ok(None)),
                 };
-                return Poll::Ready(Ok(Some(Candidate {
+                return Poll::Ready(Ok(Some(NetworkInput {
                     certificate,
                     origin: Origin::Core {
                         epoch,
                         peer: peer.0,
                     },
-                    until: 0,
-                    hard: Instant::now(),
                 })));
             }
             core::Progress::Finished {
@@ -618,16 +671,18 @@ impl<'id> Network<'id> {
                     observe,
                     NetworkEvent::FloodEnded(send, payload, completion.outcome),
                 );
-                if let Some(peer) = self.peers.iter_mut().find(|p| {
+                if let Some(index) = self.peers.iter().position(|p| {
                     p.send
                         .is_some_and(|s| s.id == send && s.epoch == epoch && s.peer == token)
                 }) {
+                    let peer = &mut self.peers[index];
                     let original = peer.send.take().ok_or(Fault::Stale)?;
                     if payload.complete() {
                         peer.cursor = original.index.checked_add(1).ok_or(Fault::Overflow)?
                     } else {
                         peer.retry = later(Instant::now(), self.limits.retry)?
                     }
+                    self.retire_peer_if_idle(index);
                 }
             }
             core::Progress::Lost { epoch, cause } => {
@@ -649,7 +704,7 @@ impl<'id> Network<'id> {
         cx: &mut Context<'_>,
         wait: Option<Instant>,
         observe: &mut impl FnMut(Event<'id>),
-    ) -> Poll<Result<Option<Candidate<'id>>, Error>> {
+    ) -> Poll<Result<Option<NetworkInput<'id>>, Error>> {
         let Some(set) = &mut self.set else {
             return Poll::Pending;
         };
@@ -680,13 +735,10 @@ impl<'id> Network<'id> {
                 }
             }
             setu::Step::Result(record) => {
-                let found = self.peers.iter().enumerate().find_map(|(i, p)| {
-                    p.sync.iter().enumerate().find_map(|(j, s)| {
-                        s.filter(|s| s.id == record.operation() && s.epoch == record.epoch())
-                            .map(|s| (i, j, s))
-                    })
-                });
-                let Some((i, j, original)) = found else {
+                let Some((i, j, original)) = self
+                    .union_location(record.operation())
+                    .filter(|(_, _, sync)| sync.epoch == record.epoch())
+                else {
                     return Poll::Ready(Ok(None));
                 };
                 let response = record.response()?;
@@ -707,15 +759,13 @@ impl<'id> Network<'id> {
                             if let Ok(proof) = replication::decode(element.kind, element.data) {
                                 self.input_serial =
                                     self.input_serial.checked_add(1).ok_or(Fault::Overflow)?;
-                                return Poll::Ready(Ok(Some(Candidate {
+                                return Poll::Ready(Ok(Some(NetworkInput {
                                     certificate: Certificate::copy(proof),
                                     origin: Origin::Union {
                                         epoch: original.epoch,
                                         operation: original.id,
                                         serial: self.input_serial,
                                     },
-                                    until: 0,
-                                    hard: Instant::now(),
                                 })));
                             }
                         }
@@ -725,13 +775,13 @@ impl<'id> Network<'id> {
                             } else {
                                 4
                             });
-                            self.peers[i].sync[j] = None;
-                            if self.peers[i].core.is_some() {
-                                self.peers[i].sync_due = Some(later(
-                                    Instant::now(),
-                                    self.limits.reconciliation_interval,
-                                )?)
-                            }
+                            let at = Instant::now();
+                            let retry_at = if self.peers[i].core.is_some() {
+                                later(at, self.limits.reconciliation_interval)?
+                            } else {
+                                at
+                            };
+                            self.retire_union(i, j, retry_at);
                         }
                         _ => {}
                     }
@@ -739,13 +789,8 @@ impl<'id> Network<'id> {
             }
             setu::Step::LocalEnd(op, reason, submission) => {
                 Self::event(observe, NetworkEvent::UnionRetired(op, reason, submission));
-                for peer in &mut self.peers {
-                    for slot in &mut peer.sync {
-                        if slot.is_some_and(|s| s.id == op) {
-                            *slot = None;
-                            peer.sync_due = peer.core.map(|_| Instant::now());
-                        }
-                    }
+                if let Some((index, slot, _)) = self.union_location(op) {
+                    self.retire_union(index, slot, Instant::now());
                 }
             }
             setu::Step::Lost(epoch, cause) => {
@@ -767,7 +812,7 @@ impl<'id> Network<'id> {
         wait: Option<Instant>,
         now: u64,
         observe: &mut impl FnMut(Event<'id>),
-    ) -> Poll<Result<Option<Candidate<'id>>, Error>> {
+    ) -> Poll<Result<Option<NetworkInput<'id>>, Error>> {
         let Some(listener) = &mut self.listener else {
             return Poll::Pending;
         };
@@ -808,7 +853,7 @@ impl<'id> Network<'id> {
                         return Poll::Ready(Ok(None));
                     }
                 };
-                let index = match self.peer_index(id) {
+                let index = match self.reserve_peer(id) {
                     Ok(i) => i,
                     Err(_) => {
                         drop(incoming);
@@ -816,10 +861,20 @@ impl<'id> Network<'id> {
                         return Poll::Ready(Ok(None));
                     }
                 };
-                let Some(slot) = self.peers[index].sync.iter().position(Option::is_none) else {
-                    drop(incoming);
-                    return Poll::Ready(Ok(None));
+                let slot = match index {
+                    Some(index) => {
+                        let Some(slot) = self.peers[index].sync.iter().position(Option::is_none)
+                        else {
+                            drop(incoming);
+                            return Poll::Ready(Ok(None));
+                        };
+                        slot
+                    }
+                    None => 0,
                 };
+                let at = Instant::now();
+                let hard = later(at, self.limits.operation_lifetime)?;
+                let epoch = self.set_epoch.ok_or(Fault::Stale)?;
                 let operation = match self.set.as_mut().ok_or(Fault::Stale)?.accept(
                     &mut incoming,
                     Default::default(),
@@ -839,10 +894,10 @@ impl<'id> Network<'id> {
                     }
                     Err(e) => return Poll::Ready(Err(e.into())),
                 };
-                self.peers[index].sync[slot] = Some(Sync {
+                self.attach_peer(index, id, at).sync[slot] = Some(Sync {
                     id: operation,
-                    epoch: self.set_epoch.ok_or(Fault::Stale)?,
-                    hard: later(Instant::now(), self.limits.operation_lifetime)?,
+                    epoch,
+                    hard,
                     drain: None,
                 });
             }
@@ -864,7 +919,7 @@ impl<'id> Network<'id> {
         now: u64,
         wait: Option<Instant>,
         observe: &mut impl FnMut(Event<'id>),
-    ) -> Poll<Result<Option<Candidate<'id>>, Error>> {
+    ) -> Poll<Result<Option<NetworkInput<'id>>, Error>> {
         if self.closed {
             return Poll::Pending;
         }
@@ -872,8 +927,6 @@ impl<'id> Network<'id> {
         if self.setup(now)? || self.schedule(inventory, now)? {
             return Poll::Ready(Ok(None));
         }
-        self.peers
-            .retain(|p| p.core.is_some() || p.send.is_some() || p.sync.iter().any(Option::is_some));
         for offset in 0..3 {
             let result = match (self.turn + offset) % 3 {
                 0 => self.core_step(cx, wait, observe),
@@ -949,7 +1002,7 @@ impl<'id> Network<'id> {
                 }
             }
         }
-        self.peers.clear();
+        self.peers = Vec::new();
         match first {
             Some(e) => Err(e),
             None => Ok(()),

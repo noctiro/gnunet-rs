@@ -7,15 +7,16 @@ license.workspace = true
 
 [features]
 default = []
-server = ["dep:gnunet-datastore", "dep:gnunet-crypto", "dep:gnunet-wire", "dep:gnunet-native", "dep:getrandom", "tokio/sync"]
+server = ["dep:gnunet-datastore", "dep:gnunet-crypto", "dep:gnunet-wire", "dep:gnunet-native", "dep:gnunet-resources", "dep:getrandom", "tokio/sync"]
 
 [dependencies]
-gnunet-client.workspace = true
+gnunet-client = { workspace = true, features = ["alloc"] }
 gnunet-client-host.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-types.workspace = true
-gnunet-datastore = { workspace = true, optional = true }
+gnunet-datastore = { workspace = true, features = ["alloc"], optional = true }
 gnunet-crypto = { workspace = true, optional = true }
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-wire = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
 gnunet-native = { workspace = true, optional = true }

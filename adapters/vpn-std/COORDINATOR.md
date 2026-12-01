@@ -45,6 +45,15 @@ and opens only after the coordinator observes the install result. Unknown
 packet submission remains exposed and cannot be retried. The application
 reports actual native retirement through `Controller::revoke`.
 
+`Provider::poll_read` receives a bounded `ReadBuffer` for one packet. Descriptor
+providers read directly into its reusable storage. Callback providers can
+transfer a compatible queued allocation through `ReadBuffer::transfer` and
+reuse the empty storage left behind. The callback queue retains at most one
+spare within its slot budget and clears its storage when fenced. A completed
+`ReadPacket` exposes only the original raw IP bytes. While the engine is
+backpressured, the coordinator keeps that packet and its original deadline.
+The provider is polled again only after the pending packet settles.
+
 ## Packet and peer ownership
 
 TUN input enters `Engine::forward_tun`; the caller's shared slabs retain official
@@ -65,6 +74,11 @@ retirement. One immutable native transmission retains each admitted frame and
 its original deadline, including partial writes. Replacement MQs never replay
 application bytes. Completion after channel retirement remains a retired write,
 separate from successful peer sending or remote processing.
+The native flow table grows on admission up to the configured limit. Physical
+receipts keep their original flow and channel tokens when rows move or retire.
+The coordinator schedules flows from arrivals, completions, and core close
+notices. A bound idle flow has no scheduled work. Only outstanding opens and
+received envelopes occupy deadline slots.
 
 Each received CADET envelope retains its outer delivery receipt. Inner messages
 are processed in order, and a core delivery becomes eligible only after its

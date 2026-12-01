@@ -77,12 +77,12 @@ fn expected(data: &[u8]) -> Result<(Content, Blocks), gnunet_fs_host::Error> {
     )?;
     Ok((done.content, store.0))
 }
-fn native<'a, 's, 'b>(
+fn native<'a, 's>(
     instance: &'a mut Instance,
-    slots: &'s mut [Slot<'b>],
+    slots: &'s mut [Slot],
     reservations: &'s mut [ReservationSlot],
     socket: &Socket,
-) -> Result<Client<'a, 's, 'b>, gnunet_datastore_host::Error> {
+) -> Result<Client<'a, 's>, gnunet_datastore_host::Error> {
     let core = ProtocolClient::new(
         instance,
         slots,
@@ -102,7 +102,7 @@ fn native<'a, 's, 'b>(
         },
     )
 }
-fn policy(client: &Client<'_, '_, '_>) -> Result<PublishOptions, gnunet_types::Error> {
+fn policy(client: &Client<'_, '_>) -> Result<PublishOptions, gnunet_types::Error> {
     Ok(PublishOptions::new(
         AbsoluteTime::from_micros(client.clock().sample()?.now.as_micros() + 5_000_000),
         BlockOptions {
@@ -164,7 +164,7 @@ fn every_put_is_acknowledged_and_release_failure_preserves_known_file_receipt() 
             let mut one=[0];assert_eq!(stream.read(&mut one).await?,0);
             Ok::<_,Box<dyn std::error::Error+Send+Sync>>(())
         });
-        let mut instance=Instance::new();let mut frame=vec![0;65535];let mut slots=[Slot::new(&mut frame)];let mut reservations=[ReservationSlot::default();1];
+        let mut instance=Instance::new();let mut slots=[Slot::new()];let mut reservations=[ReservationSlot::default();1];
         let client=native(&mut instance,&mut slots,&mut reservations,&socket)?;let mut options=policy(&client)?;options.reserve_space=true;
         let done=timeout(Duration::from_secs(3),Buffers::new().store_file(&mut data.as_slice(),data.len() as u64,client,options, |_|Control::Continue)).await??;
         assert_eq!(done.content,content);assert_eq!(done.progress.blocks,count as u64);assert_eq!(done.progress.plaintext_bytes,data.len() as u64);
@@ -187,7 +187,7 @@ fn lost_root_put_reply_is_unknown_and_is_never_replayed() -> TestResult {
             assert!(timeout(Duration::from_millis(30),listener.accept()).await.is_err());
             Ok::<_,Box<dyn std::error::Error+Send+Sync>>(())
         });
-        let mut instance=Instance::new();let mut frame=vec![0;65535];let mut slots=[Slot::new(&mut frame)];let mut reservations=[];
+        let mut instance=Instance::new();let mut slots=[Slot::new()];let mut reservations=[];
         let client=native(&mut instance,&mut slots,&mut reservations,&socket)?;let options=policy(&client)?;
         let result=timeout(Duration::from_secs(2),Buffers::new().store_file(&mut &b""[..],0,client,options, |_|Control::Continue)).await?;
         assert!(matches!(result,Err(Error::Store(failure)) if failure.outcome==gnunet_datastore_host::Outcome::Unknown && failure.query.is_some() && failure.cause.is_some()));
@@ -204,8 +204,7 @@ fn trailing_input_is_refused_before_the_final_root_put() -> TestResult {
         .block_on(async {
             let (socket, listener) = Socket::bind()?;
             let mut instance = Instance::new();
-            let mut frame = vec![0; 65535];
-            let mut slots = [Slot::new(&mut frame)];
+            let mut slots = [Slot::new()];
             let mut reservations = [];
             let client = native(&mut instance, &mut slots, &mut reservations, &socket)?;
             let options = policy(&client)?;

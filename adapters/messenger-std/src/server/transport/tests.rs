@@ -1,17 +1,20 @@
 //! Native IPC receipts and original Source lifetime, without peer authentication.
 use super::*;
-use crate::test_support::Directory;
+use crate::test_support::{Directory, retained_peer};
 use gnunet_service_runtime::{
     clock::SystemClock,
     local::{Listener, Stream},
 };
 use gnunet_wire::official::cadet::{Request as CadetRequest, Response as CadetResponse};
 
+mod history;
+
 type Failure = Box<dyn std::error::Error>;
-struct NoEntropy;
-impl Entropy for NoEntropy {
-    fn fill(&mut self, _: &mut [u8]) -> Result<(), Fault> {
-        Err(Fault::Entropy)
+struct FixtureEntropy;
+impl Entropy for FixtureEntropy {
+    fn fill(&mut self, bytes: &mut [u8]) -> Result<(), Fault> {
+        bytes.fill(0);
+        Ok(())
     }
 }
 fn check(condition: bool) -> Result<(), Failure> {
@@ -20,6 +23,39 @@ fn check(condition: bool) -> Result<(), Failure> {
     } else {
         Err("native output ownership invariant".into())
     }
+}
+
+fn framed_task<'c>(
+    server: &mut Server<'c, '_, '_, FixtureEntropy, 1>,
+    channel: cadet::Channel<'c>,
+    delivery: Delivery<'c>,
+    sequence: u64,
+    until: Instant,
+) -> Result<TaskId, Failure> {
+    let row = server
+        .tunnels
+        .iter()
+        .position(|tunnel| {
+            tunnel
+                .as_ref()
+                .is_some_and(|tunnel| tunnel.channel == channel)
+        })
+        .ok_or(Fault::NotFound)?;
+    server.fanout.clear();
+    server.fanout.push(Destination::Peer { row, channel })?;
+    let mut before = sequence.checked_sub(1).ok_or(Fault::InvalidInput)?;
+    check(
+        server
+            .fanout
+            .publish(delivery, &mut server.tasks, &mut before, until)?,
+    )?;
+    let (id, _) = server
+        .tasks
+        .lane(Lane::Peer(row))
+        .next()
+        .ok_or(Fault::NotFound)?;
+    server.tasks.mark_queued(id)?;
+    Ok(id)
 }
 async fn read_exact(stream: &Stream, bytes: &mut [u8]) -> io::Result<()> {
     let mut offset = 0;
@@ -50,8 +86,67 @@ async fn response(stream: &Stream, response: CadetResponse<'_>) -> Result<(), Fa
     Ok(())
 }
 
+async fn grant_credit<'c>(
+    client: &mut cadet::Client<'c, '_>,
+    stream: &Stream,
+    channel: cadet::Channel<'c>,
+) -> Result<(), Failure> {
+    let wire = client.channel_info(channel)?.wire_id;
+    response(stream, CadetResponse::Ack { channel: wire }).await?;
+    loop {
+        match client.drive(None).await? {
+            cadet::Step::Credit {
+                channel: actual,
+                available: 1,
+            } if actual == channel => return Ok(()),
+            cadet::Step::Activity { .. } => {}
+            _ => return Err("original credit absent".into()),
+        }
+    }
+}
+
+async fn credit_starvation<'c>(
+    server: &mut Server<'c, '_, '_, FixtureEntropy, 1>,
+    stream: &Stream,
+    first: cadet::Channel<'c>,
+    second: cadet::Channel<'c>,
+    delivery: Delivery<'c>,
+    until: Instant,
+) -> Result<(), Failure> {
+    server.fanout.clear();
+    for (row, channel) in [first, second].into_iter().enumerate() {
+        server.fanout.push(Destination::Peer { row, channel })?;
+    }
+    let before = server.next_sequence;
+    check(server.fanout.publish(
+        delivery,
+        &mut server.tasks,
+        &mut server.next_sequence,
+        until,
+    )?)?;
+
+    check(server.cadet.channel_info(first)?.send_credit == 0)?;
+    check(server.peer_task(&mut |_| {})?)?;
+    check(server.peer_output.as_ref().is_some_and(|output| {
+        output.target.channel() == Some(second)
+            && output.sequence == before + 2
+            && output.until == until
+    }))?;
+    check(server.discard_peer_output(&mut |_| {})?)?;
+
+    grant_credit(&mut server.cadet, stream, first).await?;
+    check(server.peer_task(&mut |_| {})?)?;
+    check(server.peer_output.as_ref().is_some_and(|output| {
+        output.target.channel() == Some(first)
+            && output.sequence == before + 1
+            && output.until == until
+    }))?;
+    check(server.discard_peer_output(&mut |_| {})?)?;
+    check(server.tasks.is_empty())
+}
+
 #[test]
-fn cancellation_and_expiry_of_unwritten_output_preserve_other_channels() -> Result<(), Failure> {
+fn output_credit_cancellation_and_expiry_are_channel_scoped() -> Result<(), Failure> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -97,13 +192,17 @@ async fn unwritten() -> Result<(), Failure> {
             cadet: EndpointSource::unix_with_clock(path, clock.clone()),
             pils: EndpointSource::unix_with_clock(directory.0.join("unused-pils"), clock),
         },
-        NoEntropy,
+        FixtureEntropy,
     )?;
     let cadet::Step::Connected(epoch) = server.cadet.drive(None).await? else {
         return Err("MQ not attached".into());
     };
     let (peer, _) = listener.accept().await?;
     let room = server.core.room([7; 64], None)?;
+    let delivery = Delivery::Notification {
+        original: retained_peer(&mut server.core, room)?,
+        recent: false,
+    };
     server.drain_events();
     let until = Instant::now() + limits.operation_lifetime;
     let opening = server
@@ -142,20 +241,13 @@ async fn unwritten() -> Result<(), Failure> {
         let (written, captured) = tokio::join!(writing, read_exact(&peer, &mut frame));
         written?;
         captured?;
-        let CadetRequest::ChannelCreate { channel: wire, .. } = CadetRequest::decode(&frame)?
-        else {
-            return Err("wrong CREATE".into());
-        };
-        response(&peer, CadetResponse::Ack { channel: wire }).await?;
-        loop {
-            match server.cadet.drive(None).await? {
-                cadet::Step::Credit {
-                    channel: actual,
-                    available: 1,
-                } if actual == channel => break,
-                cadet::Step::Activity { .. } => {}
-                _ => return Err("original credit absent".into()),
-            }
+        check(
+            matches!(CadetRequest::decode(&frame)?, CadetRequest::ChannelCreate {
+            channel: wire, ..
+        } if wire == server.cadet.channel_info(channel)?.wire_id),
+        )?;
+        if row != 0 {
+            grant_credit(&mut server.cadet, &peer, channel).await?;
         }
         let source = server.core.attach_source(
             room,
@@ -163,6 +255,8 @@ async fn unwritten() -> Result<(), Failure> {
             padding::Decode::Required,
             None,
         )?;
+        // All Messenger handshakes are ready; channel zero starts with no
+        // CADET credit to exercise the scheduler independently of that gate.
         let mut handshake = PeerHandshake::default();
         handshake.observe_credit();
         handshake.observe_info();
@@ -175,12 +269,14 @@ async fn unwritten() -> Result<(), Failure> {
             info_queued: true,
             closing: false,
             remote_closed: false,
-            bootstrap: 0,
+            bootstrap: None,
+            history_reply: None,
             until: Instant::now() + limits.operation_lifetime,
         });
     }
     let first = server.tunnels[0].as_ref().ok_or(Fault::NotFound)?.channel;
     let second = server.tunnels[1].as_ref().ok_or(Fault::NotFound)?.channel;
+    credit_starvation(&mut server, &peer, first, second, delivery, until).await?;
     for (sequence, expired, row) in [(11, false, 0), (12, true, 1)] {
         let channel = server.tunnels[row].as_ref().ok_or(Fault::NotFound)?.channel;
         let transmit = server.cadet.send(channel, 0, &[0, 4, 0, 0])?;
@@ -189,21 +285,12 @@ async fn unwritten() -> Result<(), Failure> {
         } else {
             Instant::now() + limits.operation_lifetime
         };
+        let task = framed_task(&mut server, channel, delivery, sequence, until)?;
         server.peer_output = Some(PeerOutput {
             transmit,
             target: PeerTarget::Channel(channel),
             sequence,
-            task: Some(sequence),
-            until,
-        });
-        server.tasks[0] = Some(Task {
-            sequence,
-            room,
-            hash: [4; 64],
-            destination: Destination::Peer(channel),
-            recent: false,
-            requested: false,
-            queued: true,
+            task: Some(task),
             until,
         });
         server.cadet_pending = Some((transmit, until));
@@ -225,7 +312,7 @@ async fn unwritten() -> Result<(), Failure> {
             cancelled == Some((sequence, Some(false)))
                 && server.peer_output.is_none()
                 && server.cadet_pending.is_none()
-                && server.tasks[0].is_none()
+                && server.tasks.is_empty()
                 && server.cadet.channel_info(first)?.send_credit == 1
                 && server.cadet.channel_info(second)?.send_credit == 1
                 && server.cadet.epoch() == Some(epoch)
@@ -238,7 +325,7 @@ async fn unwritten() -> Result<(), Failure> {
     #[cfg(unix)]
     {
         let third = server.tunnels[2].as_ref().ok_or(Fault::NotFound)?.channel;
-        closed_prefix(&mut server, &peer, third).await?;
+        closed_prefix(&mut server, &peer, third, delivery).await?;
     }
     let fourth = server.tunnels[3].as_ref().ok_or(Fault::NotFound)?.channel;
     expired_prefix(&mut server, &peer, fourth).await?;
@@ -250,7 +337,7 @@ async fn unwritten() -> Result<(), Failure> {
 }
 
 async fn expired_prefix<'c>(
-    server: &mut Server<'c, '_, '_, NoEntropy, 1>,
+    server: &mut Server<'c, '_, '_, FixtureEntropy, 1>,
     peer: &Stream,
     channel: cadet::Channel<'c>,
 ) -> Result<(), Failure> {
@@ -315,9 +402,10 @@ async fn expired_prefix<'c>(
 /// evidence only; the opaque inner frame is not a signed Messenger message.
 #[cfg(unix)]
 async fn closed_prefix<'c>(
-    server: &mut Server<'c, '_, '_, NoEntropy, 1>,
+    server: &mut Server<'c, '_, '_, FixtureEntropy, 1>,
     peer: &Stream,
     channel: cadet::Channel<'c>,
+    delivery: Delivery<'c>,
 ) -> Result<(), Failure> {
     let tunnel = server
         .tunnels
@@ -333,21 +421,12 @@ async fn closed_prefix<'c>(
     payload[2..4].copy_from_slice(&[0, 0]);
     let transmit = server.cadet.send(channel, 0, &payload)?;
     let until = Instant::now() + server.limits.operation_lifetime;
+    let task = framed_task(server, channel, delivery, 13, until)?;
     server.peer_output = Some(PeerOutput {
         transmit,
         target: PeerTarget::Channel(channel),
         sequence: 13,
-        task: Some(13),
-        until,
-    });
-    server.tasks[0] = Some(Task {
-        sequence: 13,
-        room,
-        hash: [5; 64],
-        destination: Destination::Peer(channel),
-        recent: false,
-        requested: false,
-        queued: true,
+        task: Some(task),
         until,
     });
     server.cadet_pending = Some((transmit, until));
@@ -380,7 +459,7 @@ async fn closed_prefix<'c>(
                 .peer_output
                 .as_ref()
                 .is_some_and(|out| out.transmit == transmit && out.until == until)
-            && server.tasks[0].is_some(),
+            && !server.tasks.is_empty(),
     )?;
     let writing = async {
         let mut written = false;
@@ -408,7 +487,7 @@ async fn closed_prefix<'c>(
         if actual == wire && messages == payload),
     )?;
     check(
-        server.tasks[0].is_none()
+        server.tasks.is_empty()
             && server.retire_remote_tunnel()?
             && server.core.source_room(source).is_err()
             && server.cadet.epoch() == epoch

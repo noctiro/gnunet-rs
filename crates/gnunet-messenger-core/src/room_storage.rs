@@ -3,17 +3,17 @@
 use crate::{
     EpochMemberCell, Error, Limits,
     epoch::members::MemberArena,
-    room_history::{RoomHistory, RoomHistoryStorage},
+    room_history::{Frontier, RoomHistory, RoomHistoryStorage},
     room_queues::{RoomQueueStorage, RoomQueues},
     room_tables::{RoomTableStorage, RoomTables},
     slots::{Entry, Table},
     state::{AliasBuckets, EpochAliasCell, RoomRow},
     storage::Backing,
 };
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
 use core::{array, mem::size_of};
 use gnunet_types::Error as Fault;
+#[cfg(feature = "alloc")]
+use {crate::Mode, alloc::vec::Vec};
 
 /// Caller-owned storage for the primary room tables and processing queues.
 /// Each buffer is split into equal partitions by the room slot index.
@@ -93,10 +93,15 @@ pub(crate) enum RoomPartition<'id> {
     Service(ServiceRoomStorage<'id>),
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct FixedRoomCapacities {
-    pub(crate) epoch_members: usize,
-    pub(crate) completion_marks: usize,
+pub(crate) enum RoomStorageLayout {
+    #[cfg(feature = "alloc")]
+    Owned,
+    #[cfg(feature = "alloc")]
+    FixedHistory,
+    FixedService {
+        epoch_members: usize,
+        completion_marks: usize,
+    },
 }
 
 pub(crate) struct RoomParts<'id> {
@@ -109,21 +114,21 @@ pub(crate) struct RoomParts<'id> {
 
 impl<'id> RoomParts<'id> {
     #[cfg(feature = "alloc")]
-    pub fn owned(limits: Limits) -> Result<Self, Error> {
+    pub fn owned(limits: Limits, mode: Mode) -> Result<Self, Error> {
         Ok(Self {
-            history: RoomHistory::owned(limits.messages_per_room)?,
-            tables: RoomTables::owned(limits)?,
+            history: RoomHistory::owned(limits.messages_per_room, mode)?,
+            tables: RoomTables::owned(limits),
             queues: RoomQueues::owned(limits)?,
-            aliases: AliasBuckets::new(),
+            aliases: AliasBuckets::owned(limits.messages_per_room)?,
             member_arena: MemberArena::default(),
         })
     }
 
     pub fn into_partition(self) -> Result<RoomPartition<'id>, Error> {
-        let history = self.history.into_fixed().ok_or(Fault::Conflict)?;
+        let (history, frontier) = self.history.into_fixed().ok_or(Fault::Conflict)?;
         match (
             self.tables.into_fixed(),
-            self.queues.into_fixed(),
+            frontier.and_then(|frontier| self.queues.into_fixed(frontier)),
             self.aliases.into_fixed(),
             self.member_arena.into_fixed(),
         ) {
@@ -181,7 +186,7 @@ impl<'id, const N: usize> RoomPartitions<'id, N> {
         Self::required_bytes(self.0.capacity())
     }
 
-    pub fn fixed_capacities(&self, index: usize) -> Result<Option<FixedRoomCapacities>, Error> {
+    pub fn layout(&self, index: usize) -> Result<RoomStorageLayout, Error> {
         let partition = self
             .0
             .as_ref()
@@ -189,12 +194,12 @@ impl<'id, const N: usize> RoomPartitions<'id, N> {
             .and_then(Option::as_ref)
             .ok_or(Fault::Conflict)?;
         Ok(match partition {
-            RoomPartition::Service(storage) => Some(FixedRoomCapacities {
+            RoomPartition::Service(storage) => RoomStorageLayout::FixedService {
                 epoch_members: storage.epoch_members.len(),
                 completion_marks: storage.queues.completion_capacity(),
-            }),
+            },
             #[cfg(feature = "alloc")]
-            RoomPartition::History(_) => None,
+            RoomPartition::History(_) => RoomStorageLayout::FixedHistory,
         })
     }
 
@@ -202,9 +207,12 @@ impl<'id, const N: usize> RoomPartitions<'id, N> {
         let entry = self.0.as_mut().get_mut(index).ok_or(Fault::Conflict)?;
         #[cfg(feature = "alloc")]
         let owned = match entry.as_ref().ok_or(Fault::Conflict)? {
-            RoomPartition::History(_) => {
-                Some((RoomTables::owned(limits)?, RoomQueues::owned(limits)?))
-            }
+            RoomPartition::History(_) => Some((
+                RoomTables::owned(limits),
+                RoomQueues::owned(limits)?,
+                AliasBuckets::owned(limits.messages_per_room)?,
+                Frontier::owned(limits.messages_per_room, limits.messages_per_room)?,
+            )),
             RoomPartition::Service(_) => None,
         };
         #[cfg(not(feature = "alloc"))]
@@ -212,22 +220,25 @@ impl<'id, const N: usize> RoomPartitions<'id, N> {
         match entry.take().ok_or(Fault::Conflict)? {
             #[cfg(feature = "alloc")]
             RoomPartition::History(history) => {
-                let (tables, queues) = owned.ok_or(Fault::Conflict)?;
+                let (tables, queues, aliases, frontier) = owned.ok_or(Fault::Conflict)?;
                 Ok(RoomParts {
-                    history: RoomHistory::fixed(history),
+                    history: RoomHistory::fixed(history, frontier),
                     tables,
                     queues,
-                    aliases: AliasBuckets::new(),
+                    aliases,
                     member_arena: MemberArena::default(),
                 })
             }
-            RoomPartition::Service(service) => Ok(RoomParts {
-                history: RoomHistory::fixed(service.history),
-                tables: RoomTables::fixed(service.tables),
-                queues: RoomQueues::fixed(service.queues),
-                aliases: AliasBuckets::fixed(service.aliases),
-                member_arena: MemberArena::fixed(service.epoch_members),
-            }),
+            RoomPartition::Service(service) => {
+                let (frontier, queues) = RoomQueues::fixed(service.queues);
+                Ok(RoomParts {
+                    history: RoomHistory::fixed(service.history, Frontier::fixed(frontier)),
+                    tables: RoomTables::fixed(service.tables),
+                    queues,
+                    aliases: AliasBuckets::fixed(service.aliases),
+                    member_arena: MemberArena::fixed(service.epoch_members),
+                })
+            }
         }
     }
 

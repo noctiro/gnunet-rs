@@ -8,6 +8,7 @@ license.workspace = true
 gnunet-client-host.workspace = true
 gnunet-identity.workspace = true
 gnunet-gnsrecord.workspace = true
+gnunet-resources.workspace = true
 gnunet-service-runtime.workspace = true
 gnunet-types.workspace = true
 gnunet-wire.workspace = true

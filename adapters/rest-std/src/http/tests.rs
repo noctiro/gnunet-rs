@@ -1,0 +1,133 @@
+use super::{Authorization, Cors, Event, Limits, Policy, Progress, Report, Server};
+use crate::{
+    ConsumeProfile,
+    test_support::{Failure, MissingIdna, Setup},
+};
+use gnunet_service_runtime::{
+    credentials::UnixAccess,
+    service::{Listener, ServiceOptions, ShutdownMode},
+};
+use std::{
+    future::{Future, poll_fn},
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    task::Poll,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+#[test]
+fn fragmented_requests_finish_independently_and_reuse_connection_capacity() -> Result<(), Failure> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), fragmented_requests()).await?
+    })
+}
+
+async fn fragmented_requests() -> Result<(), Failure> {
+    let setup = Setup::new()?;
+    let handlers = setup.context(ConsumeProfile::Canonical, Duration::from_secs(10))?;
+    let policy = Policy {
+        authorization: Authorization::basic(b"u", b"p")?,
+        cors: Cors::new(None, false, false, None)?,
+    };
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+    let mut server = Server::new(
+        &handlers,
+        &policy,
+        Limits {
+            clients: 2,
+            io_bytes: 32,
+            ..Limits::default()
+        },
+        ServiceOptions::default(),
+        UnixAccess::default(),
+    )?;
+    let mut reports = Vec::new();
+    let mut parked = accept(&mut server, &listener).await?;
+    let mut fixed = accept(&mut server, &listener).await?;
+    fixed
+        .write_all(b"GET /copying HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dTpw\r\nExpect: 100-continue\r\nContent-Length: 192\r\n\r\n")
+        .await?;
+    let mut interim = [0; 25];
+    drive_io(&mut server, &mut reports, fixed.read_exact(&mut interim)).await?;
+    assert_eq!(&interim, b"HTTP/1.1 100 Continue\r\n\r\n");
+    assert!(reports.is_empty(), "the fixed-length body is still missing");
+
+    fixed.write_all(&[b'x'; 192]).await?;
+    let mut output = Vec::new();
+    drive_io(&mut server, &mut reports, fixed.read_to_end(&mut output)).await?;
+    assert!(output.starts_with(b"HTTP/1.1 200 "));
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].continue_written, interim.len());
+
+    // A new connection can take the completed slot while the first remains idle.
+    let mut chunked = accept(&mut server, &listener).await?;
+    chunked
+        .write_all(b"GET /copying HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dTpw\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nabcde")
+        .await?;
+    chunked.write_all(b"fg\r\n2\r\nhi\r\n0\r\n\r\n").await?;
+    output.clear();
+    drive_io(&mut server, &mut reports, chunked.read_to_end(&mut output)).await?;
+    assert!(output.starts_with(b"HTTP/1.1 200 "));
+    assert_eq!(reports.len(), 2);
+
+    server.request_shutdown(ShutdownMode::Soft);
+    parked
+        .write_all(b"GET /copying HTTP/1.1\r\nHost: localhost\r\nAuthorization: Basic dTpw\r\n\r\n")
+        .await?;
+    output.clear();
+    drive_io(&mut server, &mut reports, parked.read_to_end(&mut output)).await?;
+    assert!(output.starts_with(b"HTTP/1.1 200 "));
+    assert_eq!(reports.len(), 3, "soft stop drains the parked connection");
+    assert!(
+        reports
+            .iter()
+            .all(|report| report.status == Some(200) && report.failure.is_none())
+    );
+    assert_eq!(server.drive(&[], None, |_| {}).await?, Progress::Stopped);
+    Ok(())
+}
+
+async fn accept(
+    server: &mut Server<'_, '_, MissingIdna>,
+    listener: &TcpListener,
+) -> Result<TcpStream, Failure> {
+    let stream = TcpStream::connect(listener.local_addr()?).await?;
+    match server
+        .drive(&[Listener::Tcp(listener)], None, |_| {})
+        .await?
+    {
+        Progress::Activity => Ok(stream),
+        other => Err(format!("expected connection admission, got {other:?}").into()),
+    }
+}
+
+async fn drive_io<T>(
+    server: &mut Server<'_, '_, MissingIdna>,
+    reports: &mut Vec<Report>,
+    io: impl Future<Output = io::Result<T>>,
+) -> Result<T, Failure> {
+    let mut io = std::pin::pin!(io);
+    poll_fn(|cx| {
+        if let Poll::Ready(result) = io.as_mut().poll(cx) {
+            return Poll::Ready(result.map_err(Into::into));
+        }
+        match server.poll(cx, &[], None, &mut |event| {
+            if let Event::Closed(report) = event {
+                reports.push(report);
+            }
+        }) {
+            Poll::Ready(Ok(Progress::Activity)) => cx.waker().wake_by_ref(),
+            Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
+            _ => {}
+        }
+        Poll::Pending
+    })
+    .await
+}

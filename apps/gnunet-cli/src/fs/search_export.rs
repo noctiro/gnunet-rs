@@ -118,7 +118,6 @@ impl Metadata {
 struct Entry<'a> {
     source: &'a ResultRecord,
     metadata: Vec<u8>,
-    record: Vec<u8>,
 }
 /// An existing descriptor-anchored destination directory. No target is exposed
 /// before the complete directory plan is written and synced without replacement.
@@ -161,6 +160,7 @@ impl Target {
             let mut encoder = Metadata::new();
             let root_bytes = encoder.encode(&[dir::MIME_ITEM])?;
             let mut retained = root_bytes.len();
+            let mut prefix_bound = 0usize;
             let mut owned = Vec::new();
             charge(
                 &mut retained,
@@ -175,18 +175,22 @@ impl Target {
                 items.try_reserve_exact(result.metadata().len())?;
                 items.extend(result.metadata().iter().map(|item| item.item()));
                 let metadata = encoder.encode(&items)?;
-                let record_len = result
+                let prefix = result
                     .raw_uri()
                     .len()
                     .checked_add(5)
-                    .and_then(|n| n.checked_add(metadata.len()))
+                    .ok_or(md::Error::Overflow)?;
+                let record_len = prefix
+                    .checked_add(metadata.len())
                     .ok_or(md::Error::Overflow)?;
                 charge(&mut retained, metadata.len())?;
                 charge(&mut retained, record_len)?;
+                prefix_bound = prefix_bound
+                    .checked_add(prefix)
+                    .ok_or(md::Error::Overflow)?;
                 owned.push(Entry {
                     source: result,
                     metadata,
-                    record: bytes(record_len)?,
                 });
             }
             let metadata_limits = md::Limits {
@@ -203,7 +207,9 @@ impl Target {
             )?;
             let mut entries = Vec::new();
             entries.try_reserve_exact(owned.len())?;
-            for entry in &mut owned {
+            let mut prefix_bytes = bytes(prefix_bound)?;
+            let mut prefixes = prefix_bytes.as_mut_slice();
+            for entry in &owned {
                 let metadata = dir::PreparedMetadata::validate(
                     &entry.metadata,
                     &mut encoder.plain,
@@ -211,11 +217,10 @@ impl Target {
                     metadata_limits,
                 )?;
                 let uri = entry.source.uri(UriLimits::default())?;
-                entries.push(dir::PreparedEntry::prepare(
-                    uri,
-                    metadata,
-                    &mut entry.record,
-                )?);
+                let prefix = prefixes
+                    .split_off_mut(..dir::PreparedEntry::prefix_bytes(uri)?)
+                    .ok_or(dir::Error::Capacity)?;
+                entries.push(dir::PreparedEntry::prepare(uri, metadata, prefix)?);
             }
             let mut placements = Vec::new();
             placements.try_reserve_exact(entries.len())?;

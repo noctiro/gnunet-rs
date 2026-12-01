@@ -26,7 +26,6 @@ pub(crate) struct Settings {
     pub window: usize,
     pub payload: usize,
     pub plaintext_bytes: usize,
-    pub ciphertext_bytes: usize,
     pub payload_memory: usize,
     pub monotime_file: Option<PathBuf>,
     pub monotime_reservation: u64,
@@ -103,11 +102,7 @@ impl Settings {
         let forced = interval(config, b"PEER_FORCED_DRAIN", 5_000_000)?;
         let send = interval(config, b"PEER_SEND_TIMEOUT", 10_000_000)?;
         let send_retire = interval(config, b"PEER_SEND_RETIRE_GRACE", 5_000_000)?;
-        let plaintext_bytes = payload.checked_add(12).ok_or(ProtocolError::Overflow)?;
-        let ciphertext_bytes = plaintext_bytes
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(112))
-            .ok_or(ProtocolError::Overflow)?;
+        let plaintext_bytes = node::channel_plaintext_bytes(payload)?;
         let bytes = channels
             .checked_mul(window)
             .and_then(|n| n.checked_mul(payload))
@@ -117,8 +112,11 @@ impl Settings {
                     .checked_mul(FRAME_BYTES)
                     .and_then(|f| n.checked_add(f))
             })
-            .and_then(|n| n.checked_add(plaintext_bytes))
-            .and_then(|n| n.checked_add(ciphertext_bytes))
+            .and_then(|n| {
+                plaintext_bytes
+                    .checked_mul(2)
+                    .and_then(|plain| n.checked_add(plain))
+            })
             .ok_or(ProtocolError::Overflow)?;
         if !(1..=CORE_PEERS).contains(&tunnels)
             || !(1..=4096).contains(&channels)
@@ -175,7 +173,6 @@ impl Settings {
             window,
             payload,
             plaintext_bytes,
-            ciphertext_bytes,
             payload_memory: bytes,
             monotime_file,
             monotime_reservation: u64::try_from(reserve)?,

@@ -39,9 +39,7 @@ pub struct Parts<
     /// One actual shared source-bound PILS DH MQ.
     pub identity_dh: identity_dh::Port<'node, 'pils, 'store, O>,
 }
-/// Fixed caller pools. Vectors are consumed once and never grown at runtime.
-/// Crypto and payload backing storage stays outside Node and may be shared as
-/// a bounded slab divided into these exclusive free packages at construction.
+/// Fixed caller pools. Slot tables are consumed once and never grown at runtime.
 pub struct Storage<'node, 'store, 'bytes> {
     /// Stable node domain and fixed live context registry.
     pub contexts: context::Registry<'node>,
@@ -53,18 +51,17 @@ pub struct Storage<'node, 'store, 'bytes> {
     pub channels: Vec<ChannelBuffers<'store, 'bytes>>,
     /// One retained decrypted packet, reused only after consume/drop.
     pub plaintext: &'store mut [u8],
-    /// One global two-region outgoing plaintext/ciphertext staging slab:
-    /// at least 2*(channel.payload_bytes+12)+112 bytes, independent of channels.
-    pub ciphertext: &'store mut [u8],
+    /// Outgoing channel plaintext scratch, independent of inbound plaintext.
+    /// Must fit the larger of a CHANNEL_OPEN and a full CHANNEL_APP_DATA.
+    pub outgoing_plaintext: &'store mut [u8],
 }
 /// Explicit local policy. All protocol layouts remain the official layouts.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Shared fixed original-control/channel frame correlations.
     pub pending_frames: usize,
-    /// Concurrent incoming CTN reservations for original loose/live/retiring
-    /// channels and pending negative responses. Fully retired originals release
-    /// their slots; waiting for a listener consumes no channel payload slab.
+    /// Concurrent incoming CTN reservations for waits and live or retiring
+    /// channels. Pending negative responses use the separate frame limit.
     pub used_channels: usize,
     /// Reliable-channel window/payload/retry policy.
     pub channel: peer::Limits,
@@ -74,8 +71,8 @@ pub struct Limits {
     pub opening_micros: u64,
     /// A tunnel with no channels may retire after this real idle duration.
     pub idle_micros: u64,
-    /// Bounded route retry/retirement cadence in native elapsed microseconds.
-    pub route_tick_micros: u64,
+    /// Pause before starting a new route discovery after a failed repair.
+    pub repair_backoff_micros: u64,
     /// Cipher packets before an authenticated permitted send DH ratchet.
     pub ratchet_messages: u32,
     /// Maximum age before an authenticated permitted send DH ratchet.
@@ -95,7 +92,7 @@ impl Default for Limits {
             tunnel: controller::Limits::default(),
             opening_micros: 120_000_000,
             idle_micros: 120_000_000,
-            route_tick_micros: 250_000,
+            repair_backoff_micros: 250_000,
             ratchet_messages: 64,
             ratchet_micros: 3_600_000_000,
             management: crate::management::Limits::default(),

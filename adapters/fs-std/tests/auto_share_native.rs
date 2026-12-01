@@ -83,33 +83,39 @@ async fn indexes(listener: &Listener, expected: &HashSet<[u8; 64]>) -> Result {
     assert_eq!(&seen, expected);
     Ok(())
 }
-async fn puts(listener: &Listener, expected: &HashSet<[u8; 64]>) -> Result<usize> {
-    let (mut stream, _) = listener.accept().await?;
+async fn puts(listener: &Listener, expected: &HashSet<[u8; 64]>, tasks: usize) -> Result<usize> {
     let mut indexed = HashSet::new();
     let mut count = 0;
-    while let Some(bytes) = frame(&mut stream).await? {
-        let datastore::Request::Put(data) = datastore::Request::decode(&bytes)? else {
-            return Err("expected actual PUT".into());
-        };
-        if data.kind == 6 {
-            assert_eq!(data.value.len(), 72);
-            let id: [u8; 64] = data.value[..64].try_into()?;
-            assert!(expected.contains(&id));
-            assert_eq!(&data.value[64..], &[0; 8]);
-            assert!(indexed.insert(id));
-        } else {
-            assert!(matches!(data.kind, 1 | 2));
+    for task in 0..tasks {
+        let (mut stream, _) = listener.accept().await?;
+        let start = count;
+        while let Some(bytes) = frame(&mut stream).await? {
+            let datastore::Request::Put(data) = datastore::Request::decode(&bytes)? else {
+                return Err("expected actual PUT".into());
+            };
+            if task != 0 {
+                assert_eq!(data.kind, 9);
+            } else if data.kind == 6 {
+                assert_eq!(data.value.len(), 72);
+                let id: [u8; 64] = data.value[..64].try_into()?;
+                assert!(expected.contains(&id));
+                assert_eq!(&data.value[64..], &[0; 8]);
+                assert!(indexed.insert(id));
+            } else {
+                assert!(matches!(data.kind, 1 | 2));
+            }
             assert!(!data.value.is_empty());
+            let mut response = [0; 32];
+            let used = datastore::Response::Status(datastore::Status {
+                code: 1,
+                min_expiration: AbsoluteTime::NEVER,
+                message: None,
+            })
+            .encode(&mut response)?;
+            stream.write_all(&response[..used]).await?;
+            count += 1;
         }
-        let mut response = [0; 32];
-        let used = datastore::Response::Status(datastore::Status {
-            code: 1,
-            min_expiration: AbsoluteTime::NEVER,
-            message: None,
-        })
-        .encode(&mut response)?;
-        stream.write_all(&response[..used]).await?;
-        count += 1;
+        assert!(count > start);
     }
     assert_eq!(&indexed, expected);
     Ok(count)
@@ -248,21 +254,28 @@ fn prepared_nested_tree_reopens_publishes_original_objects_and_never_replays_com
             let clock = Arc::new(SystemClock);
             let fs = EndpointSource::unix_with_clock(fs_path, clock.clone());
             let ds = EndpointSource::unix_with_clock(ds_path, clock);
+            let options = Options {
+                disable_extractor: false,
+                ..options()
+            };
             let stop = Stop::default();
             let mut owner = Owner::open(
                 &source,
                 fs.duplicate()?,
                 ds.duplicate()?,
-                options(),
+                options,
                 limits(),
                 stop.clone(),
             )?;
+            let mut task_count = 0;
             let prepared = timeout(
                 WAIT,
                 owner.run(|event| match event {
-                    Event::Prepared { .. } | Event::Failed { .. } | Event::Blocked { .. } => {
+                    Event::Prepared { tasks, .. } => {
+                        task_count = tasks;
                         stop.request()
                     }
+                    Event::Failed { .. } | Event::Blocked { .. } => stop.request(),
                     _ => {}
                 }),
             )
@@ -276,6 +289,10 @@ fn prepared_nested_tree_reopens_publishes_original_objects_and_never_replays_com
                     prepared.blocked
                 ),
                 (1, 0, 0, 0)
+            );
+            assert!(
+                task_count > 1,
+                "the fixture must include prepared KSK tasks"
             );
             let source_barrier = Directory::open_source(&source)?.sync()?;
             let state_barrier = Directory::open(&source.join(".auto-share-rust"))?.sync()?;
@@ -292,7 +309,7 @@ fn prepared_nested_tree_reopens_publishes_original_objects_and_never_replays_com
                 &source,
                 fs.duplicate()?,
                 ds.duplicate()?,
-                options(),
+                options,
                 limits(),
                 stop.clone(),
             )?;
@@ -306,7 +323,7 @@ fn prepared_nested_tree_reopens_publishes_original_objects_and_never_replays_com
             let peers = async {
                 tokio::try_join!(
                     indexes(&fs_listener, &expected),
-                    puts(&ds_listener, &expected)
+                    puts(&ds_listener, &expected, task_count)
                 )
             };
             let (published, (_, count)) = timeout(WAIT, async {
@@ -342,7 +359,7 @@ fn prepared_nested_tree_reopens_publishes_original_objects_and_never_replays_com
                 &source,
                 fs.duplicate()?,
                 ds.duplicate()?,
-                options(),
+                options,
                 limits(),
                 stop.clone(),
             )?;

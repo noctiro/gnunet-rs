@@ -11,7 +11,7 @@ use gnunet_transport_dv_crypto::{Source, Task, cache, replay};
 use gnunet_transport_dv_crypto_host::cache::{OperationBounds, ReceiveJob, SealJob};
 use gnunet_transport_dv_store_host::{self as store, box_admission};
 use gnunet_types::{Duration, Error as Protocol};
-use gnunet_wire::official::Frame;
+use gnunet_wire::official::{Frame, FrameBuffer, FrameInput};
 use std::{
     cell::Cell,
     fmt,
@@ -21,15 +21,18 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::{Instant, Sleep};
-use zeroize::{Zeroize, Zeroizing};
 mod types;
 pub use types::*;
 mod material;
 use material::MaterialLease;
+mod packet_bytes;
+use packet_bytes::PacketBytes;
+mod receive_buffers;
+pub use receive_buffers::{ReceiveBuffers, ReceivePlan};
 mod runtime;
 /// Actual route evidence required for selection and exact original send admission.
 pub use gnunet_transport::dv::routes::SendPolicy;
-pub use runtime::Runtime;
+pub use runtime::{NeighbourRevision, PathCandidate, PathRevision, Routing, Runtime};
 
 /// Readonly actual input readiness, without sampling clock or granting proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,8 +53,10 @@ pub enum InputProgress {
 pub enum OutputProgress {
     /// Actual crypto/signing operation remains.
     Working,
-    /// Original immutable frame is ready, before actual native admission.
+    /// Original immutable frame is ready for staging.
     Ready,
+    /// The external transport job owns the frame before native admission.
+    Staged,
     /// Actual native admission happened, still awaiting original packet result.
     Queued,
     /// Original queued physical output must be drained/closed.
@@ -101,20 +106,28 @@ pub enum Step<'id> {
     /// Original native source was actually closed. No pending work is replayed.
     Stopped,
 }
-/// Borrowed immutable outgoing official DV packet and exact direct queue lease.
+/// One outgoing official DV packet offered to a synchronous staging callback.
+#[derive(Debug)]
 pub struct Output<'a, 'id> {
     /// Original private local output identity.
     pub token: Token<'id>,
     /// Original selected direct queue; raw PID is not its authority.
     pub neighbour: &'a Neighbour<'id>,
-    /// Exact encoded whole packet. Retries keep these bytes/nonce/signature.
-    pub bytes: &'a [u8],
+    /// Exact encoded whole packet. The callback may detach it only on acceptance.
+    pub frame: FrameInput<'a>,
     /// Original bypass window policy carried by the official header.
     pub without_fc: bool,
-    /// Original immutable native deadline; enqueue/partial I/O never renew it.
+    /// Original native and logical bounds. Neither staging nor I/O renews them.
+    pub budget: Budget,
+}
+/// The authenticated frame of one original BOX offered to Engine admission.
+pub struct DeliveryInput<'a, 'id> {
+    /// Exact original sender, target, and task binding.
+    pub binding: box_admission::Binding<'id>,
+    /// Original native deadline, in the receiver's clock coordinate.
     pub hard: Instant,
-    /// Same original logical bound; complete local write cannot renew it.
-    pub until: gnunet_wire::official::AbsoluteTime,
+    /// The callback may detach this backing only if it accepts the message.
+    pub frame: FrameInput<'a>,
 }
 /// Original external output debt that still requires a real native outcome.
 pub struct Retirement<'a, 'id> {
@@ -162,8 +175,8 @@ pub struct SendPath<'id> {
     pub policy: SendPolicy,
     /// Original route admission and fixed native expiration.
     pub life: RouteLife<'id>,
-    /// Largest complete inner GNUnet frame fitting this actual BOX/path policy.
-    pub max_plaintext: usize,
+    /// Inner limit and exact BOX envelope size for this route.
+    pub mtu: dv::BoxMtu,
     /// Actual measured nonce RTT; unknown remains None.
     pub rtt: Option<Duration>,
 }
@@ -231,7 +244,7 @@ struct InputRow<'source, 'id, 'pils, 'out, J> {
     token: Token<'id>,
     neighbour: Neighbour<'id>,
     origin: Option<J>,
-    bytes: Vec<u8>,
+    bytes: FrameBuffer,
     received: std::time::Instant,
     bounds: Bound,
     state: InputState<'source, 'id, 'pils, 'out>,
@@ -278,7 +291,20 @@ impl InputState<'_, '_, '_, '_> {
         }
     }
 }
-impl<'id, J> InputRow<'_, 'id, '_, '_, J> {
+impl<'source, 'id, 'pils, 'out, J> InputRow<'source, 'id, 'pils, 'out, J> {
+    /// Release the packet when no later phase can read it. The old phase still
+    /// owns any operation or proof loan and must be settled by the caller.
+    fn finish(
+        &mut self,
+        packet_bytes: &mut PacketBytes,
+        disposition: Disposition,
+    ) -> InputState<'source, 'id, 'pils, 'out> {
+        self.planning = false;
+        self.disposition = disposition;
+        packet_bytes.discard(&mut self.bytes);
+        std::mem::replace(&mut self.state, InputState::Finished)
+    }
+
     // Only the original child's terminal outcome releases a forwarded input.
     // LEARN fanout keeps its existing planner/remaining-child completion gate.
     fn child_finished(&mut self, outcome: WriteOutcome) -> bool {
@@ -301,7 +327,7 @@ impl<'id, J> InputRow<'_, 'id, '_, '_, J> {
         let forwarding_child = if matches!(self.state, InputState::Forwarding) {
             let mut children = outputs
                 .iter()
-                .filter(|child| child.parent == Some(self.token));
+                .filter(|child| child.parent() == Some(self.token));
             match (children.next(), children.next()) {
                 (Some(child), None) => Some(ForwardChildFailure {
                     token: child.token,
@@ -337,31 +363,109 @@ impl<'id, J> InputRow<'_, 'id, '_, '_, J> {
 struct OutputRow<'source, 'id, 'pils, J> {
     token: Token<'id>,
     neighbour: Neighbour<'id>,
-    origin: Option<J>,
-    parent: Option<Token<'id>>,
+    attribution: OutputAttribution<'id, J>,
     bounds: Bound,
     state: OutputState<'source, 'id, 'pils>,
-    bytes: Vec<u8>,
-    without_fc: bool,
-    // Only ordinary locally generated BOXes join the per-target causal chain.
-    // The original source's token serial orders them independently of Vec slots.
-    ordered_target: Option<PeerId>,
+    bytes: FrameBuffer,
     exposed: bool,
     queued: bool,
-    probe: Option<dv::routes::ProbeId<'id>>,
 }
-impl<J> OutputRow<'_, '_, '_, J> {
+
+enum OutputAttribution<'id, J> {
+    Local {
+        origin: Option<J>,
+        target: PeerId,
+        without_fc: bool,
+    },
+    Forwarded {
+        parent: Token<'id>,
+        without_fc: bool,
+    },
+    Probe,
+}
+
+impl<'id, J> OutputRow<'_, 'id, '_, J> {
+    fn origin(&self) -> Option<&J> {
+        match &self.attribution {
+            OutputAttribution::Local { origin, .. } => origin.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn parent(&self) -> Option<Token<'id>> {
+        match self.attribution {
+            OutputAttribution::Forwarded { parent, .. } => Some(parent),
+            _ => None,
+        }
+    }
+
+    fn is_probe(&self) -> bool {
+        matches!(self.attribution, OutputAttribution::Probe)
+    }
+
+    fn without_fc(&self) -> bool {
+        match self.attribution {
+            OutputAttribution::Local { without_fc, .. }
+            | OutputAttribution::Forwarded { without_fc, .. } => without_fc,
+            OutputAttribution::Probe => true,
+        }
+    }
+
+    fn local_target(&self) -> Option<&PeerId> {
+        match &self.attribution {
+            OutputAttribution::Local { target, .. } => Some(target),
+            _ => None,
+        }
+    }
+
+    fn ordered_target(&self) -> Option<&PeerId> {
+        match &self.attribution {
+            OutputAttribution::Local {
+                target,
+                without_fc: false,
+                ..
+            } => Some(target),
+            _ => None,
+        }
+    }
+
     fn progress(&self) -> OutputProgress {
         match &self.state {
-            OutputState::Ready if self.queued => OutputProgress::Queued,
             OutputState::Ready => OutputProgress::Ready,
+            OutputState::Staged if self.queued => OutputProgress::Queued,
+            OutputState::Staged => OutputProgress::Staged,
             OutputState::AwaitPhysical => OutputProgress::Retiring,
             OutputState::Finished(_) => OutputProgress::Finished,
             _ => OutputProgress::Working,
         }
     }
-}
-impl<'id, J> OutputRow<'_, 'id, '_, J> {
+
+    fn try_stage<T, E>(
+        &mut self,
+        packet_bytes: &mut PacketBytes,
+        stage: impl FnOnce(Output<'_, 'id>) -> Result<T, E>,
+    ) -> Result<Result<T, E>, Protocol> {
+        if !matches!(self.state, OutputState::Ready) || self.bytes.is_empty() {
+            return Err(Protocol::NotReady);
+        }
+        let without_fc = self.without_fc();
+        let result = packet_bytes.try_release(&mut self.bytes, |frame| {
+            stage(Output {
+                token: self.token,
+                neighbour: &self.neighbour,
+                frame,
+                without_fc,
+                budget: self.bounds.budget(),
+            })
+        });
+        if result.is_ok() {
+            self.state = OutputState::Staged;
+        } else if self.bytes.is_empty() {
+            return Err(Protocol::Conflict);
+        }
+        Ok(result)
+    }
+
     fn failure(
         &self,
         source: Budget,
@@ -378,53 +482,14 @@ impl<'id, J> OutputRow<'_, 'id, '_, J> {
             neighbour: self.neighbour.clone(),
             state: FailureState::Output {
                 phase: self.state.phase(),
-                parent: self.parent,
-                ordered_target: self.ordered_target,
+                parent: self.parent(),
+                ordered_target: self.ordered_target().copied(),
                 queued: self.queued,
                 exposed: self.exposed,
                 outcome: self.state.outcome(),
             },
         }
     }
-}
-// Charge each retained packet allocation once, including unused tail capacity
-// after an in-place BOX route strip. This is not allocator overhead or RSS.
-fn retained_packet_bytes<J>(
-    inputs: &[InputRow<'_, '_, '_, '_, J>],
-    outputs: &[OutputRow<'_, '_, '_, J>],
-) -> usize {
-    inputs
-        .iter()
-        .map(|row| row.bytes.capacity())
-        .chain(outputs.iter().map(|row| {
-            row.bytes.capacity().saturating_add(match &row.state {
-                OutputState::Seal { message, .. } => message.capacity(),
-                _ => 0,
-            })
-        }))
-        .fold(0, usize::saturating_add)
-}
-fn ordered_predecessor<J>(
-    outputs: &[OutputRow<'_, '_, '_, J>],
-    output: &OutputRow<'_, '_, '_, J>,
-) -> bool {
-    let Some(target) = output.ordered_target else {
-        return false;
-    };
-    outputs.iter().any(|earlier| {
-        earlier.ordered_target == Some(target)
-            && core::ptr::eq(earlier.token.domain, output.token.domain)
-            && earlier.token.serial < output.token.serial
-            && earlier.state.outcome().is_none()
-    })
-}
-fn admissible_output<J>(
-    outputs: &[OutputRow<'_, '_, '_, J>],
-    output: &OutputRow<'_, '_, '_, J>,
-) -> bool {
-    matches!(output.state, OutputState::Ready)
-        && !output.queued
-        && !ordered_predecessor(outputs, output)
 }
 enum OutputState<'source, 'id, 'pils> {
     Probe {
@@ -442,10 +507,10 @@ enum OutputState<'source, 'id, 'pils> {
         // than padding every ready, forwarded and finished output row.
         job: Box<SealJob<'source, 'id, 'pils>>,
         lease: MaterialLease,
-        message: Zeroizing<Vec<u8>>,
         route: Vec<PeerId>,
     },
     Ready,
+    Staged,
     AwaitPhysical,
     Finished(WriteOutcome),
 }
@@ -462,6 +527,7 @@ impl OutputState<'_, '_, '_> {
             Self::Forward { .. } => OutputPhase::Forward,
             Self::Seal { .. } => OutputPhase::Seal,
             Self::Ready => OutputPhase::Ready,
+            Self::Staged => OutputPhase::Staged,
             Self::AwaitPhysical => OutputPhase::AwaitPhysical,
             Self::Finished(_) => OutputPhase::Finished,
         }
@@ -480,30 +546,16 @@ pub struct ProbeStatus {
     /// Actual original physical output fact, if known; never remote delivery.
     pub outcome: Option<WriteOutcome>,
 }
-struct ProbeTrack<'id> {
-    token: Token<'id>,
-    neighbour: Neighbour<'id>,
-    probe: Option<dv::routes::ProbeId<'id>>,
-    budget: Budget,
-    sent: bool,
-    outcome: Option<WriteOutcome>,
-}
 struct Retiring<I> {
     operation: I,
     hard: Instant,
 }
+#[cfg(test)]
 fn copy(bytes: &[u8]) -> Result<Vec<u8>, Protocol> {
     let mut out = Vec::new();
     out.try_reserve_exact(bytes.len())
         .map_err(|_| Protocol::Capacity)?;
     out.extend_from_slice(bytes);
-    Ok(out)
-}
-fn sized(bytes: usize) -> Result<Vec<u8>, Protocol> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(bytes)
-        .map_err(|_| Protocol::Capacity)?;
-    out.resize(bytes, 0);
     Ok(out)
 }
 fn signature<'a>(
@@ -534,139 +586,5 @@ fn signature<'a>(
             gnunet_transport_dv_crypto_host::Error::Rejected(*reason),
         )),
         _ => Err(Protocol::Authentication.into()),
-    }
-}
-
-#[cfg(test)]
-mod output_order_tests {
-    use super::*;
-
-    fn check(value: bool) -> Result<(), Protocol> {
-        if value {
-            Ok(())
-        } else {
-            Err(Protocol::Conflict)
-        }
-    }
-    fn token(instance: &Instance) -> Result<Token<'_>, Protocol> {
-        Ok(Token {
-            domain: instance,
-            serial: instance.next()?,
-        })
-    }
-    fn row<'id>(
-        instance: &'id Instance,
-        owner: &gnunet_transport::ClientId,
-        target: Option<PeerId>,
-        without_fc: bool,
-    ) -> Result<OutputRow<'id, 'id, 'id, ()>, Protocol> {
-        // Only the production scheduling policy is exercised here. These empty
-        // metadata rows claim no crypto, native admission or physical outcome.
-        Ok(OutputRow {
-            token: token(instance)?,
-            neighbour: Neighbour {
-                token: token(instance)?,
-                client: owner.clone(),
-                peer: PeerId([2; 32]),
-                queue: 1,
-                reverse: true,
-            },
-            origin: None,
-            parent: None,
-            bounds: Bound {
-                until: 100,
-                hard: Instant::now()
-                    .checked_add(std::time::Duration::from_secs(30))
-                    .ok_or(Protocol::Overflow)?,
-            },
-            state: OutputState::Ready,
-            bytes: Vec::new(),
-            without_fc,
-            ordered_target: target,
-            exposed: false,
-            queued: false,
-            probe: None,
-        })
-    }
-    fn index<J>(outputs: &[OutputRow<'_, '_, '_, J>], token: Token<'_>) -> Result<usize, Protocol> {
-        outputs
-            .iter()
-            .position(|output| output.token == token)
-            .ok_or(Protocol::NotFound)
-    }
-    fn allowed<J>(
-        outputs: &[OutputRow<'_, '_, '_, J>],
-        token: Token<'_>,
-    ) -> Result<bool, Protocol> {
-        Ok(admissible_output(outputs, &outputs[index(outputs, token)?]))
-    }
-
-    #[test]
-    fn local_target_order_survives_swap_remove_partial_and_retirement() -> Result<(), Protocol> {
-        let domain = Instance::new();
-        let mut engine =
-            gnunet_transport::Engine::new(PeerId([1; 32]), gnunet_transport::Limits::default())?;
-        let owner = engine.accept()?;
-        let target = PeerId([3; 32]);
-        let mut rows = vec![
-            row(&domain, &owner, None, false)?,
-            row(&domain, &owner, Some(target), false)?,
-            row(&domain, &owner, None, true)?,
-            row(&domain, &owner, Some(PeerId([4; 32])), false)?,
-            row(&domain, &owner, Some(target), false)?,
-        ];
-        let first = rows[1].token;
-        let control = rows[2].token;
-        let other = rows[3].token;
-        let second = rows[4].token;
-        rows[0].state = OutputState::Finished(WriteOutcome::Written);
-        check(allowed(&rows, first)? && !allowed(&rows, second)?)?;
-        let _retired = rows.swap_remove(0);
-        check(index(&rows, second)? < index(&rows, first)?)?;
-        check(allowed(&rows, first)? && !allowed(&rows, second)?)?;
-
-        // Queueing and a partial write do not settle the predecessor. Its own
-        // native continuation remains permissible, while new staging does not.
-        let i = index(&rows, first)?;
-        rows[i].queued = true;
-        rows[i].exposed = true;
-        check(!ordered_predecessor(&rows, &rows[i]))?;
-        check(!allowed(&rows, first)? && !allowed(&rows, second)?)?;
-        rows[i].state = OutputState::AwaitPhysical;
-        check(!allowed(&rows, second)?)?;
-        check(allowed(&rows, control)? && allowed(&rows, other)?)?;
-
-        // A terminal failure releases order without needing metadata removal;
-        // this is a policy fixture, not a report of an executed native write.
-        rows[i].state = OutputState::Finished(WriteOutcome::Lost(Some(true)));
-        check(allowed(&rows, second)?)?;
-        let _retired = rows.swap_remove(i);
-        check(allowed(&rows, second)?)
-    }
-
-    #[test]
-    fn control_and_forwarded_outputs_do_not_join_a_local_target_chain() -> Result<(), Protocol> {
-        let domain = Instance::new();
-        let mut engine =
-            gnunet_transport::Engine::new(PeerId([1; 32]), gnunet_transport::Limits::default())?;
-        let owner = engine.accept()?;
-        let target = PeerId([3; 32]);
-        let mut rows = vec![
-            row(&domain, &owner, Some(target), false)?,
-            row(&domain, &owner, None, false)?,
-            row(&domain, &owner, None, true)?,
-            row(&domain, &owner, Some(target), false)?,
-        ];
-        let forwarded = rows[1].token;
-        rows[1].parent = Some(token(&domain)?);
-        let control = rows[2].token;
-        let second = rows[3].token;
-        check(allowed(&rows, forwarded)? && allowed(&rows, control)?)?;
-        check(!allowed(&rows, second)?)?;
-        rows[0].state = OutputState::Finished(WriteOutcome::Unsent);
-        check(allowed(&rows, second)?)?;
-        // Both bypass rows remain unsettled; neither can hold local data back.
-        check(rows[1].state.outcome().is_none() && rows[2].state.outcome().is_none())?;
-        check(allowed(&rows, forwarded)? && allowed(&rows, control)?)
     }
 }

@@ -73,8 +73,7 @@ impl<'hint> Blocks<'hint> {
     async fn original_node(
         &mut self,
         node: NodeRef,
-        plaintext: &mut [u8],
-        encoded: &mut [u8],
+        block: &mut [u8],
     ) -> Result<Option<usize>, Error> {
         let Some(original_size) = self.original_size else {
             return Ok(None);
@@ -88,7 +87,7 @@ impl<'hint> Blocks<'hint> {
         {
             return Ok(None);
         }
-        let plaintext = plaintext.get_mut(..size).ok_or(ProtocolError::Capacity)?;
+        let plaintext = block.get_mut(..size).ok_or(ProtocolError::Capacity)?;
         self.file.seek(SeekFrom::Start(start)).await?;
         match self.file.read_exact(plaintext).await {
             Ok(_) => {}
@@ -98,7 +97,7 @@ impl<'hint> Blocks<'hint> {
         if gnunet_crypto::hash512(plaintext) != node.key().key {
             return Ok(None);
         }
-        let value = content::encode_data(plaintext, encoded)?;
+        let value = content::encode_data_in_place(block, size)?;
         if value.key() != node.key() {
             return Ok(None);
         }
@@ -113,10 +112,9 @@ impl DownloadSink for Blocks<'_> {
     async fn local_node(
         &mut self,
         node: NodeRef,
-        plaintext: &mut [u8],
-        encoded: &mut [u8],
+        block: &mut [u8],
     ) -> Result<Option<LocalNode>, Error> {
-        if let Some(length) = self.original_node(node, plaintext, encoded).await? {
+        if let Some(length) = self.original_node(node, block).await? {
             return Ok(Some(LocalNode {
                 length,
                 already_written: true,
@@ -126,7 +124,7 @@ impl DownloadSink for Blocks<'_> {
             .as_deref_mut()
             .map(|blocks| {
                 Ok(LocalNode {
-                    length: blocks.read_block(node, encoded)?,
+                    length: blocks.read_block(node, block)?,
                     already_written: false,
                 })
             })
@@ -176,7 +174,7 @@ impl Transfer {
         content: Content,
         options: DownloadOptions,
     ) -> Result<Self, Error> {
-        buffers.prepare(content, options.limits)?;
+        buffers.prepare(content.size, options.limits)?;
         Ok(Self {
             lookup: Lookup::new(source, options)?,
             content,
@@ -226,8 +224,7 @@ impl Transfer {
             self.content,
             None,
             &mut buffers.keys,
-            &mut buffers.plain,
-            &mut buffers.encoded,
+            &mut buffers.block,
         )?;
         let read = transfer.run(output, &mut control).await?;
         Ok(Completed {
@@ -259,16 +256,16 @@ impl Buffers {
                 return Err(Error::Cancelled(progress));
             }
             let encoded = if node.level() == 0 {
-                let plain = &mut self.plain[..node.plaintext_bytes()];
+                let plain = &mut self.block[..node.plaintext_bytes()];
                 match controlled(lookup.during(file.read_exact(plain)), progress, control).await? {
                     Ok(_) => {}
                     Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
                     Err(error) => return Err(error.into()),
                 }
                 progress.plaintext_bytes += plain.len() as u64;
-                encoder.push_data(plain, &mut self.encoded)?
+                encoder.push_data_in_place(&mut self.block)?
             } else {
-                encoder.emit_index(&mut self.index, &mut self.encoded)?
+                encoder.emit_index(&mut self.block)?
             };
             progress.blocks += 1;
             progress.encoded_bytes += encoded.block().bytes().len() as u128;

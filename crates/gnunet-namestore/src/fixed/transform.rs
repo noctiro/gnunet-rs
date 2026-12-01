@@ -38,7 +38,7 @@ impl<'a> RowRef<'a> {
     /// Apply the STORE deletion existence test to this physical row. Expired
     /// data and non-tombstone maintenance count; a tombstone-only row does not.
     pub fn has_ordinary_records(self) -> Result<bool, Error> {
-        store::has_ordinary_records(self.records)
+        policy::has_non_tombstone(self.records.records())
     }
 }
 
@@ -95,9 +95,9 @@ impl<const R: usize, const D: usize, const N: usize> ZoneTransform<'_, R, D, N> 
                     return Err(Error::Conflict);
                 }
                 query::validate_recovered(destination.bytes(), delta.records.view()?)?;
-                let floor = query::public_expiry(
+                let floor = policy::public_expiry(
                     original.label,
-                    original.records,
+                    original.records.records(),
                     self.now,
                     &mut self.stage.indices,
                 )?;
@@ -344,8 +344,10 @@ fn preserve_expiration<const D: usize>(
     now: u64,
     indices: &mut [usize],
 ) -> Result<(), Error> {
-    let floor = query::public_expiry(original.label, original.records, now, indices)?;
-    if floor == 0 || query::public_expiry(original.label, candidate.view()?, now, indices)? >= floor
+    let floor = policy::public_expiry(original.label, original.records.records(), now, indices)?;
+    if floor == 0
+        || policy::public_expiry(original.label, candidate.view()?.records(), now, indices)?
+            >= floor
     {
         return Ok(());
     }

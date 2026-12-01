@@ -4,8 +4,12 @@
 //! AuthPsk are declared there but rejected. Elligator0x0022 has distinct typed
 //! setup operations; the context schedule retains GNUnet's fixed0x0020 suite. The stored exporter secret is borrowable as an opaque PRK, matching
 //! the public C context field. No absent RFC Export operation is invented.
-use crate::{Prk, aead, elligator, exchange, hkdf_extract};
-use gnunet_crypto::Entropy;
+use crate::{
+    Prk,
+    aead::{self, Payload},
+    elligator, exchange, hkdf_extract,
+};
+use gnunet_crypto::{Entropy, HkdfSha256};
 use gnunet_types::Error;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -174,9 +178,14 @@ fn labeled_extract(salt: &[u8], label: &[u8], value: &[u8]) -> Result<Prk, Error
     extract_preflight(label, value.len())?;
     Ok(hkdf_extract(salt, &[b"HPKE-v1", SUITE, label, value]))
 }
-fn labeled_expand(prk: &Prk, label: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), Error> {
+fn labeled_expand(
+    expand: &HkdfSha256,
+    label: &[u8],
+    info: &[u8],
+    out: &mut [u8],
+) -> Result<(), Error> {
     let length = expand_preflight(label, info.len(), out.len())?;
-    prk.expand(&[&length, b"HPKE-v1", SUITE, label, info], out)
+    expand.expand(&[&length, b"HPKE-v1", SUITE, label, info], out)
 }
 fn schedule(role: Role, shared: &Prk, parameters: &Parameters<'_>) -> Result<Context, Error> {
     parameters.check()?;
@@ -186,13 +195,13 @@ fn schedule(role: Role, shared: &Prk, parameters: &Parameters<'_>) -> Result<Con
     context[0] = parameters.mode as u8;
     context[1..33].copy_from_slice(psk_id_hash.0.as_ref());
     context[33..].copy_from_slice(info_hash.0.as_ref());
-    let secret = labeled_extract(shared.0.as_ref(), b"secret", parameters.psk)?;
+    let expand = labeled_extract(shared.0.as_ref(), b"secret", parameters.psk)?.prepare();
     let mut key = Zeroizing::new([0; 32]);
     let mut base_nonce = [0; 12];
     let mut exporter = Zeroizing::new([0; 32]);
-    labeled_expand(&secret, b"key", context.as_ref(), key.as_mut())?;
-    labeled_expand(&secret, b"base_nonce", context.as_ref(), &mut base_nonce)?;
-    labeled_expand(&secret, b"exp", context.as_ref(), exporter.as_mut())?;
+    labeled_expand(&expand, b"key", context.as_ref(), key.as_mut())?;
+    labeled_expand(&expand, b"base_nonce", context.as_ref(), &mut base_nonce)?;
+    labeled_expand(&expand, b"exp", context.as_ref(), exporter.as_mut())?;
     Ok(Context {
         role,
         key,
@@ -320,20 +329,10 @@ impl Context {
     /// is atomic; exhaustion erases the would-be ciphertext range and does not
     /// advance. Successful return is the actual ciphertext length.
     pub fn seal(&mut self, aad: &[u8], plaintext: &[u8], out: &mut [u8]) -> Result<usize, Error> {
-        if self.role != Role::Sender {
-            return Err(Error::InvalidInput);
-        }
-        let needed = seal_length(plaintext.len())?;
-        if out.len() < needed {
-            return Err(Error::Capacity);
-        }
-        if self.sequence == u64::MAX {
-            out[..needed].zeroize();
-            return Err(Error::TooLarge);
-        }
-        aead::preflight(plaintext.len(), aad.len())?;
-        out[..plaintext.len()].copy_from_slice(plaintext);
-        self.seal_in_place(aad, &mut out[..needed], plaintext.len())
+        let (wire, tag) = self.seal_output(out, plaintext.len())?;
+        let written = wire.len() + tag.len();
+        self.seal_payload(aad, Payload::separate(plaintext, wire)?, tag)
+            .map(|()| written)
     }
     /// Seal an existing plaintext prefix in place; remaining tag capacity must
     /// be present. Tail capacity after the returned length remains untouched.
@@ -343,26 +342,38 @@ impl Context {
         bytes: &mut [u8],
         plaintext_len: usize,
     ) -> Result<usize, Error> {
+        let (wire, tag) = self.seal_output(bytes, plaintext_len)?;
+        let written = wire.len() + tag.len();
+        self.seal_payload(aad, Payload::in_place(wire), tag)
+            .map(|()| written)
+    }
+
+    fn seal_output<'out>(
+        &self,
+        bytes: &'out mut [u8],
+        plaintext_len: usize,
+    ) -> Result<(&'out mut [u8], &'out mut [u8; TAG_BYTES]), Error> {
         if self.role != Role::Sender {
             return Err(Error::InvalidInput);
         }
         let needed = seal_length(plaintext_len)?;
-        if bytes.len() < needed {
-            return Err(Error::Capacity);
-        }
+        let output = bytes.get_mut(..needed).ok_or(Error::Capacity)?;
         if self.sequence == u64::MAX {
-            bytes[..needed].zeroize();
+            output.zeroize();
             return Err(Error::TooLarge);
         }
-        let tag = aead::chacha20poly1305_seal(
-            &self.key,
-            &self.nonce(),
-            aad,
-            &mut bytes[..plaintext_len],
-        )?;
-        bytes[plaintext_len..needed].copy_from_slice(&tag);
+        output.split_last_chunk_mut().ok_or(Error::Capacity)
+    }
+
+    fn seal_payload(
+        &mut self,
+        aad: &[u8],
+        payload: Payload<'_, '_>,
+        tag: &mut [u8; TAG_BYTES],
+    ) -> Result<(), Error> {
+        *tag = aead::seal(&self.key, &self.nonce(), aad, payload)?;
         self.sequence += 1;
-        Ok(needed)
+        Ok(())
     }
     /// Open separate ciphertext+tag into caller storage. A bad tag or exhausted
     /// sequence erases the plaintext range and never advances the sequence.
@@ -375,14 +386,11 @@ impl Context {
         if out.len() < length {
             return Err(Error::Capacity);
         }
-        aead::preflight(length, aad.len())?;
         let tag = ciphertext[length..]
             .try_into()
             .map_err(|_| Error::Truncated)?;
-        out[..length].copy_from_slice(&ciphertext[..length]);
-        let result =
-            aead::chacha20poly1305_open(&self.key, &self.nonce(), aad, &mut out[..length], tag);
-        result?;
+        let payload = Payload::separate(&ciphertext[..length], &mut out[..length])?;
+        aead::open(&self.key, &self.nonce(), aad, payload, tag)?;
         if self.sequence == u64::MAX {
             out[..length].zeroize();
             return Err(Error::TooLarge);

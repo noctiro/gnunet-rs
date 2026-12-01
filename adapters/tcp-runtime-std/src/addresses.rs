@@ -447,8 +447,6 @@ impl<'id, 'listeners> PublishedPool<'id, 'static, 'listeners> {
             services,
             identity: setup.identity,
             scope: setup.scope,
-            slots: setup.slots,
-            buffers: setup.buffers,
             policy: setup.policy,
             ipc: setup.ipc,
             capacity: setup.capacity,

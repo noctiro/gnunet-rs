@@ -112,7 +112,7 @@ impl DirectoryFields {
     }
 
     fn add(&mut self, selection: Selection, source: &Rc<Source>) {
-        for selected in selection.rows.into_iter().flatten() {
+        for selected in selection.entries().copied() {
             let tag = selected.row.tag();
             // Directory offsets describe the original layer and are not metadata values.
             if matches!(tag, PHOTO_IFD | GPS_IFD) {

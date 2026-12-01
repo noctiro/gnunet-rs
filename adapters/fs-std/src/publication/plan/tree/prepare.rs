@@ -1,15 +1,18 @@
 //! Descriptor-anchored postorder preparation using the shared native tree arenas.
 use super::super::{Artifact, Error, Limits, Plan, Put, file, indexed};
 use super::{
-    Event, MeasuredObject, MetadataProvider, Observer, OriginalMetadata, TreeObject, TreePlan,
-    emit, inline,
+    Event, MeasuredObject, MetadataProvider, MetadataSite, MetadataStorage, Observer,
+    OriginalMetadata, TreeObject, TreePlan, emit, inline,
 };
 use crate::input_tree::{self as source, FrameSource, InputDir, Kind, SourceError, Stamp};
 use crate::network::{
     publish::payload_bytes_wide,
     tree_publish::{
         TreeBudget, TreePublishCause,
-        plan::{self as arenas, DirectoryPlan, Frame, Ledger, add_u64, add_usize, metadata},
+        plan::{
+            self as arenas, DirectoryWorkspace, Frame, Ledger, MetadataBody, add_u64, add_usize,
+            chk_record_bound, metadata,
+        },
     },
 };
 use crate::{Buffers, Control, Progress, Repository};
@@ -110,7 +113,7 @@ fn composed(before: Progress, now: Progress) -> Result<Progress, Error> {
 }
 struct PreparedFrame {
     frame: Frame,
-    root_metadata: Vec<u8>,
+    root_metadata: MetadataBody,
     progress: Option<DirectoryProgress>,
 }
 
@@ -192,20 +195,7 @@ impl std::ops::DerefMut for PreparedFrame {
         &mut self.frame
     }
 }
-impl<T: MetadataProvider + ?Sized> MetadataProvider for &mut T {
-    fn prepare(
-        &mut self,
-        source: &std::fs::File,
-        relative: &Path,
-        directory: bool,
-        base: &[u8],
-        max_bytes: usize,
-    ) -> Result<Vec<u8>, Error> {
-        (**self).prepare(source, relative, directory, base, max_bytes)
-    }
-}
-struct Prepare<'a, C, M> {
-    metadata: M,
+struct Prepare<'a, C> {
     limits: Limits,
     root_metadata: Vec<u8>,
     ledger: Ledger,
@@ -232,7 +222,7 @@ enum Outcome {
     Measured(Vec<MeasuredObject>),
 }
 
-impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
+impl<C: FnMut(Progress) -> Control> Prepare<'_, C> {
     fn check(&mut self) -> Result<(), Error> {
         if (self.control)(self.progress) == Control::Cancel {
             return Err(crate::Error::Cancelled.into());
@@ -252,24 +242,21 @@ impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
     }
     fn frame(
         &mut self,
+        metadata: &mut impl MetadataStorage,
         file: std::fs::File,
         path: PathBuf,
         parent_slot: Option<usize>,
         expected: Option<Stamp>,
     ) -> Result<PreparedFrame, Error> {
-        let root_metadata = self.metadata.prepare(
+        let root_metadata = metadata.prepare_body(
             &file,
             &path,
-            true,
+            MetadataSite::DirectoryHeader,
             &self.root_metadata,
             self.limits.tree.max_metadata_bytes,
         )?;
-        checked_metadata(
-            &root_metadata,
-            self.limits.tree.max_metadata_bytes,
-            true,
-            None,
-        )?;
+        let root_bytes = root_metadata.bytes();
+        checked_metadata(root_bytes, self.limits.tree.max_metadata_bytes, true, None)?;
         let frame = arenas::frame(
             file,
             path,
@@ -278,7 +265,7 @@ impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
             self.limits.tree,
             &mut self.entries,
             &mut self.ledger,
-            &root_metadata,
+            root_bytes,
         )?;
         Ok(PreparedFrame {
             frame,
@@ -288,6 +275,7 @@ impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
     }
     fn entry_metadata(
         &mut self,
+        metadata: &mut impl MetadataStorage,
         frame: &mut Frame,
         index: usize,
         source: &std::fs::File,
@@ -295,16 +283,22 @@ impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
         directory: bool,
     ) -> Result<(), Error> {
         let entry = frame.entries.get_mut(index).ok_or(Error::Binding)?;
-        let bytes = self.metadata.prepare(
+        let base = entry.metadata.bytes();
+        let body = metadata.prepare_body(
             source,
             relative,
-            directory,
-            &entry.metadata,
+            if directory {
+                MetadataSite::DirectoryMember
+            } else {
+                MetadataSite::File
+            },
+            base,
             self.limits.tree.max_metadata_bytes,
         )?;
+        let bytes = body.bytes();
         let cap = self.limits.tree;
         checked_metadata(
-            &bytes,
+            bytes,
             cap.max_metadata_bytes,
             directory,
             relative
@@ -313,25 +307,17 @@ impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
                 .transpose()
                 .map_err(source_error)?,
         )?;
-        // The unchanged public planner keeps its original total-work accounting.
-        if bytes == entry.metadata {
+        // Identical bytes can transfer ownership without charging replacement work.
+        if bytes == base {
+            entry.metadata = body;
             return Ok(());
         }
         if bytes.len() > cap.max_metadata_bytes {
             return Err(Error::Limit);
         }
-        let old_metadata = entry.metadata.len();
-        let old_record = entry.record.len();
-        let length = Content {
-            key: [0; 64],
-            query: [0; 64],
-            size: u64::MAX,
-        }
-        .uri()
-        .encoded_len()?
-        .checked_add(5)
-        .and_then(|n| n.checked_add(bytes.len()))
-        .ok_or(Error::Limit)?;
+        let old_metadata = base.len();
+        let old_record = entry.record_bound;
+        let length = chk_record_bound(bytes.len())?;
         if length > cap.max_record_bytes {
             return Err(Error::Limit);
         }
@@ -371,9 +357,8 @@ impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
             cap.max_total_record_bytes,
             TreeBudget::Records,
         )?;
-        let record = arenas::allocation(length)?;
-        entry.metadata = bytes;
-        entry.record = record;
+        entry.metadata = body;
+        entry.record_bound = length;
         frame.metadata_bytes = metadata_bytes;
         frame.record_bytes = record_bytes;
         self.ledger.metadata = retained_metadata;
@@ -457,7 +442,9 @@ impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
         } else {
             (content.uri(), None)
         };
-        let prefix = target.encoded_len()?.checked_add(5).ok_or(Error::Limit)?;
+        let prefix = dir::PreparedEntry::prefix_bytes(target).map_err(TreePublishCause::from)?;
+        let base = entry.metadata.bytes();
+        let mut metadata_len = base.len();
         let limits = self.limits.tree;
         let remaining = |retained: usize, used: usize, total: u64, consumed: u64| {
             retained
@@ -466,7 +453,7 @@ impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
         };
         let record_limit = limits
             .max_record_bytes
-            .min(entry.record.len().saturating_add(remaining(
+            .min(entry.record_bound.saturating_add(remaining(
                 limits.max_retained_record_bytes,
                 self.ledger.records,
                 limits.max_total_record_bytes,
@@ -474,43 +461,35 @@ impl<C: FnMut(Progress) -> Control, M: MetadataProvider> Prepare<'_, C, M> {
             )));
         let metadata_limit = limits
             .max_metadata_bytes
-            .min(entry.metadata.len().saturating_add(remaining(
+            .min(metadata_len.saturating_add(remaining(
                 limits.max_retained_metadata_bytes,
                 self.ledger.metadata,
                 limits.max_total_metadata_bytes,
                 self.ledger.total_metadata,
             )))
             .min(record_limit.saturating_sub(prefix));
-        if entry.metadata.len() > metadata_limit {
+        if metadata_len > metadata_limit {
             return Err(TreePublishCause::Limit(TreeBudget::Records).into());
         }
-        let inline = self.inline.metadata(
-            source,
-            content,
-            target,
-            &entry.metadata,
-            metadata_limit,
-            buffers,
-        )?;
+        let inline =
+            self.inline
+                .metadata(source, content, target, base, metadata_limit, buffers)?;
         self.check()?;
         if let Some(metadata) = inline {
             let extra = metadata
                 .len()
-                .checked_sub(entry.metadata.len())
+                .checked_sub(metadata_len)
                 .ok_or(Error::Binding)?;
             self.ledger.metadata += extra;
             self.ledger.total_metadata += u64::try_from(extra).map_err(|_| Error::Limit)?;
             frame.metadata_bytes += extra;
-            entry.metadata = metadata;
+            metadata_len = metadata.len();
+            entry.metadata = MetadataBody::local(metadata);
         }
-        let needed = prefix + entry.metadata.len();
-        if needed > entry.record.len() {
-            let extra = needed - entry.record.len();
-            entry
-                .record
-                .try_reserve_exact(extra)
-                .map_err(|_| Error::Limit)?;
-            entry.record.resize(needed, 0);
+        let needed = prefix.checked_add(metadata_len).ok_or(Error::Limit)?;
+        if needed > entry.record_bound {
+            let extra = needed - entry.record_bound;
+            entry.record_bound = needed;
             self.ledger.records += extra;
             self.ledger.total_records += u64::try_from(extra).map_err(|_| Error::Limit)?;
             frame.record_bytes += extra;
@@ -995,7 +974,7 @@ pub(in crate::publication) fn prepare_tree_observed(
     named_root: Option<&Path>,
     buffers: &mut Buffers,
     limits: Limits,
-    metadata_provider: &mut impl MetadataProvider,
+    metadata_provider: &mut impl MetadataStorage,
     observer: Observer<'_>,
     locations: Option<&mut Locations<'_>>,
     control: impl FnMut(Progress) -> Control,
@@ -1051,7 +1030,7 @@ fn walk_tree(
     named_root: Option<&Path>,
     buffers: &mut Buffers,
     limits: Limits,
-    metadata_provider: &mut impl MetadataProvider,
+    metadata_provider: &mut impl MetadataStorage,
     observer: Observer<'_>,
     mut locations: Option<&mut Locations<'_>>,
     control: impl FnMut(Progress) -> Control,
@@ -1075,7 +1054,6 @@ fn walk_tree(
         return Err(TreePublishCause::Limit(TreeBudget::Metadata).into());
     }
     let mut prepared = Prepare {
-        metadata: metadata_provider,
         limits,
         root_metadata,
         ledger: Ledger::default(),
@@ -1100,6 +1078,7 @@ fn walk_tree(
         (None, Vec::new().into_iter())
     };
     let mut root = prepared.frame(
+        metadata_provider,
         input
             .descriptor()
             .try_clone()
@@ -1120,6 +1099,7 @@ fn walk_tree(
         .try_reserve(limits.tree.max_depth.saturating_add(1))
         .map_err(|_| Error::Limit)?;
     frames.push(root);
+    let mut directory = DirectoryWorkspace::default();
     while !frames.is_empty() {
         prepared.check()?;
         let last = frames.len() - 1;
@@ -1138,6 +1118,7 @@ fn walk_tree(
             let mut file = frames[last].source.open(index).map_err(source_error)?;
             frames[last].next += 1;
             prepared.entry_metadata(
+                metadata_provider,
                 &mut frames[last].frame,
                 index,
                 &file,
@@ -1145,7 +1126,8 @@ fn walk_tree(
                 kind == Kind::Directory,
             )?;
             if kind == Kind::Directory {
-                let mut frame = prepared.frame(file, path, Some(index), Some(expected))?;
+                let mut frame =
+                    prepared.frame(metadata_provider, file, path, Some(index), Some(expected))?;
                 if source_hash.is_some() {
                     begin_directory(&mut frame, &mut sizes, prepared.ledger.file_bytes)?;
                 }
@@ -1169,6 +1151,7 @@ fn walk_tree(
                 return Err(source_error(SourceError::Changed));
             }
             frames[last].source.open(index).map_err(source_error)?;
+            metadata_provider.archive(&mut frames[last].entries[index].metadata)?;
             prepared.bind_child(
                 &mut frames[last].frame,
                 index,
@@ -1185,10 +1168,10 @@ fn walk_tree(
         prepared.ledger.names -= frame.source.names_bytes;
         frame.source.names_bytes = 0;
         frame.source.names = Vec::new();
-        let root_metadata = std::mem::take(&mut frame.root_metadata);
-        let mut records = DirectoryPlan::prepare_with_locations(
-            &mut frame.frame.entries,
-            &root_metadata,
+        let root_metadata = frame.root_metadata.bytes();
+        let mut records = directory.prepare(
+            &frame.frame.entries,
+            root_metadata,
             limits.tree,
             locations
                 .as_ref()
@@ -1198,7 +1181,10 @@ fn walk_tree(
         prepared.admit(plan.report().wire_bytes, true, &destination)?;
         let content = prepared.directory(&mut destination, &plan, &path, buffers)?;
         frame.frame.source.verify().map_err(source_error)?;
-        if let Some(index) = frame.frame.parent_slot {
+        let parent_slot = frame.frame.parent_slot;
+        // Only a small directory eligible for inline data needs its layout
+        // after encoding; release the frame before the final source rescan.
+        if let Some(index) = parent_slot {
             let parent = frames.last_mut().ok_or(Error::Binding)?;
             parent.source.open(index).map_err(source_error)?;
             prepared.bind_child(
@@ -1211,9 +1197,11 @@ fn walk_tree(
             )?;
         }
         drop(records);
+        metadata_provider.archive(&mut frame.root_metadata)?;
         prepared.ledger.metadata -= frame.metadata_bytes;
         prepared.ledger.records -= frame.record_bytes;
-        if frame.parent_slot.is_none() {
+        drop(frame);
+        if parent_slot.is_none() {
             let expected = hash.finish();
             if source_hash.is_some_and(|source| source != expected)
                 || sizes.next().is_some()

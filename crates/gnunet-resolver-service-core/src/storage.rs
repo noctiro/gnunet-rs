@@ -1,5 +1,9 @@
 //! Explicit profile and caller scratch shared by borrowed resolver storage.
+mod backing;
+
+pub use backing::BoundedStorage;
 use gnunet_types::Error;
+
 /// Per-object/resource policy; aggregate bytes and metadata counts come from
 /// caller slices, independently of the maximum legal individual DNS RDATA width.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -20,13 +24,10 @@ impl Limits {
         Ok(self)
     }
 }
-/// Caller-owned native text conversion work. Neither field is retained by core.
-/// Host can allocate these with Vec reserve/resize; no_std can use static slices.
+/// Caller-owned name conversion storage. The core never retains either slice.
 pub struct TextScratch<'a> {
-    /// Complete native decoded text or expansion output.
-    pub native: &'a mut [u8],
-    /// Independent IDNA intermediate text.
+    /// Holds one search expansion, IDNA result, or native name at a time.
     pub work: &'a mut [u8],
-    /// Name encoder arena, normally255 bytes, independent from RDATA storage.
+    /// Wire name arena, independent of text and RDATA storage.
     pub wire_name: &'a mut [u8],
 }

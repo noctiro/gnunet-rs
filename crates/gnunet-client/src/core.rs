@@ -1,13 +1,19 @@
 //! Typed owner for official CORE application/monitor IPC, without service logic.
 //! Pure layouts live in `gnunet_wire::official::core` and are re-exported here.
+use core::num::NonZeroU64;
 use gnunet_types::{Error, Rejected};
 pub use gnunet_wire::official::core::{
     ClassOrder, Direction, FULL_INBOUND, FULL_OUTBOUND, HEADER_INBOUND, HEADER_OUTBOUND, KxState,
     MAX_SEND_BYTES, MessageTypes, PeerClass, PeerId, Request, Response, Traffic,
 };
-use gnunet_wire::official::core::{
-    REMOTE_REQUEST_LIMIT, SEND_PREFIX, SEND_REQUEST_LEN, message_sequence,
-};
+use gnunet_wire::official::core::{SEND_PREFIX, SEND_REQUEST_LEN, SendFrame, SendMessages};
+
+mod peers;
+mod send_slots;
+pub use peers::{Peer, PeerSlot};
+use peers::{PeerAllocation, Peers};
+pub use send_slots::SendSlot;
+use send_slots::SendSlots;
 
 /// Stable, non-zero-sized brand storage for one application or monitor client.
 #[derive(Debug)]
@@ -26,22 +32,6 @@ impl Default for Instance {
         Self::new()
     }
 }
-#[derive(Clone, Copy, Debug)]
-struct Key<'a> {
-    owner: &'a Instance,
-    epoch: u64,
-    slot: usize,
-    generation: u64,
-}
-impl PartialEq for Key<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        ::core::ptr::eq(self.owner, other.owner)
-            && self.epoch == other.epoch
-            && self.slot == other.slot
-            && self.generation == other.generation
-    }
-}
-impl Eq for Key<'_> {}
 /// Original physical CORE service connection, never a serialized request field.
 #[derive(Clone, Copy, Debug)]
 pub struct ConnectionEpoch<'a> {
@@ -61,28 +51,35 @@ impl ConnectionEpoch<'_> {
         self.value
     }
 }
-/// Current peer generation, including the local loopback peer from INIT_REPLY.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Peer<'a> {
-    key: Key<'a>,
-    identity: PeerId,
-    class: PeerClass,
-}
-impl Peer<'_> {
-    /// Official identity from the actual service notification.
-    #[must_use]
-    pub const fn identity(self) -> PeerId {
-        self.identity
-    }
-    /// Informational peer class.
-    #[must_use]
-    pub const fn class(self) -> PeerClass {
-        self.class
-    }
-}
 /// Original local send operation, distinct from its finite wire correlation value.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SendId<'a>(Key<'a>);
+#[derive(Clone, Copy, Debug)]
+pub struct SendId<'a> {
+    owner: &'a Instance,
+    slot: SendSlot,
+    sequence: NonZeroU64,
+}
+impl PartialEq for SendId<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self.owner, other.owner)
+            && self.slot == other.slot
+            && self.sequence == other.sequence
+    }
+}
+impl Eq for SendId<'_> {}
+impl SendId<'_> {
+    /// Stable metadata slot. A lookup must still compare the complete send ID.
+    #[must_use]
+    pub const fn slot(self) -> SendSlot {
+        self.slot
+    }
+
+    /// Local admission order within this client, independent of wire request IDs
+    /// and physical reconnects. It grants no authority without the full ID.
+    #[must_use]
+    pub const fn sequence(self) -> NonZeroU64 {
+        self.sequence
+    }
+}
 /// Retained payload source for an original operation. It may be a host Vec/Box,
 /// a borrowed no_std slice or another AsRef source. Request admission locks only
 /// metadata/length; the body is prepared once after READY and may be generated then.
@@ -97,6 +94,11 @@ impl<'a, T> SendOperation<'a, T> {
     #[must_use]
     pub const fn id(&self) -> SendId<'a> {
         self.id
+    }
+    /// Borrow the retained source without taking ownership from its operation.
+    #[must_use]
+    pub const fn source(&self) -> &T {
+        &self.source
     }
 }
 /// One encoded immutable payload frame. Keep this lease through partial writes.
@@ -154,7 +156,13 @@ pub enum Event<'owner, 'frame> {
     /// A remote peer is available.
     Connected(Peer<'owner>),
     /// A remote peer disappeared.
-    Disconnected(Peer<'owner>),
+    Disconnected {
+        /// Original peer generation.
+        peer: Peer<'owner>,
+        /// Original send if its outcome is terminal and it can be finished now.
+        /// A partially written frame still has to drain or lose its socket.
+        terminal: Option<SendId<'owner>>,
+    },
     /// Matching send permission; the original operation owns its payload source.
     SendReady {
         /// Original local operation.
@@ -192,37 +200,6 @@ enum Phase {
     Ready,
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum PeerPhase {
-    Empty,
-    Connected,
-    LostNotice,
-    // Retain unresolved finite request IDs across peer generations on this MQ.
-    Dormant,
-}
-#[derive(Clone, Copy)]
-struct PeerSlot<'a> {
-    generation: u64,
-    epoch: u64,
-    identity: PeerId,
-    class: PeerClass,
-    phase: PeerPhase,
-    issued: u64,
-    ready_frontier: u64,
-    active: Option<SendId<'a>>,
-}
-impl PeerSlot<'_> {
-    const EMPTY: Self = Self {
-        generation: 0,
-        epoch: 0,
-        identity: PeerId([0; 32]),
-        class: PeerClass::UNKNOWN,
-        phase: PeerPhase::Empty,
-        issued: 0,
-        ready_frontier: 0,
-        active: None,
-    };
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
 enum SendPhase {
     AwaitReady,
     Ready,
@@ -230,8 +207,8 @@ enum SendPhase {
     Payload,
 }
 #[derive(Clone, Copy)]
-struct SendRecord<'a> {
-    peer: Peer<'a>,
+struct SendRecord {
+    peer: PeerAllocation,
     serial: u64,
     size: u16,
     priority: u32,
@@ -242,8 +219,8 @@ struct SendRecord<'a> {
     peer_lost: bool,
     connection_lost: bool,
 }
-impl SendRecord<'_> {
-    fn outcome(self) -> Option<SendOutcome> {
+impl SendRecord {
+    fn outcome(&self) -> Option<SendOutcome> {
         if self.connection_lost {
             return Some(SendOutcome::ConnectionLost);
         }
@@ -265,23 +242,13 @@ impl SendRecord<'_> {
         })
     }
 }
-#[derive(Clone, Copy)]
-struct SendSlot<'a> {
-    generation: u64,
-    record: Option<SendRecord<'a>>,
-}
-impl SendSlot<'_> {
-    const EMPTY: Self = Self {
-        generation: 0,
-        record: None,
-    };
-}
-
 /// One bounded application client. P includes the local loopback peer, live peers
 /// and unresolved per-PID request frontiers across same-MQ peer generations.
-/// S bounds original send metadata. Capacity may require explicit physical MQ
-/// retirement; unsettled ID tombstones are never silently evicted. Actual sockets,
-/// immutable frames and retries are host-owned.
+/// S bounds retained sends, including completed operations until
+/// [`CoreClient::finish`] or [`CoreClient::cancel_unwritten`] returns their source.
+/// A lost MQ does not release the send's slot. Unsettled wire IDs may require
+/// explicit physical retirement. Actual sockets, immutable frames and retries
+/// are host-owned.
 pub struct CoreClient<'a, const P: usize, const S: usize> {
     instance: &'a Instance,
     options: u32,
@@ -290,8 +257,8 @@ pub struct CoreClient<'a, const P: usize, const S: usize> {
     epoch: u64,
     phase: Phase,
     last_identity: Option<PeerId>,
-    peers: [PeerSlot<'a>; P],
-    sends: [SendSlot<'a>; S],
+    peers: Peers<P>,
+    sends: SendSlots<S>,
 }
 impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
     /// Select bounded metadata, current class ABI and subscriptions. No IO occurs.
@@ -301,7 +268,18 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
         options: u32,
         types: &'a [u16],
     ) -> Result<Self, Error> {
-        if P == 0 || S == 0 {
+        Self::with_send_limit(instance, order, options, types, S)
+    }
+    /// Restrict allocated send coordinates to the given prefix of the fixed
+    /// table. A host can reserve matching source metadata for just this limit.
+    pub fn with_send_limit(
+        instance: &'a mut Instance,
+        order: ClassOrder,
+        options: u32,
+        types: &'a [u16],
+        send_limit: usize,
+    ) -> Result<Self, Error> {
+        if send_limit == 0 || send_limit > S || u32::try_from(send_limit).is_err() {
             return Err(Error::Capacity);
         }
         if options & !gnunet_wire::official::core::OPTIONS != 0 {
@@ -318,8 +296,8 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
             epoch: 0,
             phase: Phase::Offline,
             last_identity: None,
-            peers: [PeerSlot::EMPTY; P],
-            sends: [SendSlot::EMPTY; S],
+            peers: Peers::new()?,
+            sends: SendSlots::new(send_limit),
         })
     }
     /// Admit INIT on a real connected MQ. The host must retain its exact frame
@@ -336,13 +314,13 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
         .encode(output)?;
         self.epoch = epoch;
         self.phase = Phase::Initializing;
-        Ok((
-            ConnectionEpoch {
-                owner: self.instance,
-                value: epoch,
-            },
-            len,
-        ))
+        Ok((self.epoch_token(), len))
+    }
+    fn epoch_token(&self) -> ConnectionEpoch<'a> {
+        ConnectionEpoch {
+            owner: self.instance,
+            value: self.epoch,
+        }
     }
     fn epoch_valid(&self, epoch: ConnectionEpoch<'_>) -> Result<(), Error> {
         if !::core::ptr::eq(self.instance, epoch.owner) || epoch.value != self.epoch {
@@ -353,75 +331,26 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
             Ok(())
         }
     }
-    fn peer_at(&self, index: usize) -> Peer<'a> {
-        let slot = &self.peers[index];
-        Peer {
-            key: Key {
-                owner: self.instance,
-                epoch: slot.epoch,
-                slot: index,
-                generation: slot.generation,
-            },
-            identity: slot.identity,
-            class: slot.class,
+    fn peer_allocation(&self, peer: Peer<'_>) -> Result<PeerAllocation, Error> {
+        if self.phase != Phase::Ready || !peer.on(self.epoch_token()) {
+            return Err(Error::Stale);
         }
+        Ok(peer.allocation)
     }
-    fn peer_index(&self, peer: Peer<'_>) -> Result<usize, Error> {
-        if self.phase != Phase::Ready
-            || !::core::ptr::eq(self.instance, peer.key.owner)
-            || peer.key.epoch != self.epoch
-        {
+
+    fn live_identity(&self, allocation: PeerAllocation) -> Result<PeerId, Error> {
+        if self.phase != Phase::Ready || allocation.epoch != self.epoch {
             return Err(Error::Stale);
         }
-        let slot = self.peers.get(peer.key.slot).ok_or(Error::Stale)?;
-        if slot.phase != PeerPhase::Connected
-            || slot.generation != peer.key.generation
-            || slot.identity != peer.identity
-        {
-            return Err(Error::Stale);
-        }
-        Ok(peer.key.slot)
+        self.peers
+            .live(allocation)
+            .map(|(identity, _)| identity)
+            .ok_or(Error::Stale)
     }
     /// Find a currently available peer, including local self-loopback.
     #[must_use]
     pub fn peer(&self, identity: PeerId) -> Option<Peer<'a>> {
-        self.peers
-            .iter()
-            .position(|p| p.phase == PeerPhase::Connected && p.identity == identity)
-            .map(|index| self.peer_at(index))
-    }
-    fn add_peer(&mut self, identity: PeerId, class: PeerClass) -> Result<Peer<'a>, Error> {
-        if self.peer(identity).is_some() {
-            return Err(Error::Malformed);
-        }
-        let index = self
-            .peers
-            .iter()
-            .position(|p| p.phase == PeerPhase::Dormant && p.identity == identity)
-            .or_else(|| {
-                self.peers
-                    .iter()
-                    .position(|p| p.phase == PeerPhase::Empty && p.generation < u64::MAX)
-            })
-            .ok_or(Error::Capacity)?;
-        let slot = &mut self.peers[index];
-        let (issued, ready_frontier) = if slot.phase == PeerPhase::Dormant {
-            (slot.issued, slot.ready_frontier)
-        } else {
-            (0, 0)
-        };
-        let generation = slot.generation.checked_add(1).ok_or(Error::Capacity)?;
-        *slot = PeerSlot {
-            generation,
-            epoch: self.epoch,
-            identity,
-            class,
-            phase: PeerPhase::Connected,
-            issued,
-            ready_frontier,
-            active: None,
-        };
-        Ok(self.peer_at(index))
+        self.peers.peer(self.epoch_token(), identity)
     }
     /// Process one complete actual response. Unknown/malformed input retires the
     /// connection; capacity refusal requires the host to retain/retry its input.
@@ -446,7 +375,7 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
             if self.phase != Phase::Initializing {
                 return Err(Error::Malformed);
             }
-            let local = self.add_peer(identity, class)?;
+            let local = self.peers.connect(self.epoch_token(), identity, class)?;
             let previous_identity = self.last_identity;
             self.last_identity = Some(identity);
             self.phase = Phase::Ready;
@@ -463,29 +392,34 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
                 if Some(peer) == self.last_identity {
                     return Ok(Event::IgnoredSelfNotification);
                 }
-                Ok(Event::Connected(self.add_peer(peer, class)?))
+                let peer = self.peers.connect(self.epoch_token(), peer, class)?;
+                Ok(Event::Connected(peer))
             }
             Response::Disconnected(identity) => {
                 if Some(identity) == self.last_identity {
                     return Ok(Event::IgnoredSelfNotification);
                 }
-                let peer = self.peer(identity).ok_or(Error::Malformed)?;
-                let slot = &mut self.peers[peer.key.slot];
-                slot.phase = if slot.issued == slot.ready_frontier {
-                    PeerPhase::Empty
-                } else {
-                    PeerPhase::Dormant
-                };
-                slot.active = None;
-                for send in &mut self.sends {
-                    if let Some(record) = &mut send.record
-                        && record.peer == peer
-                        && record.outcome().is_none()
-                    {
+                let epoch = self.epoch_token();
+                let entry = self.peers.entry(identity).ok_or(Error::Malformed)?;
+                let peer = entry.peer(epoch).ok_or(Error::Malformed)?;
+                let terminal = if let Some((slot, allocation)) = entry.active(self.epoch) {
+                    let (sequence, record) = self.sends.current_mut(slot).ok_or(Error::Stale)?;
+                    if record.peer != allocation {
+                        return Err(Error::Stale);
+                    }
+                    if record.outcome().is_none() {
                         record.peer_lost = true;
                     }
-                }
-                Ok(Event::Disconnected(peer))
+                    record.outcome().map(|_| SendId {
+                        owner: self.instance,
+                        slot,
+                        sequence,
+                    })
+                } else {
+                    None
+                };
+                entry.disconnect();
+                Ok(Event::Disconnected { peer, terminal })
             }
             Response::SendReady {
                 peer,
@@ -527,46 +461,34 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
         request_id: u16,
         size: u16,
     ) -> Result<Event<'a, 'static>, Error> {
-        let index = self
-            .peers
-            .iter()
-            .position(|p| {
-                p.identity == identity
-                    && matches!(p.phase, PeerPhase::Connected | PeerPhase::Dormant)
-            })
-            .ok_or(Error::Malformed)?;
-        let issued = self.peers[index].issued;
-        let distance = u64::from((issued as u16).wrapping_sub(request_id));
-        let serial = issued.saturating_sub(distance);
+        let entry = self.peers.entry(identity).ok_or(Error::Malformed)?;
         let ignore = Event::IgnoredReady {
             peer: identity,
             request_id,
         };
-        if serial == 0 || serial <= self.peers[index].ready_frontier {
+        let Some(serial) = entry.reply(request_id) else {
             return Ok(ignore);
-        }
-        let active = self.peers[index].active;
-        let record_index = match active {
-            Some(id) => Some(self.send_index(id)?),
-            None => None,
         };
-        if let Some(slot_index) = record_index {
-            let record = self.sends[slot_index].record.ok_or(Error::Stale)?;
+        if let Some((slot, allocation)) = entry.active(self.epoch) {
+            let (sequence, record) = self.sends.current_mut(slot).ok_or(Error::Stale)?;
+            if record.peer != allocation {
+                return Err(Error::Stale);
+            }
             if record.serial == serial && record.phase == SendPhase::AwaitReady {
                 if size != 0 && size < record.size {
                     return Err(Error::Malformed);
                 }
-                self.peers[index].ready_frontier = serial;
-                self.sends[slot_index]
-                    .record
-                    .as_mut()
-                    .ok_or(Error::Stale)?
-                    .phase = if size == 0 {
+                record.phase = if size == 0 {
                     SendPhase::Rejected
                 } else {
                     SendPhase::Ready
                 };
-                let send = active.ok_or(Error::Stale)?;
+                entry.advance(serial);
+                let send = SendId {
+                    owner: self.instance,
+                    slot,
+                    sequence,
+                };
                 return Ok(if size == 0 {
                     Event::Rejected(send)
                 } else {
@@ -578,62 +500,42 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
             }
         }
         // A real ordered READY also retires older canceled requests' possible replies.
-        self.peers[index].ready_frontier = serial;
-        if self.peers[index].phase == PeerPhase::Dormant && serial == issued {
-            self.peers[index].phase = PeerPhase::Empty;
-        }
+        entry.advance(serial);
         Ok(ignore)
     }
-    fn remote_body(&self, peer: PeerId, messages: &[u8]) -> Result<(), Error> {
-        if Some(peer) == self.last_identity {
-            return Ok(());
+    fn validate_send(
+        local: Option<PeerId>,
+        peer: PeerId,
+        bytes: &[u8],
+    ) -> Result<SendMessages<'_>, Error> {
+        let messages = SendMessages::decode(bytes)?;
+        if Some(peer) != local {
+            messages.check_remote()?;
         }
-        if messages.len() > REMOTE_REQUEST_LIMIT {
-            return Err(Error::TooLarge);
-        }
-        let mut rest = messages;
-        while !rest.is_empty() {
-            let (frame, tail) = gnunet_wire::official::Frame::decode_prefix(rest)?;
-            // queue_request permits equality for the aggregate, but the actual
-            // normal C transmission loop asserts strict inequality per message.
-            if frame.encoded_len() >= REMOTE_REQUEST_LIMIT {
-                return Err(Error::TooLarge);
-            }
-            rest = tail;
-        }
-        Ok(())
-    }
-    // Exact original peer/frontier/send-slot check shared with admission. This
-    // grants no service READY permit and reserves no metadata or source bytes.
-    fn request_slot(&self, peer: Peer<'_>) -> Result<(usize, usize, u64), Error> {
-        let peer_index = self.peer_index(peer)?;
-        if self.peers[peer_index].active.is_some() {
-            return Err(Error::WouldBlock);
-        }
-        let serial = self.peers[peer_index]
-            .issued
-            .checked_add(1)
-            .ok_or(Error::Capacity)?;
-        if serial - self.peers[peer_index].ready_frontier > u64::from(u16::MAX) {
-            return Err(Error::WouldBlock);
-        }
-        let index = self
-            .sends
-            .iter()
-            .position(|slot| slot.record.is_none() && slot.generation < u64::MAX)
-            .ok_or(Error::Capacity)?;
-        Ok((peer_index, index, serial))
+        Ok(messages)
     }
     /// Observe whether this exact current peer can admit request metadata now.
     /// This read-only capacity observation is not a reservation, wire SendReady,
     /// physical write or remote acknowledgement. Actual request_send still
     /// validates the immutable source and may refuse without consuming it.
     pub fn request_available(&self, peer: Peer<'_>) -> Result<bool, Error> {
-        match self.request_slot(peer) {
+        Ok(self.peer_request_available(peer)? && self.send_slot_available())
+    }
+    /// Check generation, active request and request frontier separately from
+    /// the send slots shared by all peers.
+    pub fn peer_request_available(&self, peer: Peer<'_>) -> Result<bool, Error> {
+        let allocation = self.peer_allocation(peer)?;
+        let (_, live) = self.peers.live(allocation).ok_or(Error::Stale)?;
+        match live.next_request() {
             Ok(_) => Ok(true),
             Err(Error::WouldBlock | Error::Capacity) => Ok(false),
             Err(error) => Err(error),
         }
+    }
+    /// Observe whether a shared send slot is vacant and can issue a new ID.
+    #[must_use]
+    pub const fn send_slot_available(&self) -> bool {
+        self.sends.available()
     }
     /// Admit a request and retain its source. Only metadata/length is fixed now;
     /// body bytes are frozen exactly once by `prepare_payload` after matching READY.
@@ -654,22 +556,41 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
             });
         }
         let prepared = (|| {
-            let (peer_index, index, serial) = self.request_slot(peer)?;
-            let messages = source.as_ref();
-            message_sequence(messages)?;
-            self.remote_body(peer.identity, messages)?;
-            let size = u16::try_from(messages.len()).map_err(|_| Error::TooLarge)?;
-            let len = Request::SendRequest {
-                peer: peer.identity,
-                priority,
-                deadline,
-                size,
-                request_id: serial as u16,
-            }
-            .encode(output)?;
-            Ok((peer_index, index, serial, size, len))
+            let peer_allocation = self.peer_allocation(peer)?;
+            let local = self.last_identity;
+            let live = self.peers.live_mut(peer_allocation).ok_or(Error::Stale)?;
+            let serial = live.next_request()?;
+            let (allocation, len) = self.sends.admit(|| {
+                let messages = Self::validate_send(local, peer.identity(), source.as_ref())?;
+                let size = u16::try_from(messages.bytes().len()).map_err(|_| Error::TooLarge)?;
+                let len = Request::SendRequest {
+                    peer: peer.identity(),
+                    priority,
+                    deadline,
+                    size,
+                    request_id: serial as u16,
+                }
+                .encode(output)?;
+                Ok((
+                    SendRecord {
+                        peer: peer_allocation,
+                        serial,
+                        size,
+                        priority,
+                        deadline,
+                        phase: SendPhase::AwaitReady,
+                        written: 0,
+                        cancelled: false,
+                        peer_lost: false,
+                        connection_lost: false,
+                    },
+                    len,
+                ))
+            })?;
+            live.admit(serial, allocation.slot);
+            Ok((allocation, len))
         })();
-        let (peer_index, index, serial, size, len) = match prepared {
+        let (allocation, len) = match prepared {
             Ok(value) => value,
             Err(reason) => {
                 return Err(Rejected {
@@ -678,40 +599,21 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
                 });
             }
         };
-        let slot = &mut self.sends[index];
-        slot.generation += 1;
-        slot.record = Some(SendRecord {
-            peer,
-            serial,
-            size,
-            priority,
-            deadline,
-            phase: SendPhase::AwaitReady,
-            written: 0,
-            cancelled: false,
-            peer_lost: false,
-            connection_lost: false,
-        });
-        let id = SendId(Key {
+        let id = SendId {
             owner: self.instance,
-            epoch: self.epoch,
-            slot: index,
-            generation: slot.generation,
-        });
-        self.peers[peer_index].issued = serial;
-        self.peers[peer_index].active = Some(id);
+            slot: allocation.slot,
+            sequence: allocation.sequence,
+        };
         Ok((SendOperation { id, source }, len))
     }
-    fn send_index(&self, id: SendId<'_>) -> Result<usize, Error> {
-        if !::core::ptr::eq(self.instance, id.0.owner) {
+    fn send_index(&self, id: SendId<'_>) -> Result<SendSlot, Error> {
+        if !core::ptr::eq(self.instance, id.owner) {
             return Err(Error::Stale);
         }
-        let slot = self.sends.get(id.0.slot).ok_or(Error::Stale)?;
-        let record = slot.record.ok_or(Error::Stale)?;
-        if slot.generation != id.0.generation || record.peer.key.epoch != id.0.epoch {
-            return Err(Error::Stale);
-        }
-        Ok(id.0.slot)
+        self.sends
+            .contains(id.slot, id.sequence)
+            .then_some(id.slot)
+            .ok_or(Error::Stale)
     }
     /// Freeze the source's current complete body once. A source whose AsRef view
     /// changes length is rejected; same-length deferred generation is supported.
@@ -721,35 +623,55 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
         operation: &SendOperation<'a, T>,
         output: &'frame mut [u8],
     ) -> Result<PreparedFrame<'a, 'frame>, Error> {
+        self.admit_payload_with_capacity(operation, output.len(), |send, frame| {
+            let len = frame.encode(output)?;
+            Ok(PreparedFrame {
+                send,
+                bytes: &output[..len],
+            })
+        })
+    }
+
+    /// Admit the validated CORE_SEND through a host's immutable output queue.
+    /// The callback may copy the frame or retain the exact original body with
+    /// its prefix. Return an error only if no output was admitted. Such a refusal
+    /// leaves READY available for retry; success commits it for actual writes.
+    pub fn admit_payload<T: AsRef<[u8]>, R>(
+        &mut self,
+        operation: &SendOperation<'a, T>,
+        admit: impl FnOnce(SendId<'a>, SendFrame<'_>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
+        self.admit_payload_with_capacity(operation, SEND_PREFIX + MAX_SEND_BYTES, admit)
+    }
+
+    fn admit_payload_with_capacity<T: AsRef<[u8]>, R>(
+        &mut self,
+        operation: &SendOperation<'a, T>,
+        capacity: usize,
+        admit: impl FnOnce(SendId<'a>, SendFrame<'_>) -> Result<R, Error>,
+    ) -> Result<R, Error> {
         let index = self.send_index(operation.id)?;
-        let record = self.sends[index].record.ok_or(Error::Stale)?;
+        let record = self.sends.record(index).ok_or(Error::Stale)?;
         if record.outcome().is_some() {
             return Err(Error::Closed);
         }
         if record.phase != SendPhase::Ready {
             return Err(Error::NotReady);
         }
-        self.peer_index(record.peer)?;
-        if output.len() < SEND_PREFIX + usize::from(record.size) {
+        let peer = self.live_identity(record.peer)?;
+        if capacity < SEND_PREFIX + usize::from(record.size) {
             return Err(Error::Capacity);
         }
         let messages = operation.source.as_ref();
         if messages.len() != usize::from(record.size) {
             return Err(Error::InvalidInput);
         }
-        self.remote_body(record.peer.identity, messages)?;
-        let len = Request::Send {
-            peer: record.peer.identity,
-            priority: record.priority,
-            deadline: record.deadline,
-            messages,
-        }
-        .encode(output)?;
-        self.sends[index].record.as_mut().ok_or(Error::Stale)?.phase = SendPhase::Payload;
-        Ok(PreparedFrame {
-            send: operation.id,
-            bytes: &output[..len],
-        })
+        let messages = Self::validate_send(self.last_identity, peer, messages)?;
+        let frame = SendFrame::from_messages(record.priority, record.deadline, peer, messages)?;
+        let record = self.sends.record_mut(index).ok_or(Error::Stale)?;
+        let admitted = admit(operation.id, frame)?;
+        record.phase = SendPhase::Payload;
+        Ok(admitted)
     }
     /// Report actual nonzero bytes written from the retained original payload frame.
     pub fn payload_bytes_written(
@@ -758,7 +680,7 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
         count: usize,
     ) -> Result<Option<SendOutcome>, Error> {
         let index = self.send_index(id)?;
-        let record = self.sends[index].record.as_mut().ok_or(Error::Stale)?;
+        let record = self.sends.record_mut(index).ok_or(Error::Stale)?;
         if record.outcome().is_some() {
             return Err(Error::Closed);
         }
@@ -776,21 +698,17 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
     /// and operation until drained, or retire the entire physical service MQ.
     pub fn cancel_started(&mut self, id: SendId<'_>) -> Result<(), Error> {
         let index = self.send_index(id)?;
-        let record = self.sends[index].record.as_mut().ok_or(Error::Stale)?;
+        let record = self.sends.record_mut(index).ok_or(Error::Stale)?;
         if record.phase != SendPhase::Payload || record.written == 0 || record.outcome().is_some() {
             return Err(Error::Conflict);
         }
         record.cancelled = true;
         Ok(())
     }
-    fn remove_send(&mut self, index: usize, id: SendId<'_>) {
-        if let Some(record) = self.sends[index].record {
-            let peer = &mut self.peers[record.peer.key.slot];
-            if peer.active == Some(id) {
-                peer.active = None;
-            }
+    fn remove_send(&mut self, index: SendSlot) {
+        if let Some(record) = self.sends.take(index) {
+            self.peers.remove_send(record.peer, index);
         }
-        self.sends[index].record = None;
     }
     /// Cancel before any payload byte. The host must first remove any wholly
     /// unwritten prepared payload frame; an already admitted request still drains.
@@ -800,7 +718,7 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
     ) -> Result<SendCompletion<T>, Rejected<SendOperation<'a, T>>> {
         let result = (|| {
             let index = self.send_index(operation.id)?;
-            let record = self.sends[index].record.ok_or(Error::Stale)?;
+            let record = self.sends.record(index).ok_or(Error::Stale)?;
             if record.outcome().is_some() || record.written != 0 {
                 return Err(Error::Conflict);
             }
@@ -812,13 +730,23 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
                 reason,
             }),
             Ok(index) => {
-                self.remove_send(index, operation.id);
+                self.remove_send(index);
                 Ok(SendCompletion {
                     source: operation.source,
                     outcome: SendOutcome::CancelledBeforePayload,
                 })
             }
         }
+    }
+    /// Observe a retained operation's local outcome without returning its source.
+    /// A completed operation still owns its slot until [`CoreClient::finish`].
+    ///
+    /// # Errors
+    ///
+    /// An ID from another client or a released operation is stale.
+    pub fn send_outcome(&self, id: SendId<'_>) -> Result<Option<SendOutcome>, Error> {
+        let index = self.send_index(id)?;
+        Ok(self.sends.record(index).ok_or(Error::Stale)?.outcome())
     }
     /// Consume a terminal original operation and recover its source once.
     pub fn finish<T>(
@@ -827,8 +755,9 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
     ) -> Result<SendCompletion<T>, Rejected<SendOperation<'a, T>>> {
         let result = (|| {
             let index = self.send_index(operation.id)?;
-            let outcome = self.sends[index]
-                .record
+            let outcome = self
+                .sends
+                .record(index)
                 .ok_or(Error::Stale)?
                 .outcome()
                 .ok_or(Error::WouldBlock)?;
@@ -840,7 +769,7 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
                 reason,
             }),
             Ok((index, outcome)) => {
-                self.remove_send(index, operation.id);
+                self.remove_send(index);
                 Ok(SendCompletion {
                     source: operation.source,
                     outcome,
@@ -857,31 +786,16 @@ impl<'a, const P: usize, const S: usize> CoreClient<'a, P, S> {
     }
     fn retire(&mut self) {
         self.phase = Phase::Offline;
-        for peer in &mut self.peers {
-            if peer.phase == PeerPhase::Connected {
-                peer.phase = PeerPhase::LostNotice;
-            } else if peer.phase == PeerPhase::Dormant {
-                peer.phase = PeerPhase::Empty;
-            }
-            peer.active = None;
-        }
-        for send in &mut self.sends {
-            if let Some(record) = &mut send.record
-                && record.outcome().is_none()
-            {
+        self.peers.retire(self.epoch);
+        for record in self.sends.retained_mut() {
+            if record.outcome().is_none() {
                 record.connection_lost = true;
             }
         }
     }
     /// Drain each actual service-loss peer notification once, including local self.
     pub fn next_lost_peer(&mut self) -> Option<Peer<'a>> {
-        let index = self
-            .peers
-            .iter()
-            .position(|p| p.phase == PeerPhase::LostNotice)?;
-        let peer = self.peer_at(index);
-        self.peers[index].phase = PeerPhase::Empty;
-        Some(peer)
+        self.peers.next_lost(self.instance)
     }
 }
 

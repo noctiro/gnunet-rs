@@ -727,7 +727,7 @@ impl<'nat, 'pils> Addresses<'nat, 'pils> {
             }
         }
         let empty = builder.address_count() == 0;
-        let operation = match pils.feed_addresses(&builder) {
+        let operation = match pils.feed_addresses(builder.address_set()) {
             Ok(operation) => operation,
             Err(gnunet_client_host::ConnectError::Protocol(
                 Fault::Capacity | Fault::WouldBlock | Fault::NotReady,

@@ -9,6 +9,7 @@ use crate::{
     Prk,
     udp::{BoxView, CONFIRMATION_BYTES, DatagramKey, InitialView, PREFIX_BYTES},
 };
+use cipher::IvState;
 use std::vec::Vec;
 fn bytes(text: &str) -> Result<Vec<u8>, Error> {
     if !text.len().is_multiple_of(2) {
@@ -42,16 +43,26 @@ fn fifty_literal_nist_gcmvs_vectors_cover_all25_full_and_partial_aad_payload_sha
 #[test]
 fn j0_counter_mask_and_inc32_do_not_modify_the_nonce_prefix() {
     let nonce = [0xff; 12];
-    let mut counter = j0(&nonce);
+    let counter = j0(&nonce);
     assert_eq!(&counter[..12], &nonce);
     assert_eq!(&counter[12..], &[0, 0, 0, 1]);
-    inc32(&mut counter);
-    assert_eq!(&counter[..12], &nonce);
-    assert_eq!(&counter[12..], &[0, 0, 0, 2]);
-    counter[12..].copy_from_slice(&u32::MAX.to_be_bytes());
-    inc32(&mut counter);
-    assert_eq!(&counter[..12], &nonce);
-    assert_eq!(&counter[12..], &[0; 4]);
+    let key = Aes256Gcm::from_bytes([0x63; 32]);
+    let mut ctr = key.payload_counter(&nonce);
+    assert_eq!(&ctr.iv_state()[..12], &nonce);
+    assert_eq!(&ctr.iv_state()[12..], &[0, 0, 0, 2]);
+    // Compare full backend batches and a partial last block with independently
+    // constructed AES counter blocks all the way through u32::MAX.
+    const BATCH_BYTES: u32 = 273;
+    let first = u32::MAX - BATCH_BYTES.div_ceil(16) + 1;
+    ctr.set_block_pos(first - 1);
+    let mut bytes = [0; BATCH_BYTES as usize];
+    Payload::in_place(&mut bytes).apply(ctr);
+    for (actual, low) in bytes.chunks(16).zip(first..=u32::MAX) {
+        let mut expected = j0(&nonce);
+        expected[12..].copy_from_slice(&low.to_be_bytes());
+        key.cipher.encrypt_block((&mut expected).into());
+        assert_eq!(actual, &expected[..actual.len()]);
+    }
     assert_eq!(MAX_PLAINTEXT_BYTES, ((u32::MAX as u64) - 1) * 16);
     assert_eq!(
         validate_lengths(MAX_PLAINTEXT_BYTES, MAX_ASSOCIATED_BYTES),
@@ -78,6 +89,25 @@ fn all_authenticated_domains_reject_before_decryption_and_erase_only_the_range()
         let aad = b"aad\0bytes";
         let mut cipher = plain.clone();
         let tag = key.seal(&nonce, aad, &mut cipher)?;
+        let mut separate = std::vec![0xa5; length + 8];
+        let (output, tail) = separate.split_at_mut(length);
+        assert_eq!(
+            key.seal_payload(&nonce, aad, Payload::separate(&plain, output)?)?,
+            tag
+        );
+        assert_eq!(output, cipher);
+        let mut forged = tag;
+        forged[0] ^= 1;
+        assert_eq!(
+            key.open_payload(&nonce, aad, Payload::separate(&cipher, output)?, &forged),
+            Err(Error::Authentication)
+        );
+        assert!(output.iter().all(|b| *b == 0));
+        assert_eq!(
+            key.open_payload(&nonce, aad, Payload::separate(&cipher, output)?, &tag)?,
+            plain
+        );
+        assert_eq!(tail, &[0xa5; 8]);
         for field in 0..5 {
             let mut changed = cipher.clone();
             let mut nonce = nonce;
@@ -192,7 +222,19 @@ fn udp_prefix_capacity_rejection_is_atomic_and_authenticated_failure_erases_body
         );
         assert_eq!(packet, [0xa5; 70]);
     }
-    key.seal_box(&body, &mut packet)?;
+    assert_eq!(
+        key.seal_box_in_place(&mut packet[..PREFIX_BYTES]),
+        Err(Error::InvalidInput)
+    );
+    assert_eq!(packet, [0xa5; 70]);
+    packet[PREFIX_BYTES..65].copy_from_slice(&body);
+    let initial = packet;
+    assert_eq!(
+        DatagramKey::derive(&Prk::from_bytes([7; 32]), 0)?.seal_box_in_place(&mut packet[..65]),
+        Err(Error::InvalidInput)
+    );
+    assert_eq!(packet, initial);
+    key.seal_box_in_place(&mut packet[..65])?;
     assert_eq!(&packet[65..], &[0xa5; 5]);
     let mut out = [0xa5; 25];
     for capacity in 0..17 {
@@ -202,6 +244,8 @@ fn udp_prefix_capacity_rejection_is_atomic_and_authenticated_failure_erases_body
         );
         assert_eq!(out, [0xa5; 25]);
     }
+    assert_eq!(key.open_box(&packet[..65], &mut out)?, body.len());
+    assert_eq!(&out[..17], &body);
     packet[32] ^= 1;
     assert_eq!(
         key.open_box(&packet[..65], &mut out),

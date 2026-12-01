@@ -20,6 +20,15 @@ type Failure = Box<dyn Error + Send + Sync>;
 const APP: [u8; 64] = [7; 64];
 const PEER: [u8; 32] = [9; 32];
 const CONTEXT: [u8; 4] = [0, 4, 0, 1];
+const LARGE_CONTEXT: [u8; 8192] = {
+    let mut context = [0x5a; 8192];
+    let [high, low] = 8192_u16.to_be_bytes();
+    context[0] = high;
+    context[1] = low;
+    context[2] = 0;
+    context[3] = 1;
+    context
+};
 struct AheadClock;
 impl RuntimeClock for AheadClock {
     fn sample(&self) -> Result<ClockSample, gnunet_types::Error> {
@@ -88,13 +97,13 @@ async fn failure(stream: &mut UnixStream, request_id: u32) -> Result<(), Failure
     )
     .await
 }
-async fn suggest(stream: &mut UnixStream, accept_id: u32) -> Result<(), Failure> {
+async fn suggest(stream: &mut UnixStream, accept_id: u32, context: &[u8]) -> Result<(), Failure> {
     response(
         stream,
         Response::Request {
             accept_id,
             peer: PEER,
-            context: Some(&CONTEXT),
+            context: Some(context),
         },
     )
     .await
@@ -138,12 +147,12 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
             app_id: APP
         }
     );
-    suggest(&mut monitor, 7).await?;
+    suggest(&mut monitor, 7, &LARGE_CONTEXT).await?;
+    suggest(&mut monitor, 8, &LARGE_CONTEXT).await?;
     assert_eq!(
         Request::decode(&frame(&mut monitor).await?)?,
         Request::Reject { accept_id: 7 }
     );
-    suggest(&mut monitor, 8).await?;
     let third = match Request::decode(&frame(&mut set).await?)? {
         Request::Accept {
             accept_id: 8,
@@ -155,7 +164,7 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
     assert_ne!(third, first);
     assert_ne!(third, second);
     failure(&mut set, third).await?;
-    suggest(&mut monitor, 9).await?;
+    suggest(&mut monitor, 9, &CONTEXT).await?;
     drop(monitor);
     let (mut replacement, _) = listener.accept().await?;
     assert_eq!(
@@ -165,12 +174,12 @@ async fn actor(listener: UnixListener) -> Result<(), Failure> {
             app_id: APP
         }
     );
-    suggest(&mut replacement, 9).await?; // same raw id; distinct actual MQ epoch
+    suggest(&mut replacement, 9, &CONTEXT).await?; // same raw id; distinct actual MQ epoch
     assert_eq!(
         Request::decode(&frame(&mut replacement).await?)?,
         Request::Reject { accept_id: 9 }
     );
-    suggest(&mut replacement, 10).await?;
+    suggest(&mut replacement, 10, &CONTEXT).await?;
     assert_eq!(
         Request::decode(&frame(&mut replacement).await?)?,
         Request::Reject { accept_id: 10 }
@@ -213,8 +222,10 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
             let source = || EndpointSource::unix_with_clock(socket.clone(), clock.clone());
             let until = source().clock().sample()?.now.as_micros().checked_add(10_000_000).ok_or("deadline overflow")?;
             let end = Instant::now() + Duration::from_secs(6);
+            let incoming_bytes = Response::Request {accept_id:7, peer:PEER, context:Some(&LARGE_CONTEXT)}
+                .encoded_len_with_layout(ipc::ResultLayout::Aligned24)?;
             let limits = Limits { operations:2, incoming:2, incoming_lifetime_micros:2_000_000, result_layout:ipc::ResultLayout::Aligned24,
-                io_slice_bytes:3, ..Limits::default() };
+                incoming_bytes, io_slice_bytes:3, ..Limits::default() };
             let mut set_instance = Instance::new();
             let mut listener_instance = Instance::new();
             let set_source = EndpointSource::unix_with_clock(socket.clone(), Arc::new(AheadClock));
@@ -245,10 +256,31 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
             let mut listener = Client::new_listener(&mut listener_instance, source(), limits, APP, until)?;
             written(&mut listener, Command::Listen, end).await?;
             let abandoned = incoming(&mut listener, end).await?;
-            assert!(abandoned.pending()); drop(abandoned);
-            written(&mut listener, Command::Reject, end).await?;
-            let mut accepted = incoming(&mut listener, end).await?;
-            assert_eq!(accepted.request()?,Response::Request {accept_id:8,peer:PEER,context:Some(&CONTEXT)});
+            assert!(abandoned.pending());
+            loop {
+                match listener.drive(Some(end)).await? {
+                    Step::Capacity => break,
+                    Step::Incoming(_) | Step::WaitDeadline | Step::Lost(..) => {
+                        return Err("the second suggestion did not remain behind the byte bound".into());
+                    }
+                    _ => {}
+                }
+            }
+            drop(abandoned);
+            let mut accepted = None;
+            let mut rejected = false;
+            while accepted.is_none() || !rejected {
+                match listener.drive(Some(end)).await? {
+                    Step::Incoming(original) if accepted.is_none() => accepted = Some(original),
+                    Step::Written(_, _, Command::Reject) => rejected = true,
+                    Step::Incoming(_) | Step::WaitDeadline | Step::Lost(..) => {
+                        return Err("the original REJECT and retained suggestion did not both arrive".into());
+                    }
+                    _ => {}
+                }
+            }
+            let mut accepted = accepted.ok_or("retained suggestion missing")?;
+            assert_eq!(accepted.request()?,Response::Request {accept_id:8,peer:PEER,context:Some(&LARGE_CONTEXT)});
             let third = set.accept(&mut accepted, false, set_until)?;
             assert!(!accepted.pending()); drop(accepted);
             loop {
@@ -284,8 +316,20 @@ fn original_set_cancel_listener_lease_and_reconnect_are_distinct() -> Result<(),
             written(&mut listener, Command::Reject, end).await?;
             assert!(!expired.pending());
             assert!(set.accept(&mut expired, false, set_until).is_err());
+            let closing = set.evaluate(PEER, APP, false, None, set_until)?;
+            let cancelled = set.evaluate(PEER, APP, false, None, set_until)?;
+            set.cancel(cancelled)?;
+            assert!(matches!(
+                set.evaluate(PEER, APP, false, None, set_until),
+                Err(gnunet_seti_client_host::Error::Protocol(gnunet_types::Error::WouldBlock))
+            ));
             let _closed_listener = listener.close();
             let _closed_set = set.close();
+            assert!(matches!(set.next_event(),
+                Some(Step::LocalEnd(op, Reason::Cancelled, Submission::Unsent)) if op == cancelled));
+            assert!(matches!(set.next_event(),
+                Some(Step::LocalEnd(op, Reason::Closed, Submission::Unsent)) if op == closing));
+            assert!(set.next_event().is_none());
             tokio::time::timeout(Duration::from_secs(2), actor).await???;
             drop((old, expired, listener, set));
             Ok::<(), Failure>(())

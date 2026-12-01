@@ -109,9 +109,10 @@ fn hello() -> HelloLimits {
     }
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum Loss {
-    Core,
-    Pils,
+enum Disruption {
+    PartialCoreWrite,
+    PilsClosed,
+    RejectFirstCoreSend,
 }
 async fn core_frame(
     stream: &mut UnixStream,
@@ -179,7 +180,7 @@ async fn composition(
     mine_only: bool,
     advance_rounds: bool,
     remote: bool,
-    loss: Option<Loss>,
+    disruption: Option<Disruption>,
     scheduling_probe: bool,
 ) -> Result<gnunet_nse_host::Report, Failure> {
     composition_profile(
@@ -188,7 +189,7 @@ async fn composition(
         mine_only,
         advance_rounds,
         remote,
-        loss,
+        disruption,
         scheduling_probe,
     )
     .await
@@ -199,9 +200,14 @@ async fn composition_profile(
     mine_only: bool,
     advance_rounds: bool,
     remote: bool,
-    loss: Option<Loss>,
+    disruption: Option<Disruption>,
     scheduling_probe: bool,
 ) -> Result<gnunet_nse_host::Report, Failure> {
+    let expect_loss = matches!(
+        disruption,
+        Some(Disruption::PartialCoreWrite | Disruption::PilsClosed)
+    );
+    let reject_first = disruption == Some(Disruption::RejectFirstCoreSend);
     let scratch = Scratch::new()?;
     let shared = Arc::new(gnunet_program_host::shared_clock::SharedClock::native(32)?);
     let clock: Arc<dyn RuntimeClock> = shared.clone();
@@ -242,7 +248,7 @@ async fn composition_profile(
         stream.write_all(pils.announcement()).await?;
         let mut signed = 0;
         while let Some(bytes) = frame(&mut stream).await? {
-            if loss == Some(Loss::Pils) && pils_armed.load(Ordering::SeqCst) {
+            if disruption == Some(Disruption::PilsClosed) && pils_armed.load(Ordering::SeqCst) {
                 pils_cut.store(true, Ordering::SeqCst);
                 break;
             }
@@ -286,7 +292,7 @@ async fn composition_profile(
     remote_fields.signature = *remote_key
         .sign(nse::flood::SIGNATURE_PURPOSE, &signed)?
         .as_bytes();
-    let core_armed = if loss == Some(Loss::Core) {
+    let core_armed = if disruption == Some(Disruption::PartialCoreWrite) {
         loss_armed.clone()
     } else {
         Arc::new(AtomicBool::new(false))
@@ -337,6 +343,7 @@ async fn composition_profile(
             .await?;
         }
         let mut sends = 0;
+        let mut refuse_next = reject_first;
         let mut memory = Vec::new();
         memory.try_reserve_exact(gnunet_crypto::pow::MEMORY_BLOCKS)?;
         for _ in 0..gnunet_crypto::pow::MEMORY_BLOCKS {
@@ -357,6 +364,11 @@ async fn composition_profile(
                                     || peer == PeerId([0xa9; 32])))
                     );
                     assert_eq!(usize::from(size), nse::flood::MESSAGE_LEN);
+                    let size = if std::mem::take(&mut refuse_next) {
+                        0
+                    } else {
+                        size
+                    };
                     response(
                         &mut stream,
                         Response::SendReady {
@@ -401,6 +413,7 @@ async fn composition_profile(
                 _ => return Err("unexpected CORE request".into()),
             }
         }
+        assert!(!refuse_next, "the first CORE request was never received");
         Ok::<_, Failure>(sends)
     });
     let subscriber_path = scratch.0.join("nse");
@@ -458,6 +471,7 @@ async fn composition_profile(
     let mut activated = false;
     let mut round_advance = None;
     let mut remote_advanced = false;
+    let mut refusal_observed = false;
     let mut loss_before = None;
     loop {
         let until = deadline.min(Instant::now() + Duration::from_millis(20));
@@ -466,7 +480,7 @@ async fn composition_profile(
         } else {
             host.drive(&listeners, &mut |_| {}, Some(until)).await?
         };
-        if loss.is_some() {
+        if expect_loss {
             tokio::task::yield_now().await;
         }
         match progress {
@@ -491,22 +505,33 @@ async fn composition_profile(
         if scheduling_probe && report.work_calls >= 4 && estimates.load(Ordering::SeqCst) > 0 {
             break;
         }
-        if loss.is_some() && (report.core_losses > 0 || report.pils_losses > 0) {
+        if expect_loss && (report.core_losses > 0 || report.pils_losses > 0) {
             assert!(loss_cut.load(Ordering::SeqCst));
             assert_eq!(host.peer_count(), 0);
             let baseline = loss_before.ok_or("loss preceded the original baseline")?;
-            if loss == Some(Loss::Core) {
+            if disruption == Some(Disruption::PartialCoreWrite) {
                 assert_eq!(report.submissions, baseline);
             } else {
                 assert!(report.submissions >= baseline);
             }
             loss_before = Some(report.submissions);
-            if loss == Some(Loss::Pils) {
+            if disruption == Some(Disruption::PilsClosed) {
                 assert_eq!(host.identity(), None);
             } else {
                 assert_eq!(host.identity(), Some(key));
             }
             break;
+        }
+        if reject_first
+            && !refusal_observed
+            && host.metrics().values()[4] == 1
+            && host.pending_effects().1 == 0
+        {
+            assert_eq!(report.submissions, 0);
+            refusal_observed = true;
+            let interval = gnunet_nse::history::INTERVAL_MICROS;
+            let phase = shared.sample()?.now.as_micros() % interval;
+            shared.set_offset((3 * interval - 2_000_000 - phase) as i64)?;
         }
         if remote && report.remote_claims > 0 && !remote_advanced {
             let interval = gnunet_nse::history::INTERVAL_MICROS;
@@ -533,7 +558,7 @@ async fn composition_profile(
                     && report.estimates > 0
             }
         {
-            if loss.is_some() {
+            if expect_loss {
                 if loss_before.is_none() {
                     loss_before = Some(report.submissions);
                     loss_armed.store(true, Ordering::SeqCst);
@@ -576,8 +601,13 @@ async fn composition_profile(
         }
     }
     let report = host.report();
-    if loss.is_some() {
+    if expect_loss {
         assert_eq!(Some(report.submissions), loss_before);
+    }
+    if reject_first {
+        assert!(refusal_observed);
+        assert_eq!(report.core_losses, 0);
+        assert_eq!(report.pils_losses, 0);
     }
     host.close()?;
     assert_eq!(shared.listeners()?, 0);
@@ -685,6 +715,30 @@ fn default15_native_original_signatures_loopback_and_estimates() -> Result<(), F
     assert!(report.signatures > 0 && report.submissions > 0 && report.self_updates > 0);
     Ok(())
 }
+
+#[test]
+fn core_refusal_releases_the_original_flood_for_later_rounds() -> Result<(), Failure> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let _entered = runtime.enter();
+    let report = runtime.block_on(tokio::time::timeout(
+        Duration::from_secs(15),
+        composition(
+            15,
+            Some(32508_u64.to_be_bytes()),
+            false,
+            false,
+            false,
+            Some(Disruption::RejectFirstCoreSend),
+            false,
+        ),
+    ))??;
+    assert!(report.rounds >= 2 && report.signatures >= 2);
+    assert!(report.submissions > 0 && report.self_updates > 0);
+    Ok(())
+}
+
 #[test]
 fn default15_native_budgeted_discovery_is_durable_and_keeps_ipc_live() -> Result<(), Failure> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -870,7 +924,7 @@ fn default15_partial_original_core_payload_loss_retires_only_original_peer_effec
             false,
             false,
             false,
-            Some(Loss::Core),
+            Some(Disruption::PartialCoreWrite),
             false,
         ),
     ))??;
@@ -893,7 +947,7 @@ fn default15_pils_eof_during_original_signature_retires_context_without_replay()
             false,
             false,
             false,
-            Some(Loss::Pils),
+            Some(Disruption::PilsClosed),
             false,
         ),
     ))??;

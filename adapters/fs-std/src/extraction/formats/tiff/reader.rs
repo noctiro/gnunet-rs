@@ -25,7 +25,7 @@ impl ByteOrder {
         Some(self.short(*bytes.first_chunk()?))
     }
 
-    fn short(self, bytes: [u8; 2]) -> u16 {
+    pub(super) fn short(self, bytes: [u8; 2]) -> u16 {
         match self {
             Self::Little => u16::from_le_bytes(bytes),
             Self::Big => u16::from_be_bytes(bytes),
@@ -33,11 +33,14 @@ impl ByteOrder {
     }
 
     fn u32(self, bytes: &[u8]) -> Option<u32> {
-        let bytes = *bytes.first_chunk()?;
-        Some(match self {
+        Some(self.long(*bytes.first_chunk()?))
+    }
+
+    pub(super) fn long(self, bytes: [u8; 4]) -> u32 {
+        match self {
             Self::Little => u32::from_le_bytes(bytes),
             Self::Big => u32::from_be_bytes(bytes),
-        })
+        }
     }
 
     fn u64(self, bytes: &[u8]) -> Option<u64> {
@@ -359,30 +362,32 @@ impl<'a, E, Read: FnMut(u64, &mut [u8]) -> Result<(), E>> Tiff<'a, Read> {
         }))
     }
 
-    pub(super) fn next(&mut self, directory: &mut Directory) -> Result<Option<Row>, E> {
+    pub(super) fn next(&mut self, directory: &mut Directory) -> Result<Option<DirectoryRecord>, E> {
         let width = directory.layout.row_bytes();
-        while let Some(next) = directory
+        let Some(next) = directory
             .at
             .checked_add(width as u64)
             .filter(|&next| next <= directory.end)
-        {
-            let offset = directory.at;
-            directory.at = next;
-            let (layout, order, extent, data_start) = (
-                directory.layout,
-                directory.order,
-                self.input.extent,
-                self.data_start,
-            );
-            let Some(bytes) = self.row_bytes(offset, directory.end, width)? else {
-                directory.at = directory.end;
-                return Ok(None);
-            };
-            if let Some(row) = Row::parse(layout, order, extent, data_start, bytes) {
-                return Ok(Some(row));
-            }
-        }
-        Ok(None)
+        else {
+            return Ok(None);
+        };
+        let (extent, data_start) = (self.input.extent, self.data_start);
+        let Some(bytes) = self.row_bytes(directory.at, directory.end, width)? else {
+            return Ok(None);
+        };
+        let Some(tag) = directory.order.u16(bytes) else {
+            return Ok(None);
+        };
+        directory.at = next;
+        let row = Row::parse(
+            directory.layout,
+            directory.order,
+            extent,
+            data_start,
+            tag,
+            bytes,
+        );
+        Ok(Some(DirectoryRecord { tag, row }))
     }
 
     fn row_bytes(&mut self, offset: u64, end: u64, width: usize) -> Result<Option<&[u8]>, E> {
@@ -511,9 +516,19 @@ pub(super) struct Directory {
 }
 
 impl Directory {
+    pub(super) const fn is_complete(&self) -> bool {
+        self.at == self.end
+    }
+
     pub(super) const fn encoded_end(&self) -> u64 {
         self.encoded_end
     }
+}
+
+/// An observed directory slot; an invalid value still occupies its tag.
+pub(super) struct DirectoryRecord {
+    pub(super) tag: u16,
+    pub(super) row: Option<Row>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -599,9 +614,9 @@ impl Row {
         order: ByteOrder,
         extent: u64,
         data_start: u64,
+        tag: u16,
         bytes: &[u8],
     ) -> Option<Self> {
-        let tag = order.u16(bytes)?;
         let kind = Kind::from_field(layout, order.u16(&bytes[2..])?)?;
         let count = layout.offset(order, &bytes[4..])?;
         if count == 0 {

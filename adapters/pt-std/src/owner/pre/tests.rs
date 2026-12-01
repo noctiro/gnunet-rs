@@ -370,7 +370,7 @@ fn native_pre_case(canonical_input_expiry: bool) -> Result<(), Failure> {
                 core::Limits {
                     requests: 2,
                     packet_bytes: PACKET,
-                    payload_bytes: 2 * (17 + PACKET),
+                    payload_bytes: 2 * PACKET,
                     questions: 1,
                     exits: 1,
                     tunnels: 1,

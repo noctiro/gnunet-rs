@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = []
-alloc = []
+alloc = ["gnunet-gnscrypto/alloc", "gnunet-gnscrypto/shared-frame", "dep:gnunet-resources", "dep:gnunet-wire", "dep:triomphe"]
 
 [dependencies]
 gnunet-types.workspace = true
@@ -15,6 +15,9 @@ gnunet-gnsrecord.workspace = true
 gnunet-gnscrypto.workspace = true
 gnunet-dns.workspace = true
 gnunet-idna.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
+gnunet-wire = { workspace = true, features = ["alloc"], optional = true }
+triomphe = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [dev-dependencies]

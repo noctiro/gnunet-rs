@@ -3,20 +3,9 @@
 use super::{
     Glyph,
     directions::Cell,
+    geometry::{Axis, Direction},
     page::{LineEdit, Work},
 };
-
-#[derive(Clone, Copy)]
-pub(in super::super) enum Axis {
-    Column,
-    Row,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Direction {
-    Forward,
-    Backward,
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum TabEdit {

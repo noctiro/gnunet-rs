@@ -2,11 +2,14 @@
 
 use std::ops::Range;
 
-use super::tabs::{Alignment, Axis, Direction, TabEdit, TabScope, Tabs};
+use super::tabs::{Alignment, TabEdit, TabScope, Tabs};
 use super::{
     Glyph,
     directions::{Cell, Direction as TextDirection, Renderer},
-    geometry::{Layout, Path, Paths, Reflow, ScreenMotion},
+    geometry::{
+        Axis, Boundaries, Boundary, Direction, Layout, LineMotion, Path, Paths, Reflow,
+        ScreenMotion,
+    },
 };
 
 const BLANK: Cell = Cell::plain(Glyph::Scalar(' '));
@@ -66,6 +69,8 @@ pub(super) struct Page {
     limit: usize,
     work: Work,
     pending: Option<AlignedField>,
+    line_motion: LineMotion,
+    page_boundaries: Boundaries,
 }
 
 impl Page {
@@ -100,12 +105,61 @@ impl Page {
             limit,
             work: Work(remaining_edit_work),
             pending: None,
+            line_motion: LineMotion::default(),
+            page_boundaries: Boundaries::default(),
         })
     }
 
     pub(super) fn position(&mut self, row: Coordinate, column: Coordinate) -> Option<()> {
         self.finish_field()?;
         self.set_position(row, column)
+    }
+
+    pub(super) fn set_boundary(
+        &mut self,
+        axis: Axis,
+        boundary: Boundary,
+        position: usize,
+    ) -> Option<()> {
+        self.finish_field()?;
+        if position > self.limit {
+            return None;
+        }
+        match axis {
+            Axis::Column => self.line_motion.boundaries.set(boundary, position),
+            Axis::Row => self.page_boundaries.set(boundary, position),
+        }
+    }
+
+    pub(super) fn page_home(&self) -> usize {
+        self.page_boundaries.home()
+    }
+
+    pub(super) fn select_implicit_direction(&mut self, direction: Direction) -> Option<()> {
+        self.finish_field()?;
+        self.line_motion.select_direction(direction);
+        Some(())
+    }
+
+    pub(super) fn backspace(&mut self) -> Option<()> {
+        self.position(Coordinate::Same, self.line_motion.backspace())
+    }
+
+    pub(super) fn carriage_return(&mut self) -> Option<()> {
+        self.position(
+            Coordinate::Same,
+            Coordinate::Absolute(self.line_motion.return_column()?),
+        )
+    }
+
+    pub(super) fn next_line(&mut self) -> Option<()> {
+        self.finish_field()?;
+        let column = self.line_motion.return_column()?;
+        self.set_cursor(Coordinate::Forward(1), column)?;
+        if self.content.bytes != 0 {
+            self.ensure_row()?;
+        }
+        Some(())
     }
 
     pub(super) fn move_on_screen(&mut self, motion: ScreenMotion, count: usize) -> Option<()> {
@@ -183,14 +237,24 @@ impl Page {
     }
 
     fn set_position(&mut self, row: Coordinate, column: Coordinate) -> Option<()> {
+        self.set_cursor(row, column.resolve(self.column)?)
+    }
+
+    fn set_cursor(&mut self, row: Coordinate, column: usize) -> Option<()> {
         let row = row.resolve(self.row)?;
-        let column = column.resolve(self.column)?;
-        if row.checked_add(column)? > self.limit {
+        if !self.permits_cursor(row, column, self.limit) {
             return None;
         }
         self.row = row;
         self.column = column;
         Some(())
+    }
+
+    fn permits_cursor(&self, row: usize, column: usize, available: usize) -> bool {
+        self.page_boundaries.within_limit(row)
+            && available
+                .checked_sub(row)
+                .is_some_and(|columns| column <= self.line_motion.boundaries.limit_or(columns))
     }
 
     pub(super) fn tabulate(
@@ -248,10 +312,16 @@ impl Page {
             && !field.cells.is_empty()
         {
             let start = field.alignment.start(field.column, &field.cells)?;
+            let last = start.checked_add(field.cells.len() - 1)?;
+            if !self.line_motion.boundaries.within_limit(last) {
+                return None;
+            }
             self.work.spend(field.cells.len())?;
             self.set_position(Coordinate::Same, Coordinate::Absolute(start))?;
             for cell in field.cells {
-                self.write_cell(cell)?;
+                let next = self.column.checked_add(1)?;
+                self.place_cell(cell)?;
+                self.column = next;
             }
         }
         Some(())
@@ -284,6 +354,7 @@ impl Page {
         if end == self.column {
             return Some(());
         }
+        self.set_cursor(Coordinate::Same, end)?;
         if let Some(line) = self.content.rows.get(self.row)
             && line.cells.len() > start
             && line.cells.len() < end
@@ -298,18 +369,12 @@ impl Page {
             line.bytes += gap;
             self.content.bytes += gap;
         }
-        self.column = end;
         Some(())
     }
 
     pub(super) fn push(&mut self, cell: Cell) -> Option<()> {
         if matches!(cell.glyph, Glyph::Scalar('\n')) {
-            self.finish_field()?;
-            if self.content.bytes == 0 {
-                return Some(());
-            }
-            self.position(Coordinate::Forward(1), Coordinate::Absolute(0))?;
-            return self.ensure_row();
+            return self.next_line();
         }
         if let Some(field) = &mut self.pending {
             let bytes = field.bytes.checked_add(cell.utf8_len())?;
@@ -321,11 +386,16 @@ impl Page {
             field.bytes = bytes;
             return Some(());
         }
-        self.write_cell(cell)
+        if !self.line_motion.boundaries.within_limit(self.column) {
+            return None;
+        }
+        let next = self.line_motion.advance(self.column)?;
+        self.place_cell(cell)?;
+        self.column = next;
+        Some(())
     }
 
-    fn write_cell(&mut self, value: Cell) -> Option<()> {
-        let next = self.column.checked_add(1)?;
+    fn place_cell(&mut self, value: Cell) -> Option<()> {
         self.ensure_row()?;
         let line = &mut self.content.rows[self.row];
         let before = line.bytes;
@@ -335,7 +405,6 @@ impl Page {
             (self.limit - self.content.bytes).checked_add(before)?,
         )?;
         self.content.bytes = self.content.bytes - before + line.bytes;
-        self.column = next;
         Some(())
     }
 
@@ -396,7 +465,10 @@ impl Page {
         self.content
             .paths
             .shift(self.row, edit, self.limit, &mut self.work)?;
-        self.column = 0;
+        self.set_position(
+            Coordinate::Same,
+            Coordinate::Absolute(self.line_motion.boundaries.home()),
+        )?;
         if self.row >= self.content.rows.len() {
             return Some(());
         }
@@ -510,6 +582,10 @@ impl Page {
         (self.row, self.column)
     }
 
+    pub(super) fn permits_page_cursor(&self, row: usize, available: usize) -> bool {
+        self.permits_cursor(row, self.column, available)
+    }
+
     pub(super) fn change_page(
         &mut self,
         mut next: PageContent,
@@ -535,6 +611,9 @@ impl Page {
     }
 
     fn ensure_row(&mut self) -> Option<()> {
+        if !self.page_boundaries.within_limit(self.row) {
+            return None;
+        }
         let (count, separators) = self.row_growth()?;
         self.check_growth(separators, 0)?;
         self.content.rows.try_reserve(count).ok()?;

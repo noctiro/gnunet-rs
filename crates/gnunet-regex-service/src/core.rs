@@ -1,15 +1,19 @@
 //! Actual bounded announcement/search state. Host ports own only original IO.
+mod jobs;
+
 use crate::types::{Brand, Key};
 use crate::{
-    Admission, ClientId, DHT_REPLICATION, Error, JobId, Limits, Metrics, OutputId, QueryKind,
-    Reply, SearchQuery, Times, Work,
+    Admission, ClientId, Error, JobId, Limits, Metrics, OutputId, QueryKind, Reply, SearchQuery,
+    Times, Work,
 };
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use gnunet_regex::{
     Automaton, Hash,
     accept::{AcceptBlock, AcceptMaterial},
 };
+use gnunet_resources::{try_reserve_bounded, try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_wire::official::regex::{Request, SearchResult, StringBytes};
+use jobs::{AnnStep, Cancellation, Job, JobKey, Kind, Phase, Role, State};
 const HOUR: u64 = 3_600_000_000;
 const DAY: u64 = 24 * HOUR;
 fn bytes(input: &[u8]) -> Result<Vec<u8>, Error> {
@@ -71,58 +75,9 @@ struct Client {
     ann: Option<Ann>,
     search: Option<Search>,
 }
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Status {
-    Planned,
-    Issued,
-    Active,
-    Stopping,
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum AnnStep {
-    State,
-    Sign,
-    Accept,
-}
-#[derive(Clone, Copy)]
-enum Role {
-    Ann {
-        cycle: u64,
-        record: usize,
-        step: AnnStep,
-    },
-    Search,
-    Retire,
-}
-enum Kind {
-    Put {
-        key: Hash,
-        kind: u32,
-        expires: u64,
-        body: Vec<u8>,
-        counted: bool,
-    },
-    Get {
-        query: SearchQuery,
-        xquery: Vec<u8>,
-        traversal: bool,
-        counted: bool,
-    },
-    Sign {
-        peer: [u8; 32],
-        generation: u64,
-        material: AcceptMaterial,
-    },
-    Retire {
-        target: JobId,
-    },
-}
-struct Job {
-    id: JobId,
-    client: ClientId,
-    status: Status,
-    role: Role,
-    kind: Kind,
+enum Coordinate {
+    Target(usize),
+    Cancel(usize),
 }
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Delivery {
@@ -155,11 +110,10 @@ pub struct Core {
     identity: Option<[u8; 32]>,
     identity_generation: u64,
     retained: usize,
-    credits: usize,
     metrics: Metrics,
 }
 impl Core {
-    /// Reserve all bounded row tables, without starting any backend or source.
+    /// Validate limits for demand-grown tables, without starting any backend or source.
     pub fn new(limits: Limits) -> Result<Self, Error> {
         if limits.seen_results == 0
             || limits.seen_results > 1_000_000
@@ -178,33 +132,19 @@ impl Core {
         {
             return Err(Error::Protocol(gnunet_types::Error::InvalidInput));
         }
-        let mut clients = Vec::new();
-        clients
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Error::Capacity)?;
-        let mut jobs = Vec::new();
-        jobs.try_reserve_exact(limits.jobs.checked_mul(2).ok_or(Error::Capacity)?)
-            .map_err(|_| Error::Capacity)?;
-        let mut outputs = Vec::new();
-        outputs
-            .try_reserve_exact(limits.outputs)
-            .map_err(|_| Error::Capacity)?;
-        let mut seen = VecDeque::new();
-        seen.try_reserve_exact(limits.seen_results)
-            .map_err(|_| Error::Capacity)?;
+        validate_array_capacity::<Output>(limits.outputs).map_err(|_| Error::Capacity)?;
         Ok(Self {
             brand: Arc::new(Brand),
             next: 1,
-            clients,
-            jobs,
-            outputs,
-            seen,
+            clients: Vec::new(),
+            jobs: Vec::new(),
+            outputs: Vec::new(),
+            seen: VecDeque::new(),
             limits,
             now: None,
             identity: None,
             identity_generation: 0,
             retained: 0,
-            credits: 0,
             metrics: Metrics::default(),
         })
     }
@@ -213,9 +153,6 @@ impl Core {
     #[must_use]
     pub fn metrics(&self) -> Metrics {
         self.metrics
-    }
-    fn normal_jobs(&self) -> usize {
-        self.credits
     }
     fn key(&mut self) -> Result<Key, Error> {
         let sequence = self.next;
@@ -227,6 +164,10 @@ impl Core {
             sequence,
         })
     }
+    fn reserve_job(&mut self) -> Result<JobKey, Error> {
+        try_reserve_bounded(&mut self.jobs, self.limits.jobs, 1).map_err(|_| Error::Capacity)?;
+        JobKey::allocate(&self.brand, &mut self.next)
+    }
     fn index(&self, id: &ClientId) -> Result<usize, Error> {
         if !Arc::ptr_eq(&id.0.brand, &self.brand) {
             return Err(Error::Stale);
@@ -236,14 +177,29 @@ impl Core {
             .position(|c| c.id == *id)
             .ok_or(Error::Stale)
     }
-    fn ji(&self, id: &JobId) -> Result<usize, Error> {
+    fn coordinate(&self, id: &JobId) -> Result<Coordinate, Error> {
         if !Arc::ptr_eq(&id.0.brand, &self.brand) {
             return Err(Error::Stale);
         }
         self.jobs
             .iter()
-            .position(|j| j.id == *id)
+            .enumerate()
+            .find_map(|(index, job)| {
+                if job.sequence() == id.0.sequence && job.kind().is_some() {
+                    Some(Coordinate::Target(index))
+                } else if job.cancel_matches(id.0.sequence) {
+                    Some(Coordinate::Cancel(index))
+                } else {
+                    None
+                }
+            })
             .ok_or(Error::Stale)
+    }
+    fn target_index(&self, id: &JobId) -> Result<usize, Error> {
+        match self.coordinate(id)? {
+            Coordinate::Target(index) => Ok(index),
+            Coordinate::Cancel(_) => Err(Error::Order),
+        }
     }
     fn oi(&self, id: &OutputId) -> Result<usize, Error> {
         if !Arc::ptr_eq(&id.0.brand, &self.brand) {
@@ -280,9 +236,8 @@ impl Core {
     /// Allocate one original request owner. The IPC host calls this on MQ accept.
     /// Tokens never survive another Core.
     pub fn attach(&mut self) -> Result<ClientId, Error> {
-        if self.clients.len() == self.limits.clients {
-            return Err(Error::Capacity);
-        }
+        try_reserve_bounded(&mut self.clients, self.limits.clients, 1)
+            .map_err(|_| Error::Capacity)?;
         let id = ClientId(self.key()?);
         self.clients.push(Client {
             id: id.clone(),
@@ -432,25 +387,20 @@ impl Core {
                         .checked_add(xquery.len())
                         .ok_or(Error::Capacity)?,
                 )?;
-                if self.normal_jobs() == self.limits.jobs {
-                    return Err(Error::Capacity);
-                }
-                let job = JobId(self.key()?);
+                let key = self.reserve_job()?;
                 self.retained += input.len() + xquery.len();
                 self.clients[ci].search = Some(Search { input, branches: 1 });
-                self.credits += 1;
-                self.jobs.push(Job {
-                    id: job,
-                    client: id.clone(),
-                    status: Status::Planned,
-                    role: Role::Search,
-                    kind: Kind::Get {
+                self.jobs.push(Job::planned(
+                    key,
+                    id.clone(),
+                    Role::Search,
+                    Kind::Get {
                         query,
                         xquery,
                         traversal: false,
                         counted: false,
                     },
-                });
+                ));
                 Ok(Admission::Search)
             }
         }
@@ -474,16 +424,17 @@ impl Core {
                 ann.due = requeue.then_some(now.monotonic);
             }
         }
-        self.stop_where(|j| matches!(j.role, Role::Ann { .. }))?;
+        self.stop_where(Job::announcement);
         Ok(())
     }
     /// Advance actual refresh cursors fairly by at most one new work per client.
     /// Zero refresh is immediately due again after completion, never one-shot.
     pub fn tick(&mut self, now: Times) -> Result<(), Error> {
         self.time(now)?;
-        self.plan_retirements()?;
-        for ci in 0..self.clients.len() {
-            self.pump(ci, now)?;
+        if let Some(peer) = self.identity {
+            for ci in 0..self.clients.len() {
+                self.pump(ci, peer, now)?;
+            }
         }
         Ok(())
     }
@@ -491,26 +442,27 @@ impl Core {
     /// backend/credit backpressure never becomes a zero-delay busy timer.
     #[must_use]
     pub fn next_wakeup(&self) -> Option<u64> {
-        if self.identity.is_none() || self.credits == self.limits.jobs {
+        if self.identity.is_none() || self.jobs.len() == self.limits.jobs {
             return None;
         }
         self.clients
             .iter()
-            .filter(|c| {
-                !c.closing
-                    && !c.close_requested
-                    && !self.jobs.iter().any(|j| {
-                        j.client == c.id && matches!(j.role, Role::Ann { .. } | Role::Retire)
-                    })
-            })
             .filter_map(|c| {
-                c.ann.as_ref().and_then(|a| {
-                    if a.active {
-                        self.now.map(|t| t.monotonic)
-                    } else {
-                        a.due
-                    }
-                })
+                let ann = c.ann.as_ref()?;
+                if c.closing
+                    || c.close_requested
+                    || self
+                        .jobs
+                        .iter()
+                        .any(|j| j.client == c.id && (j.announcement() || j.stopping()))
+                {
+                    return None;
+                }
+                if ann.active {
+                    self.now.map(|t| t.monotonic)
+                } else {
+                    ann.due
+                }
             })
             .min()
     }
@@ -522,21 +474,21 @@ impl Core {
             ann.dfa.initial(index - states.len()).ok_or(Error::Order)
         }
     }
-    fn pump(&mut self, ci: usize, now: Times) -> Result<(), Error> {
-        if self.identity.is_none() || self.clients[ci].closing || self.clients[ci].close_requested {
+    fn pump(&mut self, ci: usize, peer: [u8; 32], now: Times) -> Result<(), Error> {
+        let client = &mut self.clients[ci];
+        if client.closing || client.close_requested {
             return Ok(());
         }
-        let client = self.clients[ci].id.clone();
+        let Some(ann) = &mut client.ann else {
+            return Ok(());
+        };
         if self
             .jobs
             .iter()
-            .any(|j| j.client == client && matches!(j.role, Role::Ann { .. } | Role::Retire))
+            .any(|j| j.client == client.id && (j.announcement() || j.stopping()))
         {
             return Ok(());
         }
-        let Some(ann) = &mut self.clients[ci].ann else {
-            return Ok(());
-        };
         if !ann.active {
             if ann.due.is_none_or(|due| due > now.monotonic) {
                 return Ok(());
@@ -557,11 +509,11 @@ impl Core {
             ann.active = false;
             return Ok(());
         }
-        if self.credits == self.limits.jobs {
+        if self.jobs.len() == self.limits.jobs {
             return Ok(());
         }
         let record = Self::record(ann, ann.cursor)?;
-        let (kind, step, charge) = match ann.stage {
+        let (kind, step) = match ann.stage {
             Stage::State => {
                 let size = record.encoded_len()?;
                 if size > self.limits.block_bytes {
@@ -580,7 +532,6 @@ impl Core {
                         counted: false,
                     },
                     AnnStep::State,
-                    size,
                 )
             }
             Stage::Sign => {
@@ -590,12 +541,11 @@ impl Core {
                 );
                 (
                     Kind::Sign {
-                        peer: self.identity.ok_or(Error::Order)?,
+                        peer,
                         generation: self.identity_generation,
                         material,
                     },
                     AnnStep::Sign,
-                    0,
                 )
             }
         };
@@ -604,17 +554,12 @@ impl Core {
             record: ann.cursor,
             step,
         };
+        let charge = kind.retained_bytes();
+        let client = client.id.clone();
         self.room(charge)?;
-        let id = JobId(self.key()?);
+        let key = self.reserve_job()?;
         self.retained += charge;
-        self.credits += 1;
-        self.jobs.push(Job {
-            id,
-            client,
-            status: Status::Planned,
-            role,
-            kind,
-        });
+        self.jobs.push(Job::planned(key, client, role, kind));
         Ok(())
     }
     /// Borrow the next original work ONCE. The host must keep its actual backend
@@ -625,60 +570,10 @@ impl Core {
     /// Skip unleased signature work while the actual signer is full; retire and
     /// DHT progress remain available. No material is copied or separate job made.
     pub fn next_work_with_sign(&mut self, sign_ready: bool) -> Result<Option<Work<'_>>, Error> {
-        self.plan_retirements()?;
-        let selected = self
-            .jobs
-            .iter()
-            .position(|j| j.status == Status::Planned && matches!(j.kind, Kind::Retire { .. }))
-            .or_else(|| {
-                self.jobs.iter().position(|j| {
-                    j.status == Status::Planned
-                        && (sign_ready || !matches!(j.kind, Kind::Sign { .. }))
-                })
-            });
-        let Some(index) = selected else {
-            return Ok(None);
-        };
-        self.jobs[index].status = Status::Issued;
-        let j = &self.jobs[index];
-        Ok(Some(match &j.kind {
-            Kind::Put {
-                key,
-                kind,
-                expires,
-                body,
-                ..
-            } => Work::Put {
-                job: j.id.clone(),
-                client: j.client.clone(),
-                key: *key,
-                kind: *kind,
-                options: if *kind == 23 { 3 } else { 1 },
-                replication: DHT_REPLICATION,
-                expires: *expires,
-                block: body,
-            },
-            Kind::Get { query, xquery, .. } => Work::Get {
-                job: j.id.clone(),
-                client: j.client.clone(),
-                key: *query.key(),
-                kind: query.kind().block_type(),
-                options: query.kind().options(),
-                replication: DHT_REPLICATION,
-                xquery,
-            },
-            Kind::Sign { peer, material, .. } => Work::Sign {
-                job: j.id.clone(),
-                client: j.client.clone(),
-                peer: *peer,
-                material: material.view(),
-            },
-            Kind::Retire { target } => Work::Retire {
-                job: j.id.clone(),
-                client: j.client.clone(),
-                target: target.clone(),
-            },
-        }))
+        if let Some(cancel) = self.jobs.iter_mut().find_map(Job::issue_cancel) {
+            return Ok(Some(cancel));
+        }
+        Ok(self.jobs.iter_mut().find_map(|job| job.issue(sign_ready)))
     }
     /// Observe actual local provider PUT admission for this SAME issued job.
     /// Returns true only when its diagnostic counter was added once. False is a
@@ -686,18 +581,20 @@ impl Core {
     /// failure or permission to retry a native mutation. Work leasing and the
     /// later local terminal do not count as admission or remote storage.
     pub fn put_admitted(&mut self, id: &JobId) -> bool {
-        let Ok(i) = self.ji(id) else {
+        let Ok(i) = self.target_index(id) else {
             return false;
         };
-        if self.jobs[i].status != Status::Issued {
-            return false;
-        }
-        let Kind::Put {
-            kind,
-            body,
-            counted,
+        let State::Running {
+            phase: Phase::Issued,
+            kind:
+                Kind::Put {
+                    kind,
+                    body,
+                    counted,
+                    ..
+                },
             ..
-        } = &mut self.jobs[i].kind
+        } = &mut self.jobs[i].state
         else {
             return false;
         };
@@ -715,20 +612,26 @@ impl Core {
     }
     /// Only the actual original GET admission: it is not a result or completion.
     pub fn get_started(&mut self, id: &JobId) -> Result<(), Error> {
-        let i = self.ji(id)?;
-        if !matches!(self.jobs[i].kind, Kind::Get { .. }) {
-            return Err(Error::Order);
-        }
-        match self.jobs[i].status {
-            Status::Issued => self.jobs[i].status = Status::Active,
-            Status::Stopping => {}
+        let i = self.target_index(id)?;
+        let kind = match &mut self.jobs[i].state {
+            State::Running { phase, kind, .. }
+                if *phase == Phase::Issued && matches!(kind, Kind::Get { .. }) =>
+            {
+                *phase = Phase::Active;
+                kind
+            }
+            State::Stopping {
+                target: Some(kind), ..
+            } => kind,
             _ => return Err(Error::Order),
-        }
-        if let Kind::Get {
+        };
+        let Kind::Get {
             traversal, counted, ..
-        } = &mut self.jobs[i].kind
-            && !*counted
-        {
+        } = kind
+        else {
+            return Err(Error::Order);
+        };
+        if !*counted {
             *counted = true;
             if *traversal {
                 self.metrics.node_admitted();
@@ -736,40 +639,45 @@ impl Core {
         }
         Ok(())
     }
-    fn remove_job(&mut self, index: usize) -> Job {
-        let release = match &self.jobs[index].kind {
-            Kind::Retire { target } => !self.jobs.iter().any(|j| j.id == *target),
-            _ => !self
-                .jobs
-                .iter()
-                .any(|j| matches!(&j.kind,Kind::Retire{target} if *target==self.jobs[index].id)),
-        };
-        if release {
-            self.credits -= 1;
-        }
+    fn remove_job(&mut self, index: usize) {
         let job = self.jobs.swap_remove(index);
-        let size = match &job.kind {
-            Kind::Put { body, .. } => body.len(),
-            Kind::Get { xquery, .. } => xquery.len(),
-            _ => 0,
-        };
-        self.retained -= size;
-        if matches!(job.kind, Kind::Get { .. }) {
-            self.seen.retain(|s| s.job != job.id.0.sequence);
+        let sequence = job.sequence();
+        if let Some(kind) = job.into_kind() {
+            self.release_job_payload(sequence, kind);
         }
-        job
+    }
+    fn release_job_payload(&mut self, sequence: u64, kind: Kind) {
+        self.retained -= kind.retained_bytes();
+        if matches!(kind, Kind::Get { .. }) {
+            self.seen.retain(|s| s.job != sequence);
+        }
+    }
+    fn settle_target(&mut self, index: usize) {
+        let job = &mut self.jobs[index];
+        let sequence = job.sequence();
+        if let State::Stopping { target, .. } = &mut job.state {
+            if let Some(kind) = target.take() {
+                self.release_job_payload(sequence, kind);
+            }
+        } else {
+            self.remove_job(index);
+        }
     }
     fn finish(&mut self, index: usize) -> Result<(), Error> {
         let job = &self.jobs[index];
-        if job.status == Status::Stopping {
-            self.remove_job(index);
+        if job.stopping() {
+            self.settle_target(index);
             return Ok(());
         }
-        let transition = if let Role::Ann {
-            cycle,
-            record,
-            step,
-        } = job.role
+        let transition = if let State::Running {
+            role:
+                Role::Ann {
+                    cycle,
+                    record,
+                    step,
+                },
+            ..
+        } = job.state
         {
             let ci = self.index(&job.client)?;
             if self.clients[ci].closing {
@@ -812,8 +720,15 @@ impl Core {
     /// Actual original local PUT transfer/API terminal only. There is no invented
     /// remote ACK, replication, disk-sync or reachability assertion.
     pub fn put_complete(&mut self, id: &JobId) -> Result<(), Error> {
-        let i = self.ji(id)?;
-        if !matches!(self.jobs[i].kind, Kind::Put { .. }) || self.jobs[i].status == Status::Planned
+        let i = self.target_index(id)?;
+        if !matches!(self.jobs[i].kind(), Some(Kind::Put { .. }))
+            || matches!(
+                self.jobs[i].state,
+                State::Running {
+                    phase: Phase::Planned,
+                    ..
+                }
+            )
         {
             return Err(Error::Order);
         }
@@ -829,20 +744,26 @@ impl Core {
         now: Times,
     ) -> Result<(), Error> {
         self.time(now)?;
-        let i = self.ji(id)?;
-        let Kind::Sign {
+        let i = self.target_index(id)?;
+        let Some(Kind::Sign {
             peer: original,
             generation,
             material,
-        } = &self.jobs[i].kind
+        }) = self.jobs[i].kind()
         else {
             return Err(Error::Order);
         };
-        if self.jobs[i].status == Status::Planned {
+        if matches!(
+            self.jobs[i].state,
+            State::Running {
+                phase: Phase::Planned,
+                ..
+            }
+        ) {
             return Err(Error::Order);
         }
-        if self.jobs[i].status == Status::Stopping {
-            self.remove_job(i);
+        if self.jobs[i].stopping() {
+            self.settle_target(i);
             return Ok(());
         }
         if *original != peer
@@ -856,11 +777,15 @@ impl Core {
         self.room(encoded.len())?;
         let body = bytes(&encoded)?;
         let key = material.key();
-        let role = match self.jobs[i].role {
-            Role::Ann {
-                cycle,
-                record,
-                step: AnnStep::Sign,
+        let role = match self.jobs[i].state {
+            State::Running {
+                role:
+                    Role::Ann {
+                        cycle,
+                        record,
+                        step: AnnStep::Sign,
+                    },
+                ..
             } => Role::Ann {
                 cycle,
                 record,
@@ -869,57 +794,58 @@ impl Core {
             _ => return Err(Error::Order),
         };
         let client = self.jobs[i].client.clone();
-        let next = JobId(self.key()?);
         let expires = now.absolute.checked_add(HOUR).ok_or(Error::Order)?;
+        let next = JobKey::allocate(&self.brand, &mut self.next)?;
         self.remove_job(i);
         self.retained += body.len();
-        self.credits += 1;
-        self.jobs.push(Job {
-            id: next,
+        self.jobs.push(Job::planned(
+            next,
             client,
-            status: Status::Planned,
             role,
-            kind: Kind::Put {
+            Kind::Put {
                 key,
                 kind: 23,
                 expires,
                 body,
                 counted: false,
             },
-        });
+        ));
         Ok(())
     }
     /// Original backend failed AND is physically quiescent. Its client must close;
     /// this does not fabricate a wire error, search DONE or mutation success.
     pub fn backend_failed(&mut self, id: &JobId) -> Result<(), Error> {
-        let i = self.ji(id)?;
-        if matches!(self.jobs[i].kind, Kind::Retire { .. })
-            || self.jobs[i].status == Status::Planned
-        {
+        let i = self.target_index(id)?;
+        if matches!(
+            self.jobs[i].state,
+            State::Running {
+                phase: Phase::Planned,
+                ..
+            }
+        ) {
             return Err(Error::Order);
         }
         let ci = self.index(&self.jobs[i].client)?;
-        if self.jobs[i].status != Status::Stopping {
+        if !self.jobs[i].stopping() {
             self.clients[ci].close_requested = true;
         }
-        self.remove_job(i);
+        self.settle_target(i);
         Ok(())
     }
     /// Actual repeated GET result from that SAME admitted original query.
     pub fn receive(&mut self, id: &JobId, reply: Reply<'_>, now: Times) -> Result<(), Error> {
         self.time(now)?;
-        let ji = self.ji(id)?;
+        let ji = self.target_index(id)?;
         let job = &self.jobs[ji];
-        if job.status == Status::Stopping {
-            return Err(Error::Closing);
-        }
-        if job.status != Status::Active {
-            return Err(Error::Order);
-        }
-        let Kind::Get { query, .. } = &job.kind else {
-            return Err(Error::Order);
+        let query = match job.state {
+            State::Running {
+                phase: Phase::Active,
+                kind: Kind::Get { query, .. },
+                ..
+            } => query,
+            State::Stopping { .. } => return Err(Error::Closing),
+            _ => return Err(Error::Order),
         };
-        let query = *query;
         if !query.matches_reply(&reply.key, reply.kind) {
             return Err(Error::Protocol(gnunet_types::Error::Malformed));
         }
@@ -951,6 +877,7 @@ impl Core {
             let step = query.state(&search.input, reply.block)?;
             // Count actual traversal even if later branch admission is refused.
             self.metrics.edges_inspected(step.inspected);
+            self.reserve_seen()?;
             if let Some(next) = step.next {
                 self.branch(ci, next)?;
             }
@@ -974,6 +901,9 @@ impl Core {
                 .and_then(|n| n.checked_mul(32))
                 .ok_or(Error::Capacity)?;
             self.room(charge)?;
+            self.reserve_seen()?;
+            try_reserve_bounded(&mut self.outputs, self.limits.outputs, 1)
+                .map_err(|_| Error::Capacity)?;
             let get = paths(reply.get_path)?;
             let put = paths(reply.put_path)?;
             let output = OutputId(self.key()?);
@@ -1000,40 +930,45 @@ impl Core {
         });
         Ok(())
     }
+    fn reserve_seen(&mut self) -> Result<(), Error> {
+        if self.seen.len() < self.limits.seen_results {
+            try_reserve_bounded_deque(&mut self.seen, self.limits.seen_results, 1)
+                .map_err(|_| Error::Capacity)?;
+        }
+        Ok(())
+    }
     fn branch(&mut self, ci: usize, query: SearchQuery) -> Result<(), Error> {
         let client = self.clients[ci].id.clone();
         if self.jobs.iter().any(|job| {
             job.client == client
-                && matches!(&job.kind, Kind::Get { query: existing, .. } if *existing == query)
+                && matches!(job.kind(), Some(Kind::Get { query: existing, .. }) if *existing == query)
         }) {
             return Ok(());
         }
         let search = self.clients[ci].search.as_ref().ok_or(Error::Order)?;
-        if search.branches == self.limits.branches || self.normal_jobs() == self.limits.jobs {
+        if search.branches == self.limits.branches || self.jobs.len() == self.limits.jobs {
             return Err(Error::Capacity);
         }
         let xquery = query_bytes(query, &search.input)?;
         self.room(xquery.len())?;
-        let id = JobId(self.key()?);
-        self.retained += xquery.len();
+        let key = self.reserve_job()?;
         self.clients[ci]
             .search
             .as_mut()
             .ok_or(Error::Order)?
             .branches += 1;
-        self.credits += 1;
-        self.jobs.push(Job {
-            id,
+        self.retained += xquery.len();
+        self.jobs.push(Job::planned(
+            key,
             client,
-            status: Status::Planned,
-            role: Role::Search,
-            kind: Kind::Get {
+            Role::Search,
+            Kind::Get {
                 query,
                 xquery,
                 traversal: query.kind() == QueryKind::State,
                 counted: false,
             },
-        });
+        ));
         Ok(())
     }
     /// Backend/source failure requires physical client retirement by the host.
@@ -1045,7 +980,7 @@ impl Core {
     pub fn disconnect(&mut self, id: &ClientId) -> Result<(), Error> {
         let ci = self.index(id)?;
         self.clients[ci].closing = true;
-        self.stop_where(|j| j.client == *id && !matches!(j.kind, Kind::Retire { .. }))?;
+        self.stop_where(|job| job.client == *id);
         let mut i = 0;
         while i < self.outputs.len() {
             if self.outputs[i].client == *id && self.outputs[i].state == Delivery::Ready {
@@ -1056,68 +991,32 @@ impl Core {
         }
         Ok(())
     }
-    fn stop_where(&mut self, mut choose: impl FnMut(&Job) -> bool) -> Result<(), Error> {
+    fn stop_where(&mut self, mut choose: impl FnMut(&Job) -> bool) {
         let mut i = 0;
         while i < self.jobs.len() {
-            if choose(&self.jobs[i]) {
-                if self.jobs[i].status == Status::Planned {
-                    self.remove_job(i);
-                    continue;
-                }
-                self.jobs[i].status = Status::Stopping;
+            if choose(&self.jobs[i]) && !self.jobs[i].stop() {
+                self.remove_job(i);
+            } else {
+                i += 1;
             }
-            i += 1;
         }
-        self.plan_retirements()
-    }
-    fn plan_retirements(&mut self) -> Result<(), Error> {
-        let mut i = 0;
-        while i < self.jobs.len() {
-            if self.jobs.len() == self.limits.jobs * 2 {
-                break;
-            }
-            let target = &self.jobs[i];
-            if target.status == Status::Stopping
-                && !self
-                    .jobs
-                    .iter()
-                    .any(|j| matches!(&j.kind,Kind::Retire{target:t}if *t==target.id))
-            {
-                let target_id = target.id.clone();
-                let client = target.client.clone();
-                let id = JobId(self.key()?);
-                self.jobs.push(Job {
-                    id,
-                    client,
-                    status: Status::Planned,
-                    role: Role::Retire,
-                    kind: Kind::Retire { target: target_id },
-                });
-            }
-            i += 1;
-        }
-        Ok(())
     }
     /// The EXACT original retire operation is actually quiescent. Admission of a
     /// cancel command or closing only its caller's future is insufficient.
     pub fn retired(&mut self, id: &JobId) -> Result<(), Error> {
-        let i = self.ji(id)?;
-        if self.jobs[i].status != Status::Issued {
-            return Err(Error::Order);
-        }
-        let Kind::Retire { target } = &self.jobs[i].kind else {
+        let Coordinate::Cancel(i) = self.coordinate(id)? else {
             return Err(Error::Order);
         };
-        let target = target.clone();
-        if let Ok(target_index) = self.ji(&target)
-            && self.jobs[target_index].status != Status::Stopping
-        {
+        if !matches!(
+            self.jobs[i].state,
+            State::Stopping {
+                cancel: Cancellation::Issued,
+                ..
+            }
+        ) {
             return Err(Error::Order);
         }
         self.remove_job(i);
-        if let Ok(i) = self.ji(&target) {
-            self.remove_job(i);
-        }
         Ok(())
     }
     /// Original oldest unqueued result. Repeated borrowing returns the SAME id.
@@ -1186,11 +1085,11 @@ impl Core {
         self.remove_output(i);
         Ok(())
     }
-    /// Number of original normal and retirement rows still retained. A number
+    /// Number of outstanding original operations and cancellations. A number
     /// alone is diagnostic; it is not a backend quiescence receipt.
     #[must_use]
     pub fn pending_jobs(&self) -> usize {
-        self.jobs.len()
+        self.jobs.iter().map(Job::pending).sum()
     }
     /// All actual clients have been physically retired/released, every backend
     /// target/cancel row has a matching terminal, and no output debt remains.
@@ -1215,6 +1114,12 @@ impl Core {
         }
         if let Some(search) = client.search {
             self.retained -= search.input.len();
+        }
+        if self.quiescent() {
+            self.clients = Vec::new();
+            self.jobs = Vec::new();
+            self.outputs = Vec::new();
+            self.seen = VecDeque::new();
         }
         Ok(true)
     }

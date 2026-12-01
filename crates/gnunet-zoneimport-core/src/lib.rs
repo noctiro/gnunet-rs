@@ -9,9 +9,7 @@ pub use gnunet_types::Error;
 mod types;
 pub use types::*;
 #[cfg(feature = "alloc")]
-#[path = "core.rs"]
-mod state;
+mod core;
 #[cfg(feature = "alloc")]
-pub use state::{CacheState, Core, ZoneFacts};
-// The independent source-only converter is supplied by its single author.
+pub use core::{CacheState, Core, ZoneFacts};
 pub mod conversion;

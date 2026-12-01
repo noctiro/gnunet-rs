@@ -84,7 +84,7 @@ pub mod set;
 /// Differential/full union protocol, original output leases and result events.
 #[cfg(feature = "alloc")]
 pub mod union;
-/// Fixed-state pure Rust actual zlib capability; construction explicitly allocates.
+/// Pure Rust zlib capability with a reusable, lazily allocated encoder.
 #[cfg(feature = "zlib")]
 pub mod zlib;
 

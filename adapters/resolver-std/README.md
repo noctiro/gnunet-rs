@@ -56,7 +56,9 @@ responses. The original parent-death signal covers process exit.
 Timeout, IPC disconnect and shutdown request cancellation. Native admission
 allows 16 concurrent Unix workers or 128 native operations on macOS and
 Windows. The backend holds capacity until the original child is reaped or
-the native callback owner retires.
+the native callback owner retires. The host polls native queries on readiness.
+If IPC output is blocked, completed replies wait within their original
+lookup deadlines while other native queries can still finish.
 
 Unix startup additionally supports activation. Windows uses the shared real
 AF_UNIX transport and native endpoint ACL/cleanup owner. Standard Windows
@@ -75,15 +77,25 @@ parent-observed readiness are separate
 
 ## Ownership and cancellation
 
-The caller owns two fallibly allocated, initialized `Store` values and an IDNA
-Workspace. `Host` takes a `Resolver` plus its equal-geometry transaction Scratch,
-borrows the IDNA backend, and owns streams, the selected DNS source and bounded
-queues. A core output view
-is encoded and copied into persistent TX ownership before its EffectTicket is
-released. A full TX queue retains `current_effect`; subsequent drives continue
-stream writes and bounded RX dispatch. Other clients can reach EOF even
-while an unrelated output is blocked. Core admission capacity closes only the
-responsible physical client, never fabricates a successful result.
+The caller owns two `Store` values and an IDNA workspace. Each store reserves
+client and cancellation slots at construction. Lookups, ordinary effects,
+cache and reply storage grow on demand within `Geometry`. Datagram mode also
+grows a separate question pool, bounded by the number of queued starts and one
+held lease. `Host` takes a `Resolver` and its matching scratch, borrows the IDNA
+backend, and owns streams and the selected DNS source.
+The native connection limit is a ceiling; socket state grows on admission.
+Clients with no I/O are parked until socket readiness or newly queued output.
+Optional idle expiry uses the earliest deadline and renews only after bytes
+move on the stream.
+Each stream allocates receive storage after validating a frame header. Its
+send queue grows on demand and holds at most `Limits::max_pending_bytes` unsent
+bytes, including partial frames. A response enters the queue in wire order
+before its `EffectTicket` is released. A full queue retains `current_effect`;
+subsequent drives continue stream writes and bounded request dispatch. Other
+clients can reach EOF while an unrelated output is blocked. EOF retires only
+the departing client's requests and effects, leaving the cache available to
+other clients. Core admission capacity closes only the responsible physical
+client.
 
 `Host::admit` consumes a shared runtime `AcceptedConnection` for embedding with
 caller-owned acceptance. It uses the same ACL, Unix credential, capacity and
@@ -97,16 +109,25 @@ before minting a token: a start delayed past 30 seconds is retired by the core
 without sending an expired query. Existing due timers also run before a held
 DNS datagram is processed.
 
-A DNS callback copies its bytes, original token and callback UTC into one
-persistent bounded receive slot. Resource refusal retains that exact datagram
+A DNS callback moves the original receive buffer and request token into one
+pending slot along with its callback UTC. No second packet buffer is needed.
+Resource refusal retains that exact datagram
 and returns an observable error with the original core state intact. Another
 receive cannot overwrite it. Transient TX/effect pressure is drained before
 processing it; a permanent pool/metadata limit remains an explicit repeatable
 error. Its TTL UTC is fixed across capacity retry; current cache evaluation uses current
 UTC. A callback with unavailable UTC is explicitly rejected and discarded without
-changing the original lookup deadline; a later fresh response can recover. Cleanup that exceeds one work budget yields and continues before another UDP poll. The packet is parsed with the parser and every name is projected
-through the native backend. URI is bytes, not an IDNA name. No additional QR,
-rcode, question, traffic-class or fixed A/AAAA-width filter is added.
+changing the original lookup deadline; a later fresh response can recover.
+A complete IPC frame survives a clock error during dispatch and is retried
+on the next drive without reading the request again.
+Cleanup that exceeds one work budget yields and continues before another UDP
+poll. Decoding borrows the held datagram and uses scratch only for expanded
+fields. The expanded size limit still counts borrowed data. The datagram
+backend reuses one DNS-sized text workspace and a separate wire name arena.
+Cached names are copied directly from the text workspace into the pool.
+Every name is projected through the native backend; URI targets remain bytes.
+No additional QR, rcode, question, traffic-class or fixed A/AAAA-width filter
+is added.
 
 RX/TX offsets, queued frames, associations, the pending datagram and original
 monotonic deadlines are Host fields. Canceling a drive future drops only wait
@@ -179,10 +200,13 @@ values for local IPC.
 
 Default logical geometry is clients64/lookups128/hosts1024/buckets1025/records4096/
 effects512, with two independent 8 MiB aggregate byte pools. Legal record width
-is65535, independently of aggregate capacity. Host TX is256 KiB per connection,
-DNS receive65535, expanded parse arena4 MiB, query slots13104 and record slots5956. All allocations are bounded/fallible; allocation metadata overhead and kernel
-buffers are outside these explicit byte counts. Diagnostic counters saturate at
-u64::MAX as lower bounds and cannot abort or replay a business commit.
+is 65,535 bytes, independently of aggregate capacity. Host TX is 256 KiB per
+connection. Datagram limits allow 65,535 wire bytes, 4 MiB of expanded data,
+13,104 queries and 5,956 records per packet. The parser allocates on demand,
+reuses an arena up to the wire limit, and releases larger temporary arenas
+after parsing. Allocation overhead and kernel buffers are outside these
+limits. Diagnostic counters saturate at `u64::MAX` and cannot abort or replay
+a business commit.
 
 ## Development
 

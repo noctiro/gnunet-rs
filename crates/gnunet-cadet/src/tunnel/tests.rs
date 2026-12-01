@@ -34,8 +34,39 @@ impl Entropy for Draw {
     }
 }
 
-fn with_pair<const N: usize>(
+fn with_pair<const N: usize, const C: usize>(
     test: impl for<'id, 'slots> FnOnce(
+        &mut Session<'id, 'slots>,
+        &mut Session<'id, 'slots>,
+    ) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut a_skip = [const { SkippedSlot::new() }; N];
+    let mut a_chains = [const { SkippedChainSlot::new() }; C];
+    let mut b_skip = [const { SkippedSlot::new() }; N];
+    let mut b_chains = [const { SkippedChainSlot::new() }; C];
+    with_storage(
+        Storage::borrowed(&mut a_skip, &mut a_chains)?,
+        Storage::borrowed(&mut b_skip, &mut b_chains)?,
+        test,
+    )
+}
+
+fn with_each_storage<const N: usize>(
+    test: impl for<'id, 'slots> Fn(
+        &mut Session<'id, 'slots>,
+        &mut Session<'id, 'slots>,
+    ) -> Result<(), Error>,
+) -> Result<(), Error> {
+    with_pair::<N, N>(&test)?;
+    #[cfg(feature = "alloc")]
+    with_storage(Storage::lazy(N), Storage::lazy(N), &test)?;
+    Ok(())
+}
+
+fn with_storage<'slots>(
+    a_storage: Storage<'slots>,
+    b_storage: Storage<'slots>,
+    test: impl for<'id> FnOnce(
         &mut Session<'id, 'slots>,
         &mut Session<'id, 'slots>,
     ) -> Result<(), Error>,
@@ -64,36 +95,12 @@ fn with_pair<const N: usize>(
     };
     let a_exchange = a_keys.exchange();
     let b_exchange = b_keys.exchange();
-    let mut a_skip = [const { SkippedSlot::new() }; N];
-    let mut a_stage = [const { SkippedSlot::new() }; N];
-    let mut b_skip = [const { SkippedSlot::new() }; N];
-    let mut b_stage = [const { SkippedSlot::new() }; N];
     let limits = Limits {
         plaintext_bytes: 256,
         maximum_gap: 256,
     };
-    let mut a = Session::new(
-        alice_context,
-        &alice,
-        a_keys,
-        b_exchange,
-        Storage {
-            skipped: &mut a_skip,
-            staging: &mut a_stage,
-        },
-        limits,
-    )?;
-    let mut b = Session::new(
-        betty_context,
-        &betty,
-        b_keys,
-        a_exchange,
-        Storage {
-            skipped: &mut b_skip,
-            staging: &mut b_stage,
-        },
-        limits,
-    )?;
+    let mut a = Session::new(alice_context, &alice, a_keys, b_exchange, a_storage, limits)?;
+    let mut b = Session::new(betty_context, &betty, b_keys, a_exchange, b_storage, limits)?;
     test(&mut a, &mut b)
 }
 
@@ -156,7 +163,7 @@ fn chain_context_nuls_match_independent_standard_hmac_fixture() -> Result<(), Er
 
 #[test]
 fn original_kx_proof_and_source_bind_without_duplicate_reinitialization() -> Result<(), Error> {
-    with_pair::<2>(|a, b| {
+    with_pair::<2, 2>(|a, b| {
         let original = a.snapshot();
         let mut output = [0xa5; 128];
         let mut entropy = Draw::new();
@@ -198,7 +205,7 @@ fn original_kx_proof_and_source_bind_without_duplicate_reinitialization() -> Res
 
 #[test]
 fn real_dh_ratchets_and_old_skipped_keys_commit_only_after_both_tags() -> Result<(), Error> {
-    with_pair::<4>(|a, b| {
+    with_each_storage::<4>(|a, b| {
         confirm(a, b)?;
         let mut entropy = Draw::new();
         let mut packets = [[0; 128]; 3];
@@ -256,20 +263,22 @@ fn real_dh_ratchets_and_old_skipped_keys_commit_only_after_both_tags() -> Result
         );
         assert!(a.snapshot().ratchet_allowed);
         a.request_ratchet(a.scope())?;
+        let mut first_new = [0; 128];
+        let first_new_len = seal(a, &mut first_new, &mut entropy)?;
         let mut advanced = [0; 128];
         let advanced_len = seal(a, &mut advanced, &mut entropy)?;
         let accepted = b.open(b.scope(), &advanced[..advanced_len], &mut output)?;
         assert_eq!(accepted.header().previous_sent, 3);
-        assert_eq!(accepted.header().sent, 0);
-        assert_eq!(b.snapshot().received, 1);
-        assert_eq!(b.snapshot().skipped, 2);
+        assert_eq!(accepted.header().sent, 1);
+        assert_eq!(b.snapshot().received, 2);
+        assert_eq!(b.snapshot().skipped, 3);
         assert_eq!(
             b.open(b.scope(), &packets[0][..sizes[0]], &mut output)?
                 .bytes(),
             &PLAIN
         );
-        assert_eq!(b.snapshot().received, 1); // Old packet did not rewind chain.
-        assert_eq!(b.snapshot().skipped, 1);
+        assert_eq!(b.snapshot().received, 2); // Old packet did not rewind chain.
+        assert_eq!(b.snapshot().skipped, 2);
         let before_replay = b.snapshot();
         assert!(
             b.open(b.scope(), &packets[0][..sizes[0]], &mut output)
@@ -281,6 +290,13 @@ fn real_dh_ratchets_and_old_skipped_keys_commit_only_after_both_tags() -> Result
                 .bytes(),
             &PLAIN
         );
+        assert_eq!(b.snapshot().skipped, 1);
+        assert_eq!(
+            b.open(b.scope(), &first_new[..first_new_len], &mut output)?
+                .header()
+                .sent,
+            0
+        );
         assert_eq!(b.snapshot().skipped, 0);
         Ok(())
     })
@@ -288,7 +304,7 @@ fn real_dh_ratchets_and_old_skipped_keys_commit_only_after_both_tags() -> Result
 
 #[test]
 fn preflight_entropy_cancel_and_full_cache_never_reuse_or_consume_keys() -> Result<(), Error> {
-    with_pair::<1>(|a, b| {
+    with_each_storage::<1>(|a, b| {
         confirm(a, b)?;
         let original = a.snapshot();
         let mut entropy = Draw::new();
@@ -330,6 +346,92 @@ fn preflight_entropy_cancel_and_full_cache_never_reuse_or_consume_keys() -> Resu
         b.open(b.scope(), &packets[3][..sizes[3]], &mut output)?;
         assert_eq!(b.snapshot().received, 4);
         assert_eq!(b.snapshot().skipped, 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_second_chain_capacity_refusal_rolls_back_both_gaps() -> Result<(), Error> {
+    with_pair::<4, 1>(|a, b| {
+        confirm(a, b)?;
+        let mut entropy = Draw::new();
+        let mut old = [[0; 128]; 4];
+        let mut sizes = [0; 4];
+        for (packet, size) in old.iter_mut().zip(&mut sizes) {
+            *size = seal(a, packet, &mut entropy)?;
+        }
+        let mut output = [0xa5; 32];
+        b.open(b.scope(), &old[2][..sizes[2]], &mut output)?;
+        assert_eq!(b.snapshot().skipped, 2);
+        b.request_ratchet(b.scope())?;
+        let mut reply = [0; 128];
+        let reply_len = seal(b, &mut reply, &mut entropy)?;
+        a.open(a.scope(), &reply[..reply_len], &mut output)?;
+        a.request_ratchet(a.scope())?;
+        let mut next = [[0; 128]; 2];
+        let first_len = seal(a, &mut next[0], &mut entropy)?;
+        let second_len = seal(a, &mut next[1], &mut entropy)?;
+
+        let before = b.snapshot();
+        output.fill(0xa5);
+        assert!(matches!(
+            b.open(b.scope(), &next[1][..second_len], &mut output),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(b.snapshot(), before);
+        assert_eq!(output, [0xa5; 32]);
+
+        // The active chain association and both committed keys survived. The
+        // old tail staged by the failed ratchet is still a live-chain message.
+        for index in [1, 0, 3] {
+            let frame = b.open(b.scope(), &old[index][..sizes[index]], &mut output)?;
+            assert_eq!(frame.header().sent, index as u32);
+        }
+        assert_eq!(b.snapshot().skipped, 0);
+        b.open(b.scope(), &next[1][..second_len], &mut output)?;
+        assert_eq!(b.snapshot().skipped, 1);
+        let frame = b.open(b.scope(), &next[0][..first_len], &mut output)?;
+        assert_eq!(frame.bytes(), &PLAIN);
+        assert_eq!(b.snapshot().skipped, 0);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn owned_cache_keeps_original_keys_while_growing_for_a_second_gap() -> Result<(), Error> {
+    with_storage(Storage::lazy(3), Storage::lazy(3), |a, b| {
+        confirm(a, b)?;
+        let mut entropy = Draw::new();
+        let mut packets = [[0; 128]; 7];
+        let mut sizes = [0; 7];
+        for (packet, size) in packets.iter_mut().zip(sizes.iter_mut()) {
+            *size = seal(a, packet, &mut entropy)?;
+        }
+
+        let mut output = [0; 32];
+        b.open(b.scope(), &packets[0][..sizes[0]], &mut output)?;
+        assert!(b.storage.is_unallocated());
+        b.open(b.scope(), &packets[2][..sizes[2]], &mut output)?;
+        let before = b.snapshot();
+        assert_eq!(before.skipped, 1);
+
+        output.fill(0xa5);
+        assert!(matches!(
+            b.open(b.scope(), &packets[6][..sizes[6]], &mut output),
+            Err(Error::Capacity)
+        ));
+        assert_eq!(output, [0xa5; 32]);
+        assert_eq!(b.snapshot(), before);
+
+        b.open(b.scope(), &packets[5][..sizes[5]], &mut output)?;
+        assert_eq!(b.snapshot().skipped, 3);
+        for index in [1, 3, 4] {
+            let opened = b.open(b.scope(), &packets[index][..sizes[index]], &mut output)?;
+            assert_eq!(opened.header().sent, index as u32);
+            assert_eq!(opened.bytes(), &PLAIN);
+        }
+        assert_eq!(b.snapshot().skipped, 0);
         Ok(())
     })
 }

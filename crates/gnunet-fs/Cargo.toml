@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = []
-alloc = []
+alloc = ["zeroize/alloc"]
 
 [dependencies]
 gnunet-block.workspace = true

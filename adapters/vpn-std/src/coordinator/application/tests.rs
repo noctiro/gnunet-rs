@@ -27,6 +27,8 @@ fn installed_route_controls_packet_admission_and_revocation() -> io::Result<()> 
     let budget = NonZeroU16::new(1280).ok_or(io::ErrorKind::InvalidInput)?;
     let (control, source) = channel(budget, NonZeroU16::MIN)?;
     let mut source = Application::new(source)?;
+    let mut storage = Vec::new();
+    let maximum = usize::from(budget.get());
     let mut context = Context::from_waker(Waker::noop());
     let id = source.issue()?;
     let mut bytes = [0; 20];
@@ -65,9 +67,19 @@ fn installed_route_controls_packet_admission_and_revocation() -> io::Result<()> 
         Some(io::ErrorKind::WouldBlock)
     );
     assert!(matches!(
-        source.driver.poll_read(&mut context, 1280),
-        Poll::Ready(Ok(Some(packet))) if packet == bytes
+        source.driver.poll_read(&mut context, ReadBuffer::new(&mut storage, maximum)),
+        Poll::Ready(Ok(Some(packet))) if packet.bytes() == bytes
     ));
+    let first = storage.as_ptr();
+    for ttl in [64, 63] {
+        bytes[8] = ttl;
+        control.receive(&bytes)?;
+        assert!(matches!(
+            source.driver.poll_read(&mut context, ReadBuffer::new(&mut storage, maximum)),
+            Poll::Ready(Ok(Some(packet))) if packet.bytes() == bytes
+        ));
+    }
+    assert_eq!(storage.as_ptr(), first);
 
     let packet_id = source.issue()?;
     let request = PacketRequest {
@@ -114,7 +126,12 @@ fn installed_route_controls_packet_admission_and_revocation() -> io::Result<()> 
             .map(|e| e.kind()),
         Some(io::ErrorKind::WouldBlock)
     );
-    assert!(source.driver.poll_read(&mut context, 1280).is_pending());
+    assert!(
+        source
+            .driver
+            .poll_read(&mut context, ReadBuffer::new(&mut storage, maximum))
+            .is_pending()
+    );
     assert!(source.driver.poll_route(&mut context).is_pending());
     assert!(matches!(
         source.driver.poll_write(&mut context),
@@ -131,7 +148,9 @@ fn installed_route_controls_packet_admission_and_revocation() -> io::Result<()> 
         Poll::Ready(RouteCompletion { id: original, outcome: RouteOutcome::Removed }) if original == id
     ));
     assert!(matches!(
-        source.driver.poll_read(&mut context, 1280),
+        source
+            .driver
+            .poll_read(&mut context, ReadBuffer::new(&mut storage, maximum)),
         Poll::Ready(Ok(None))
     ));
     assert!(source.close().is_some_and(|outcome| outcome.routes_absent));

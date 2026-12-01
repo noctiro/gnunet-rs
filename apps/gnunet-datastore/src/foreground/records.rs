@@ -14,7 +14,7 @@ use gnunet_program_host::policy::Level;
 use gnunet_wire::official::datastore::MAX_VALUE_BYTES;
 use zeroize::{Zeroize, Zeroizing};
 pub(super) async fn work(
-    driver: &mut Driver<'_, '_, '_, '_>,
+    driver: &mut Driver<'_, '_, '_>,
     dump: bool,
     insert: bool,
     path: Option<&std::path::Path>,

@@ -7,8 +7,8 @@
     reason = "Original wire IDs, finite native ownership, real bytes, credit and explicit local outcomes are checked"
 )]
 use gnunet_peerstore_client_host::{
-    Cancel, Client, Command, Filter, Instance, Kind, Limits, Outcome, Progress, Reason, Record,
-    RecordPhase, Submission,
+    Cancel, Client, Command, Error as ClientError, Filter, Instance, Kind, Limits, Outcome,
+    Progress, Reason, Record, RecordPhase, Submission,
     clock::{RuntimeClock, SystemClock},
     ipc::{Envelope, Request, Response},
 };
@@ -358,4 +358,96 @@ fn real_original_mqs_failure_no_store_replay_iteration_and_monitor_credit() -> R
         drop((monitor, client));
         Ok::<_, Failure>(())
     })
+}
+
+#[test]
+fn partial_store_stays_charged_and_drains_original_bytes_after_cancel() -> Result<(), Failure> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let scratch = Scratch::new()?;
+            let path = scratch.0.join("p");
+            let listener = UnixListener::bind(&path)?;
+            let value = [0x8d; 4096];
+            let original = Record {
+                value: &value,
+                ..record()
+            };
+            let request = Request::Store(Envelope {
+                rid: 0,
+                options: 1,
+                reserved: 0,
+                record: original,
+            });
+            let bytes = request.encoded_len()?;
+            let mut expected = vec![0; bytes];
+            request.encode(&mut expected)?;
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await?;
+                assert_eq!(frame(&mut socket).await?, expected);
+                let mut extra = [0];
+                assert_eq!(socket.read(&mut extra).await?, 0);
+                Ok::<_, Failure>(())
+            });
+            let clock: Arc<dyn RuntimeClock> = Arc::new(SystemClock);
+            let expires = clock.sample()?.now.as_micros() + 10_000_000;
+            let deadline = Some(Instant::now() + Duration::from_secs(5));
+            let mut instance = Instance::new();
+            let mut client = Client::new(
+                &mut instance,
+                gnunet_peerstore_client_host::EndpointSource::unix_with_clock(path, clock),
+                Limits {
+                    operations: 2,
+                    source_bytes: bytes,
+                    io_slice_bytes: 128,
+                    ..Limits::default()
+                },
+            )?;
+            let stored = client.store(original, 1, expires)?;
+            loop {
+                match client.drive(deadline).await? {
+                    Progress::Activity { written_bytes, .. } if written_bytes > 0 => {
+                        assert!(written_bytes < bytes);
+                        break;
+                    }
+                    Progress::WaitDeadline => return Err("STORE did not start writing".into()),
+                    _ => {}
+                }
+            }
+            assert!(matches!(
+                client.store(original, 1, expires),
+                Err(ClientError::Protocol(gnunet_types::Error::Capacity))
+            ));
+            assert_eq!(client.cancel(stored)?, Cancel::Draining);
+            let mut written = false;
+            loop {
+                match client.drive(deadline).await? {
+                    Progress::Written {
+                        operation,
+                        command: Command::Start,
+                        ..
+                    } if operation == stored => written = true,
+                    Progress::Completed {
+                        operation,
+                        outcome:
+                            Outcome::Local {
+                                reason: Reason::Cancelled,
+                                submission: Submission::Unknown,
+                            },
+                        ..
+                    } if operation == stored => {
+                        assert!(written);
+                        break;
+                    }
+                    Progress::WaitDeadline => return Err("STORE did not drain".into()),
+                    _ => {}
+                }
+            }
+            let next = client.store(original, 1, expires)?;
+            assert_eq!(client.cancel(next)?, Cancel::Unsent);
+            let _closed = client.close()?;
+            tokio::time::timeout(Duration::from_secs(2), server).await???;
+            Ok(())
+        })
 }

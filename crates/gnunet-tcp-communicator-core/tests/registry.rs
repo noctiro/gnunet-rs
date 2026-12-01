@@ -10,8 +10,8 @@ use gnunet_tcp_communicator_core::{
     nat,
     registry::{Address, Pending, REVERSAL_US, Registry, Slot},
     session::{
-        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Effect, Identity, Phase, Policy, ResultKind,
-        Scope, Session, Time,
+        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Effect, Identity, Phase, Policy,
+        REPLAY_CAPACITY, ReplaySlot, ResultKind, Scope, Session, Time,
     },
     wire,
 };
@@ -45,22 +45,14 @@ fn bound_slots_are_atomic_and_generations_reject_cross_reuse_and_foreign_scope()
     assert_eq!(a.occupied(), 1);
     assert_eq!(a.accepted(b"tcp-127.0.0.1:1235"), Err(Error::Capacity));
     assert_eq!(a.address(id)?, b"tcp-127.0.0.1:1234");
-    let (mut rx, mut tx, mut pl) = (
-        vec![0; wire::MAX_RECORD],
-        vec![0; CIPHERTEXT_CAPACITY],
-        vec![0; wire::MAX_RECORD],
-    );
+    let (mut rx, mut tx) = (vec![0; wire::MAX_RECORD], vec![0; CIPHERTEXT_CAPACITY]);
     let mut callbacks = [CompletionSlot::default()];
+    let mut replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY];
     let mut random = NoEntropy;
     let s = Session::managed(
         a.session(id)?,
         Identity::new(&key, &ex)?,
-        Buffers {
-            receive: &mut rx,
-            transmit: &mut tx,
-            plaintext: &mut pl,
-            completions: &mut callbacks,
-        },
+        Buffers::borrowed(&mut rx, &mut tx, &mut callbacks, &mut replay),
         policy()?,
         Time { now: 0, signed: 0 },
         &mut random,
@@ -127,36 +119,46 @@ fn failed_constructor_returns_every_original_buffer_without_mutating_sentinels()
     assert_eq!(kind, Pending::Connect);
     assert_eq!(registry.session(id).map(|_| ()), Err(Error::NotReady));
     registry.connected(id)?;
-    let (mut rx, mut tx, mut pl) = (
+    let (mut rx, mut tx) = (
         vec![0xa5; wire::MAX_RECORD],
         vec![0xb6; CIPHERTEXT_CAPACITY],
-        vec![0xc7; wire::MAX_RECORD],
     );
     let mut callbacks = [CompletionSlot::default()];
-    let result = Session::managed(
+    let mut replay = [const { ReplaySlot::new() }; REPLAY_CAPACITY - 1];
+    let rejected = Session::managed(
         registry.session(id)?,
         Identity::new(&key, &ex)?,
-        Buffers {
-            receive: &mut rx,
-            transmit: &mut tx,
-            plaintext: &mut pl,
-            completions: &mut callbacks,
-        },
+        Buffers::borrowed(&mut rx, &mut tx, &mut callbacks, &mut replay),
         policy()?,
         Time { now: 0, signed: 0 },
         &mut NoEntropy,
-    );
-    let rejected = match result {
-        Err(r) => r,
-        Ok(_) => return Err(Error::Conflict),
+    )
+    .err()
+    .ok_or(Error::Conflict)?;
+    assert_eq!(rejected.reason, Error::Capacity);
+    let (admission, backing) = rejected.value;
+    let mut policy = policy()?;
+    policy.max_replay_operations = REPLAY_CAPACITY - 1;
+    let admission = {
+        let rejected = match Session::managed(
+            admission,
+            Identity::new(&key, &ex)?,
+            backing,
+            policy,
+            Time { now: 0, signed: 0 },
+            &mut NoEntropy,
+        ) {
+            Err(rejected) => rejected,
+            Ok(_) => return Err(Error::Conflict),
+        };
+        assert_eq!(rejected.reason, Error::Entropy);
+        rejected.value.0
     };
-    assert_eq!(rejected.reason, Error::Entropy);
-    assert!(rejected.value.1.receive.iter().all(|x| *x == 0xa5));
-    assert!(rejected.value.1.transmit.iter().all(|x| *x == 0xb6));
-    assert!(rejected.value.1.plaintext.iter().all(|x| *x == 0xc7));
     assert_eq!(registry.session(id).map(|_| ()), Err(Error::NotReady));
-    registry.cancel(rejected.value.0).map_err(|r| r.reason)?;
+    registry.cancel(admission).map_err(|r| r.reason)?;
     assert_eq!(registry.occupied(), 0);
+    assert!(rx.iter().all(|x| *x == 0xa5));
+    assert!(tx.iter().all(|x| *x == 0xb6));
     Ok(())
 }
 #[test]
@@ -191,6 +193,65 @@ fn source_nat_wait_uses_ip_and_peer_and_original_admission_deadline() -> Result<
     r.failed(id_b)?;
     Ok(())
 }
+
+fn retire_and_reuse_registry_slots(mut registry: Registry<'_>) -> Result<(), Error> {
+    let peer = EddsaPrivateKey::from_seed([5; 32]).public_key();
+    let left = b"tcp-127.0.0.1:0";
+    let right = b"tcp-127.0.0.2:0";
+    let connection = b"tcp-127.0.0.1:10001";
+    assert_eq!(registry.occupied(), 0);
+    assert_eq!(registry.pending_reversals(), 0);
+
+    let original = registry.accepted(connection)?;
+    let (expire, _) = registry.outbound(peer, left)?;
+    let (reverse, _) = registry.outbound(peer, right)?;
+    registry.reversal_admitted(expire, 1)?;
+    assert_eq!(registry.accepted(connection), Err(Error::Capacity));
+    assert_eq!(registry.occupied(), 3);
+    assert_eq!(registry.pending_reversals(), 2);
+
+    assert_eq!(registry.expire(1 + REVERSAL_US), Some(expire));
+    let replacement = registry.accepted(connection)?;
+    assert_ne!(replacement, expire);
+    assert_eq!(registry.cancel_reversal(expire), Err(Error::Stale));
+    assert_eq!(registry.pending_reversals(), 1);
+    registry.reversal_admitted(reverse, 2 + REVERSAL_US)?;
+    assert_eq!(
+        registry.reversed(peer, core::net::Ipv4Addr::new(127, 0, 0, 2).into())?,
+        reverse
+    );
+    assert_eq!(registry.occupied(), 3);
+    assert_eq!(registry.pending_reversals(), 0);
+
+    registry.failed(reverse)?;
+    let (cancel, _) = registry.outbound(peer, left)?;
+    assert_eq!(registry.cancel_reversals(), 1);
+    assert_eq!(registry.target(cancel), Err(Error::Stale));
+    assert_eq!(registry.occupied(), 2);
+    assert_eq!(registry.address(original)?, connection);
+    assert_eq!(registry.address(replacement)?, connection);
+    registry.failed(original)?;
+    registry.failed(replacement)?;
+    assert_eq!(registry.occupied(), 0);
+    Ok(())
+}
+
+#[test]
+fn registry_reuses_retired_slots_without_freeing_live_connections() -> Result<(), Error> {
+    let mut slots = [Slot::new(), Slot::new(), Slot::new()];
+    let mut old_scope = Scope::new();
+    let peer = EddsaPrivateKey::from_seed([7; 32]).public_key();
+    // A new registry can take storage from a different scope without scanning it.
+    let _old =
+        Registry::new(&mut old_scope, &mut slots, false).outbound(peer, b"tcp-127.0.0.1:0")?;
+
+    let mut scope = Scope::new();
+    retire_and_reuse_registry_slots(Registry::new(&mut scope, &mut slots, false))?;
+    #[cfg(feature = "alloc")]
+    retire_and_reuse_registry_slots(Registry::owned(&mut Scope::new(), 3, false)?)?;
+    Ok(())
+}
+
 #[test]
 fn defined_source_port_conversion_and_ipv6_disable_do_not_invent_dns() -> Result<(), Error> {
     for (text, port) in [

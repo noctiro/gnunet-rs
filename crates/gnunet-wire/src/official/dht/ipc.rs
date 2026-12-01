@@ -36,6 +36,28 @@ pub struct Put<'a> {
     /// Original block bytes.
     pub payload: &'a [u8],
 }
+
+/// Encoded PUT header with the validated length of its complete wire frame.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PutPrefix {
+    bytes: [u8; PUT_FIXED_LEN],
+    frame_len: usize,
+}
+
+impl PutPrefix {
+    /// The complete frame length declared in this header.
+    #[must_use]
+    pub const fn frame_len(&self) -> usize {
+        self.frame_len
+    }
+
+    /// The original header without its payload.
+    #[must_use]
+    pub const fn bytes(&self) -> &[u8; PUT_FIXED_LEN] {
+        &self.bytes
+    }
+}
+
 impl Put<'_> {
     /// Size of the original official frame.
     pub fn encoded_len(self) -> Result<usize, Error> {
@@ -44,14 +66,31 @@ impl Put<'_> {
     /// Encode atomically with respect to length/resource refusal.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
         let n = self.encoded_len()?;
-        let mut w = start(out, n, message_type::DHT_CLIENT_PUT)?;
+        let out = out.get_mut(..n).ok_or(Error::Capacity)?;
+        self.write_prefix(out, n)?;
+        out[PUT_FIXED_LEN..].copy_from_slice(self.payload);
+        Ok(n)
+    }
+
+    /// Encode the header for a payload held in a separate or reusable buffer.
+    ///
+    /// # Errors
+    /// Returns an error if the complete message cannot fit the wire size field.
+    pub fn prefix(self) -> Result<PutPrefix, Error> {
+        let frame_len = self.encoded_len()?;
+        let mut bytes = [0; PUT_FIXED_LEN];
+        self.write_prefix(&mut bytes, frame_len)?;
+        Ok(PutPrefix { bytes, frame_len })
+    }
+
+    fn write_prefix(self, out: &mut [u8], frame_len: usize) -> Result<(), Error> {
+        let mut w = start_prefix(out, frame_len, PUT_FIXED_LEN, message_type::DHT_CLIENT_PUT)?;
         w.u32(self.block_type)?;
         w.u32(self.options)?;
         w.u32(self.replication)?;
         w.u64(self.expiration.as_micros())?;
         w.put(self.key)?;
-        w.put(self.payload)?;
-        Ok(n)
+        Ok(())
     }
 }
 /// Original local GET. Multiple operations may use the same key.
@@ -351,7 +390,24 @@ impl<'a> ResultMessage<'a> {
     /// Encode the original local ID bytes and official fields.
     pub fn encode(self, out: &mut [u8]) -> Result<usize, Error> {
         let n = self.encoded_len()?;
-        let mut w = start(out, n, message_type::DHT_CLIENT_RESULT)?;
+        let out = out.get_mut(..n).ok_or(Error::Capacity)?;
+        let prefix = self.write_prefix(out, n)?;
+        out[prefix..].copy_from_slice(self.payload);
+        Ok(n)
+    }
+
+    /// Encode the official header and query-specific metadata for a separately
+    /// retained payload. The header declares the complete frame length.
+    ///
+    /// # Errors
+    /// Rejects invalid metadata, oversized frames or insufficient prefix space.
+    pub fn encode_prefix(self, out: &mut [u8]) -> Result<usize, Error> {
+        self.write_prefix(out, self.encoded_len()?)
+    }
+
+    fn write_prefix(self, out: &mut [u8], n: usize) -> Result<usize, Error> {
+        let prefix = n - self.payload.len();
+        let mut w = start_prefix(out, n, prefix, message_type::DHT_CLIENT_RESULT)?;
         w.u32(self.block_type)?;
         w.u32(0)?;
         w.u32(self.options)?;
@@ -365,8 +421,7 @@ impl<'a> ResultMessage<'a> {
         }
         w.put(self.put_path.as_bytes())?;
         w.put(self.get_path.as_bytes())?;
-        w.put(self.payload)?;
-        Ok(n)
+        Ok(prefix)
     }
 }
 /// Encode HELLO request161 or URL159, where None is a valid empty service reply.

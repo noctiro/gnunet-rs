@@ -3,6 +3,9 @@
 //! A public peer proposal is a claim, not a signature or certificate binding.
 #![no_std]
 #![forbid(unsafe_code)]
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 use core::cell::Cell;
 use gnunet_types::{Error, MonoInstant};
 pub mod address;

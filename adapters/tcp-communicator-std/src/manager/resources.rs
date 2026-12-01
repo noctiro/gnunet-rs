@@ -22,7 +22,6 @@ impl<'a> Communicator<'a> {
     )]
     pub fn into_resources(self) -> Result<Resources, Rejected<Self>> {
         if !self.is_empty()
-            || !self.is_quiescent()
             || self.history_tainted
             || self.admission == Admission::Stopping
             || !self.identity_quiescent()
@@ -32,36 +31,11 @@ impl<'a> Communicator<'a> {
                 value: self,
             });
         }
-        let prepared = (|| {
-            let mut slots = Vec::new();
-            slots
-                .try_reserve_exact(self.slots.len())
-                .map_err(|_| Error::Capacity)?;
-            for slot in &self.slots {
-                slots.push(Slot {
-                    generation: slot.generation,
-                    peer: None,
-                });
-            }
-            Ok::<_, Error>((
-                slots,
-                empty_slots(self.queries.len())?,
-                empty_slots(self.stores.len())?,
-                empty_slots(self.flows.len())?,
-            ))
-        })();
-        let (slots, queries, stores, flows) = match prepared {
-            Ok(prepared) => prepared,
-            Err(reason) => {
-                return Err(Rejected {
-                    reason,
-                    value: self,
-                });
-            }
-        };
         let Self {
             owner,
-            capacity,
+            peers,
+            pending_send_limit,
+            command_limit,
             queue_capacity,
             callbacks,
             generation,
@@ -70,14 +44,14 @@ impl<'a> Communicator<'a> {
             peerstore_epoch,
             transport_epoch,
             histories,
-            retired_metrics,
+            flow_limit,
             history_tainted,
             rid,
             fc,
             qid,
             command_serial,
-            commands,
             scratch,
+            peer_read,
             announce,
             task_cursor,
             timer,
@@ -87,8 +61,9 @@ impl<'a> Communicator<'a> {
         Ok(Resources {
             original: Box::new(Communicator {
                 owner,
-                slots,
-                capacity,
+                peers: peers.into_empty(),
+                pending_send_limit,
+                command_limit,
                 queue_capacity,
                 callbacks,
                 generation,
@@ -96,18 +71,17 @@ impl<'a> Communicator<'a> {
                 transport,
                 peerstore_epoch,
                 transport_epoch,
-                queries,
-                histories,
-                retired_metrics,
+                histories: histories.into_empty(),
                 history_tainted,
-                stores,
-                flows,
+                flows: Callbacks::new(),
+                flow_limit,
                 rid,
                 fc,
                 qid,
                 command_serial,
-                commands,
+                commands: VecDeque::new(),
                 scratch,
+                peer_read,
                 announce,
                 admission: Admission::IdentityRetiring,
                 task_cursor,
@@ -127,9 +101,9 @@ impl Resources {
     /// Check the original fixed IPC/session policy before lending fresh backing.
     #[must_use]
     pub fn matches_policy(&self, ipc: Capacity, capacity: ManagerCapacity) -> bool {
-        self.original.capacity.sessions == capacity.sessions
-            && self.original.capacity.pending_sends == capacity.pending_sends
-            && self.original.capacity.commands == capacity.commands
+        self.original.peers.limit() == capacity.sessions
+            && self.original.pending_send_limit == capacity.pending_sends
+            && self.original.command_limit == capacity.commands
             && self.original.callbacks == ipc.callbacks
             && self
                 .original

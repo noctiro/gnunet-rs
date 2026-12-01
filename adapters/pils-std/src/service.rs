@@ -1,18 +1,24 @@
 //! Caller-driven production PILS service over common canonical Unix/TCP framing.
 //! Every connection subscribes immediately. Output ordering binds DH/KEM replies
 //! to the actual announcement on that original MQ; physical writes are not ACKs.
+mod connection;
+
 use crate::identity::KeyLease;
-use gnunet_pils::{Action, ActiveIdentity, HeapService, Service};
+use connection::{Client, Step};
+use gnunet_pils::{Action, SharedService};
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::RuntimeClock,
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep},
+    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits},
+    readiness::ReadySlots,
     service::{Listener, PeerAddress, ServiceOptions},
 };
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::{Frame, MessageType, message_type as mt};
 use std::{
+    alloc::Layout,
     collections::VecDeque,
     future::{Future, poll_fn},
     io,
@@ -65,12 +71,16 @@ impl Limits {
     }
     /// Validate bounds before private-file or listener initialization.
     pub fn validate(self) -> Result<(), ProtocolError> {
+        self.validated_clients().map(drop)
+    }
+    fn validated_clients(self) -> Result<PackedSlots<Client>, ProtocolError> {
         self.framing().validate()?;
         if self.clients == 0 || self.frame_bytes < 104 || self.address_bytes > 65535 {
             return Err(ProtocolError::Capacity);
         }
-        self.clients.checked_add(1).ok_or(ProtocolError::Capacity)?;
-        Ok(())
+        let events = self.clients.checked_add(1).ok_or(ProtocolError::Capacity)?;
+        Layout::array::<Progress>(events).map_err(|_| ProtocolError::Capacity)?;
+        PackedSlots::new(self.clients)
     }
 }
 /// Actual local service cause; never a remote processing/durability claim.
@@ -242,53 +252,33 @@ pub struct Report {
     /// Admitted streams physically closed, including explicit shutdown.
     pub closed: u64,
 }
-struct Client {
-    id: ClientId,
-    peer: PeerAddress,
-    framed: Framed<()>,
-}
-enum Engine<const H: usize> {
-    Inline(Box<Service<H>>),
-    Heap(Box<HeapService<H>>),
-}
-impl<const H: usize> Engine<H> {
-    fn announcement(&self) -> &[u8] {
-        match self {
-            Self::Inline(service) => service.announcement(),
-            Self::Heap(service) => service.announcement(),
-        }
-    }
-
-    fn identity(&self) -> &ActiveIdentity {
-        match self {
-            Self::Inline(service) => service.identity(),
-            Self::Heap(service) => service.identity(),
-        }
-    }
-
-    fn receive(
-        &mut self,
-        bytes: &[u8],
-        scratch: &mut [u8],
-        now: u64,
-        out: &mut [u8],
-    ) -> Result<Action, ProtocolError> {
-        match self {
-            Self::Inline(service) => service.receive(bytes, scratch, now, out),
-            Self::Heap(service) => service.receive(bytes, scratch, now, out),
-        }
-    }
-}
 struct Root<const H: usize> {
     // Declaration order erases the secret owner before releasing its fence on
     // successful shutdown and every fallible construction/drop path.
-    service: Engine<H>,
+    service: SharedService<H>,
     lease: KeyLease,
 }
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Clients,
+    Listeners,
+}
+
+impl Phase {
+    const fn other(self) -> Self {
+        match self {
+            Self::Clients => Self::Listeners,
+            Self::Listeners => Self::Clients,
+        }
+    }
+}
+
 /// One bounded caller-driven service. No hidden loop, per-peer task or disk I/O.
 /// The native writer lease outlives all physical MQs and the pure secret owner.
 pub struct Host<const H: usize = 65535> {
-    clients: Vec<Option<Client>>,
+    clients: PackedSlots<Client>,
+    ready: ReadySlots,
     root: Option<Root<H>>,
     clock: Arc<dyn RuntimeClock>,
     limits: Limits,
@@ -298,10 +288,8 @@ pub struct Host<const H: usize = 65535> {
     reply: Zeroizing<Vec<u8>>,
     events: VecDeque<Progress>,
     next: u64,
-    phase: usize,
+    phase: Phase,
     yield_due: bool,
-    read_cursor: usize,
-    write_cursor: usize,
     listener_cursor: usize,
     accept: AcceptState,
     wait: Option<Pin<Box<Sleep>>>,
@@ -319,76 +307,29 @@ impl<const H: usize> Host<H> {
     /// All filesystem work, including this fence check, occurs synchronously at
     /// this explicit startup boundary; `drive` performs no private-file I/O.
     pub fn new(
-        service: Box<Service<H>>,
+        service: SharedService<H>,
         lease: KeyLease,
         clock: Arc<dyn RuntimeClock>,
         limits: Limits,
         options: ServiceOptions,
         unix: UnixAccess,
     ) -> Result<Self, Error> {
-        Self::from_root(
-            Root {
-                service: Engine::Inline(service),
-                lease,
-            },
-            clock,
-            limits,
-            options,
-            unix,
-        )
-    }
-
-    pub(crate) fn new_heap(
-        service: HeapService<H>,
-        lease: KeyLease,
-        clock: Arc<dyn RuntimeClock>,
-        limits: Limits,
-        options: ServiceOptions,
-        unix: UnixAccess,
-    ) -> Result<Self, Error> {
-        Self::from_root(
-            Root {
-                service: Engine::Heap(Box::new(service)),
-                lease,
-            },
-            clock,
-            limits,
-            options,
-            unix,
-        )
-    }
-
-    fn from_root(
-        root: Root<H>,
-        clock: Arc<dyn RuntimeClock>,
-        limits: Limits,
-        options: ServiceOptions,
-        unix: UnixAccess,
-    ) -> Result<Self, Error> {
-        limits.validate()?;
+        let root = Root { service, lease };
+        let clients = limits.validated_clients()?;
         if root.service.announcement().len() > limits.frame_bytes
             || root.service.announcement().len() > limits.output.bytes
         {
             return Err(ProtocolError::Capacity.into());
         }
         root.lease.verify_fence()?;
-        let mut clients = storage(limits.clients)?;
-        clients.resize_with(limits.clients, || None);
+        let ready = ReadySlots::new(limits.clients)?;
         let mut scratch = storage(limits.address_bytes)?;
         scratch.resize(limits.address_bytes, 0);
         let mut reply = storage(104)?;
         reply.resize(104, 0);
-        let mut events = VecDeque::new();
-        events
-            .try_reserve_exact(
-                limits
-                    .clients
-                    .checked_add(1)
-                    .ok_or(ProtocolError::Capacity)?,
-            )
-            .map_err(|_| ProtocolError::Capacity)?;
         Ok(Self {
             clients,
+            ready,
             root: Some(root),
             clock,
             limits,
@@ -396,12 +337,10 @@ impl<const H: usize> Host<H> {
             unix,
             scratch,
             reply: Zeroizing::new(reply),
-            events,
+            events: VecDeque::new(),
             next: 0,
-            phase: 0,
+            phase: Phase::Clients,
             yield_due: false,
-            read_cursor: 0,
-            write_cursor: 0,
             listener_cursor: 0,
             accept: AcceptState::default(),
             wait: None,
@@ -418,10 +357,7 @@ impl<const H: usize> Host<H> {
     /// Actual admitted streams, including those making no requests.
     #[must_use]
     pub fn clients(&self) -> usize {
-        self.clients
-            .iter()
-            .filter(|client| client.is_some())
-            .count()
+        self.clients.len()
     }
     /// Local physical/protocol counts.
     #[must_use]
@@ -430,7 +366,30 @@ impl<const H: usize> Host<H> {
     }
     /// Drain an original retained event, including cleanup events after close.
     pub fn next_event(&mut self) -> Option<Progress> {
-        self.events.pop_front()
+        let event = self.events.pop_front()?;
+        if self.events.is_empty() && self.clients.is_empty() {
+            self.events = VecDeque::new();
+        }
+        Some(event)
+    }
+    fn reserve_admission_events(
+        events: &mut VecDeque<Progress>,
+        clients: &PackedSlots<Client>,
+    ) -> Result<(), ProtocolError> {
+        // Admission requires a vacant slot and no outstanding events. Reserve
+        // for one request plus one retirement for each client after admission.
+        let required = clients.len() + 2;
+        if events.capacity() < required {
+            let capacity = events
+                .capacity()
+                .saturating_mul(2)
+                .max(required)
+                .min(clients.limit() + 1);
+            events
+                .try_reserve_exact(capacity - events.len())
+                .map_err(|_| ProtocolError::Capacity)?;
+        }
+        Ok(())
     }
     /// Admit one actual canonically initialized stream. Refusal closes only this
     /// unadmitted stream; it never resumes an EMFILE-suspended listener.
@@ -457,16 +416,23 @@ impl<const H: usize> Host<H> {
                 self.report.rejected = self.report.rejected.saturating_add(1);
                 return Ok(None);
             }
-            let index = self
-                .clients
-                .iter()
-                .position(Option::is_none)
-                .ok_or(ProtocolError::Capacity)?;
+            let slot = self.clients.reserve_slot()?;
+            self.ready.reserve(slot.offset())?;
+            Self::reserve_admission_events(&mut self.events, &self.clients)?;
             let generation = self.next.checked_add(1).ok_or(ProtocolError::Overflow)?;
             let mut framed = Framed::new(connection, self.limits.framing())?;
-            framed.enqueue_copy(service.announcement(), (), Class::Ordinary)?;
+            framed
+                .enqueue_frame(
+                    service.shared_announcement().clone().into(),
+                    (),
+                    Class::Ordinary,
+                )
+                .map_err(|rejected| rejected.reason)?;
             let id = ClientId(generation);
-            self.clients[index] = Some(Client { id, peer, framed });
+            self.clients.insert_reserved_with(|slot| {
+                let wake = self.ready.install(slot.offset())?;
+                Ok::<_, ProtocolError>(Client::new(id, peer, framed, wake))
+            })?;
             self.next = generation;
             self.report.admitted = self.report.admitted.saturating_add(1);
             Ok(Some(id))
@@ -476,16 +442,15 @@ impl<const H: usize> Host<H> {
         }
         result
     }
-    fn retire(&mut self, index: usize, cause: CloseCause) {
-        if let Some(client) = self.clients[index].take() {
+    fn retire(&mut self, slot: PackedSlot, cause: CloseCause) {
+        self.ready.remove(slot.offset());
+        if let Some(client) = self.clients.remove(slot) {
             let id = client.id;
             let peer = client.peer;
             drop(client);
             self.accept.client_closed();
             self.report.closed = self.report.closed.saturating_add(1);
-            // No new admission or request occurs before retained events drain.
-            // One request plus each original slot's one retirement bounds this
-            // queue by clients+1, reserved before any stream can be admitted.
+            // Admission reserved this event even if everyone retires at once.
             self.events
                 .push_back(Progress::ClientClosed { id, peer, cause });
         }
@@ -493,8 +458,8 @@ impl<const H: usize> Host<H> {
     /// Permanently close actual streams before erasing the service and releasing
     /// its native writer lease. No sync/worker or delayed callback can survive.
     pub fn close(&mut self) {
-        for index in 0..self.clients.len() {
-            self.retire(index, CloseCause::Shutdown);
+        while let Some(slot) = self.clients.last_slot() {
+            self.retire(slot, CloseCause::Shutdown);
         }
         self.reply.as_mut_slice().zeroize();
         // Root declaration order erases the secret service before its fence.
@@ -506,7 +471,7 @@ impl<const H: usize> Host<H> {
         self.next_event()
             .ok_or_else(|| ProtocolError::NotReady.into())
     }
-    fn dispatch(&mut self, index: usize) -> Result<Progress, Error> {
+    fn dispatch(&mut self, slot: PackedSlot) -> Result<Progress, Error> {
         let now = match self.clock.sample() {
             Ok(sample) => sample.now.as_micros(),
             Err(error) => {
@@ -515,7 +480,7 @@ impl<const H: usize> Host<H> {
             }
         };
         let (id, message, action) = {
-            let client = self.clients[index].as_mut().ok_or(ProtocolError::Stale)?;
+            let client = self.clients.get_mut(slot).ok_or(ProtocolError::Stale)?;
             let frame = client.framed.frame().ok_or(ProtocolError::NotReady)?;
             let message = Frame::decode(frame)?.header().message_type();
             let registered = matches!(
@@ -536,7 +501,7 @@ impl<const H: usize> Host<H> {
                         handled: Handled::Ignored,
                     });
                 }
-                self.retire(index, CloseCause::Protocol(ProtocolError::Unsupported));
+                self.retire(slot, CloseCause::Protocol(ProtocolError::Unsupported));
                 return self.event();
             }
             let service = &mut self.root.as_mut().ok_or(ProtocolError::Closed)?.service;
@@ -552,22 +517,23 @@ impl<const H: usize> Host<H> {
         let handled = match action {
             Err(error) => {
                 self.reply.as_mut_slice().zeroize();
-                self.retire(index, CloseCause::Protocol(error));
+                self.retire(slot, CloseCause::Protocol(error));
                 return self.event();
             }
             Ok(Action::Reply { len, crypto_error }) => {
                 if crypto_error.is_some() {
                     self.report.crypto_failures = self.report.crypto_failures.saturating_add(1);
                 }
-                let queued = self.clients[index]
-                    .as_mut()
+                let queued = self
+                    .clients
+                    .get_mut(slot)
                     .ok_or(ProtocolError::Stale)?
                     .framed
                     .enqueue_copy(&self.reply[..len], (), Class::Ordinary);
                 self.reply.as_mut_slice().zeroize();
                 if let Err(error) = queued {
                     self.retire(
-                        index,
+                        slot,
                         CloseCause::Output {
                             error,
                             crypto_error,
@@ -579,27 +545,32 @@ impl<const H: usize> Host<H> {
             }
             Ok(Action::Broadcast { identity_changed }) => {
                 self.reply.as_mut_slice().zeroize();
-                for target in 0..self.clients.len() {
-                    let queued = match &mut self.clients[target] {
-                        None => continue,
-                        Some(client) => client.framed.enqueue_copy(
-                            self.root
-                                .as_ref()
-                                .ok_or(ProtocolError::Closed)?
-                                .service
-                                .announcement(),
-                            (),
-                            Class::Ordinary,
-                        ),
-                    };
-                    if let Err(error) = queued {
+                let announcement = self
+                    .root
+                    .as_ref()
+                    .ok_or(ProtocolError::Closed)?
+                    .service
+                    .shared_announcement()
+                    .clone();
+                let mut position = 0;
+                while let Some((target, client)) = self.clients.at_mut(position) {
+                    let queued = client.framed.enqueue_frame(
+                        announcement.clone().into(),
+                        (),
+                        Class::Ordinary,
+                    );
+                    if let Err(rejected) = queued {
+                        // Removal moves the last live row to this position.
                         self.retire(
                             target,
                             CloseCause::Output {
-                                error,
+                                error: rejected.reason,
                                 crypto_error: None,
                             },
                         );
+                    } else {
+                        self.ready.schedule(target.offset());
+                        position += 1;
                     }
                 }
                 self.report.broadcasts = self.report.broadcasts.saturating_add(1);
@@ -613,7 +584,7 @@ impl<const H: usize> Host<H> {
                 Handled::Unchanged
             }
         };
-        if let Some(client) = &mut self.clients[index] {
+        if let Some(client) = self.clients.get_mut(slot) {
             let _released = client.framed.release_frame();
         }
         self.events.push_back(Progress::Request {
@@ -623,69 +594,46 @@ impl<const H: usize> Host<H> {
         });
         self.event()
     }
-    fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
-        let len = self.clients.len();
-        for offset in 0..len {
-            let index = (self.write_cursor + offset) % len;
-            let Some(client) = &mut self.clients[index] else {
+    fn poll_clients(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
+        if self.clients.is_empty() {
+            return Poll::Pending;
+        }
+        self.ready.begin(cx.waker());
+        while let Some(slot) = self.ready.pop().and_then(PackedSlot::from_offset) {
+            let Some(client) = self.clients.get_mut(slot) else {
                 continue;
             };
             let id = client.id;
-            match client.framed.poll_write(cx) {
-                Poll::Pending => {}
-                Poll::Ready(Err(error)) => {
-                    self.write_cursor = (index + 1) % len;
-                    self.retire(index, CloseCause::Io(error));
-                    return Poll::Ready(self.event());
-                }
-                Poll::Ready(Ok(progress)) => {
-                    self.write_cursor = (index + 1) % len;
-                    self.report.written_bytes = self
-                        .report
-                        .written_bytes
-                        .saturating_add(progress.bytes as u64);
-                    if progress.complete {
+            let Poll::Ready(step) = client.poll() else {
+                continue;
+            };
+            let result = match step {
+                Step::Request => self.dispatch(slot),
+                Step::Read { bytes } => Ok(Progress::Read { id, bytes }),
+                Step::Written { bytes, complete } => {
+                    self.report.written_bytes =
+                        self.report.written_bytes.saturating_add(bytes as u64);
+                    if complete {
                         self.report.written_frames = self.report.written_frames.saturating_add(1);
                     }
-                    return Poll::Ready(Ok(Progress::Written {
+                    Ok(Progress::Written {
                         id,
-                        bytes: progress.bytes,
-                        complete: progress.complete,
-                    }));
+                        bytes,
+                        complete,
+                    })
                 }
-            }
-        }
-        Poll::Pending
-    }
-    fn poll_input(&mut self, cx: &mut Context<'_>) -> Poll<Result<Progress, Error>> {
-        let len = self.clients.len();
-        for offset in 0..len {
-            let index = (self.read_cursor + offset) % len;
-            let Some(client) = &mut self.clients[index] else {
-                continue;
+                Step::Close(cause) => {
+                    self.retire(slot, cause);
+                    return Poll::Ready(self.event());
+                }
             };
-            let id = client.id;
-            if client.framed.frame().is_some() {
-                self.read_cursor = (index + 1) % len;
-                return Poll::Ready(self.dispatch(index));
-            }
-            match client.framed.poll_read(cx) {
-                Poll::Pending => {}
-                Poll::Ready(Err(error)) => {
-                    self.read_cursor = (index + 1) % len;
-                    self.retire(index, CloseCause::Io(error));
-                    return Poll::Ready(self.event());
-                }
-                Poll::Ready(Ok(ReadStep::Eof)) => {
-                    self.read_cursor = (index + 1) % len;
-                    self.retire(index, CloseCause::Eof);
-                    return Poll::Ready(self.event());
-                }
-                Poll::Ready(Ok(ReadStep::Progress { bytes, .. })) => {
-                    self.read_cursor = (index + 1) % len;
-                    return Poll::Ready(Ok(Progress::Read { id, bytes }));
-                }
-            }
+            // A partial read/write, a complete buffered request, or a reply
+            // just queued by dispatch can continue without another socket wake.
+            self.ready.schedule(slot.offset());
+            return Poll::Ready(result);
+        }
+        if self.ready.is_pending() {
+            cx.waker().wake_by_ref();
         }
         Poll::Pending
     }
@@ -695,7 +643,7 @@ impl<const H: usize> Host<H> {
         listeners: &[Listener<'_>],
         observe: &mut impl FnMut(SocketEvent),
     ) -> Poll<Result<Progress, Error>> {
-        if !self.accept.ready() || self.clients.iter().all(Option::is_some) {
+        if !self.accept.ready() || self.clients.is_full() {
             return Poll::Pending;
         }
         for offset in 0..listeners.len() {
@@ -752,15 +700,13 @@ impl<const H: usize> Host<H> {
         } else {
             self.wait = None;
         }
-        for offset in 0..3 {
-            let phase = (self.phase + offset) % 3;
+        for phase in [self.phase, self.phase.other()] {
             let progress = match phase {
-                0 => self.poll_output(cx),
-                1 => self.poll_input(cx),
-                _ => self.poll_accept(cx, listeners, observe),
+                Phase::Clients => self.poll_clients(cx),
+                Phase::Listeners => self.poll_accept(cx, listeners, observe),
             };
             if progress.is_ready() {
-                self.phase = (phase + 1) % 3;
+                self.phase = phase.other();
                 return progress;
             }
         }

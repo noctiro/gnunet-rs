@@ -356,6 +356,7 @@ fn read_message(
     data: *mut c_void,
     context: *mut c_void,
 ) -> io::Result<Datagram> {
+    let received_at = Instant::now();
     // SAFETY: These copies use the receive handler's original group and message
     // context while the SDK still lends that context.
     let (local, endpoint, _message_path) = unsafe {
@@ -367,5 +368,9 @@ fn read_message(
     };
     path.accept(&local, &endpoint)?;
     let bytes = network::content(data, maximum)?;
-    Ok(Datagram::reply(bytes, ReplyEndpoint { flow, endpoint }))
+    Ok(Datagram::reply(
+        bytes,
+        ReplyEndpoint { flow, endpoint },
+        received_at,
+    ))
 }

@@ -18,7 +18,9 @@ mod packet;
 mod platform;
 mod reactor;
 mod readiness;
+mod receive;
 mod recovery_budget;
+mod transmit;
 pub use recovery_budget::RecoveryBudget;
 #[cfg(unix)]
 pub mod recovery;
@@ -31,14 +33,12 @@ mod routes;
 pub use admin::{AdminFailure, Ipv4Observation, NativeSnapshot, SnapshotOptions};
 pub use control::{Action, ApplyFailure, Effect, EffectId, NativeApplied, Reported, Timing};
 pub use packet::{Mode, PacketError, Version, decode, prefix, version};
-pub use reactor::{
-    AsyncTun, Loss, LossCause, ReadEvent, Received, RegistrationFailure, Unsent, WriteEvent,
-    WriteId,
-};
+pub use reactor::{AsyncTun, Loss, LossCause, RegistrationFailure, Unsent, WriteEvent, WriteId};
 pub use readiness::{
     Ipv6Completion, Ipv6End, Ipv6Observation, Ipv6Progress, Ipv6State, Ipv6Target, Ipv6Watch,
     Ipv6WatchOptions,
 };
+pub use receive::{OwnedPacket, ReadEvent, Received};
 pub use route_types::{RouteCompletion, RouteOutcome, RouteProgress, RouteSubmission};
 pub use routes::{NativeRoute, RouteQuery};
 mod route_query_types;

@@ -152,7 +152,16 @@ fn original_partial_frames_survive_canceled_waits_and_processing_is_explicit() -
         written(&mut client, create).await?;
         assert!(matches!(client.send(channel, 0, &MESSAGE), Err(Error::Protocol(ProtocolError::WouldBlock))));
         credit(&mut client, channel).await?;
-        let transmit = client.send(channel, 0xa1b2_c3d4, &MESSAGE)?;
+        assert!(matches!(client.send_with(channel, 0, MESSAGE.len(), |message| {
+            message[..2].copy_from_slice(&MESSAGE[..2]);
+            Err(ProtocolError::InvalidInput)
+        }), Err(Error::Protocol(ProtocolError::InvalidInput))));
+        assert_eq!(client.channel_info(channel)?.send_credit, 1);
+        assert!(client.pending_transmit().is_none());
+        let transmit = client.send_with(channel, 0xa1b2_c3d4, MESSAGE.len(), |message| {
+            message.copy_from_slice(&MESSAGE);
+            Ok(())
+        })?;
         assert!(matches!(next(&mut client).await?, Step::Activity { written_bytes: 1, .. }));
         written(&mut client, transmit).await?;
         let received = loop {

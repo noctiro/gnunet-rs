@@ -70,6 +70,14 @@ fn official_c_raw_label_signature_encryption_and_complete_wire_match() -> TestRe
             .metadata()
             .is_some_and(|value| value.is_complete() && value.accepted_entries() == 0)
     );
+    let original = record
+        .metadata()
+        .and_then(md::Metadata::wire)
+        .ok_or(Error::Framing)?;
+    let reused =
+        publisher.seal_encoded(UPDATE, uri(), Some(md::Encoding::Wire(original)), &mut wire)?;
+    assert_eq!(reused.bytes(), C_NAMESPACE);
+    assert!(reused.metadata_selection().is_none());
     assert_eq!(&decrypted[C_NAMESPACE_PLAIN.len()..], &[0xa7; 5]);
     Ok(())
 }

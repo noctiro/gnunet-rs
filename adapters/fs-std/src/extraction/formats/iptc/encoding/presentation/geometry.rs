@@ -2,6 +2,102 @@
 
 use super::page::{Coordinate, LineEdit, Work};
 
+#[derive(Clone, Copy, Default)]
+pub(super) enum Direction {
+    #[default]
+    Forward,
+    Backward,
+}
+
+impl Direction {
+    pub(super) const fn implicit(value: usize) -> Option<Self> {
+        match value {
+            0 => Some(Self::Forward),
+            1 => Some(Self::Backward),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in super::super) enum Axis {
+    Column,
+    Row,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Boundary {
+    Home,
+    Limit,
+}
+
+#[derive(Default)]
+pub(super) struct Boundaries {
+    home: usize,
+    limit: Option<usize>,
+}
+
+impl Boundaries {
+    pub(super) fn set(&mut self, boundary: Boundary, position: usize) -> Option<()> {
+        match boundary {
+            Boundary::Home if self.within_limit(position) => {
+                self.home = position;
+            }
+            Boundary::Limit if self.home <= position => self.limit = Some(position),
+            _ => return None,
+        }
+        Some(())
+    }
+
+    pub(super) const fn home(&self) -> usize {
+        self.home
+    }
+
+    pub(super) fn within_limit(&self, position: usize) -> bool {
+        self.limit.is_none_or(|limit| position <= limit)
+    }
+
+    pub(super) fn limit_or(&self, available: usize) -> usize {
+        self.limit.map_or(available, |limit| limit.min(available))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LineMotion {
+    pub(super) boundaries: Boundaries,
+    direction: Direction,
+}
+
+impl LineMotion {
+    pub(super) fn select_direction(&mut self, direction: Direction) {
+        self.direction = direction;
+    }
+
+    pub(super) const fn return_column(&self) -> Option<usize> {
+        match self.direction {
+            Direction::Forward => Some(self.boundaries.home),
+            Direction::Backward => self.boundaries.limit,
+        }
+    }
+
+    pub(super) const fn backspace(&self) -> Coordinate {
+        match self.direction {
+            Direction::Forward => Coordinate::Backward(1),
+            Direction::Backward => Coordinate::Forward(1),
+        }
+    }
+
+    pub(super) fn advance(&self, column: usize) -> Option<usize> {
+        // ECMA-48 6.1.6 permits the cursor to stay at the edge and
+        // subsequent characters to replace that position.
+        match self.direction {
+            Direction::Forward if self.boundaries.limit == Some(column) => Some(column),
+            Direction::Forward => column.checked_add(1),
+            Direction::Backward => Some(column - usize::from(column > self.boundaries.home)),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Path {
     Forward,

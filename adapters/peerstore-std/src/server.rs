@@ -1,16 +1,22 @@
 //! Caller-driven actual PEERSTORE IPC, one original immutable output per MQ.
 //! An explicitly started bounded worker owns every storage syscall. Socket poll
 //! only admits jobs/receives original completions; partial cursors survive waits.
-use crate::worker::{self, Command, Completion, Job, ResultData, Worker};
+use crate::worker::{self, Command, Job, ResultData, Worker};
 use gnunet_peerstore::{self as core, Request};
+use gnunet_resources::PackedSlot;
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, RuntimeClock},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{
+        Accounting, Budget, Framed, Limits as FrameLimits, ReadStep, ReceiveLayout, ReceiveStorage,
+    },
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as ProtocolError;
+use gnunet_wire::official::{MessageHeader, message_type};
+use jobs::{Effect, Jobs};
+use peers::{Peers, Turn};
 use std::{
     fmt,
     future::{Future, poll_fn},
@@ -20,6 +26,13 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::time::{Duration, Instant, Sleep};
+mod jobs;
+mod peers;
+
+const STORE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
+    message_type: message_type::PEERSTORE_STORE,
+    headroom: 0,
+}]);
 /// Actual native or protocol failure, retaining the original IO cause.
 #[derive(Debug)]
 pub enum Error {
@@ -158,32 +171,11 @@ pub struct Report {
     /// Original unknown storage outcomes, never rewritten as known failures.
     pub storage_unknown: u64,
 }
-struct Peer<'id> {
-    client: core::Client<'id>,
-    io: Framed<core::Output<'id>>,
-    held: Option<(OwnedFrame, core::Output<'id>)>,
-    cursor: usize,
+enum Input {
+    Accepted,
+    WaitForStorage,
 }
-#[derive(Clone, Copy)]
-enum Effect<'id> {
-    Store(core::Store<'id>),
-    Scan(core::Scan<'id>),
-    Expire,
-}
-impl<'id> Effect<'id> {
-    fn client(self) -> Option<core::Client<'id>> {
-        match self {
-            Self::Store(s) => Some(s.client()),
-            Self::Scan(s) => Some(s.client()),
-            Self::Expire => None,
-        }
-    }
-}
-struct Work<'id> {
-    job: Job,
-    effect: Effect<'id>,
-    ready: Option<Completion>,
-}
+
 /// Independent local-source cleanup and actual original worker join facts.
 #[derive(Debug)]
 pub struct Shutdown {
@@ -194,19 +186,17 @@ pub struct Shutdown {
     /// First independent cleanup/join refusal.
     pub failure: Option<Error>,
 }
-/// One actual service, fixed metadata/slabs borrowed independently from backend.
+/// One actual service, with a bounded connection and original command budget.
 pub struct Server<'id, 'slots, 'bytes, 'worker> {
     core: core::Service<'id, 'slots, 'bytes>,
     worker: &'worker mut Worker,
-    jobs: Vec<Option<Work<'id>>>,
-    job_cursor: usize,
+    jobs: Jobs<'id>,
     worker_ended: bool,
-    peers: Vec<Option<Peer<'id>>>,
+    peers: Peers<'id>,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
     accept: AcceptState,
-    cursor: usize,
     class: usize,
     listener_cursor: usize,
     clock: Arc<dyn RuntimeClock>,
@@ -218,7 +208,8 @@ pub struct Server<'id, 'slots, 'bytes, 'worker> {
     report: Report,
 }
 impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
-    /// Construct finite ownership, without opening listeners/files or tasks.
+    /// Construct finite ownership from a core with no attached clients, without
+    /// opening listeners or files or starting tasks.
     pub fn new(
         core: core::Service<'id, 'slots, 'bytes>,
         worker: &'worker mut Worker,
@@ -230,6 +221,7 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         if limits.clients == 0
             || limits.io_slice_bytes == 0
             || limits.maintenance_interval.is_zero()
+            || core.has_clients()
             || Instant::now()
                 .checked_add(limits.maintenance_interval)
                 .is_none()
@@ -242,29 +234,20 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         {
             return Err(ProtocolError::InvalidInput.into());
         }
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| ProtocolError::Capacity)?;
-        peers.resize_with(limits.clients, || None);
-        let mut jobs = Vec::new();
-        jobs.try_reserve_exact(worker.capacity())
-            .map_err(|_| ProtocolError::Capacity)?;
-        jobs.resize_with(worker.capacity(), || None);
+        let peers = Peers::new(limits.clients)?;
+        let jobs = Jobs::new(worker.capacity());
         let subscription = clock.subscribe()?;
         let revision = clock.sample()?.revision;
         Ok(Self {
             core,
             worker,
             jobs,
-            job_cursor: 0,
             worker_ended: false,
             peers,
             limits,
             options,
             unix,
             accept: AcceptState::default(),
-            cursor: 0,
             class: 0,
             listener_cursor: 0,
             clock,
@@ -322,40 +305,23 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
             drop(connection);
             return Err(ProtocolError::Closed.into());
         }
-        let i = self
-            .peers
-            .iter()
-            .position(Option::is_none)
-            .ok_or(ProtocolError::Capacity)?;
-        let mut io = Framed::new(connection, self.framing())?;
-        let client = match self.core.attach() {
-            Ok(c) => c,
-            Err(e) => {
-                io.retire();
-                return Err(e.into());
-            }
-        };
-        self.peers[i] = Some(Peer {
-            client,
-            io,
-            held: None,
-            cursor: 0,
-        });
+        let io = Framed::with_receive_storage(connection, self.framing(), STORE_STORAGE)?;
+        let client = self.peers.insert(io, &mut self.core)?;
         self.report.accepted = self.report.accepted.saturating_add(1);
         observe(Event::Accepted(client));
         Ok(Some(client))
     }
     fn stop(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         cause: CloseCause,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<core::Loss<'id>, Error> {
-        let mut p = self.peers[index]
-            .take()
+        let mut p = self
+            .peers
+            .remove(slot)
             .ok_or(ProtocolError::StaleGeneration)?;
         p.io.retire();
-        drop(p.held.take());
         self.accept.client_closed();
         let loss = self.core.detach(p.client)?;
         self.report.closed = self.report.closed.saturating_add(1);
@@ -369,12 +335,11 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         cause: CloseCause,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<core::Loss<'id>, Error> {
-        let i = self
+        let slot = self
             .peers
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.client == client))
+            .find(client)
             .ok_or(ProtocolError::StaleGeneration)?;
-        self.stop(i, cause, observe)
+        self.stop(slot, cause, observe)
     }
     /// Independent actual cleanup of every original MQ, even on clock/storage
     /// fault. Original committed/unknown stores are never replayed or rolled back.
@@ -382,9 +347,8 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         self.shutdown = Some(ShutdownMode::Immediate);
         self.worker.request_stop();
         let mut first = None;
-        for i in 0..self.peers.len() {
-            if self.peers[i].is_some()
-                && let Err(e) = self.stop(i, CloseCause::Shutdown, observe)
+        while let Some(slot) = self.peers.last_slot() {
+            if let Err(e) = self.stop(slot, CloseCause::Shutdown, observe)
                 && first.is_none()
             {
                 first = Some(e)
@@ -397,44 +361,40 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
     }
     /// Explicit service lifetime. Soft waits for actual sources to close.
     pub fn request_shutdown(&mut self, mode: ShutdownMode) {
-        if self.shutdown != Some(ShutdownMode::Immediate) {
-            self.shutdown = Some(mode)
+        if self.shutdown != Some(ShutdownMode::Immediate) && self.shutdown != Some(mode) {
+            self.shutdown = Some(mode);
+            if mode == ShutdownMode::Soft {
+                self.peers.schedule_all();
+            }
         }
     }
     fn peer(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        if self.shutdown == Some(ShutdownMode::Immediate)
-            || (self.shutdown == Some(ShutdownMode::Soft)
-                && self.core.is_monitor(
-                    self.peers[index]
-                        .as_ref()
-                        .ok_or(ProtocolError::StaleGeneration)?
-                        .client,
-                )?)
-        {
+        let peer = self.peers.get(slot).ok_or(ProtocolError::StaleGeneration)?;
+        if self.shutdown == Some(ShutdownMode::Soft) && self.core.is_monitor(peer.client)? {
             return Poll::Ready(
-                self.stop(index, CloseCause::Shutdown, observe)
+                self.stop(slot, CloseCause::Shutdown, observe)
                     .map(|_| Progress::Activity),
             );
         }
-        let cursor = self.peers[index]
-            .as_ref()
-            .ok_or(ProtocolError::StaleGeneration)?
-            .cursor;
-        for n in 0..3 {
-            let class = (cursor + n) % 3;
-            let p = self.peers[index]
-                .as_mut()
+        let mut next = peer.turn;
+        let storage_available = self.storage_available();
+        for _ in 0..3 {
+            let turn = next;
+            next = turn.next();
+            let p = self
+                .peers
+                .get_mut(slot)
                 .ok_or(ProtocolError::StaleGeneration)?;
-            let result = match class {
-                0 => match p.io.poll_write(cx) {
+            let result = match turn {
+                Turn::Write => match p.io.poll_write(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Err(e)) => Poll::Ready(
-                        self.stop(index, CloseCause::Fault(e.into()), observe)
+                        self.stop(slot, CloseCause::Fault(e.into()), observe)
                             .map(|_| Progress::Activity),
                     ),
                     Poll::Ready(Ok(w)) => {
@@ -454,76 +414,56 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
                         Poll::Ready(Ok(Progress::Activity))
                     }
                 },
-                1 => {
-                    if let Some(bytes) = p.io.frame() {
-                        if self
-                            .jobs
-                            .iter()
-                            .flatten()
-                            .any(|j| j.effect.client() == Some(p.client))
-                        {
+                Turn::Read => {
+                    if p.io.frame().is_some() {
+                        if self.jobs.has_client(p.client) {
                             continue;
                         }
-                        let result = match Request::decode(bytes) {
-                            Ok(Request::Store(e)) => {
-                                if self
-                                    .jobs
-                                    .iter()
-                                    .flatten()
-                                    .any(|j| j.effect.client() == Some(p.client))
-                                    || !self.worker.available()
-                                {
-                                    continue;
-                                }
-                                let Some(slot) = self.jobs.iter().position(Option::is_none) else {
-                                    continue;
-                                };
-                                let n = Request::Store(e).encoded_len()?;
-                                let mut original = Vec::new();
-                                original
-                                    .try_reserve_exact(n)
-                                    .map_err(|_| ProtocolError::Capacity)?;
-                                original.resize(n, 0);
-                                Request::Store(e).encode(&mut original)?;
-                                match self.core.begin_store(p.client, e) {
-                                    Err(reason) => Err(reason),
-                                    Ok(effect) => {
-                                        match self.worker.submit(Command::Store(original)) {
-                                            Ok(job) => {
-                                                self.jobs[slot] = Some(Work {
-                                                    job,
-                                                    effect: Effect::Store(effect),
-                                                    ready: None,
-                                                });
-                                                self.report.storage_submitted =
-                                                    self.report.storage_submitted.saturating_add(1);
-                                                Ok(())
-                                            }
-                                            Err(error) => {
-                                                self.core.store_unsubmitted(effect)?;
-                                                Err(error)
-                                            }
-                                        }
+                        let result =
+                            p.io.with_frame_input(|mut input| {
+                                let kind = MessageHeader::decode(input.bytes())?.message_type();
+                                if kind == message_type::PEERSTORE_STORE {
+                                    if !storage_available {
+                                        return Ok(Input::WaitForStorage);
                                     }
+                                    self.jobs.submit_store(
+                                        self.worker,
+                                        &mut self.core,
+                                        p.client,
+                                        &mut input,
+                                    )?;
+                                    self.report.storage_submitted =
+                                        self.report.storage_submitted.saturating_add(1);
+                                    return Ok(Input::Accepted);
                                 }
-                            }
-                            Ok(r) => self.core.receive_control(p.client, r),
-                            Err(ProtocolError::Unsupported) if self.options.tolerant => Ok(()),
-                            Err(e) => Err(e),
-                        };
+                                match Request::decode(input.bytes()) {
+                                    Ok(r) => self.core.receive_control(p.client, r),
+                                    Err(ProtocolError::Unsupported) if self.options.tolerant => {
+                                        Ok(())
+                                    }
+                                    Err(e) => Err(e),
+                                }?;
+                                Ok(Input::Accepted)
+                            })
+                            .ok_or(ProtocolError::StaleGeneration)?;
                         match result {
-                            Ok(()) => {
+                            Ok(Input::Accepted) => {
                                 p.io.release_frame();
                                 self.report.inputs = self.report.inputs.saturating_add(1);
                                 observe(Event::Input(p.client));
+                                self.peers.clear_worker_wait(slot);
                                 Poll::Ready(Ok(Progress::Activity))
+                            }
+                            Ok(Input::WaitForStorage) => {
+                                self.peers.park_for_worker(slot)?;
+                                Poll::Pending
                             }
                             Err(ProtocolError::WouldBlock) => Poll::Pending,
                             Err(ProtocolError::OutcomeUnknown) => {
                                 return Poll::Ready(Err(ProtocolError::OutcomeUnknown.into()));
                             }
                             Err(e) => Poll::Ready(
-                                self.stop(index, CloseCause::Fault(e.into()), observe)
+                                self.stop(slot, CloseCause::Fault(e.into()), observe)
                                     .map(|_| Progress::Activity),
                             ),
                         }
@@ -534,149 +474,106 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
                                 Poll::Ready(Ok(Progress::Activity))
                             }
                             Poll::Ready(Ok(ReadStep::Eof)) => Poll::Ready(
-                                self.stop(index, CloseCause::Eof, observe)
+                                self.stop(slot, CloseCause::Eof, observe)
                                     .map(|_| Progress::Activity),
                             ),
                             Poll::Ready(Err(e)) => Poll::Ready(
-                                self.stop(index, CloseCause::Fault(e.into()), observe)
+                                self.stop(slot, CloseCause::Fault(e.into()), observe)
                                     .map(|_| Progress::Activity),
                             ),
                         }
                     }
                 }
-                _ => {
-                    if p.io.queued_frames() != 0 {
-                        Poll::Pending
-                    } else {
-                        let outgoing = if let Some(pair) = p.held.take() {
-                            Some(pair)
-                        } else {
-                            let Some(prepared) = self.core.output(p.client)? else {
-                                continue;
-                            };
-                            p.io.reserve(prepared.bytes.len(), Class::Ordinary)?;
-                            let mut bytes = Vec::new();
-                            if bytes.try_reserve_exact(prepared.bytes.len()).is_err() {
-                                return Poll::Ready(
-                                    self.stop(
-                                        index,
-                                        CloseCause::Fault(ProtocolError::Capacity.into()),
-                                        observe,
-                                    )
-                                    .map(|_| Progress::Activity),
-                                );
-                            }
-                            bytes.extend_from_slice(prepared.bytes);
-                            Some((OwnedFrame::new(bytes), prepared.output))
-                        };
-                        if let Some((frame, output)) = outgoing {
-                            match p.io.enqueue_owned(frame, output, Class::Ordinary) {
-                                Ok(()) => {
-                                    self.core.queued(output)?;
-                                    observe(Event::Queued(output));
-                                    Poll::Ready(Ok(Progress::Activity))
-                                }
-                                Err(rejected) => {
-                                    let reason = rejected.reason;
-                                    p.held = Some(rejected.value);
-                                    if matches!(
-                                        reason,
-                                        ProtocolError::Capacity | ProtocolError::WouldBlock
-                                    ) {
-                                        Poll::Pending
-                                    } else {
-                                        Poll::Ready(
-                                            self.stop(
-                                                index,
-                                                CloseCause::Fault(reason.into()),
-                                                observe,
-                                            )
-                                            .map(|_| Progress::Activity),
-                                        )
-                                    }
-                                }
-                            }
-                        } else {
-                            Poll::Pending
-                        }
+                Turn::Queue => match p.enqueue_reply(&mut self.core) {
+                    Ok(Some(output)) => {
+                        self.core.queued(output)?;
+                        observe(Event::Queued(output));
+                        Poll::Ready(Ok(Progress::Activity))
                     }
-                }
+                    Ok(None) | Err(ProtocolError::WouldBlock) => Poll::Pending,
+                    Err(e) => Poll::Ready(
+                        self.stop(slot, CloseCause::Fault(e.into()), observe)
+                            .map(|_| Progress::Activity),
+                    ),
+                },
             };
             if result.is_ready() {
-                if let Some(p) = self.peers[index].as_mut() {
-                    p.cursor = (class + 1) % 3
+                if let Some(p) = self.peers.get_mut(slot) {
+                    p.turn = next;
+                    self.peers.schedule(slot);
                 }
                 return result;
             }
         }
         Poll::Pending
     }
+
+    fn storage_available(&self) -> bool {
+        self.worker.available() && self.jobs.has_capacity()
+    }
+
+    fn poll_peers(
+        &mut self,
+        cx: &mut Context<'_>,
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Poll<Result<Progress, Error>> {
+        if self.peers.is_empty() {
+            return Poll::Pending;
+        }
+        if self.shutdown == Some(ShutdownMode::Immediate) {
+            let slot = self
+                .peers
+                .last_slot()
+                .ok_or(ProtocolError::StaleGeneration)?;
+            self.stop(slot, CloseCause::Shutdown, observe)?;
+            return Poll::Ready(Ok(Progress::Activity));
+        }
+        while let Some(client) = self.core.take_ready_output()? {
+            self.peers.schedule_client(client);
+        }
+        if self.storage_available() {
+            self.peers.wake_worker_waiter();
+        }
+        if !self.peers.begin(cx.waker()) {
+            return Poll::Pending;
+        }
+        while let Some((slot, waker)) = self.peers.next_ready() {
+            let result = self.peer(&mut Context::from_waker(&waker), slot, observe);
+            if result.is_ready() {
+                return result;
+            }
+        }
+        // A wake can arrive after this round's snapshot; a freed job slot can
+        // also leave another retained STORE eligible for the next round.
+        if self.peers.has_ready() || (self.storage_available() && self.peers.has_worker_waiters()) {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+
     fn submit_scan(&mut self) -> Result<bool, Error> {
-        if !self.worker.available() {
+        if !self.storage_available() {
             return Ok(false);
         }
-        let Some(slot) = self.jobs.iter().position(Option::is_none) else {
-            return Ok(false);
-        };
-        let Some(request) = self.core.scan_request() else {
+        let Some(request) = self
+            .core
+            .scan_request_where(|client| !self.jobs.has_client(client))
+        else {
             return Ok(false);
         };
         let scan = request.scan;
-        if self
-            .jobs
-            .iter()
-            .flatten()
-            .any(|j| j.effect.client() == Some(scan.client()))
-        {
-            return Ok(false);
-        }
-        let request = Request::IterateStart(core::Iteration {
-            rid: 0,
-            filter: request.filter,
-            reserved: 0,
-        });
-        let n = request.encoded_len()?;
-        let mut query = Vec::new();
-        query
-            .try_reserve_exact(n)
-            .map_err(|_| ProtocolError::Capacity)?;
-        query.resize(n, 0);
-        request.encode(&mut query)?;
-        self.core.scan_started(scan)?;
-        match self.worker.submit(Command::Scan {
-            query,
-            after: scan.after(),
-        }) {
-            Ok(job) => {
-                self.jobs[slot] = Some(Work {
-                    job,
-                    effect: Effect::Scan(scan),
-                    ready: None,
-                });
-                self.report.storage_submitted = self.report.storage_submitted.saturating_add(1);
-                Ok(true)
-            }
-            Err(e) => {
-                self.core.scan_unsubmitted(scan)?;
-                Err(e.into())
-            }
-        }
+        self.jobs.submit_scan(self.worker, &mut self.core, scan)?;
+        self.report.storage_submitted = self.report.storage_submitted.saturating_add(1);
+        Ok(true)
     }
     fn apply_work(
         &mut self,
-        index: usize,
         observe: &mut impl FnMut(Event<'id>),
         stopping: bool,
     ) -> Result<bool, Error> {
-        let work = self.jobs[index]
-            .as_ref()
-            .ok_or(ProtocolError::StaleGeneration)?;
-        let Some(completion) = work.ready.as_ref() else {
+        let Some((work, completion)) = self.jobs.ready() else {
             return Ok(false);
         };
-        if completion.job() != &work.job {
-            return Err(ProtocolError::StaleGeneration.into());
-        }
         let failure = match &completion.data {
             ResultData::Store { result, .. } => result.as_ref().err().copied(),
             ResultData::Scan(result) => result.as_ref().err().copied(),
@@ -684,13 +581,10 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         };
         let result = match (work.effect, &completion.data) {
             (Effect::Store(effect), ResultData::Store { request, result }) => {
-                let Request::Store(e) = Request::decode(request)? else {
-                    return Err(ProtocolError::StaleGeneration.into());
-                };
-                match self.core.complete_store(effect, e.record, *result) {
+                match self.core.complete_store_frame(effect, request, *result) {
                     Err(ProtocolError::StaleGeneration) => {
                         if result.is_ok() {
-                            self.core.externally_committed(e.record)
+                            self.core.externally_committed_frame(request)
                         } else {
                             Ok(())
                         }
@@ -699,20 +593,8 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
                 }
             }
             (Effect::Scan(scan), ResultData::Scan(result)) => {
-                let row = match result {
-                    Ok(Some(row)) => {
-                        let core::Response::Record(e) = core::Response::decode(&row.frame)? else {
-                            return Err(ProtocolError::StaleGeneration.into());
-                        };
-                        Ok(Some(core::Row {
-                            sequence: row.sequence,
-                            record: e.record,
-                        }))
-                    }
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(*e),
-                };
-                match self.core.complete_scan(scan, row) {
+                let row = result.as_ref().map(Option::as_ref).map_err(|e| *e);
+                match self.core.complete_scan_frame(scan, row) {
                     Err(ProtocolError::StaleGeneration) => Ok(()),
                     other => other,
                 }
@@ -723,25 +605,32 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
                 }
                 Ok(())
             }
-            _ => return Err(ProtocolError::StaleGeneration.into()),
+            _ => Err(ProtocolError::StaleGeneration),
         };
-        if result == Err(ProtocolError::WouldBlock) {
+        let mut result = result.map_err(Error::from);
+        if matches!(result, Err(Error::Protocol(ProtocolError::WouldBlock))) {
             // One original frame is this MQ's declared retained-output budget.
             // A completed scan cannot block later worker receipts globally or
             // silently spend monitor credit: explicitly retire this full source.
             if let Some(client) = work.effect.client() {
-                self.close(
-                    client,
-                    CloseCause::Fault(ProtocolError::Capacity.into()),
-                    observe,
-                )?;
-                return Ok(true);
+                result = self
+                    .close(
+                        client,
+                        CloseCause::Fault(ProtocolError::Capacity.into()),
+                        observe,
+                    )
+                    .map(|_| ());
+                if result.is_ok() {
+                    return Ok(true);
+                }
+            } else {
+                result = Err(ProtocolError::Capacity.into());
             }
-            return Err(ProtocolError::Capacity.into());
         }
-        let work = self.jobs[index]
-            .take()
-            .ok_or(ProtocolError::StaleGeneration)?;
+        let work = self.jobs.finish()?;
+        if let Some(client) = work.effect.client() {
+            self.peers.schedule_client(client);
+        }
         if failure == Some(ProtocolError::OutcomeUnknown) {
             self.report.storage_unknown = self.report.storage_unknown.saturating_add(1);
             self.shutdown = Some(ShutdownMode::Immediate);
@@ -753,8 +642,8 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
             failure,
         });
         match result {
-            Err(ProtocolError::OutcomeUnknown) if stopping => Ok(true),
-            Err(e) => Err(e.into()),
+            Err(Error::Protocol(ProtocolError::OutcomeUnknown)) if stopping => Ok(true),
+            Err(e) => Err(e),
             Ok(()) => {
                 if failure == Some(ProtocolError::OutcomeUnknown) && !stopping {
                     Err(ProtocolError::OutcomeUnknown.into())
@@ -770,14 +659,8 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         observe: &mut impl FnMut(Event<'id>),
         stopping: bool,
     ) -> Poll<Result<Progress, Error>> {
-        for n in 0..self.jobs.len() {
-            let i = (self.job_cursor + n) % self.jobs.len();
-            if self.jobs[i].as_ref().is_some_and(|w| w.ready.is_some())
-                && self.apply_work(i, observe, stopping)?
-            {
-                self.job_cursor = (i + 1) % self.jobs.len();
-                return Poll::Ready(Ok(Progress::Activity));
-            }
+        if self.apply_work(observe, stopping)? {
+            return Poll::Ready(Ok(Progress::Activity));
         }
         if self.worker_ended {
             return Poll::Pending;
@@ -785,35 +668,32 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         match self.worker.poll(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(e)) => {
-                if stopping {
+                if stopping || e == ProtocolError::OutcomeUnknown {
                     self.worker_ended = true;
-                    self.report.storage_unknown = self
-                        .report
-                        .storage_unknown
-                        .saturating_add(self.jobs.iter().flatten().count() as u64);
-                    self.jobs.iter_mut().for_each(|j| *j = None);
+                    self.retire_unreturned();
                 }
                 Poll::Ready(Err(e.into()))
             }
             Poll::Ready(Ok(None)) => {
                 self.worker_ended = true;
-                Poll::Ready(Ok(Progress::Activity))
+                if self.retire_unreturned() {
+                    Poll::Ready(Err(ProtocolError::OutcomeUnknown.into()))
+                } else {
+                    Poll::Ready(Ok(Progress::Activity))
+                }
             }
             Poll::Ready(Ok(Some(completion))) => {
-                let i = self
-                    .jobs
-                    .iter()
-                    .position(|w| w.as_ref().is_some_and(|w| &w.job == completion.job()))
-                    .ok_or(ProtocolError::StaleGeneration)?;
+                self.jobs.receive(completion)?;
                 self.report.storage_received = self.report.storage_received.saturating_add(1);
-                self.jobs[i]
-                    .as_mut()
-                    .ok_or(ProtocolError::StaleGeneration)?
-                    .ready = Some(completion);
-                self.apply_work(i, observe, stopping)?;
+                self.apply_work(observe, stopping)?;
                 Poll::Ready(Ok(Progress::Activity))
             }
         }
+    }
+    fn retire_unreturned(&mut self) -> bool {
+        let pending = self.jobs.retire_all() as u64;
+        self.report.storage_unknown = self.report.storage_unknown.saturating_add(pending);
+        pending != 0
     }
     /// Stop every local source independently, drain original admitted disk jobs,
     /// then join that original explicit worker. No clock or new task is needed.
@@ -821,14 +701,6 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         let mut failure = self.close_all(&mut observe).err();
         while !self.worker_ended {
             if let Err(e) = poll_fn(|cx| self.poll_worker(cx, &mut observe, true)).await
-                && failure.is_none()
-            {
-                failure = Some(e)
-            }
-        }
-        for n in 0..self.jobs.len() {
-            if self.jobs[n].is_some()
-                && let Err(e) = self.apply_work(n, &mut observe, true)
                 && failure.is_none()
             {
                 failure = Some(e)
@@ -855,8 +727,7 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         listeners: &[Listener<'_>],
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        if self.shutdown.is_some() || !self.accept.ready() || self.peers.iter().all(Option::is_some)
-        {
+        if self.shutdown.is_some() || !self.accept.ready() || self.peers.is_full() {
             return Poll::Pending;
         }
         for n in 0..listeners.len() {
@@ -891,7 +762,7 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        if self.shutdown.is_some() && self.peers.iter().all(Option::is_none) {
+        if self.shutdown.is_some() && self.peers.is_empty() {
             return Poll::Ready(Ok(Progress::Stopped));
         }
         if let Some((client, reason)) = self.core.fault() {
@@ -923,48 +794,21 @@ impl<'id, 'slots, 'bytes, 'worker> Server<'id, 'slots, 'bytes, 'worker> {
                         Poll::Pending
                     }
                 }
-                1 => {
-                    let mut result = Poll::Pending;
-                    for n in 0..self.peers.len() {
-                        let i = (self.cursor + n) % self.peers.len();
-                        if self.peers[i].is_none() {
-                            continue;
-                        }
-                        let p = self.peer(cx, i, observe);
-                        if p.is_ready() {
-                            self.cursor = (i + 1) % self.peers.len();
-                            result = p;
-                            break;
-                        }
-                    }
-                    result
-                }
+                1 => self.poll_peers(cx, observe),
                 2 => self.accept(cx, listeners, observe),
                 3 if self.shutdown != Some(ShutdownMode::Immediate)
                     && Instant::now() >= self.next_maintenance =>
                 {
-                    if !self.worker.available()
-                        || self
-                            .jobs
-                            .iter()
-                            .flatten()
-                            .any(|j| matches!(j.effect, Effect::Expire))
-                    {
+                    if !self.worker.available() || !self.jobs.available(None) {
                         Poll::Pending
                     } else {
-                        let Some(slot) = self.jobs.iter().position(Option::is_none) else {
-                            return Poll::Pending;
-                        };
                         let sample = self.clock.sample()?;
                         self.revision = sample.revision;
-                        let job = self
-                            .worker
-                            .submit(Command::Expire(sample.now.as_micros()))?;
-                        self.jobs[slot] = Some(Work {
-                            job,
-                            effect: Effect::Expire,
-                            ready: None,
-                        });
+                        self.jobs.submit(
+                            self.worker,
+                            Command::Expire(sample.now.as_micros()),
+                            Effect::Expire,
+                        )?;
                         self.report.storage_submitted =
                             self.report.storage_submitted.saturating_add(1);
                         self.next_maintenance = Instant::now()

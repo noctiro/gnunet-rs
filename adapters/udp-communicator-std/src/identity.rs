@@ -1,6 +1,9 @@
 //! Exact current verified PILS observation bound to a UDP key owner.
 //! Public cached observations alone never authorize a fresh private-key borrow.
-use gnunet_pils::client::{ByteStorage, Client, Identity as Observation, LocalKeyStatus};
+use gnunet_pils::{
+    EncodedStorage,
+    client::{ByteStorage, Client, Identity as Observation, LocalKeyStatus},
+};
 use gnunet_types::Error;
 use gnunet_udp_communicator_core::{Identity, PeerId};
 use gnunet_wire::official::AbsoluteTime;
@@ -34,7 +37,7 @@ impl<'a> IdentityEpoch<'a> {
         const O: usize,
         const F: usize,
         const H: usize,
-        R: ByteStorage,
+        R: EncodedStorage,
         A: ByteStorage,
     >(
         source: &Client<'a, O, F, H, R, A>,
@@ -116,7 +119,7 @@ impl<'a> IdentityEpoch<'a> {
         const O: usize,
         const F: usize,
         const H: usize,
-        R: ByteStorage,
+        R: EncodedStorage,
         A: ByteStorage,
     >(
         &mut self,
@@ -154,7 +157,7 @@ impl<'a> IdentityEpoch<'a> {
         const O: usize,
         const F: usize,
         const H: usize,
-        R: ByteStorage,
+        R: EncodedStorage,
         A: ByteStorage,
     >(
         &'borrow self,

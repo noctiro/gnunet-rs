@@ -9,8 +9,8 @@ use crate::{
     DnsPolicy, Error, Failure, Lookup, Origin, Policy, RecordType, ZoneKey, names, validate_name,
 };
 use core::{net::IpAddr, ptr};
-use gnunet_gnscrypto::{Block, Label};
-use gnunet_gnsrecord::{RecordData, RecordSet, ZoneKeyType};
+use gnunet_gnscrypto::{Authority as BlockAuthority, Block, Label, LabelArray};
+use gnunet_gnsrecord::{RecordData, RecordSet};
 use zeroize::Zeroize;
 
 /// Largest explicit starting name in the pinned GNS IPC profile.
@@ -109,19 +109,11 @@ pub enum EffectKind<'view> {
     },
     /// Read one original local NAMECACHE key.
     Cache {
-        /// Exact current zone.
-        zone: ZoneKey,
-        /// Normalized label.
-        label: &'view str,
         /// Original derived query hash.
         key: [u8; 64],
     },
     /// Stream original encrypted candidate blocks through DHT.
     Remote {
-        /// Exact current zone.
-        zone: ZoneKey,
-        /// Normalized label.
-        label: &'view str,
         /// Original derived query hash.
         key: [u8; 64],
     },
@@ -257,8 +249,7 @@ impl Name {
 }
 
 struct Authority {
-    zone: ZoneKey,
-    label: Name,
+    binding: BlockAuthority<LabelArray<MAX_NAME_BYTES>>,
     remaining: Name,
     initial: bool,
 }
@@ -270,27 +261,21 @@ impl Authority {
             return Err(Error::TooLarge);
         }
         let (remaining, label) = names::split_authority(name);
-        let mut canonical = Name::EMPTY;
         let mut scalars = ['\0'; MAX_NAME_BYTES * 4];
-        canonical.len = Label::normalize(label, &mut scalars, &mut canonical.bytes)?
-            .as_str()
-            .len();
+        let label = LabelArray::normalize(label, &mut scalars)?;
         Ok(Self {
-            zone,
-            label: canonical,
+            binding: BlockAuthority::new(zone, label),
             remaining: Name::new(remaining)?,
             initial,
         })
     }
 
-    fn with_label<T>(&self, call: impl FnOnce(Label<'_>) -> Result<T, Error>) -> Result<T, Error> {
-        let mut scalars = ['\0'; MAX_NAME_BYTES * 4];
-        let mut bytes = [0; MAX_NAME_BYTES];
-        call(Label::normalize(
-            self.label.as_str()?,
-            &mut scalars,
-            &mut bytes,
-        )?)
+    const fn zone(&self) -> ZoneKey {
+        self.binding.zone()
+    }
+
+    fn label(&self) -> Result<Label<'_>, Error> {
+        self.binding.label()
     }
 }
 
@@ -453,19 +438,12 @@ impl<'scope, const Q: usize, const B: usize, const C: usize, const A: usize>
         else {
             return Ok(None);
         };
-        let zone = entry.authority.zone;
         let kind = match dependency {
-            Dependency::Revocation => EffectKind::Revocation { zone },
-            Dependency::Cache(key) => EffectKind::Cache {
-                zone,
-                label: entry.authority.label.as_str()?,
-                key,
+            Dependency::Revocation => EffectKind::Revocation {
+                zone: entry.authority.zone(),
             },
-            Dependency::Remote(key) => EffectKind::Remote {
-                zone,
-                label: entry.authority.label.as_str()?,
-                key,
-            },
+            Dependency::Cache(key) => EffectKind::Cache { key },
+            Dependency::Remote(key) => EffectKind::Remote { key },
             Dependency::Dns(dns_attempt) => self.dns_effect(entry, dns_attempt)?,
         };
         Ok(Some(Effect {
@@ -515,9 +493,8 @@ impl<'scope, const Q: usize, const B: usize, const C: usize, const A: usize>
         if revoked {
             return self.authority_failure(index, Failure::Revoked);
         }
-        let frame = &self.entry(index)?.authority;
-        let key = match frame.with_label(|label| gnunet_gnscrypto::query(frame.zone, label)) {
-            Ok(key) => key,
+        let key = match self.entry_mut(index)?.authority.binding.prepare() {
+            Ok(authority) => authority.query(),
             Err(error) => return self.finish(index, Err(Failure::Fault(error))),
         };
         self.issue(index, Dependency::Cache(key))
@@ -729,18 +706,9 @@ impl<'scope, const Q: usize, const B: usize, const C: usize, const A: usize>
         let entry = self.entry(index)?;
         let block = Block::decode(input)?;
         let frame = &entry.authority;
-        let checked = frame.with_label(|label| block.verify_for(frame.zone, label))?;
+        let checked = frame.binding.prepared()?.verify(block)?;
         let valid_through = checked.block().expiration()?;
-        let tag = if block.kind() == ZoneKeyType::Edkey {
-            16
-        } else {
-            0
-        };
-        let width = block
-            .ciphertext()
-            .len()
-            .checked_sub(tag)
-            .ok_or(Error::Truncated)?;
+        let width = checked.plaintext_len();
         let plaintext = plaintext.get_mut(..width).ok_or(Error::Capacity)?;
         let result = checked.open_at(now, plaintext).and_then(|records| {
             records::process(
@@ -877,7 +845,7 @@ impl<'scope, const Q: usize, const B: usize, const C: usize, const A: usize>
     ) -> Result<(), Error> {
         let entry = self.entry(index)?;
         let parent_slot = entry.bridge;
-        let source_zone = entry.authority.zone;
+        let source_zone = entry.authority.zone();
         let parent_until = match parent_slot {
             Some(slot) => self.bridge_at(slot)?.active_until(),
             None => u64::MAX,

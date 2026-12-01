@@ -1,22 +1,31 @@
 //! Explicit Rust-owned committed history store and one bounded storage worker.
-//! Startup recovery alone owns Loaded; arbitrary network bytes have no constructor
-//! for this production CommittedArchive provider. No fsync runs in socket polling.
-use crate::core::{self, CommittedArchive, archive::Recovered};
+//! Startup recovery streams the original before the history worker starts.
+use crate::core::{
+    self, Hash,
+    archive::{
+        CommittedGraphPage, CommittedRoomHistory, DetachedDeletion, GraphOriginal,
+        GraphPageIdentity,
+    },
+};
 use gnunet_snapshot_host::{
     Namespace,
-    backend::{self, Loaded, Store},
+    backend::{self, DirectorySync},
     worker::{Completion, Job, Stopped, Worker},
 };
 use gnunet_types::Error as Fault;
 use std::{
     fmt,
+    num::NonZeroU64,
+    ops::ControlFlow,
     path::Path,
     sync::Arc,
     task::{Context, Poll},
     time::Duration,
 };
 use tokio::time::Instant;
-use zeroize::Zeroizing;
+mod cut;
+mod pages;
+mod recovery;
 /// Exact storage, source and codec failures; bodies are never printable.
 #[derive(Debug)]
 pub enum Error {
@@ -63,6 +72,12 @@ impl From<core::Error> for Error {
         Self::Core(e)
     }
 }
+
+impl From<backend::Failure> for Error {
+    fn from(e: backend::Failure) -> Self {
+        Self::Store(Arc::new(e))
+    }
+}
 /// Explicit maximum one retained image, microbatch interval and finite event cut.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -82,39 +97,12 @@ impl Default for Limits {
         }
     }
 }
-struct OwnedCommitted {
-    generation: u64,
-    body: Zeroizing<Vec<u8>>,
-}
-impl OwnedCommitted {
-    fn from_loaded(loaded: Loaded) -> Result<Self, Error> {
-        if loaded.namespace() != Namespace::Messenger || loaded.generation() == 0 {
-            return Err(Fault::Authentication.into());
-        }
-        let generation = loaded.generation();
-        Ok(Self {
-            generation,
-            body: loaded.into_body(),
-        })
-    }
-}
-impl CommittedArchive for OwnedCommitted {
-    fn generation(&self) -> u64 {
-        self.generation
-    }
-    fn expose_committed(&self) -> &[u8] {
-        &self.body
-    }
-}
 struct Pending {
     job: Job,
-    cut: u64,
+    generation: NonZeroU64,
+    revision: u64,
     peer: Option<[u8; 32]>,
-}
-struct Prepared {
-    cut: u64,
-    peer: Option<[u8; 32]>,
-    body: Zeroizing<Vec<u8>>,
+    edit: Option<cut::Edit>,
 }
 /// Original local observations. Queued is not a durable/publication receipt.
 #[derive(Clone, Copy, Debug)]
@@ -123,7 +111,7 @@ pub enum Progress {
     Queued {
         /// Attempted next generation, not success.
         generation: u64,
-        /// Original immutable image byte count.
+        /// Working checkpoint bytes, excluding the storage envelope.
         bytes: usize,
     },
     /// Actual private committed worker receipt, including real file/directory sync.
@@ -132,6 +120,26 @@ pub enum Progress {
         generation: u64,
     },
 }
+
+pub(crate) enum RoomTurn {
+    Idle,
+    Progress,
+    Blocked(core::Error),
+}
+
+impl RoomTurn {
+    pub(crate) fn from_core(result: Result<usize, core::Error>) -> Result<Self, core::Error> {
+        match result {
+            Ok(0) => Ok(Self::Idle),
+            Ok(_) => Ok(Self::Progress),
+            Err(error @ core::Error::Protocol(Fault::Capacity | Fault::WouldBlock)) => {
+                Ok(Self::Blocked(error))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 /// Source-free Core tied to the exact original owned History store. Private
 /// construction prevents accidentally pairing another store/image generation.
 pub struct Restored<'id> {
@@ -157,9 +165,14 @@ pub struct History {
     revision: u64,
     committed: u64,
     pending: Option<Pending>,
-    prepared: Option<Prepared>,
+    deletion: Option<DetachedDeletion>,
     due: Option<Instant>,
     historical_peer: Option<[u8; 32]>,
+    pages: pages::Pages,
+    core_limits: core::Limits,
+    session_blockers: Vec<bool>,
+    directory_sync: DirectorySync,
+    detachment_wait: Option<cut::Wait>,
     failed: bool,
 }
 impl History {
@@ -182,42 +195,20 @@ impl History {
         {
             return Err(Fault::InvalidInput.into());
         }
-        let (store, loaded) = Store::open(
-            Namespace::Messenger,
-            directory,
-            backend::Limits {
-                body_bytes: limits.image_bytes,
-            },
-        )
-        .map_err(|e| Error::Store(Arc::new(e)))?;
-        if loaded.namespace() != Namespace::Messenger {
-            return Err(Fault::Authentication.into());
-        }
-        let generation = loaded.generation();
-        let (core, historical_peer) = if generation == 0 {
-            if !loaded.created_directory() {
-                return Err(Fault::OutcomeUnknown.into());
-            }
-            drop(loaded);
-            (
-                core::Core::new(instance, core::Mode::Service, core_limits, profile)?,
-                None,
-            )
-        } else {
-            let source = OwnedCommitted::from_loaded(loaded)?;
-            let recovered: Recovered<'id> = core::Core::recover_archive(
-                instance,
-                &source,
-                core_limits,
-                profile,
-                limits.image_bytes,
-            )?;
-            let (core, actual, peer) = recovered.into_parts();
-            if actual != generation {
-                return Err(Fault::StaleGeneration.into());
-            }
-            (core, peer)
-        };
+        let recovery::Opened {
+            store,
+            core,
+            historical_peer,
+            pages,
+            directory_sync,
+        } = recovery::open(
+            instance,
+            directory.as_ref(),
+            core_limits,
+            profile,
+            limits.image_bytes,
+        )?;
+        let generation = store.generation();
         let worker = Worker::start(store).map_err(Error::Io)?;
         let dirty = u64::from(generation == 0);
         let due = (dirty != 0).then(Instant::now);
@@ -231,9 +222,14 @@ impl History {
                 revision: dirty,
                 committed: 0,
                 pending: None,
-                prepared: None,
+                deletion: None,
                 due,
                 historical_peer,
+                pages,
+                core_limits,
+                session_blockers: Vec::new(),
+                directory_sync,
+                detachment_wait: None,
                 failed: false,
             },
             Restored { core, domain },
@@ -244,6 +240,131 @@ impl History {
             return Err(Fault::StaleGeneration.into());
         }
         Ok(())
+    }
+
+    pub(crate) const fn workspace_limit(&self) -> usize {
+        self.core_limits.messages_per_room.saturating_add(
+            recovery::OBJECT_LIMITS.count as usize
+                * core::archive::maximum_graph_page_rows(recovery::OBJECT_LIMITS.bytes as usize),
+        )
+    }
+
+    pub(crate) const fn room_limit(&self) -> usize {
+        self.core_limits.rooms
+    }
+
+    pub(crate) fn room(&self, key: &Hash) -> Option<CommittedRoomHistory<'_, '_>> {
+        self.pages.room(key)
+    }
+
+    pub(crate) fn cached_page(
+        &self,
+        page: GraphPageIdentity,
+    ) -> Option<CommittedGraphPage<'_, '_>> {
+        self.pages.cached(page)
+    }
+
+    pub(crate) fn original_view(
+        &self,
+        location: GraphOriginal,
+    ) -> Result<Option<CommittedRoomHistory<'_, '_>>, Error> {
+        let page = location.page();
+        self.room(page.room())
+            .zip(self.cached_page(page))
+            .map(|(history, bytes)| history.with_indexed_page(location, bytes))
+            .transpose()
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn advance_room<'id>(
+        &mut self,
+        core: &mut core::Core<'id>,
+        room: core::Room<'id>,
+        now: u64,
+    ) -> Result<RoomTurn, Error> {
+        if !self.can_advance(core) {
+            return Ok(RoomTurn::Idle);
+        }
+        let Some(view) = self.pages.room(core.room_key(room)?) else {
+            return Ok(RoomTurn::from_core(core.advance(room, now))?);
+        };
+        if self.deletion.is_some() {
+            // Finish the working graph while the first edit waits for its
+            // page. A second DELETE stays queued until that root is selected.
+            return Ok(RoomTurn::from_core(
+                core.advance_with_committed_history(room, now, view),
+            )?);
+        }
+        let mut deletion = None;
+        let result = core.advance_with_detached_deletion(room, now, view, &mut deletion);
+        if let Some(deletion) = deletion {
+            if let Err(error) = result {
+                self.failed = true;
+                return Err(error.into());
+            }
+            self.queue_deletion(deletion)?;
+            return Ok(RoomTurn::Progress);
+        }
+        Ok(RoomTurn::from_core(result)?)
+    }
+
+    fn queue_deletion(&mut self, deletion: DetachedDeletion) -> Result<(), Error> {
+        self.changed()?;
+        self.deletion = Some(deletion);
+        self.due = Some(Instant::now());
+        Ok(())
+    }
+
+    pub(crate) fn can_advance(&self, core: &core::Core<'_>) -> bool {
+        // A recovered Core can only checkpoint nonempty history after the host
+        // applies a real local peer. The applied peer remains available for
+        // the final cut after the signing connection closes.
+        !self.failed && !self.frozen() && core.has_configured_local_peer()
+    }
+
+    pub(crate) fn expire_deletion(&mut self, core: &core::Core<'_>, now: u64) -> Result<(), Error> {
+        if self.deletion_deadline(core).is_some_and(|at| at <= now)
+            && let Some(deletion) = self.pages.expire(now)?
+        {
+            self.queue_deletion(deletion)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn deletion_deadline(&self, core: &core::Core<'_>) -> Option<u64> {
+        if !self.can_advance(core) || self.deletion.is_some() {
+            return None;
+        }
+        self.pages.expires()
+    }
+
+    pub(crate) const fn awaiting_deletion(&self) -> bool {
+        self.deletion.is_some()
+    }
+
+    pub(crate) fn request_page(&mut self, page: GraphPageIdentity) -> Result<bool, Error> {
+        if !self.failed
+            && self.deletion.is_none()
+            && !matches!(self.detachment_wait, Some(cut::Wait::Page))
+            && !self.write_due()
+        {
+            return self.pages.request(&mut self.worker, page);
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        let result = self.pages.poll_read(&mut self.worker, cx, self.core_limits);
+        if matches!(&result, Poll::Ready(Err(_))) {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn write_due(&self) -> bool {
+        self.deletion.is_some()
+            || self.revision - self.committed >= self.limits.batch_events
+            || self.deadline().is_some_and(|until| Instant::now() >= until)
     }
     /// Current known actual durable generation, never an attempted-write counter.
     #[must_use]
@@ -261,13 +382,13 @@ impl History {
         !self.failed
             && self.revision == self.committed
             && self.pending.is_none()
-            && self.prepared.is_none()
+            && self.deletion.is_none()
     }
-    /// A worker/prepared immutable image freezes persisted Core mutations until its
+    /// An admitted immutable image freezes persisted Core mutations until its
     /// exact receipt; physical socket writes/close and owned PILS results can drain.
     #[must_use]
     pub fn frozen(&self) -> bool {
-        self.pending.is_some() || self.prepared.is_some()
+        self.pending.is_some()
     }
     /// Record a real local business transition. This grants no durable acceptance.
     pub fn changed(&mut self) -> Result<(), Error> {
@@ -295,30 +416,27 @@ impl History {
     /// because this instant elapsed or because a waiting future was canceled.
     #[must_use]
     pub fn deadline(&self) -> Option<Instant> {
-        if self.pending.is_none()
-            && self.prepared.is_none()
-            && !self.failed
-            && self.revision != self.committed
-        {
+        if !self.frozen() && !self.failed && self.revision != self.committed {
             self.due
         } else {
             None
         }
     }
-    /// Poll only actual worker completions and explicitly bounded serialization.
+    /// Poll actual worker completions and prepare the next bounded checkpoint.
     /// Caller prevents persisted Core mutations while frozen() is true.
-    pub fn poll(
+    pub(crate) fn poll<'id>(
         &mut self,
         cx: &mut Context<'_>,
-        core: &core::Core<'_>,
+        core: &mut core::Core<'id>,
         force: bool,
+        mut pinned: impl FnMut(core::Room<'id>, &Hash, Option<core::RetainedId<'id>>) -> bool,
     ) -> Poll<Result<Progress, Error>> {
         if self.failed {
             return Poll::Ready(Err(Fault::OutcomeUnknown.into()));
         }
         match self.worker.poll(cx) {
             Poll::Ready(Ok(Some(completion))) => {
-                return Poll::Ready(self.completion(completion));
+                return Poll::Ready(self.completion(completion, Some(core)));
             }
             Poll::Ready(Ok(None)) => {
                 self.failed = true;
@@ -330,89 +448,164 @@ impl History {
             }
             Poll::Pending => {}
         }
-        if self.pending.is_some() || self.revision == self.committed {
+        if self.pending.is_some() {
             return Poll::Pending;
         }
-        if !force
-            && self.revision - self.committed < self.limits.batch_events
-            && self.due.is_some_and(|u| Instant::now() < u)
+        let maintenance = self.revision == self.committed;
+        if (maintenance && !self.detachment_unblocked(core, &mut pinned)?)
+            || (!maintenance && !force && !self.write_due())
         {
             return Poll::Pending;
         }
-        if self.prepared.is_none() {
-            let image = match core.prepare_archive(self.limits.image_bytes) {
-                Ok(image) => image,
-                Err(core::Error::Protocol(Fault::WouldBlock)) if !force => return Poll::Pending,
-                Err(core::Error::Protocol(Fault::WouldBlock)) => {
-                    return Poll::Ready(Err(Fault::WouldBlock.into()));
-                }
-                Err(e) => return Poll::Ready(Err(e.into())),
-            };
-            self.prepared = Some(Prepared {
-                cut: self.revision,
-                peer: image.historical_peer(),
-                body: image.into_body(),
-            });
+        if !self.worker.available() {
+            std::task::ready!(self.poll_read(cx))?;
         }
-        let Prepared { cut, peer, body } = self.prepared.take().ok_or(Fault::NotReady)?;
-        let bytes = body.len();
-        match self.worker.submit(self.generation, body) {
-            Ok(job) => {
-                self.pending = Some(Pending { job, cut, peer });
-                Poll::Ready(Ok(Progress::Queued {
-                    generation: self.generation.checked_add(1).ok_or(Fault::Overflow)?,
-                    bytes,
-                }))
-            }
-            Err((Fault::WouldBlock, body)) => {
-                self.prepared = Some(Prepared { cut, peer, body });
-                Poll::Pending
-            }
-            Err((e, _)) => {
-                self.failed = true;
-                Poll::Ready(Err(e.into()))
-            }
+        if let Some(page) = self.deletion.as_ref().map(DetachedDeletion::page)
+            && self.pages.cached(page).is_none()
+        {
+            self.pages.request(&mut self.worker, page)?;
+            std::task::ready!(self.poll_read(cx))?;
         }
+        let prepared = if maintenance {
+            self.prepare_detachment(core, &mut pinned)
+        } else {
+            self.prepare_cut(core, &mut pinned)
+        };
+        let cut = match prepared {
+            Ok(ControlFlow::Continue(Some(cut))) => cut,
+            Ok(ControlFlow::Continue(None)) => return Poll::Pending,
+            Ok(ControlFlow::Break(page)) => {
+                self.pages.request(&mut self.worker, page)?;
+                std::task::ready!(self.poll_read(cx))?;
+                // The read can finish before its first poll. Schedule the
+                // same preparation again from the verified selected page.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Err(Error::Core(core::Error::Protocol(Fault::WouldBlock))) if !force => {
+                return Poll::Pending;
+            }
+            Err(e) => return Poll::Ready(Err(e)),
+        };
+        let result = self.submit_cut(cut, maintenance);
+        if result.is_err() {
+            self.pages.discard_staged_page();
+        }
+        Poll::Ready(result)
     }
-    fn completion(&mut self, completion: Completion) -> Result<Progress, Error> {
+
+    fn submit_cut(
+        &mut self,
+        cut::Cut {
+            storage,
+            peer,
+            edit,
+        }: cut::Cut,
+        maintenance: bool,
+    ) -> Result<Progress, Error> {
+        let generation = self.next_generation()?;
+        if maintenance {
+            // Only admission of an actual maintenance cut creates a revision.
+            self.changed()?;
+        }
+        let bytes = storage.body().len();
+        let job = match self.worker.submit_cut(self.generation, storage) {
+            Ok(job) => job,
+            Err((error, _)) => {
+                self.failed = true;
+                return Err(error.into());
+            }
+        };
+        self.deletion = None;
+        self.pending = Some(Pending {
+            job,
+            generation,
+            revision: self.revision,
+            peer,
+            edit,
+        });
+        Ok(Progress::Queued {
+            generation: generation.get(),
+            bytes,
+        })
+    }
+    fn next_generation(&self) -> Result<NonZeroU64, Fault> {
+        self.generation
+            .checked_add(1)
+            .and_then(NonZeroU64::new)
+            .ok_or(Fault::Overflow)
+    }
+
+    fn completion(
+        &mut self,
+        completion: Completion,
+        core: Option<&mut core::Core<'_>>,
+    ) -> Result<Progress, Error> {
+        let result = self.settle_cut(completion, core);
+        if result.is_err() {
+            self.pages.discard_staged_page();
+            self.failed = true;
+        }
+        result
+    }
+
+    fn settle_cut(
+        &mut self,
+        completion: Completion,
+        core: Option<&mut core::Core<'_>>,
+    ) -> Result<Progress, Error> {
+        let selected = completion.selected_object().cloned();
         let (job, result) = completion.into_parts();
         let pending = self.pending.take().ok_or(Fault::StaleGeneration)?;
-        if job != pending.job || job.namespace() != Namespace::Messenger {
-            self.failed = true;
+        if job != pending.job
+            || job.namespace() != Namespace::Messenger
+            || pending.generation != self.next_generation()?
+            || !(self.committed < pending.revision && pending.revision <= self.revision)
+        {
             return Err(Fault::StaleGeneration.into());
         }
-        match result {
-            Ok(receipt) => {
-                let expected = self.generation.checked_add(1).ok_or(Fault::Overflow)?;
-                if receipt.namespace() != Namespace::Messenger || receipt.generation() != expected {
-                    self.failed = true;
-                    return Err(Fault::StaleGeneration.into());
+        let receipt = result.map_err(Error::Store)?;
+        let generation = pending.generation.get();
+        if receipt.namespace() != Namespace::Messenger
+            || receipt.generation() != generation
+            || pending.edit.is_some() && receipt.directory_sync() != DirectorySync::Synchronized
+        {
+            return Err(Fault::StaleGeneration.into());
+        }
+        let (page, release) = pending
+            .edit
+            .map_or((None, None), |edit| (Some(edit.page), edit.release));
+        self.pages
+            .settle(pending.generation, pending.peer, page, selected)?;
+        if let Some(release) = release {
+            match core {
+                Some(core) => {
+                    release.settle(core)?;
+                    self.detachment_wait = Some(cut::Wait::More);
                 }
-                self.generation = expected;
-                self.committed = pending.cut;
-                self.historical_peer = pending.peer;
-                if self.committed == self.revision {
-                    self.due = None;
-                }
-                Ok(Progress::Committed {
-                    generation: expected,
-                })
-            }
-            Err(error) => {
-                self.failed = true;
-                Err(Error::Store(error))
+                // A caller stopping without Core must recover the selected
+                // root before it can reuse the room.
+                None => self.failed = true,
             }
         }
+        self.directory_sync = self.directory_sync.combine(receipt.directory_sync());
+        self.generation = generation;
+        self.committed = pending.revision;
+        self.historical_peer = pending.peer;
+        if self.committed == self.revision {
+            self.due = None;
+        }
+        Ok(Progress::Committed { generation })
     }
     /// Flush the exact final accepted image after real MQ stop, using no logical
     /// clock. The caller retains Core; an actual fsync can take unbounded OS time.
     pub async fn flush(
         &mut self,
-        core: &core::Core<'_>,
+        core: &mut core::Core<'_>,
         observe: &mut impl FnMut(Progress),
     ) -> Result<(), Error> {
         while !self.ready() {
-            let p = std::future::poll_fn(|cx| self.poll(cx, core, true)).await?;
+            let p = std::future::poll_fn(|cx| self.poll(cx, core, true, |_, _, _| false)).await?;
             observe(p)
         }
         Ok(())
@@ -420,6 +613,13 @@ impl History {
     /// Stop admission and join the actual original worker. This is independent of
     /// finite MQ shutdown grace and never claims an interrupted fsync was canceled.
     pub async fn shutdown(&mut self) -> Result<Stopped, Error> {
+        self.shutdown_with_core(None).await
+    }
+
+    pub(crate) async fn shutdown_with_core(
+        &mut self,
+        core: Option<&mut core::Core<'_>>,
+    ) -> Result<Stopped, Error> {
         // One admitted job and one completion by construction. Preserve that
         // original receipt even when final Core preparation previously failed.
         let mut completion = None;
@@ -435,8 +635,9 @@ impl History {
             })
             .await;
         let applied = completion
-            .map(|original| self.completion(original))
+            .map(|original| self.completion(original, core))
             .transpose();
+        self.pages.discard_staged_page();
         let stopped = match (stopped, applied) {
             (Err(worker), Err(completion)) => {
                 self.failed = true;
@@ -472,96 +673,4 @@ impl History {
 }
 
 #[cfg(test)]
-mod identity_tests {
-    use super::*;
-    use crate::test_support::Directory;
-    use gnunet_crypto::EddsaPrivateKey;
-
-    // Actual owned storage/worker receipts. There is no simulated network or
-    // claim that these test-owned keys establish a live PILS source.
-    #[test]
-    #[expect(
-        clippy::panic_in_result_fn,
-        reason = "Compare committed identity cuts and historical-only restoration using the actual worker"
-    )]
-    fn identity_cuts_reopen_as_history_and_fresh_authority_requires_a_new_commit()
-    -> Result<(), Box<dyn std::error::Error>> {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let directory = Directory::new()?;
-                let path = directory.0.join("history");
-                let peers = [31, 32, 33].map(|seed| {
-                    *EddsaPrivateKey::from_seed([seed; 32])
-                        .public_key()
-                        .as_bytes()
-                });
-                let profile = core::wire::profile::Profile::NATIVE_255;
-                let mut instance = core::Instance::new();
-                let (mut history, restored) = History::open(
-                    &mut instance,
-                    &path,
-                    core::Limits::default(),
-                    profile,
-                    Limits::default(),
-                )?;
-                let mut state = restored.into_core();
-                let result = async {
-                    state.configure_local_peer(peers[0])?;
-                    history.identity_changed()?;
-                    assert!(!history.ready());
-                    history.flush(&state, &mut |_| {}).await?;
-                    assert_eq!(history.historical_peer(), Some(peers[0]));
-                    assert!(state.rotate_local_peer(peers[1])?);
-                    history.identity_changed()?;
-                    assert!(!history.ready());
-                    assert_eq!(history.historical_peer(), Some(peers[0]));
-                    history.flush(&state, &mut |_| {}).await?;
-                    assert_eq!(history.historical_peer(), Some(peers[1]));
-                    Ok::<_, Error>(())
-                }
-                .await;
-                let stopped = history.shutdown().await;
-                result?;
-                stopped?;
-                drop(history);
-                drop(state);
-
-                let mut fresh = core::Instance::new();
-                let (mut history, restored) = History::open(
-                    &mut fresh,
-                    &path,
-                    core::Limits::default(),
-                    profile,
-                    Limits::default(),
-                )?;
-                let mut state = restored.into_core();
-                let result = async {
-                    assert!(history.ready());
-                    assert_eq!(history.historical_peer(), Some(peers[1]));
-                    assert!(state.is_own_signer(&peers[0]) && state.is_own_signer(&peers[1]));
-                    assert!(matches!(
-                        state.prepare_archive(65535),
-                        Err(core::Error::Protocol(Fault::NotReady))
-                    ));
-                    // A newly authorized current source can adopt owned historical
-                    // data without claiming a common master with its past authors.
-                    state.configure_local_peer(peers[2])?;
-                    history.identity_changed()?;
-                    assert!(!history.ready());
-                    assert_eq!(history.historical_peer(), Some(peers[1]));
-                    history.flush(&state, &mut |_| {}).await?;
-                    assert!(history.ready());
-                    assert_eq!(history.historical_peer(), Some(peers[2]));
-                    assert!(state.is_own_signer(&peers[0]) && state.is_own_signer(&peers[1]));
-                    Ok::<_, Error>(())
-                }
-                .await;
-                let stopped = history.shutdown().await;
-                result?;
-                stopped?;
-                Ok(())
-            })
-    }
-}
+mod tests;

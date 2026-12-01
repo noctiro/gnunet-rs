@@ -6,6 +6,10 @@
 use gnunet_namestore::*;
 use gnunet_types::Error;
 use gnunet_wire::official::namestore::{CString, RecordSets, Records, StoreSet, encode_sets};
+
+#[path = "inventory/cursors.rs"]
+mod cursors;
+
 fn critical(_: RecordType) -> bool {
     false
 }
@@ -24,9 +28,34 @@ fn limits() -> Limits {
 #[cfg(target_has_atomic = "ptr")]
 fn owned_records_stay_send_sync<T: Send + Sync>() {}
 fn mock() -> Result<SecretKey, Error> {
-    let mut bytes = [0x42; 36];
+    mock_with(0x42)
+}
+fn mock_with(value: u8) -> Result<SecretKey, Error> {
+    let mut bytes = [value; 36];
     bytes[..4].copy_from_slice(&gnunet_identity::KeyType::Eddsa.value().to_be_bytes());
     SecretKey::new(bytes)
+}
+fn recovered(
+    key: &SecretKey,
+    name: &[u8],
+    serial: u64,
+    record: RecordData<'_>,
+) -> Result<Row, Error> {
+    Row::new(
+        Zone::new(key.try_clone_secret()),
+        name.to_vec(),
+        OwnedRecords::serialize(&[record], limits().record_bytes)?,
+        None,
+        serial,
+    )
+}
+fn text(data: &[u8]) -> RecordData<'_> {
+    RecordData {
+        expiration_time: 1000,
+        record_type: RecordType::TXT,
+        flags: RecordFlags::NONE,
+        data,
+    }
 }
 fn batch(
     core: &mut Core,
@@ -86,6 +115,435 @@ fn admitted_monitor(m: &mut Monitor) -> Result<(), Error> {
     m.queued(&write)?;
     m.exposed(&write)?;
     m.written(&write)
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "The query may share canonical records, but a rewritten result needs its own bytes."
+)]
+fn lookup_pins_original_bytes_only_for_an_unchanged_canonical_reply() -> Result<(), Error> {
+    let key = mock()?;
+    let record = text(b"original");
+    let canonical = OwnedRecords::serialize(&[record], limits().record_bytes)?;
+    let mut padded = canonical.serialized().to_vec();
+    padded.resize(padded.len() + 1, 0);
+    let padded_row = Row::new(
+        Zone::new(key.try_clone_secret()),
+        b"padded".to_vec(),
+        OwnedRecords::copy(Records::new(&padded, 1)?, limits().record_bytes)?,
+        None,
+        2,
+    )?;
+    let address = RecordData {
+        record_type: RecordType::A,
+        data: &[192, 0, 2, 1],
+        ..record
+    };
+    let mut core = Core::new(
+        limits(),
+        vec![
+            recovered(&key, b"original", 1, record)?,
+            padded_row,
+            recovered(&key, b"marked", 3, address)?,
+        ],
+        |kind| kind == RecordType::A,
+    )?;
+    let before = core.snapshot()?;
+    let retained = core.lookup(key.view()?, b"original", Filter::NONE, 100)?;
+    assert!(core::ptr::eq(
+        retained.records()?.bytes(),
+        before.rows()[0].records().serialized()
+    ));
+    let repadded = core.lookup(key.view()?, b"padded", Filter::NONE, 100)?;
+    assert_eq!(repadded.records()?.bytes(), canonical.serialized());
+    let marked = core.lookup(key.view()?, b"marked", Filter::NONE, 100)?;
+    assert_eq!(
+        marked
+            .records()?
+            .records()
+            .iter()
+            .next()
+            .ok_or(Error::NotFound)??,
+        RecordData {
+            flags: RecordFlags::CRITICAL,
+            ..address
+        }
+    );
+    drop(before);
+    let decision = batch(
+        &mut core,
+        &key,
+        &[(b"original", &[text(b"replacement")])],
+        true,
+    )?;
+    generic(&committed(&mut core, decision)?.reply, Code::NONE)?;
+    assert_eq!(retained.records()?.bytes(), canonical.serialized());
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Filtered output and expiry must agree between fixed and allocated owners."
+)]
+fn record_projection_preserves_filtered_order_expiry_and_supplemental_nickname() -> Result<(), Error>
+{
+    use gnunet_namestore::fixed::{Inventory, Owner, ReadScratch, RowRef};
+
+    let key = mock()?;
+    let nickname = RecordData {
+        record_type: RecordType::NICK,
+        flags: RecordFlags::PRIVATE,
+        expiration_time: 2000,
+        ..text(b"nickname\0")
+    };
+    let mut txt = [text(b"first"); 9];
+    txt[1].flags = RecordFlags::PRIVATE;
+    txt[2].expiration_time = 90;
+    txt[3].flags = RecordFlags::SHADOW.union(RecordFlags::RELATIVE_EXPIRATION);
+    txt[3].expiration_time = 1200;
+    let address = RecordData {
+        expiration_time: 450,
+        record_type: RecordType::A,
+        data: &[192, 0, 2, 1],
+        ..txt[0]
+    };
+    let floor = RecordData {
+        expiration_time: 600,
+        record_type: RecordType::TOMBSTONE,
+        flags: RecordFlags::MAINTENANCE.union(RecordFlags::PRIVATE),
+        data: &[],
+    };
+    let input: Vec<_> = txt.into_iter().chain([address, floor]).collect();
+    let zone = Zone::new(key.try_clone_secret());
+    let mut configured = limits();
+    configured.records_per_set = 16;
+    let core = Core::new(
+        configured,
+        vec![
+            Row::new(
+                zone,
+                b"label".to_vec(),
+                OwnedRecords::serialize(&input, 1024)?,
+                None,
+                1,
+            )?,
+            recovered(&key, b"@", 2, nickname)?,
+        ],
+        critical,
+    )?;
+    let selected = core.lookup(key.view()?, b"label", Filter::OMIT_PRIVATE, 100)?;
+    assert_eq!(selected.expires(), 600);
+    let expected: Vec<_> = [txt[0]]
+        .into_iter()
+        .chain(txt[3..].iter().copied())
+        .chain([
+            address,
+            RecordData {
+                expiration_time: 1300,
+                flags: RecordFlags::SUPPLEMENTAL,
+                ..nickname
+            },
+        ])
+        .collect();
+    let records = selected.records()?;
+    assert!(records.records().iter().eq(expected.into_iter().map(Ok)));
+
+    let mut inventory = Inventory::<2, 1024>::EMPTY;
+    let mut scratch = ReadScratch::<1024, 16>::EMPTY;
+    for row in core.snapshot()?.rows() {
+        inventory.restore(
+            RowRef {
+                zone: row.zone().view()?,
+                label: row.label(),
+                records: row.records().view()?,
+                serial: row.serial(),
+                hint: row.hint(),
+            },
+            &mut scratch,
+        )?;
+    }
+    let fixed = Owner::new(&mut inventory, critical)?;
+    let fixed = fixed.lookup(
+        key.view()?,
+        b"label",
+        Filter::OMIT_PRIVATE,
+        100,
+        &mut scratch,
+    )?;
+    assert_eq!(fixed.expires, selected.expires());
+    assert_eq!(fixed.records.bytes(), records.bytes());
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Both images and their notification order are checked after a mixed commit."
+)]
+fn mixed_batch_keeps_serial_order_and_reports_each_label_at_first_touch() -> Result<(), Error> {
+    let own = mock()?;
+    let other = mock_with(0x24)?;
+    let private = RecordData {
+        flags: RecordFlags::PRIVATE,
+        ..text(b"private")
+    };
+    let mut core = Core::new(
+        limits(),
+        vec![
+            recovered(&own, b"shared", 3, text(b"original"))?,
+            recovered(&own, b"discard", 1, private)?,
+            recovered(&other, b"shared", 2, text(b"other zone"))?,
+            recovered(&other, b"other", 5, text(b"unchanged"))?,
+            recovered(&own, b"keep", 4, text(b"unchanged"))?,
+        ],
+        critical,
+    )?;
+    let decision = batch(
+        &mut core,
+        &own,
+        &[
+            (b"zulu", &[text(b"intermediate")]),
+            (b"shared", &[text(b"intermediate")]),
+            (b"discard", &[]),
+            (b"able", &[text(b"inserted")]),
+            (b"shared", &[text(b"final")]),
+            (b"temporary", &[private]),
+            (b"temporary", &[]),
+            (b"zulu", &[text(b"final")]),
+        ],
+        true,
+    )?;
+    let commit = committed(&mut core, decision)?;
+    generic(&commit.reply, Code::NONE)?;
+
+    let changes = &commit.change;
+    let expected = [
+        (b"zulu".as_slice(), None, Some(11)),
+        (b"shared", Some(3), Some(9)),
+        (b"discard", Some(1), None),
+        (b"able", None, Some(8)),
+    ];
+    assert_eq!(changes.len(), expected.len());
+    for (index, &expected) in expected.iter().enumerate() {
+        let change = changes.changed(index)?;
+        assert!(change.zone.secret().constant_time_eq(&own));
+        assert_eq!(
+            (
+                change.label,
+                change.before.map(Row::serial),
+                change.after.map(Row::serial)
+            ),
+            expected
+        );
+    }
+    let serials: Vec<_> = changes.after().rows().iter().map(Row::serial).collect();
+    assert_eq!(serials, [2, 4, 5, 8, 9, 11]);
+    for (key, label, expected) in [
+        (&own, b"shared".as_slice(), b"final".as_slice()),
+        (&other, b"shared", b"other zone"),
+        (&own, b"keep", b"unchanged"),
+        (&own, b"able", b"inserted"),
+    ] {
+        let result = core.lookup(key.view()?, label, Filter::NONE, 100)?;
+        assert_eq!(
+            result
+                .records()?
+                .records()
+                .iter()
+                .next()
+                .ok_or(Error::NotFound)??
+                .data,
+            expected
+        );
+    }
+    for label in [b"discard".as_slice(), b"temporary"] {
+        assert!(!core.lookup(own.view()?, label, Filter::NONE, 100)?.found());
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Duplicate recovery data must never produce a live authority."
+)]
+fn recovery_rejects_duplicate_labels_and_serials() -> Result<(), Error> {
+    let own = mock()?;
+    let other = mock_with(0x24)?;
+    for (key, label, serial) in [(&own, b"one".as_slice(), 2), (&other, b"two", 1)] {
+        let rows = vec![
+            recovered(&own, b"one", 1, text(b"first"))?,
+            recovered(key, label, serial, text(b"second"))?,
+        ];
+        assert!(matches!(
+            Core::new(limits(), rows, critical),
+            Err(Error::Conflict)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "Reverse queries preserve serial precedence across recovery and replacement."
+)]
+fn reverse_lookup_chooses_the_lowest_matching_serial_in_its_zone() -> Result<(), Error> {
+    use gnunet_gnsrecord::ZoneKeyType;
+
+    let own = mock()?;
+    let other = mock_with(0x24)?;
+    let target = ZoneKey::new(ZoneKeyType::Edkey, [0x65; 32]);
+    let delegation = RecordData {
+        record_type: RecordType::EDKEY,
+        ..text(target.key())
+    };
+    let mut core = Core::new(
+        limits(),
+        vec![
+            recovered(&own, b"alpha", 4, delegation)?,
+            recovered(&other, b"foreign", 1, delegation)?,
+            recovered(&own, b"zulu", 2, delegation)?,
+        ],
+        critical,
+    )?;
+    assert_eq!(
+        core.zone_to_name(own.view()?, target)?
+            .ok_or(Error::NotFound)?
+            .label(),
+        b"zulu"
+    );
+    let decision = batch(&mut core, &own, &[(b"zulu", &[delegation])], true)?;
+    generic(&committed(&mut core, decision)?.reply, Code::NONE)?;
+    assert_eq!(
+        core.zone_to_name(own.view()?, target)?
+            .ok_or(Error::NotFound)?
+            .label(),
+        b"alpha"
+    );
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::panic_in_result_fn,
+    reason = "The original and successive staged publication lifetimes are checked directly."
+)]
+fn batch_replacement_preserves_the_previous_publication_floor() -> Result<(), Error> {
+    let key = mock()?;
+    let address = RecordData {
+        expiration_time: 200,
+        record_type: RecordType::A,
+        flags: RecordFlags::NONE,
+        data: &[192, 0, 2, 1],
+    };
+    let txt = RecordData {
+        expiration_time: 375,
+        record_type: RecordType::TXT,
+        data: b"public",
+        ..address
+    };
+    let originals = [
+        address,
+        RecordData {
+            expiration_time: 250,
+            flags: RecordFlags::SHADOW.union(RecordFlags::RELATIVE_EXPIRATION),
+            ..address
+        },
+        txt,
+        RecordData {
+            expiration_time: 180,
+            record_type: RecordType::AAAA,
+            flags: RecordFlags::PRIVATE,
+            data: &[0; 16],
+        },
+        RecordData {
+            expiration_time: 90,
+            record_type: RecordType::CNAME,
+            data: &[0],
+            ..address
+        },
+        RecordData {
+            expiration_time: 130,
+            record_type: RecordType::NICK,
+            data: b"apex nickname\0",
+            ..address
+        },
+        RecordData {
+            expiration_time: 190,
+            record_type: RecordType::SRV,
+            flags: RecordFlags::MAINTENANCE,
+            data: &[],
+        },
+        RecordData {
+            expiration_time: 300,
+            record_type: RecordType::TOMBSTONE,
+            flags: RecordFlags::PRIVATE.union(RecordFlags::MAINTENANCE),
+            data: &[],
+        },
+    ];
+    let limits = limits();
+    let row = Row::new(
+        Zone::new(key.try_clone_secret()),
+        b"@".to_vec(),
+        OwnedRecords::serialize(&originals, limits.record_bytes)?,
+        None,
+        1,
+    )?;
+    let mut core = Core::new(limits, vec![row], critical)?;
+    let private = RecordData {
+        flags: RecordFlags::PRIVATE,
+        ..txt
+    };
+    let first = batch(&mut core, &key, &[(b"@", &[private])], true)?;
+    let first = committed(&mut core, first)?;
+    let updated = first.change.changed(0)?.after.ok_or(Error::NotFound)?;
+    let mut records = updated.records().view()?.records().iter();
+    assert_eq!(records.next().ok_or(Error::NotFound)??, private);
+    let floor = records.next().ok_or(Error::NotFound)??;
+    assert_eq!(
+        (floor.record_type, floor.expiration_time),
+        (RecordType::TOMBSTONE, 350)
+    );
+    assert!(records.next().is_none());
+
+    let public = RecordData {
+        expiration_time: 700,
+        ..address
+    };
+    let next = batch(
+        &mut core,
+        &key,
+        &[(b"@", &[public]), (b"@", &[private])],
+        true,
+    )?;
+    let next = committed(&mut core, next)?;
+    assert_eq!(next.change.len(), 1);
+    let change = next.change.changed(0)?;
+    assert_eq!(
+        change.before.ok_or(Error::NotFound)?.serial(),
+        updated.serial()
+    );
+    let updated = change.after.ok_or(Error::NotFound)?;
+    let records: Vec<_> = updated
+        .records()
+        .view()?
+        .records()
+        .iter()
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        records,
+        [
+            private,
+            RecordData {
+                expiration_time: 700,
+                ..floor
+            }
+        ]
+    );
+    Ok(())
 }
 
 #[test]

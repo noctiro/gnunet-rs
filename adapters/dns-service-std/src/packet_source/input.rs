@@ -6,6 +6,7 @@ use gnunet_native::transparent_dns::exclusion::{AdmittedDatagram, IngressObserva
 use gnunet_service_runtime::framing::OwnedFrame;
 use gnunet_types::Error as Fault;
 use std::{fmt, ops::Range};
+use tokio::time::Instant;
 
 /// Exact DNS bytes in original source storage, paired with their return owner.
 /// Raw adapters retain a checked slice without allocating a second DNS buffer.
@@ -13,6 +14,7 @@ pub(crate) struct OriginalInput {
     storage: OwnedFrame,
     dns: Range<usize>,
     reply: ReplyOwner,
+    received_at: Instant,
 }
 #[derive(Debug)]
 pub(super) enum ReplyOwner {
@@ -71,6 +73,10 @@ impl<'id> PermitIdentity<'id> {
     }
 }
 impl<'id> ReplyPermit<'id> {
+    pub(crate) const fn request(&self) -> core::Request<'id> {
+        self.request
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn ingress(&self) -> Option<&IngressObservation> {
         self.owner.ingress()
@@ -122,12 +128,22 @@ impl<'id> ReplyPermit<'id> {
 }
 impl OriginalInput {
     /// Only checked source adapters construct storage/return-owner pairs.
-    pub(super) fn checked(storage: OwnedFrame, dns: Range<usize>, reply: ReplyOwner) -> Self {
+    pub(super) fn checked(
+        storage: OwnedFrame,
+        dns: Range<usize>,
+        reply: ReplyOwner,
+        received_at: Instant,
+    ) -> Self {
         Self {
             storage,
             dns,
             reply,
+            received_at,
         }
+    }
+    /// Original complete receive observation before admission or route qualification.
+    pub(crate) const fn received_at(&self) -> Instant {
+        self.received_at
     }
     #[cfg(target_os = "linux")]
     pub(crate) fn ingress(&self) -> Option<&IngressObservation> {
@@ -141,26 +157,26 @@ impl OriginalInput {
         }
     }
     /// Consume exact DNS bytes together with their original private return path.
-    pub fn admit<'id>(
+    pub(crate) fn admit<'id>(
         self,
         engine: &mut core::Engine<'id>,
         source: core::Source<'id>,
         now: u64,
         until: u64,
-    ) -> Result<(core::Request<'id>, ReplyPermit<'id>), InputRefusal> {
+        reserve: impl FnOnce(usize) -> Result<(), Fault>,
+    ) -> Result<ReplyPermit<'id>, InputRefusal> {
         let dns = self.storage.bytes().get(self.dns).ok_or(Fault::Malformed)?;
-        let request = engine.intercept(source, core::Query::decode(dns)?, now, until)?;
-        Ok((
+        let request =
+            engine.intercept_with(source, core::Query::decode(dns)?, now, until, reserve)?;
+        Ok(ReplyPermit {
+            source,
             request,
-            ReplyPermit {
-                source,
-                request,
-                owner: self.reply,
-            },
-        ))
+            owner: self.reply,
+        })
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(super) fn flow(datagram: gnunet_native::dns_proxy::Datagram) -> Result<Self, InputRefusal> {
+        let received_at = Instant::from_std(datagram.received_at());
         core::Query::decode(datagram.bytes())?;
         let (bytes, endpoint) = datagram.into_parts();
         let len = bytes.len();
@@ -168,6 +184,7 @@ impl OriginalInput {
             OwnedFrame::new(bytes),
             0..len,
             ReplyOwner::Flow(endpoint),
+            received_at,
         ))
     }
 }

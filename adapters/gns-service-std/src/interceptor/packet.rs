@@ -2,17 +2,16 @@
 //! No DNS callback, resolver, clock, socket or worker is owned by this module.
 use crate::{Failure, Record};
 use gnunet_dns::{
-    AbsoluteTime, Arena, Flags, Header, Idna, Name, Packet, Query, RData, Reader,
-    Record as DnsRecord, Type, class,
+    AbsoluteTime, Arena, Flags, Header, Idna, MAX_NATIVE_NAME_BYTES, MAX_WIRE_NAME_LENGTH, Name,
+    Opt, Packet, Query, RData, Reader, Record as DnsRecord, Type, class,
 };
 use gnunet_gnsrecord::RecordFlags;
 use gnunet_types::Error as Fault;
 
+#[cfg(test)]
+mod tests;
+
 const CLASSIC_UDP: usize = 512;
-const OPT: Type = Type(41);
-const OPT_BYTES: usize = 11;
-const DO: u16 = 0x8000;
-const TEXT_BYTES: usize = gnunet_dns::MAX_NAME_LENGTH * 4 + 1;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Limits {
@@ -38,9 +37,6 @@ impl Limits {
         self.record_bytes
             .checked_add(self.records)
             .ok_or(Fault::Overflow)?;
-        self.arena_bytes
-            .checked_add(TEXT_BYTES * 2)
-            .ok_or(Fault::Overflow)?;
         Ok(())
     }
     fn dns(self, packet_bytes: usize, work: usize) -> gnunet_dns::Limits {
@@ -50,7 +46,7 @@ impl Limits {
             maximum_records: self.records,
             maximum_compression_hops: gnunet_dns::MAX_COMPRESSION_HOPS,
             maximum_work: work,
-            maximum_text_input_bytes: TEXT_BYTES,
+            maximum_text_input_bytes: MAX_NATIVE_NAME_BYTES,
         }
     }
 }
@@ -72,7 +68,7 @@ fn copy(input: &[u8]) -> Result<Vec<u8>, Fault> {
 }
 #[derive(Clone, Copy)]
 struct Edns {
-    flags: u16,
+    dnssec_ok: bool,
 }
 
 /// An owned expanded original question. Compression offsets are not copied into
@@ -82,7 +78,6 @@ pub(super) struct Question {
     id: [u8; 2],
     flags: u16,
     wire: Vec<u8>,
-    native: String,
     kind: u16,
     udp: usize,
     edns: Option<Edns>,
@@ -92,12 +87,12 @@ impl Question {
     /// which must Forward the original DNS callback rather than inventing a GNS
     /// lookup. Only ordinary IN QUERY with optional one well-formed EDNS0 OPT is
     /// intercepted; TSIG, transfers and other additional records remain external.
-    pub(super) fn parse(
+    pub(super) fn parse<'a>(
         raw: &[u8],
-        _now: u64,
         limits: Limits,
         idna: &impl Idna,
-    ) -> Result<Self, Fault> {
+        native_work: &'a mut [u8; MAX_NATIVE_NAME_BYTES],
+    ) -> Result<(Self, &'a str), Fault> {
         limits.validate()?;
         let header = Header::decode(raw)?;
         let count = header.counts;
@@ -114,22 +109,13 @@ impl Question {
         if raw.len() > limits.packet_bytes {
             return Err(Fault::Capacity);
         }
-        let parse_extent = raw
-            .len()
-            .checked_add(
-                gnunet_dns::MAX_WIRE_NAME_LENGTH
-                    .checked_mul(2)
-                    .ok_or(Fault::Overflow)?,
-            )
-            .ok_or(Fault::Overflow)?
-            .min(limits.arena_bytes);
-        let mut storage = bytes(parse_extent)?;
-        let mut arena = Arena::new(&mut storage);
+        // The question and OPT owner are the only names in an accepted query.
+        let mut storage = [0; 2 * MAX_WIRE_NAME_LENGTH];
+        let extent = storage.len().min(limits.arena_bytes);
+        let mut arena = Arena::new(&mut storage[..extent]);
         let mut queries = [Query::EMPTY];
         let mut records = [DnsRecord::EMPTY];
-        // A query has no ordinary TTL-bearing records. Epoch zero preserves the
-        // OPT's non-temporal TTL word exactly, even near the clock's u64 bound.
-        let packet = Packet::parse(
+        let parsed = Packet::parse_borrowed_with_edns(
             raw,
             AbsoluteTime::UNIX_EPOCH,
             &mut arena,
@@ -137,6 +123,7 @@ impl Question {
             &mut records,
             limits.dns(limits.packet_bytes, limits.work),
         )?;
+        let packet = parsed.packet();
         if packet.consumed != raw.len() || !packet.trailing.is_empty() {
             return Err(Fault::Malformed);
         }
@@ -153,62 +140,44 @@ impl Question {
         {
             return Err(Fault::Unsupported);
         }
-        let mut udp = CLASSIC_UDP;
-        let edns = if let Some(opt) = packet.additional.first() {
-            if opt.kind != OPT || opt.name.wire() != [0] {
-                return Err(Fault::Unsupported);
-            }
-            let ttl = u32::try_from(opt.expiration.as_micros() / 1_000_000)
-                .map_err(|_| Fault::Overflow)?;
+        let (udp, edns) = if let Some(opt) = parsed.edns()? {
             // Queries have no extended error code. A nonzero EDNS version is
             // left to the original DNS owner, not silently answered as EDNS0.
-            if ttl >> 16 != 0 {
+            if opt.extended_rcode != 0 || opt.version != 0 {
                 return Err(Fault::Unsupported);
             }
-            let RData::Raw(options) = opt.data else {
-                return Err(Fault::Malformed);
-            };
-            options_valid(options)?;
-            udp = usize::from(opt.class).max(CLASSIC_UDP);
-            Some(Edns {
-                flags: ttl as u16 & DO,
-            })
+            options_valid(opt.options)?;
+            (
+                usize::from(opt.udp_payload_size).max(CLASSIC_UDP),
+                Some(Edns {
+                    dnssec_ok: opt.dnssec_ok(),
+                }),
+            )
+        } else if packet.additional.is_empty() {
+            (CLASSIC_UDP, None)
         } else {
-            None
+            return Err(Fault::Unsupported);
         };
         let wire = copy(query.name.wire())?;
         // Drop native compression provenance when converting the expanded name;
         // only its actual original labels, not a C text-buffer bound, matter.
         let name = Name::from_wire(&wire)?;
-        let text_extent = wire
-            .len()
-            .checked_mul(4)
-            .ok_or(Fault::Overflow)?
-            .min(TEXT_BYTES);
-        let mut text = bytes(text_extent)?;
-        let mut work = bytes(text_extent)?;
-        let used = name.write_native_text(idna, &mut work, &mut text)?;
-        let native = std::str::from_utf8(&text[..used]).map_err(|_| Fault::Malformed)?;
+        let native = name.native_text_in(idna, &mut native_work[..name.native_text_bound()])?;
+        let native = std::str::from_utf8(native).map_err(|_| Fault::Malformed)?;
         if native.is_empty() || native.as_bytes().contains(&0) {
             return Err(Fault::Unsupported);
         }
-        let mut owned = String::new();
-        owned
-            .try_reserve_exact(native.len())
-            .map_err(|_| Fault::Capacity)?;
-        owned.push_str(native);
-        Ok(Self {
-            id: header.id,
-            flags: header.flags.bits(),
-            wire,
-            native: owned,
-            kind: query.kind.0,
-            udp: udp.min(limits.packet_bytes),
-            edns,
-        })
-    }
-    pub(super) fn name(&self) -> &str {
-        &self.native
+        Ok((
+            Self {
+                id: header.id,
+                flags: header.flags.bits(),
+                wire,
+                kind: query.kind.0,
+                udp: udp.min(limits.packet_bytes),
+                edns,
+            },
+            native,
+        ))
     }
     pub(super) fn kind(&self) -> u16 {
         self.kind
@@ -229,7 +198,7 @@ impl Question {
             Err(Failure::NotFound | Failure::Revoked) => 3,
             Err(_) => 2,
         };
-        let allow_security = self.edns.is_some_and(|edns| edns.flags & DO != 0);
+        let allow_security = self.edns.is_some_and(|edns| edns.dnssec_ok);
         let records = outcome.as_ref().map(Vec::as_slice).unwrap_or(&[]);
         if records.len() > limits.records {
             return Err(Fault::Capacity);
@@ -324,7 +293,11 @@ impl Question {
             }
         }
         let maximum = self.udp.min(limits.packet_bytes);
-        let reserved = if self.edns.is_some() { OPT_BYTES } else { 0 };
+        let reserved = if self.edns.is_some() {
+            Opt::HEADER_LEN
+        } else {
+            0
+        };
         let business = maximum.checked_sub(reserved).ok_or(Fault::Capacity)?;
         let base = gnunet_dns::HEADER_LEN
             .checked_add(query[0].encoded_len())
@@ -351,9 +324,8 @@ impl Question {
             .with_recursion_desired(self.flags & 0x0100 != 0)
             .with_checking_disabled(self.flags & 0x0010 != 0)
             .with_message_truncated(truncated)
-            .with_return_code(rcode)?
-            .bits();
-        let packet = Packet::new(self.id, flags, &query, &answers, &[], &additional);
+            .with_return_code(rcode)?;
+        let packet = Packet::new(self.id, flags.bits(), &query, &answers, &[], &additional);
         let full_size = packet.encoded_len()?;
         if full_size > business {
             return Err(Fault::Overflow);
@@ -373,23 +345,30 @@ impl Question {
         let mut written = report.written;
         if let Some(edns) = self.edns {
             // RFC6891 requires response OPT whenever the accepted query had one.
-            // Reserve its11 bytes before business packing so truncation cannot
-            // drop it. Unknown input options are ignored, never blindly echoed.
-            let opt = DnsRecord {
-                name: Name::ROOT,
-                kind: OPT,
-                class: u16::try_from(limits.packet_bytes).map_err(|_| Fault::TooLarge)?,
-                expiration: AbsoluteTime::from_micros(u64::from(edns.flags) * 1_000_000),
-                data: RData::Raw(&[]),
+            // Reserve space before packing. Unknown input options are not echoed.
+            let opt = Opt {
+                udp_payload_size: u16::try_from(limits.packet_bytes)
+                    .map_err(|_| Fault::TooLarge)?,
+                extended_rcode: 0,
+                version: 0,
+                flags: if edns.dnssec_ok { Opt::DNSSEC_OK } else { 0 },
+                options: &[],
             };
-            written += opt.encode(AbsoluteTime::UNIX_EPOCH, &mut bytes[written..])?;
-            let mut header = Header::decode(&bytes)?;
-            header.counts.additional = header
+            written += opt.encode(&mut bytes[written..])?;
+            let additional = report
                 .counts
                 .additional
                 .checked_add(1)
                 .ok_or(Fault::Overflow)?;
-            header.encode(&mut bytes)?;
+            Header {
+                id: self.id,
+                flags,
+                counts: gnunet_dns::Counts {
+                    additional,
+                    ..report.counts
+                },
+            }
+            .encode(&mut bytes)?;
         }
         bytes.truncate(written);
         Ok(Reply {
@@ -403,7 +382,7 @@ impl Question {
 /// Only ordinary data questions. Protocol meta-RRs/transfer/mail pseudo-types
 /// are returned to the native DNS owner; ALL255 is a valid ordinary question.
 fn ordinary_type(kind: u16) -> bool {
-    kind != 0 && kind != 41 && !(249..=254).contains(&kind)
+    kind != 0 && kind != Type::OPT.0 && !(249..=254).contains(&kind)
 }
 
 fn eligible(record: &Record, question: u16, now: u64, allow_security: bool) -> Option<u16> {

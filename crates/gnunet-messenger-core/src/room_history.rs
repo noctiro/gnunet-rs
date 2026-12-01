@@ -1,119 +1,22 @@
-//! Exclusive message-history partitions, one per generational room slot.
+//! Logical coordinates and access to resident and committed history.
+
+#[cfg(feature = "alloc")]
+mod decryption;
+mod resident;
+mod retained;
+#[cfg(feature = "alloc")]
+pub(crate) use decryption::DecryptionQueue;
 
 use crate::{
-    Brand, Error, Hash, HistorySlotCell, Limits, MessagePhase, MessageRef, Slot, Source,
-    message_index::MessageIndex,
-    slot_queue::SlotQueue,
-    slots::{Entry, EntryCell, Table},
+    Brand, Error, Hash, MessagePhase, MessageRef, Slot, Source,
     state::{FrameStore, Node, RoomRow},
-    storage::Backing,
     wire::envelope::Kind,
 };
-#[cfg(feature = "alloc")]
-use alloc::vec::Vec;
 use core::num::NonZeroU64;
 use gnunet_types::Error as Fault;
-
-/// One message table cell in caller-owned room history storage.
-pub struct HistoryNodeCell(Entry<Node>);
-
-impl HistoryNodeCell {
-    /// An unused message table cell.
-    pub const fn empty() -> Self {
-        Self(Entry::vacant())
-    }
-}
-
-impl EntryCell<Node> for HistoryNodeCell {
-    fn entry(&self) -> &Entry<Node> {
-        &self.0
-    }
-    fn entry_mut(&mut self) -> &mut Entry<Node> {
-        &mut self.0
-    }
-}
-
-/// Caller-owned message metadata buffers. Each slice must contain exactly
-/// `limits.rooms * limits.messages_per_room` cells. Storage is partitioned by
-/// room index, so recovery and subsequent room generations use the same cells.
-pub struct RoomHistoryStorage<'id> {
-    nodes: &'id mut [HistoryNodeCell],
-    index: &'id mut [HistorySlotCell],
-    ready: &'id mut [HistorySlotCell],
-}
-
-impl<'id> RoomHistoryStorage<'id> {
-    /// Supply separate message table, sorted index and ready queue buffers.
-    pub const fn new(
-        nodes: &'id mut [HistoryNodeCell],
-        index: &'id mut [HistorySlotCell],
-        ready: &'id mut [HistorySlotCell],
-    ) -> Self {
-        Self {
-            nodes,
-            index,
-            ready,
-        }
-    }
-
-    pub(crate) fn partitions(self, limits: Limits) -> Result<impl Iterator<Item = Self>, Error> {
-        let width = limits.messages_per_room;
-        let cells = limits.rooms.checked_mul(width).ok_or(Fault::Overflow)?;
-        if width == 0
-            || self.nodes.len() != cells
-            || self.index.len() != cells
-            || self.ready.len() != cells
-        {
-            return Err(Fault::Capacity.into());
-        }
-        self.nodes.fill_with(HistoryNodeCell::empty);
-        Ok(self
-            .nodes
-            .chunks_exact_mut(width)
-            .zip(self.index.chunks_exact_mut(width))
-            .zip(self.ready.chunks_exact_mut(width))
-            .map(|((nodes, index), ready)| Self::new(nodes, index, ready)))
-    }
-}
-
-pub(crate) struct BorrowedNodes<'id>(&'id mut [HistoryNodeCell]);
-
-impl<'id> BorrowedNodes<'id> {
-    fn into_clean_cells(mut self) -> &'id mut [HistoryNodeCell] {
-        let cells = core::mem::take(&mut self.0);
-        cells.fill_with(HistoryNodeCell::empty);
-        cells
-    }
-}
-
-impl AsRef<[HistoryNodeCell]> for BorrowedNodes<'_> {
-    fn as_ref(&self) -> &[HistoryNodeCell] {
-        self.0
-    }
-}
-
-impl AsMut<[HistoryNodeCell]> for BorrowedNodes<'_> {
-    fn as_mut(&mut self) -> &mut [HistoryNodeCell] {
-        self.0
-    }
-}
-
-impl Drop for BorrowedNodes<'_> {
-    fn drop(&mut self) {
-        self.0.fill_with(HistoryNodeCell::empty);
-    }
-}
-
-pub(crate) type HistoryNodes<'id> =
-    Table<Node, Backing<HistoryNodeCell, BorrowedNodes<'id>>, HistoryNodeCell>;
-pub(crate) type HistoryIndex<'id> = MessageIndex<Backing<Slot, &'id mut [Slot]>>;
-pub(crate) type HistoryQueue<'id> = SlotQueue<Backing<Slot, &'id mut [Slot]>>;
-
-pub(crate) struct RoomHistory<'id> {
-    pub nodes: HistoryNodes<'id>,
-    pub index: HistoryIndex<'id>,
-    pub ready: HistoryQueue<'id>,
-}
+pub(crate) use resident::{Frontier, PendingDiscourses, RoomHistory, WorkState};
+pub use resident::{HistoryMaintenanceCell, HistoryNodeCell, RoomHistoryStorage};
+pub use retained::{RetainedCursor, RetainedId, RetainedPosition};
 
 /// A vertex coordinate in one immutable room history revision. Only its
 /// reader may resolve it to a working slot or a committed record.
@@ -169,12 +72,59 @@ pub(crate) struct AcceptedFacts {
     pub has_original: bool,
 }
 
+/// The backed prefix and the detached suffix of one logical history. The
+/// detached coordinates begin after the entire reserved resident range.
+#[derive(Clone, Copy)]
+pub(crate) struct HistoryLayout {
+    resident_slots: usize,
+    detached_start: usize,
+    detached_slots: usize,
+}
+
+impl HistoryLayout {
+    pub(crate) const fn limit(self) -> usize {
+        self.detached_start + self.detached_slots
+    }
+
+    pub(crate) const fn widths(self) -> (usize, usize) {
+        (self.resident_slots, self.detached_slots)
+    }
+
+    pub(crate) fn compact_offset(self, index: usize, prefix: usize) -> Option<usize> {
+        if index < self.resident_slots {
+            Some(index)
+        } else if (self.detached_start..self.limit()).contains(&index) {
+            prefix.checked_add(index - self.detached_start)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn logical_index(self, offset: usize) -> Option<usize> {
+        if offset < self.resident_slots {
+            Some(offset)
+        } else {
+            let offset = offset - self.resident_slots;
+            (offset < self.detached_slots).then(|| self.detached_start + offset)
+        }
+    }
+}
+
 /// One immutable and integrity-checked room directory, whether supplied by
 /// resident state or a committed image. Reading may use caller-owned scratch
 /// or native I/O, but must not change the selected revision during a walk.
 pub(crate) trait HistoryRead {
     /// Exclusive upper bound on logical indices in this revision.
     fn limit(&self) -> usize;
+    /// Allocation geometry for a walk over the same logical coordinates.
+    fn layout(&self) -> HistoryLayout {
+        let limit = self.limit();
+        HistoryLayout {
+            resident_slots: limit,
+            detached_start: limit,
+            detached_slots: 0,
+        }
+    }
     /// Version of the index mapping for resumable walks. `None` means
     /// accepted positions cannot be moved or reused during the room lifetime.
     /// A mutable directory changes its version before any accepted index can
@@ -265,6 +215,14 @@ impl<L: HistoryRead, C: HistoryRead> HistoryRead for LayeredHistory<L, C> {
         self.width
     }
 
+    fn layout(&self) -> HistoryLayout {
+        HistoryLayout {
+            resident_slots: self.resident.layout().resident_slots,
+            detached_start: self.resident_width,
+            detached_slots: self.width - self.resident_width,
+        }
+    }
+
     fn coordinate_revision(&self) -> Option<NonZeroU64> {
         self.committed
             .as_ref()
@@ -309,25 +267,21 @@ impl<L: HistoryRead, C: HistoryRead> HistoryRead for LayeredHistory<L, C> {
 /// cursor at the same time.
 #[derive(Clone, Copy)]
 pub(crate) struct HistorySnapshot<'room, 'id> {
-    nodes: &'room HistoryNodes<'id>,
-    index: &'room HistoryIndex<'id>,
+    history: &'room RoomHistory<'id>,
 }
 
 impl<'room, 'id> HistorySnapshot<'room, 'id> {
-    pub(crate) const fn new(
-        nodes: &'room HistoryNodes<'id>,
-        index: &'room HistoryIndex<'id>,
-    ) -> Self {
-        Self { nodes, index }
+    pub(crate) const fn new(history: &'room RoomHistory<'id>) -> Self {
+        Self { history }
     }
 
     fn id_at(self, index: usize) -> Result<HistoryId, Error> {
-        let slot = self.nodes.slot_at(index).ok_or(Fault::Conflict)?;
+        let slot = self.history.slot_at(index).ok_or(Fault::Conflict)?;
         HistoryId::from_resident(slot)
     }
 
     fn entry(self, id: HistoryId) -> Result<HistoryEntry, Error> {
-        let node = self.nodes.get(id.resident())?;
+        let node = self.history.get(id.resident())?;
         if node.auth.is_none() {
             return Ok(HistoryEntry::Pending(node.hash));
         }
@@ -347,7 +301,16 @@ impl<'room, 'id> HistorySnapshot<'room, 'id> {
 
 impl HistoryRead for HistorySnapshot<'_, '_> {
     fn limit(&self) -> usize {
-        self.nodes.limit()
+        self.history.logical_limit()
+    }
+
+    fn layout(&self) -> HistoryLayout {
+        let limit = self.limit();
+        HistoryLayout {
+            resident_slots: self.history.backed_slots(),
+            detached_start: limit,
+            detached_slots: 0,
+        }
     }
 
     fn coordinate_revision(&self) -> Option<NonZeroU64> {
@@ -355,8 +318,8 @@ impl HistoryRead for HistorySnapshot<'_, '_> {
     }
 
     fn locate(&mut self, hash: &Hash) -> Result<Option<HistoryId>, Error> {
-        self.index
-            .find(hash, |slot| self.nodes.get(slot).map(|node| &node.hash))
+        self.history
+            .find(hash)
             .map(HistoryId::from_resident)
             .transpose()
     }
@@ -364,47 +327,6 @@ impl HistoryRead for HistorySnapshot<'_, '_> {
     fn read(&mut self, index: usize) -> Result<(HistoryId, HistoryEntry), Error> {
         let id = self.id_at(index)?;
         Ok((id, self.entry(id)?))
-    }
-}
-
-impl<'id> RoomHistory<'id> {
-    #[cfg(feature = "alloc")]
-    pub fn owned(count: usize) -> Result<Self, Error> {
-        fn reserve<T>(count: usize) -> Result<Vec<T>, Error> {
-            let mut cells = Vec::new();
-            cells
-                .try_reserve_exact(count)
-                .map_err(|_| Fault::Capacity)?;
-            Ok(cells)
-        }
-        fn slots(count: usize) -> Result<Vec<Slot>, Error> {
-            let mut cells = reserve(count)?;
-            cells.resize(cells.capacity(), Slot::empty());
-            Ok(cells)
-        }
-        let mut nodes = reserve(count)?;
-        nodes.resize_with(count, HistoryNodeCell::empty);
-        Ok(Self {
-            nodes: Table::start(Backing::Owned(nodes)),
-            index: MessageIndex::in_storage(Backing::Owned(slots(count)?)),
-            ready: SlotQueue::in_storage(Backing::Owned(slots(count)?)),
-        })
-    }
-
-    pub(crate) fn fixed(storage: RoomHistoryStorage<'id>) -> Self {
-        Self {
-            nodes: Table::start(Backing::fixed(BorrowedNodes(storage.nodes))),
-            index: MessageIndex::in_storage(Backing::fixed(storage.index)),
-            ready: SlotQueue::in_storage(Backing::fixed(storage.ready)),
-        }
-    }
-
-    pub fn into_fixed(self) -> Option<RoomHistoryStorage<'id>> {
-        Some(RoomHistoryStorage::new(
-            self.nodes.into_storage().into_fixed()?.into_clean_cells(),
-            self.index.into_storage().into_fixed()?,
-            self.ready.into_storage().into_fixed()?,
-        ))
     }
 }
 
@@ -416,7 +338,7 @@ pub(crate) struct UnverifiedInputs<'room, 'id> {
 
 impl<'id> RoomRow<'id> {
     pub(crate) const fn history_snapshot(&self) -> HistorySnapshot<'_, 'id> {
-        HistorySnapshot::new(&self.nodes, &self.index)
+        HistorySnapshot::new(&self.history)
     }
 
     /// Adapt a selected working coordinate after applying history rights.
@@ -426,7 +348,7 @@ impl<'id> RoomRow<'id> {
         frames: &'room FrameStore<'id>,
         brand: Brand<'id>,
     ) -> Result<MessageRef<'room, 'id>, Error> {
-        let node = self.nodes.get(id.resident())?;
+        let node = self.history.get(id.resident())?;
         if node.auth.is_none() {
             return Err(Fault::NotReady.into());
         }
@@ -441,7 +363,7 @@ impl<'id> RoomRow<'id> {
         frames: &FrameStore<'id>,
     ) -> Result<Option<UnverifiedInputs<'_, 'id>>, Error> {
         let mut charge: Option<usize> = None;
-        for (_, node) in self.nodes.iter() {
+        for (_, node) in self.history.iter() {
             if !unverified_from(node, source) {
                 continue;
             }
@@ -477,7 +399,7 @@ impl<'id> UnverifiedInputs<'_, 'id> {
     pub(crate) fn contains(&self, hash: &Hash) -> bool {
         self.room
             .find_node(hash)
-            .and_then(|slot| self.room.nodes.get(slot).ok())
+            .and_then(|slot| self.room.history.get(slot).ok())
             .is_some_and(|node| unverified_from(node, self.source))
     }
 
@@ -486,28 +408,15 @@ impl<'id> UnverifiedInputs<'_, 'id> {
         // resolved. Authenticated nodes, including deleted and rejected ones,
         // keep their positions in the graph independently of their source.
         let Self { room, source, .. } = self;
-        let nodes = &room.nodes;
-        let keep = |slot| {
-            !nodes
-                .get(slot)
-                .is_ok_and(|node| unverified_from(node, source))
-        };
-        room.index.retain(keep);
-        room.ready.retain(keep);
-        for index in 0..room.nodes.limit() {
-            if let Some(slot) = room.nodes.slot_at(index)
-                && room
-                    .nodes
-                    .get(slot)
-                    .is_ok_and(|node| unverified_from(node, source))
-            {
-                let node = room.nodes.remove(slot)?;
+        room.history.remove_matching(
+            |_, node| unverified_from(node, source),
+            |node| {
                 if let Some(frame) = node.frame {
                     frames.remove(frame)?;
                 }
-            }
-        }
-        Ok(())
+                Ok(())
+            },
+        )
     }
 }
 

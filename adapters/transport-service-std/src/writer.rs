@@ -3,6 +3,7 @@
 use crate::{Failure, time::Bounds};
 use gnunet_client_host::EndpointSource;
 use gnunet_peerstore_client_host as ps;
+use gnunet_resources::{try_reserve_bounded_deque, validate_array_capacity};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::{Error as Fault, Rejected};
 use std::{
@@ -45,12 +46,17 @@ struct Row<'id, J> {
     origin: J,
     bounds: Bounds,
 }
+
+struct Retirement {
+    cause: Option<Failure>,
+    cleanup: Option<Failure>,
+}
+
 /// One explicitly polled bounded writer, independent from the validated barrier.
 pub struct Writer<'id, J> {
     client: ps::Client<'id>,
     clock: Arc<dyn RuntimeClock>,
-    rows: Vec<Row<'id, J>>,
-    events: VecDeque<Event<J>>,
+    rows: VecDeque<Row<'id, J>>,
     maximum: usize,
     epoch: Option<ps::Epoch<'id>>,
     source: Bounds,
@@ -58,10 +64,10 @@ pub struct Writer<'id, J> {
     input: Option<Instant>,
     input_timeout: Duration,
     alarm: Option<Pin<Box<Sleep>>>,
-    closed: bool,
+    retirement: Option<Retirement>,
 }
 impl<'id, J> Writer<'id, J> {
-    /// Reserve one actual original CLIENT, never an embedded PEERSTORE server.
+    /// Create the dedicated PEERSTORE client; store metadata grows on admission.
     pub fn new(
         instance: &'id mut ps::Instance,
         source: EndpointSource,
@@ -81,20 +87,13 @@ impl<'id, J> Writer<'id, J> {
                 .ok_or(Fault::Overflow)?
                 .min(bounds.hard),
         );
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(client.operations)
-            .map_err(|_| Fault::Capacity)?;
-        let mut events = VecDeque::new();
-        events
-            .try_reserve_exact(client.operations + 2)
-            .map_err(|_| Fault::Capacity)?;
+        validate_array_capacity::<Row<'id, J>>(client.operations)?;
         let maximum = client.operations;
         let client = ps::Client::new(instance, source, client)?;
         Ok(Self {
             client,
             clock,
-            rows,
-            events,
+            rows: VecDeque::new(),
             maximum,
             epoch: None,
             source: bounds,
@@ -102,7 +101,7 @@ impl<'id, J> Writer<'id, J> {
             input: None,
             input_timeout: input,
             alarm: None,
-            closed: false,
+            retirement: None,
         })
     }
     /// Admit exactly one real immutable STORE. Refusal returns original caller
@@ -114,7 +113,7 @@ impl<'id, J> Writer<'id, J> {
         options: u32,
         bounds: Bounds,
     ) -> Result<ps::Operation<'id>, Rejected<J>> {
-        let reason = if self.closed {
+        let reason = if !self.reusable() {
             Some(Fault::Closed)
         } else if self.rows.len() >= self.maximum {
             Some(Fault::Capacity)
@@ -126,6 +125,12 @@ impl<'id, J> Writer<'id, J> {
             }
         };
         if let Some(reason) = reason {
+            return Err(Rejected {
+                value: origin,
+                reason,
+            });
+        }
+        if let Err(reason) = try_reserve_bounded_deque(&mut self.rows, self.maximum, 1) {
             return Err(Rejected {
                 value: origin,
                 reason,
@@ -147,7 +152,7 @@ impl<'id, J> Writer<'id, J> {
                 });
             }
         };
-        self.rows.push(Row {
+        self.rows.push_back(Row {
             operation,
             epoch: self.epoch,
             origin,
@@ -155,7 +160,7 @@ impl<'id, J> Writer<'id, J> {
         });
         Ok(operation)
     }
-    fn completion(&mut self, p: ps::Progress<'id>) -> Result<(), Failure> {
+    fn completion(&mut self, p: ps::Progress<'id>) -> Result<Option<Event<J>>, Failure> {
         let ps::Progress::Completed {
             epoch,
             operation,
@@ -163,10 +168,10 @@ impl<'id, J> Writer<'id, J> {
             outcome,
         } = p
         else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(i) = self.rows.iter().position(|r| r.operation == operation) else {
-            return Ok(());
+            return Ok(None);
         };
         if kind != ps::Kind::Store
             || (matches!(outcome, ps::Outcome::StoreResult(_)) && self.rows[i].epoch != epoch)
@@ -176,8 +181,8 @@ impl<'id, J> Writer<'id, J> {
         if matches!(outcome, ps::Outcome::IterationEnd(_)) {
             return Err(Fault::Malformed.into());
         }
-        let row = self.rows.remove(i);
-        self.events.push_back(match outcome {
+        let row = self.rows.remove(i).ok_or(Fault::Stale)?;
+        Ok(Some(match outcome {
             ps::Outcome::StoreResult(1) => Event::StoredByService(row.origin),
             ps::Outcome::StoreResult(code) => Event::Refused {
                 origin: row.origin,
@@ -189,37 +194,55 @@ impl<'id, J> Writer<'id, J> {
                 submission,
             },
             ps::Outcome::IterationEnd(_) => return Err(Fault::Malformed.into()),
-        });
-        Ok(())
+        }))
     }
     fn stop(&mut self, cause: Failure) {
-        if self.closed {
+        if !self.reusable() {
             return;
         }
-        self.closed = true;
-        // This first physically closes native debt; retained actual original
-        // completion observations are then drained without new clock/IO.
-        let cleanup = self.client.close().err();
-        while let Some(p) = self.client.next_event() {
-            if let Err(error) = self.completion(p) {
-                self.events.push_back(Event::SourceLost(error));
-            }
-        }
-        for row in self.rows.drain(..) {
-            self.events.push_back(Event::Ended {
-                origin: row.origin,
-                reason: ps::Reason::Lost,
-                submission: ps::Submission::Unknown,
-            });
-        }
-        self.events.push_back(Event::SourceLost(cause));
-        if let Some(error) = cleanup {
-            self.events.push_back(Event::SourceLost(Box::new(error)));
-        }
+        // Close the MQ now. The client keeps the original completions for
+        // poll_retired to drain once, without another queue or socket access.
+        let cleanup = self
+            .client
+            .close()
+            .err()
+            .map(|error| Box::new(error) as Failure);
+        self.retirement = Some(Retirement {
+            cause: Some(cause),
+            cleanup,
+        });
         self.epoch = None;
         self.initial = None;
         self.input = None;
         self.alarm = None;
+    }
+
+    fn poll_retired(&mut self) -> Poll<Result<Event<J>, Failure>> {
+        while let Some(p) = self.client.next_event() {
+            match self.completion(p) {
+                Ok(Some(event)) => return Poll::Ready(Ok(event)),
+                Ok(None) => {}
+                Err(error) => return Poll::Ready(Ok(Event::SourceLost(error))),
+            }
+        }
+        if let Some(row) = self.rows.pop_front() {
+            return Poll::Ready(Ok(Event::Ended {
+                origin: row.origin,
+                reason: ps::Reason::Lost,
+                submission: ps::Submission::Unknown,
+            }));
+        }
+        self.retirement
+            .as_mut()
+            .and_then(|retirement| {
+                retirement
+                    .cause
+                    .take()
+                    .or_else(|| retirement.cleanup.take())
+            })
+            .map_or(Poll::Pending, |error| {
+                Poll::Ready(Ok(Event::SourceLost(error)))
+            })
     }
     /// Real no-clock physical retirement. Outstanding originals are returned via
     /// poll as actual local outcomes, never claimed rolled back or replayed.
@@ -228,7 +251,7 @@ impl<'id, J> Writer<'id, J> {
     }
     /// Check/register original native targets before any enclosing clock wait.
     pub fn native_guard(&mut self, cx: &mut Context<'_>) {
-        if self.closed {
+        if !self.reusable() {
             return;
         }
         let now = Instant::now();
@@ -258,14 +281,14 @@ impl<'id, J> Writer<'id, J> {
     }
     /// Actual source attachment only; no receipt/durability follows it.
     pub fn connected(&self) -> bool {
-        self.epoch.is_some() && !self.closed
+        self.epoch.is_some() && self.reusable()
     }
     /// Whether the actual native source remains reusable. Already queued
     /// source-loss observations do not make a closed source healthy again.
     pub fn reusable(&self) -> bool {
-        !self.closed
+        self.retirement.is_none()
     }
-    fn progress(&mut self, p: ps::Progress<'id>) -> Result<(), Failure> {
+    fn progress(&mut self, p: ps::Progress<'id>) -> Result<Option<Event<J>>, Failure> {
         match p {
             ps::Progress::Connected(epoch) => {
                 self.epoch = Some(epoch);
@@ -281,11 +304,11 @@ impl<'id, J> Writer<'id, J> {
                 outcome: ps::Outcome::Local { .. },
                 ..
             } => {
-                self.completion(p)?;
+                return self.completion(p);
             }
             p @ ps::Progress::Completed { .. } => {
                 self.input = None;
-                self.completion(p)?;
+                return self.completion(p);
             }
             ps::Progress::Activity {
                 epoch, read_bytes, ..
@@ -301,14 +324,17 @@ impl<'id, J> Writer<'id, J> {
                     );
                 }
             }
-            ps::Progress::Lost { epoch, cause, .. } => self.stop(
-                format!("PEERSTORE own-publication original source {epoch:?}: {cause:?}").into(),
-            ),
-            ps::Progress::Unavailable(error) => self.stop(Box::new(error)),
-            ps::Progress::ConnectRetry { error, .. } => self.stop(Box::new(error)),
+            ps::Progress::Lost { epoch, cause, .. } => {
+                return Err(format!(
+                    "PEERSTORE own-publication original source {epoch:?}: {cause:?}"
+                )
+                .into());
+            }
+            ps::Progress::Unavailable(error) => return Err(Box::new(error)),
+            ps::Progress::ConnectRetry { error, .. } => return Err(Box::new(error)),
             ps::Progress::Ignored(_) => self.input = None,
-            ps::Progress::Capacity(_) => self.stop(Box::new(Fault::Capacity)),
-            ps::Progress::Closed => self.stop(Box::new(Fault::Closed)),
+            ps::Progress::Capacity(_) => return Err(Fault::Capacity.into()),
+            ps::Progress::Closed => return Err(Fault::Closed.into()),
             ps::Progress::Written { epoch, .. } => {
                 if self.epoch != Some(epoch) {
                     return Err(Fault::Stale.into());
@@ -319,44 +345,48 @@ impl<'id, J> Writer<'id, J> {
             }
             ps::Progress::WaitDeadline => {}
         }
-        Ok(())
+        Ok(None)
     }
     /// Poll real IO/receipts only. Metadata remains bounded by original jobs.
     pub fn poll(&mut self, cx: &mut Context<'_>) -> Poll<Result<Event<J>, Failure>> {
         self.native_guard(cx);
-        if let Some(event) = self.events.pop_front() {
-            return Poll::Ready(Ok(event));
-        }
-        if self.closed {
-            return Poll::Pending;
+        if !self.reusable() {
+            return self.poll_retired();
         }
         let now = match self.clock.sample() {
             Ok(s) => s.now.as_micros(),
             Err(error) => {
                 self.stop(Box::new(error));
-                return Poll::Ready(Ok(self.events.pop_front().ok_or(Fault::NotReady)?));
+                return self.poll_retired();
             }
         };
         if now >= self.source.expires || self.rows.iter().any(|r| now >= r.bounds.expires) {
             self.stop(Box::new(Fault::Deadline));
-            return Poll::Ready(Ok(self.events.pop_front().ok_or(Fault::NotReady)?));
+            return self.poll_retired();
         }
         let result = {
             let mut driving = std::pin::pin!(self.client.drive(None));
             driving.as_mut().poll(cx)
         };
-        match result {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => {
-                self.stop(Box::new(error));
-                Poll::Ready(Ok(self.events.pop_front().ok_or(Fault::NotReady)?))
-            }
-            Poll::Ready(Ok(p)) => {
-                if let Err(error) = self.progress(p) {
-                    self.stop(error);
-                }
+        let progress = match result {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(error)) => Err(Box::new(error) as Failure),
+            Poll::Ready(Ok(p)) => self.progress(p),
+        };
+        match progress {
+            Ok(event) => {
                 self.native_guard(cx);
-                Poll::Ready(Ok(self.events.pop_front().unwrap_or(Event::Activity)))
+                if let Some(event) = event {
+                    Poll::Ready(Ok(event))
+                } else if self.reusable() {
+                    Poll::Ready(Ok(Event::Activity))
+                } else {
+                    self.poll_retired()
+                }
+            }
+            Err(error) => {
+                self.stop(error);
+                self.poll_retired()
             }
         }
     }

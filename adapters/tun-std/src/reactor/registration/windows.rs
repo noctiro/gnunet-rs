@@ -1,23 +1,22 @@
 //! One original Wintun read-event wait and bounded send-ring backpressure.
 use super::{Input, Refusal};
 use crate::OwnedTun;
+use crate::transmit::Alarm;
 use gnunet_native::{
     event_wait::Wait,
     wintun::{Receive, SendStatus},
 };
 use std::{
-    future::Future,
     io,
-    pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::{Instant, Sleep};
+use tokio::time::Instant;
 pub(in crate::reactor) struct Registered {
     // Native wait retirement precedes session/adapter/event closure.
     read_wait: Wait,
     tun: OwnedTun,
-    write_alarm: Option<Pin<Box<Sleep>>>,
+    write_alarm: Alarm,
 }
 impl Registered {
     pub(in crate::reactor) fn new(tun: OwnedTun) -> Result<Self, Box<Refusal>> {
@@ -37,7 +36,7 @@ impl Registered {
             Ok(read_wait) => Ok(Self {
                 read_wait,
                 tun,
-                write_alarm: None,
+                write_alarm: Alarm::default(),
             }),
             Err(cause) => Err(Box::new(Refusal { tun, cause })),
         }
@@ -59,7 +58,7 @@ impl Registered {
         tun
     }
     pub(in crate::reactor) fn reset_write_wait(&mut self) {
-        self.write_alarm = None;
+        self.write_alarm.disarm();
     }
     pub(in crate::reactor) fn read(
         &mut self,
@@ -95,29 +94,24 @@ impl Registered {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Some(alarm) = &mut self.write_alarm
-            && alarm.as_mut().poll(cx).is_pending()
-        {
+        if self.write_alarm.poll(cx) == Some(Poll::Pending) {
             return Poll::Pending;
         }
         match self.tun.session().send(bytes) {
             Ok(SendStatus::Queued) => {
-                self.write_alarm = None;
+                self.write_alarm.disarm();
                 Poll::Ready(Ok(bytes.len()))
             }
             Ok(SendStatus::Full) => {
                 // Wintun exposes no send-capacity event. One bounded native timer
                 // retries the same immutable packet; its original hard never moves.
                 let retry = Instant::now() + Duration::from_millis(1);
-                let alarm = self
-                    .write_alarm
-                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(retry)));
-                alarm.as_mut().reset(retry);
-                let _observed = alarm.as_mut().poll(cx);
+                self.write_alarm.reset(retry);
+                let _observed = self.write_alarm.poll(cx);
                 Poll::Pending
             }
             Err(error) => {
-                self.write_alarm = None;
+                self.write_alarm.disarm();
                 Poll::Ready(Err(error))
             }
         }

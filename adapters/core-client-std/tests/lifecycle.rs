@@ -4,10 +4,18 @@
     clippy::panic_in_result_fn,
     reason = "Tests assert actual socket effects and retained source authority."
 )]
+#[path = "lifecycle/runnable.rs"]
+mod runnable;
+
 use gnunet_client::core::{ClassOrder, Direction, KxState, Request, Response, Traffic};
 use gnunet_core_client_host::{
-    Client, EndpointSource, Inbound, Instance, Limits, Message, Monitor, MonitorEvent,
-    MonitorProgress, OwnedTraffic, Peer, PeerClass, PeerId, Progress, SendOutcome,
+    Client, EndpointSource, Error as ClientError, Inbound, Instance, Limits, Message, Monitor,
+    MonitorEvent, MonitorProgress, OwnedTraffic, Peer, PeerClass, PeerId, Progress, SendOutcome,
+};
+use gnunet_types::Error as ProtocolError;
+use gnunet_wire::official::{
+    Frame, HEADER_LEN, MessageHeader, MessageType,
+    core::{EncodedResponse, FULL_OUTBOUND, HEADER_INBOUND, MAX_SEND_BYTES},
 };
 use std::{
     error::Error,
@@ -100,11 +108,112 @@ async fn ready<'a, const P: usize, const S: usize>(
     }
 }
 #[test]
-fn started_cancel_drains_exact_original_then_returns_source_before_rx() -> Result<(), Failure> {
+fn large_traffic_keeps_exact_message_across_the_next_notification() -> Result<(), Failure> {
     let runtime = runtime()?;
     let _entered = runtime.enter();
     runtime.block_on(tokio::time::timeout(Duration::from_secs(4), async {
         let (socket, listener) = Socket::new()?;
+        let kind = MessageType::new(0);
+        let size = MAX_SEND_BYTES;
+        let expected = MessageHeader::from_total_size(kind, size)?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            init(&mut stream).await?;
+            let payload = vec![0xa5; size + 1 - HEADER_LEN];
+            for limit in [size, size + 1] {
+                let message = Frame::new(kind, &payload[..limit - HEADER_LEN])?;
+                let encoded = EncodedResponse::full_traffic(Direction::Outbound, LOCAL, message)?;
+                let (prefix, body) = encoded.parts();
+                stream.write_all(prefix).await?;
+                stream.write_all(body).await?;
+                if limit == size {
+                    response(
+                        &mut stream,
+                        Response::Traffic {
+                            direction: Direction::Inbound,
+                            peer: LOCAL,
+                            traffic: Traffic::Header(expected),
+                        },
+                    )
+                    .await?;
+                }
+            }
+            Ok::<_, Failure>(())
+        });
+
+        let mut instance = Instance::new();
+        let mut client = Client::<2>::new(
+            &mut instance,
+            socket.source(),
+            ClassOrder::Little,
+            FULL_OUTBOUND | HEADER_INBOUND,
+            &[],
+            Limits::default(),
+        )?;
+        let local = ready(&mut client).await?;
+        let full = loop {
+            match client.drive(None).await? {
+                Progress::Activity { .. } => {}
+                Progress::Inbound {
+                    event:
+                        Inbound::Traffic {
+                            direction: Direction::Outbound,
+                            connection: Some(peer),
+                            traffic: OwnedTraffic::Full(message),
+                            ..
+                        },
+                    ..
+                } if peer == local => break message,
+                _ => return Err("expected full outgoing notification".into()),
+            }
+        };
+        loop {
+            match client.drive(None).await? {
+                Progress::Activity { .. } => {}
+                Progress::Inbound {
+                    event:
+                        Inbound::Traffic {
+                            direction: Direction::Inbound,
+                            traffic: OwnedTraffic::Header(header),
+                            ..
+                        },
+                    ..
+                } if header == expected => break,
+                _ => return Err("expected incoming header preview".into()),
+            }
+        }
+        assert_eq!(full.as_ref().len(), size);
+        assert_eq!(MessageHeader::decode(full.as_ref())?, expected);
+        assert!(full.as_ref()[HEADER_LEN..].iter().all(|&byte| byte == 0xa5));
+        loop {
+            match client.drive(None).await {
+                Ok(Progress::Activity { .. }) => {}
+                Err(ClientError::Protocol(ProtocolError::TooLarge)) => break,
+                _ => return Err("oversized full message was not refused".into()),
+            }
+        }
+        assert!(matches!(
+            client.drive(None).await,
+            Err(ClientError::Protocol(ProtocolError::TooLarge))
+        ));
+        assert_eq!(client.peer(LOCAL), Some(local));
+        server.await??;
+        Ok::<_, Failure>(())
+    }))??;
+    Ok(())
+}
+
+#[test]
+fn started_cancel_drains_exact_original_then_returns_source_before_rx() -> Result<(), Failure> {
+    const MESSAGE_LEN: u16 = 4096;
+    const WRITE_SLICE: usize = 13;
+    let runtime = runtime()?;
+    let _entered = runtime.enter();
+    runtime.block_on(tokio::time::timeout(Duration::from_secs(4), async {
+        let (socket, listener) = Socket::new()?;
+        let mut message = vec![0x51; usize::from(MESSAGE_LEN)];
+        message[..2].copy_from_slice(&MESSAGE_LEN.to_be_bytes());
+        let expected = message.clone();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await?;
             init(&mut stream).await?;
@@ -114,28 +223,29 @@ fn started_cancel_drains_exact_original_then_returns_source_before_rx() -> Resul
                 _ => return Err("request mismatch".into()) };
             response(&mut stream,Response::SendReady { peer: LOCAL, request_id,size }).await?;
             let payload = frame(&mut stream).await?;
-            assert!(matches!(Request::decode(&payload)?, Request::Send { peer, messages, .. } if peer == LOCAL && messages == MSG));
+            assert!(matches!(Request::decode(&payload)?, Request::Send { peer, messages, .. } if peer == LOCAL && messages == expected));
             response(&mut stream, Response::Traffic { direction: Direction::Inbound, peer: LOCAL, traffic: Traffic::Full(&MSG) }).await?;
             // Keep the physical stream alive until client closes it explicitly.
             let mut tail=[0;1]; assert_eq!(stream.read(&mut tail).await?,0);
             Ok::<_,Failure>(())
         });
         let mut instance=Instance::new();
-        let mut client=Client::<4,4>::new(&mut instance,socket.source(),ClassOrder::Little,0,&[0],Limits { sends:4, io_slice_bytes:1,..Limits::default() })?;
+        let mut client=Client::<4,4>::new(&mut instance,socket.source(),ClassOrder::Little,0,&[0],Limits { sends:4, io_slice_bytes:WRITE_SLICE,..Limits::default() })?;
         let local=ready(&mut client).await?;
         assert!(client.request_available(local,MSG.len(),MSG.len())?);
-        let message=Message::copy_from(&MSG)?; let original=message.as_ref().as_ptr();
+        let original=message.as_ptr();
+        let message=Message::try_from_owned(message).map_err(|r|r.reason)?;
         let send=client.send(local,0,u64::MAX,message).map_err(|r|r.reason)?;
         assert!(!client.request_available(local,MSG.len(),MSG.len())?);
         let mut permitted=false;
         loop {
             match client.drive(None).await? {
                 Progress::Inbound { event: Inbound::SendReady { send: actual, .. }, .. } => { assert_eq!(send,actual);permitted=true; },
-                Progress::Activity { epoch,written_bytes:1,payload:Some(write),.. } if permitted => {
+                Progress::Activity { epoch,written_bytes:WRITE_SLICE,payload:Some(write),.. } if permitted => {
                     let state=write.state();
                     assert_eq!(state.epoch(),epoch); assert_eq!(state.peer(),local); assert_eq!(state.send(),send);
-                    assert_eq!(write.bytes(),1); assert_eq!(write.previous(),0); assert_eq!(state.written(),1);
-                    assert_eq!(state.frame_bytes(),gnunet_wire::official::core::SEND_PREFIX+MSG.len());
+                    assert_eq!(write.bytes(),WRITE_SLICE); assert_eq!(write.previous(),0); assert_eq!(state.written(),WRITE_SLICE);
+                    assert_eq!(state.frame_bytes(),gnunet_wire::official::core::SEND_PREFIX+usize::from(MESSAGE_LEN));
                     assert!(state.exposed()); assert!(!state.complete()); break;
                 },
                 Progress::Activity { .. } => {},
@@ -148,11 +258,11 @@ fn started_cancel_drains_exact_original_then_returns_source_before_rx() -> Resul
                 Progress::Finished { epoch,send:actual,completion,peer,payload } => {
                     assert_eq!(actual,send); assert_eq!(peer,local);
                     assert_eq!(payload.epoch(),epoch); assert_eq!(payload.peer(),peer); assert_eq!(payload.send(),actual);
-                    assert_eq!(payload.written(),gnunet_wire::official::core::SEND_PREFIX+MSG.len());
+                    assert_eq!(payload.written(),gnunet_wire::official::core::SEND_PREFIX+usize::from(MESSAGE_LEN));
                     assert!(payload.exposed()); assert!(payload.complete());
                     assert_eq!(completion.outcome,SendOutcome::CancelledAfterWrite);
                     assert_eq!(completion.source.as_ref().as_ptr(),original);
-                    assert_eq!(completion.source.as_ref(),MSG);break;
+                    assert_eq!(completion.source.as_ref().len(),usize::from(MESSAGE_LEN));break;
                 }
                 Progress::Activity { .. } => {},
                 _ => return Err("RX happened before original final write was committed".into()),

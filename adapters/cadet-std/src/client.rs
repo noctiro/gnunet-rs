@@ -9,10 +9,17 @@ use gnunet_client_host::{
 };
 use gnunet_service_runtime::{
     clock::RuntimeClock,
-    framing::{Accounting, Budget, Class, Limits as FrameLimits, ReadStep, WriteProgress},
+    framing::{
+        Accounting, AdmissionFailure, Budget, Class, Limits as FrameLimits, ReadStep,
+        ReceiveLayout, ReceiveStorage, WriteProgress,
+    },
 };
-use gnunet_types::Error as ProtocolError;
-use gnunet_wire::official::cadet::{MAX_APPLICATION_MESSAGE_SIZE, Response};
+use gnunet_types::{Error as ProtocolError, Rejected};
+use gnunet_wire::official::{
+    FrameBuffer, FrameInput, HEADER_LEN,
+    cadet::{DATA_PREFIX, MAX_APPLICATION_MESSAGE_SIZE, Response},
+    message_type::CADET_LOCAL_DATA,
+};
 use std::{
     future::poll_fn,
     io,
@@ -21,6 +28,11 @@ use std::{
     time::Duration,
 };
 use tokio::time::Instant;
+
+const RECEIVE_STORAGE: ReceiveStorage = ReceiveStorage::TransferSelected(&[ReceiveLayout {
+    message_type: CADET_LOCAL_DATA,
+    headroom: 0,
+}]);
 
 /// Explicit resources for the native stream and its pure channel owner.
 #[derive(Clone, Copy, Debug)]
@@ -40,7 +52,7 @@ impl Default for Limits {
         Self {
             frame_bytes: 65535,
             io_slice_bytes: 65535,
-            max_payload_bytes: 65535 - 12,
+            max_payload_bytes: 65535 - DATA_PREFIX,
             max_send_credit: u32::MAX,
         }
     }
@@ -49,7 +61,7 @@ impl Limits {
     fn validate(self) -> Result<(), ProtocolError> {
         if !(108..=65535).contains(&self.frame_bytes)
             || self.io_slice_bytes == 0
-            || self.max_payload_bytes > self.frame_bytes - 12
+            || self.max_payload_bytes > self.frame_bytes - DATA_PREFIX
             || self.max_send_credit == 0
         {
             return Err(ProtocolError::Capacity);
@@ -102,12 +114,18 @@ impl<'id> Received<'id> {
     /// Complete original nested application-message string, without a copy.
     #[must_use]
     pub fn messages(&self) -> &[u8] {
-        &self.frame.bytes()[12..]
+        &self.frame.bytes()[DATA_PREFIX..]
     }
     /// Complete original official IPC frame, including its DATA header.
     #[must_use]
     pub const fn frame(&self) -> &OwnedFrame {
         &self.frame
+    }
+    /// Take the complete original frame. Save [`Self::delivery`] separately if
+    /// processing still needs to be acknowledged.
+    #[must_use]
+    pub fn into_frame(self) -> OwnedFrame {
+        self.frame
     }
 }
 
@@ -215,38 +233,45 @@ enum Dispatch<'id> {
 fn decode<'id>(
     core: &mut PureClient<'id, '_>,
     source: Epoch<'id>,
-    bytes: &[u8],
+    mut input: FrameInput<'_>,
+    capacity: usize,
 ) -> Result<Dispatch<'id>, ProtocolError> {
-    let response = Response::decode(bytes)?;
-    // Freeze the exact actual frame before advancing any pure receive state.
-    let owned = if matches!(response, Response::Data { .. }) {
-        Some(OwnedFrame::copy_from(bytes)?)
-    } else {
-        None
-    };
+    let response = Response::decode(input.bytes())?;
+    if let Response::Data {
+        channel, priority, ..
+    } = response
+    {
+        let (frame, delivery) = input.try_retain(capacity, |wire| {
+            // Only the backing may have changed; the suffix is already valid.
+            let data = Response::Data {
+                channel,
+                priority,
+                messages: &wire[DATA_PREFIX..],
+            };
+            match core.on_response(source, data)? {
+                PureInbound::Data { delivery, .. } => Ok(Ok(delivery)),
+                PureInbound::Ignored(reason) => Ok(Err(reason)),
+                _ => Err(ProtocolError::Malformed),
+            }
+        })?;
+        return Ok(Dispatch::Event(match delivery {
+            Ok(delivery) => Step::Data(Received {
+                delivery,
+                priority,
+                frame,
+            }),
+            Err(reason) => Step::Ignored { source, reason },
+        }));
+    }
     let event = match core.on_response(source, response)? {
         PureInbound::Incoming { channel, port } => Step::Incoming { channel, port },
         PureInbound::Destroyed(channel) => Step::Destroyed(channel),
         PureInbound::Credit { channel, available } => Step::Credit { channel, available },
-        PureInbound::Data {
-            delivery, priority, ..
-        } => Step::Data(Received {
-            delivery,
-            priority,
-            frame: owned.ok_or(ProtocolError::Malformed)?,
-        }),
+        PureInbound::Data { .. } => return Err(ProtocolError::Malformed),
         PureInbound::RejectedIncoming { channel } => return Ok(Dispatch::Reject(channel)),
         PureInbound::Ignored(reason) => Step::Ignored { source, reason },
     };
     Ok(Dispatch::Event(event))
-}
-fn allocate(length: usize) -> Result<Vec<u8>, ProtocolError> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(length)
-        .map_err(|_| ProtocolError::Capacity)?;
-    bytes.resize(length, 0);
-    Ok(bytes)
 }
 fn retryable(reason: ProtocolError) -> bool {
     matches!(
@@ -263,6 +288,7 @@ pub struct Client<'id, 'slots> {
     clock: Arc<dyn RuntimeClock>,
     core: PureClient<'id, 'slots>,
     limits: Limits,
+    receive_storage: ReceiveStorage,
     closed: bool,
 }
 impl<'id, 'slots> Client<'id, 'slots> {
@@ -309,8 +335,17 @@ impl<'id, 'slots> Client<'id, 'slots> {
             clock,
             core,
             limits,
+            receive_storage: RECEIVE_STORAGE,
             closed: false,
         })
+    }
+    /// Select input storage for future connections, for example to reserve
+    /// room before DATA for an application that rewrites a wire prefix.
+    /// An already attached connection keeps its current receive cursor.
+    #[must_use]
+    pub fn with_receive_storage(mut self, storage: ReceiveStorage) -> Self {
+        self.receive_storage = storage;
+        self
     }
     /// Clone the actual canonical source clock without creating another listener.
     /// Containing protocol owners derive all their deadlines from this same port.
@@ -362,36 +397,51 @@ impl<'id, 'slots> Client<'id, 'slots> {
     pub fn port_announced(&self, port: Port<'id>) -> Result<bool, Error> {
         Ok(self.core.port_announced(port)?)
     }
-    fn output(&mut self, length: usize) -> Result<Vec<u8>, Error> {
+    fn reserve_output(&mut self, length: usize) -> Result<(), ProtocolError> {
         if self.closed {
-            return Err(ProtocolError::Closed.into());
+            return Err(ProtocolError::Closed);
         }
         if self.core.epoch().is_none() {
-            return Err(ProtocolError::NotReady.into());
+            return Err(ProtocolError::NotReady);
         }
         if self.core.pending_transmit().is_some() {
-            return Err(ProtocolError::WouldBlock.into());
+            return Err(ProtocolError::WouldBlock);
         }
         if length > self.limits.frame_bytes {
-            return Err(ProtocolError::Capacity.into());
+            return Err(ProtocolError::Capacity);
         }
         self.physical
             .framing_mut()
             .ok_or(ProtocolError::NotReady)?
             .reserve(length, Class::Ordinary)?;
-        Ok(allocate(length)?)
+        Ok(())
     }
-    fn admit(&mut self, bytes: Vec<u8>, transmit: Transmit<'id>) -> Result<(), Error> {
-        let result = self
-            .physical
-            .framing_mut()
-            .ok_or(ProtocolError::NotReady)?
-            .enqueue_owned(OwnedFrame::new(bytes), transmit, Class::Ordinary);
-        if let Err(rejected) = result {
+
+    fn output(&mut self, length: usize) -> Result<FrameBuffer, Error> {
+        self.reserve_output(length)?;
+        Ok(FrameBuffer::zeroed(length, 0)?)
+    }
+
+    fn enqueue_frame(
+        &mut self,
+        frame: OwnedFrame,
+        transmit: Transmit<'id>,
+    ) -> Result<(), AdmissionFailure<Transmit<'id>>> {
+        let Some(queue) = self.physical.framing_mut() else {
+            return Err(Rejected {
+                value: (frame, transmit),
+                reason: ProtocolError::NotReady,
+            });
+        };
+        queue.enqueue_owned(frame, transmit, Class::Ordinary)
+    }
+
+    fn admit(&mut self, bytes: FrameBuffer, transmit: Transmit<'id>) -> Result<(), ProtocolError> {
+        if let Err(rejected) = self.enqueue_frame(bytes.freeze(), transmit) {
             // No native poll occurred between reservation and admission. Failure
             // returns and securely drops the original zero-written immutable body.
             self.core.discard(transmit)?;
-            return Err(rejected.reason.into());
+            return Err(rejected.reason);
         }
         Ok(())
     }
@@ -437,29 +487,116 @@ impl<'id, 'slots> Client<'id, 'slots> {
         priority: u32,
         message: &[u8],
     ) -> Result<Transmit<'id>, Error> {
-        let info = self.core.channel_info(channel)?;
-        if info.closing || info.send_credit == 0 {
-            return Err(ProtocolError::WouldBlock.into());
-        }
-        if message.len() > self.limits.max_payload_bytes {
-            return Err(ProtocolError::Capacity.into());
-        }
-        if !(4..=MAX_APPLICATION_MESSAGE_SIZE).contains(&message.len())
-            || usize::from(u16::from_be_bytes([message[0], message[1]])) != message.len()
-        {
+        let length = self.send_length(channel, message.len())?;
+        if usize::from(u16::from_be_bytes([message[0], message[1]])) != message.len() {
             return Err(ProtocolError::Malformed.into());
         }
-        let length = message
-            .len()
-            .checked_add(12)
-            .ok_or(ProtocolError::Overflow)?;
+        self.reserve_output(length)?;
+        Ok(self.copy_data(channel, priority, message)?)
+    }
+
+    /// Submit one owned application frame, reusing its allocation when possible.
+    ///
+    /// A frame built with exactly `cadet::DATA_PREFIX` bytes of headroom can be
+    /// wrapped in place. Frames without suitable storage are copied after
+    /// preflight. Admission consumes one local credit, with no write implied.
+    ///
+    /// # Errors
+    /// Refusal returns the original frame and leaves send credit unchanged.
+    pub fn send_owned(
+        &mut self,
+        channel: Channel<'id>,
+        priority: u32,
+        mut message: FrameBuffer,
+    ) -> Result<Transmit<'id>, Rejected<FrameBuffer>> {
+        let result = (|| {
+            let length = self.send_length(channel, message.len())?;
+            self.reserve_output(length)?;
+            let Some((frame, transmit)) =
+                message
+                    .input()
+                    .try_take_buffer_with_prefix(DATA_PREFIX, length, |wire| {
+                        self.core
+                            .prepare_send_in_place(channel, priority, wire)
+                            .map(|prepared| prepared.transmit())
+                    })?
+            else {
+                return self.copy_data(channel, priority, message.bytes());
+            };
+            if let Err(rejected) = self.enqueue_frame(frame.freeze(), transmit) {
+                message = rejected.value.0.into_buffer();
+                message.remove_after_prefix(0, DATA_PREFIX)?;
+                self.core.discard(transmit)?;
+                return Err(rejected.reason);
+            }
+            Ok(transmit)
+        })();
+        result.map_err(|reason| Rejected {
+            value: message,
+            reason,
+        })
+    }
+
+    fn copy_data(
+        &mut self,
+        channel: Channel<'id>,
+        priority: u32,
+        message: &[u8],
+    ) -> Result<Transmit<'id>, ProtocolError> {
+        let bytes = FrameBuffer::copy_with_prefix(message, DATA_PREFIX, 0)?;
+        self.admit_data(channel, priority, bytes)
+    }
+
+    /// Encode one complete application message directly into its final CADET frame.
+    /// The encoder receives exactly `message_len` bytes after channel and queue
+    /// preflight. Success queues one immutable frame on this original MQ.
+    ///
+    /// # Errors
+    /// Returns an admission, encoding or framing error without consuming local
+    /// send credit. A partially encoded candidate is erased on refusal.
+    pub fn send_with(
+        &mut self,
+        channel: Channel<'id>,
+        priority: u32,
+        message_len: usize,
+        encode: impl FnOnce(&mut [u8]) -> Result<(), ProtocolError>,
+    ) -> Result<Transmit<'id>, Error> {
+        let length = self.send_length(channel, message_len)?;
         let mut bytes = self.output(length)?;
+        encode(&mut bytes[DATA_PREFIX..])?;
+        Ok(self.admit_data(channel, priority, bytes)?)
+    }
+
+    fn admit_data(
+        &mut self,
+        channel: Channel<'id>,
+        priority: u32,
+        mut bytes: FrameBuffer,
+    ) -> Result<Transmit<'id>, ProtocolError> {
         let transmit = self
             .core
-            .prepare_send(channel, priority, message, &mut bytes)?
+            .prepare_send_in_place(channel, priority, &mut bytes)?
             .transmit();
         self.admit(bytes, transmit)?;
         Ok(transmit)
+    }
+
+    fn send_length(
+        &self,
+        channel: Channel<'id>,
+        message_len: usize,
+    ) -> Result<usize, ProtocolError> {
+        let info = self.core.channel_info(channel)?;
+        if info.closing || info.send_credit == 0 {
+            return Err(ProtocolError::WouldBlock);
+        }
+        if message_len > self.limits.max_payload_bytes {
+            return Err(ProtocolError::Capacity);
+        }
+        if !(HEADER_LEN..=MAX_APPLICATION_MESSAGE_SIZE).contains(&message_len) {
+            return Err(ProtocolError::Malformed);
+        }
+        Ok(DATA_PREFIX + message_len)
     }
     /// Queue the standard one-shot diagnostic selector on this original MQ.
     /// Its bytes match the encoded peer header exactly, as in the fixed C daemon;
@@ -498,7 +635,7 @@ impl<'id, 'slots> Client<'id, 'slots> {
     fn announce(&mut self, port: Port<'id>) -> Result<(), Error> {
         let mut bytes = self.output(68)?;
         let transmit = self.core.prepare_announce(port, &mut bytes)?.transmit();
-        self.admit(bytes, transmit)
+        Ok(self.admit(bytes, transmit)?)
     }
     fn reject(&mut self, channel: u32) -> Result<Transmit<'id>, Error> {
         let mut bytes = self.output(8)?;
@@ -518,17 +655,15 @@ impl<'id, 'slots> Client<'id, 'slots> {
         Ok(())
     }
     fn dispatch(&mut self, source: Epoch<'id>) -> Result<Step<'id>, Error> {
-        let result = {
-            let bytes = self
-                .physical
-                .framing()
-                .and_then(|framed| framed.frame())
-                .ok_or(ProtocolError::NotReady)?;
-            decode(&mut self.core, source, bytes)
-        };
+        let framed = self.physical.framing_mut().ok_or(ProtocolError::NotReady)?;
+        let result = framed
+            .with_frame_input(|input| {
+                decode(&mut self.core, source, input, self.limits.frame_bytes)
+            })
+            .ok_or(ProtocolError::NotReady)?;
         match result {
             Ok(Dispatch::Event(event)) => {
-                self.release()?;
+                framed.release_frame();
                 Ok(event)
             }
             Ok(Dispatch::Reject(channel)) => match self.reject(channel) {
@@ -732,7 +867,10 @@ impl<'id, 'slots> Client<'id, 'slots> {
             if !allow_input {
                 return Poll::Ready(Err(ProtocolError::NotReady.into()));
             }
-            match self.physical.poll_connect(cx) {
+            match self
+                .physical
+                .poll_connect_with_receive_storage(cx, self.receive_storage)
+            {
                 Poll::Pending => return self.wait(cx, deadline),
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(ConnectionStep::Retry { error, retry_after })) => {
@@ -804,3 +942,6 @@ impl Drop for Client<'_, '_> {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests;

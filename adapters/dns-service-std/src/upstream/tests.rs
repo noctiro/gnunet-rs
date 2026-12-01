@@ -24,7 +24,7 @@ fn standard_wrapper_keeps_actual_callback_and_original_socket_owner()
             owner.add_dns_sa(server.local_addr()?)?;
             assert!(!owner.is_provider());
             assert_eq!(owner.slot_count(), 1);
-            let request = owner.resolve(&[0x12; 12])?.request;
+            let request = owner.resolve_vacant(&[0x12; 12])?;
             let mut sent = false;
             owner
                 .drive(

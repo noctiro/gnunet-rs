@@ -1613,7 +1613,7 @@ async fn actual_later_pils_observation_gets_fresh_current_snapshot_not_old_opera
     let mut storage = [0; 256];
     let mut stale = gnunet_hello::HelloBuilder::new(&mut storage, hello());
     stale.add_address(b"tcp://127.0.0.1:99")?;
-    let stale_operation = feeder.feed_addresses(&stale)?;
+    let stale_operation = feeder.feed_addresses(stale.address_set())?;
     let mut observed_stale = false;
     let end = Instant::now() + Duration::from_secs(4);
     loop {
@@ -2404,6 +2404,29 @@ async fn native_own_publisher_commits_current_and_new_members_and_withdraws_orig
     let a_record = gnunet_transport::own_wire::AddressRecord::parse(&a_value)?;
     a_record.verify(EddsaPublicKey::from_bytes(peer))?;
     assert_eq!(a_record.native, b"tcp-127.0.0.1:2086");
+
+    let mut duplicate = UnixStream::connect(d.0.join("tr")).await?;
+    duplicate.write_all(&comm_registration()).await?;
+    duplicate
+        .write_all(&local_address(0, b"tcp-127.0.0.1:2086"))
+        .await?;
+    let shared = published_own_rows(&mut runtime, &mut service, &tr, &ps, peer, 2).await?;
+    assert!(shared.addresses.contains(&a_value));
+    for value in &shared.addresses {
+        let row = gnunet_transport::own_wire::AddressRecord::parse(value)?;
+        assert_eq!(row.native, a_record.native);
+    }
+    assert_eq!(
+        &shared.hellos[0][gnunet_hello::MESSAGE_FIXED_LEN..],
+        b"tcp://127.0.0.1:2086\0"
+    );
+    drop(duplicate);
+    let shared_survivor = published_own_rows(&mut runtime, &mut service, &tr, &ps, peer, 1).await?;
+    assert_eq!(
+        shared_survivor.addresses.as_slice(),
+        core::slice::from_ref(&a_value)
+    );
+
     let mut b = UnixStream::connect(d.0.join("tr")).await?;
     b.write_all(&comm_registration()).await?;
     b.write_all(&local_address(0, b"tcp-127.0.0.1:2087"))

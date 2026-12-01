@@ -7,6 +7,7 @@ use crate::{
 };
 use gnunet_crypto::EddsaPublicKey;
 use gnunet_regex_service::{ClientId, Error as CoreError, JobId, Work};
+use gnunet_resources::try_reserve_bounded;
 use gnunet_service_runtime::service::Listener;
 use gnunet_types::Error as Fault;
 use std::{
@@ -19,6 +20,9 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+#[cfg(test)]
+mod tests;
+
 /// Actual native/core/provider errors retain their original source chains.
 pub type Failure = Box<dyn Error>;
 /// Actual original PILS refusal retained in its typed form.
@@ -172,7 +176,7 @@ pub struct Shutdown {
 }
 /// Construction refused while preserving every actual original native owner.
 /// The caller must close and drive these same parts before releasing their
-/// source/storage. No failed allocation can silently discard an active provider.
+/// source/storage.
 #[must_use = "original host/signer/provider owners require explicit cleanup"]
 pub struct ConstructionFailure<'a, D: Provider> {
     /// The exact original host and pure core.
@@ -181,7 +185,7 @@ pub struct ConstructionFailure<'a, D: Provider> {
     pub signer: pils::Signer<'a, JobId>,
     /// The actual caller-created DHT provider, including any native debt.
     pub dht: D,
-    /// Original constructor validation/allocation cause.
+    /// Original constructor validation cause.
     pub error: Failure,
 }
 /// One movable original owner; all native effects use the Core's opaque jobs.
@@ -213,45 +217,31 @@ impl<'a, D: Provider> Driver<'a, D> {
         dht: D,
         limits: Limits,
     ) -> Result<Self, ConstructionFailure<'a, D>> {
-        let prepare = (|| -> Result<Vec<Operation>, Failure> {
-            if limits.operations == 0
-                || limits.operations > 65536
-                || limits.signature_lifetime.is_zero()
-                || limits.signature_lifetime == Duration::MAX
-                || Instant::now()
-                    .checked_add(limits.signature_lifetime)
-                    .is_none()
-                || server.core().pending_jobs() != 0
-                || signer.busy()
-            {
-                return Err(Fault::InvalidInput.into());
-            }
-            let clock = server.clock();
-            if !Arc::ptr_eq(&clock, &signer.clock()) || !Arc::ptr_eq(&clock, &dht.clock()) {
-                return Err(Fault::InvalidInput.into());
-            }
-            let mut operations = Vec::new();
-            operations
-                .try_reserve_exact(limits.operations)
-                .map_err(|error| Box::new(error) as Failure)?;
-            Ok(operations)
-        })();
-        let operations = match prepare {
-            Ok(operations) => operations,
-            Err(error) => {
-                return Err(ConstructionFailure {
-                    server,
-                    signer,
-                    dht,
-                    error,
-                });
-            }
-        };
+        let clock = server.clock();
+        if limits.operations == 0
+            || limits.operations > 65536
+            || limits.signature_lifetime.is_zero()
+            || limits.signature_lifetime == Duration::MAX
+            || Instant::now()
+                .checked_add(limits.signature_lifetime)
+                .is_none()
+            || server.core().pending_jobs() != 0
+            || signer.busy()
+            || !Arc::ptr_eq(&clock, &signer.clock())
+            || !Arc::ptr_eq(&clock, &dht.clock())
+        {
+            return Err(ConstructionFailure {
+                server,
+                signer,
+                dht,
+                error: Fault::InvalidInput.into(),
+            });
+        }
         Ok(Self {
             server,
             signer,
             dht,
-            operations,
+            operations: Vec::new(),
             limits,
             closing: false,
             failed: false,
@@ -316,6 +306,15 @@ impl<'a, D: Provider> Driver<'a, D> {
             .position(|operation| operation.job == *job)
             .ok_or_else(|| Fault::Stale.into())
     }
+    fn discard_stopped_storage(&mut self) {
+        if self.closing && self.operations.is_empty() {
+            self.operations = Vec::new();
+        }
+    }
+    fn remove_operation(&mut self, index: usize) {
+        self.operations.swap_remove(index);
+        self.discard_stopped_storage();
+    }
     fn finish_retirements(&mut self) -> Result<bool, Failure> {
         let mut changed = false;
         let mut index = 0;
@@ -336,7 +335,7 @@ impl<'a, D: Provider> Driver<'a, D> {
                         self.operations[index].released = true;
                     }
                     self.server.core_mut().retired(&retire)?;
-                    self.operations.swap_remove(index);
+                    self.remove_operation(index);
                     changed = true;
                     continue;
                 }
@@ -380,19 +379,25 @@ impl<'a, D: Provider> Driver<'a, D> {
                 self.finish_retirements()?;
                 return Ok(Some(Progress::Activity));
             }
+            // Refuse before the provider can acquire the job. Cancellation
+            // only uses existing records and never takes this admission path.
+            Work::Sign { ref job, .. } | Work::Put { ref job, .. } | Work::Get { ref job, .. }
+                if try_reserve_bounded(&mut self.operations, self.limits.operations, 1)
+                    .is_err() =>
+            {
+                let job = job.clone();
+                self.server.core_mut().backend_failed(&job)?;
+                return Ok(Some(Progress::BackendFailure {
+                    job,
+                    error: Fault::Capacity.into(),
+                }));
+            }
             Work::Sign {
                 job,
                 client,
                 peer,
                 material,
             } => {
-                if self.operations.len() == self.limits.operations {
-                    self.server.core_mut().backend_failed(&job)?;
-                    return Ok(Some(Progress::BackendFailure {
-                        job,
-                        error: Fault::Capacity.into(),
-                    }));
-                }
                 let result = self
                     .signer
                     .submit(job.clone(), EddsaPublicKey::from_bytes(peer), material)
@@ -409,13 +414,6 @@ impl<'a, D: Provider> Driver<'a, D> {
                 expires,
                 block,
             } => {
-                if self.operations.len() == self.limits.operations {
-                    self.server.core_mut().backend_failed(&job)?;
-                    return Ok(Some(Progress::BackendFailure {
-                        job,
-                        error: Fault::Capacity.into(),
-                    }));
-                }
                 let result = self.dht.put(
                     job.clone(),
                     dht::Put {
@@ -438,13 +436,6 @@ impl<'a, D: Provider> Driver<'a, D> {
                 replication,
                 xquery,
             } => {
-                if self.operations.len() == self.limits.operations {
-                    self.server.core_mut().backend_failed(&job)?;
-                    return Ok(Some(Progress::BackendFailure {
-                        job,
-                        error: Fault::Capacity.into(),
-                    }));
-                }
                 let result = self.dht.get(
                     job.clone(),
                     dht::Get {
@@ -458,7 +449,7 @@ impl<'a, D: Provider> Driver<'a, D> {
                 (job, client, Source::Dht, true, result)
             }
         };
-        // The table was reserved in new. Retain original ownership even if a
+        // Capacity is already held. Track original ownership even if a
         // provider error does not establish whether admission happened.
         self.operations.push(Operation {
             job: job.clone(),
@@ -515,7 +506,7 @@ impl<'a, D: Provider> Driver<'a, D> {
                         others: [Some(Box::new(cleanup)), None],
                     }));
                 }
-                self.operations.swap_remove(index);
+                self.remove_operation(index);
                 Ok(Some(Progress::BackendFailure { job, error }))
             }
         }
@@ -577,7 +568,7 @@ impl<'a, D: Provider> Driver<'a, D> {
                 self.operations[index].quiescent = true;
                 if let Some(retire) = &self.operations[index].retire {
                     self.server.core_mut().retired(retire)?;
-                    self.operations.swap_remove(index);
+                    self.remove_operation(index);
                     return Ok(Progress::Activity);
                 }
                 match result {
@@ -593,18 +584,18 @@ impl<'a, D: Provider> Driver<'a, D> {
                             // Actual original signer has retired, even if core
                             // allocation/validation refused the next publication.
                             self.server.core_mut().backend_failed(&job)?;
-                            self.operations.swap_remove(index);
+                            self.remove_operation(index);
                             return Ok(Progress::BackendFailure {
                                 job,
                                 error: Box::new(original),
                             });
                         }
-                        self.operations.swap_remove(index);
+                        self.remove_operation(index);
                         Ok(Progress::Activity)
                     }
                     Err(reason) => {
                         self.server.core_mut().backend_failed(&job)?;
-                        self.operations.swap_remove(index);
+                        self.remove_operation(index);
                         Ok(Progress::BackendFailure {
                             job,
                             error: Box::new(SigningRefusal(reason)),
@@ -675,7 +666,7 @@ impl<'a, D: Provider> Driver<'a, D> {
                     }
                     Progress::Publication { job, retiring }
                 };
-                self.operations.swap_remove(index);
+                self.remove_operation(index);
                 Ok(progress)
             }
         }
@@ -876,6 +867,7 @@ impl<'a, D: Provider> Driver<'a, D> {
             }
         }
         let dht = self.dht.close();
+        self.discard_stopped_storage();
         let failures = [None, None, dht.err()];
         let (host, host_error) = match host {
             Ok(report) => (Some(report), None),

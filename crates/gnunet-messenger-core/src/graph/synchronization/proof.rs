@@ -25,7 +25,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     return Ok(());
                 };
                 let row = self.rooms.get(r)?;
-                let node = row.nodes.get(slot)?;
+                let node = row.history.get(slot)?;
                 if node.auth.is_none() || !node.complete {
                     v.set_stage(Stage::Waiting)?;
                     return Ok(());
@@ -38,7 +38,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     && !row
                         .find_epoch(&v.epoch)
                         .and_then(|e| row.epochs.get(e).ok())
-                        .is_some_and(|e| e.complete)
+                        .is_some_and(|e| e.is_complete())
                 {
                     self.note_dependency(r, v.epoch, source)?;
                     v.set_stage(Stage::Waiting)?;
@@ -65,7 +65,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 }
                 let row = self.rooms.get(r)?;
                 let slot = row.find_node(&hash).ok_or(Fault::NotReady)?;
-                let node = row.nodes.get(slot)?;
+                let node = row.history.get(slot)?;
                 if node.auth.is_none() || !node.complete || node.epoch != v.epoch {
                     return Err(Fault::Authentication.into());
                 }
@@ -93,7 +93,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     return Ok(());
                 };
                 let row = self.rooms.get(r)?;
-                let node = row.nodes.get(slot)?;
+                let node = row.history.get(slot)?;
                 if node.auth.is_none() || !node.complete {
                     return Err(Fault::Authentication.into());
                 }
@@ -109,8 +109,8 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     let row = self.rooms.get(r)?;
                     let slot = row.find_node(hash);
                     if !slot.is_some_and(|slot| v.seen(slot)) {
-                        let root = slot.and_then(|slot| row.nodes.get(slot).ok());
-                        let candidate = v.candidate.and_then(|slot| row.nodes.get(slot).ok());
+                        let root = slot.and_then(|slot| row.history.get(slot).ok());
+                        let candidate = v.candidate.and_then(|slot| row.history.get(slot).ok());
                         return Err(Error::FrontierProof {
                             stage: FrontierProofStage::CapturedRoots,
                             cause: FrontierProofCause::CapturedRoot {
@@ -131,17 +131,18 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     v.set_stage(Stage::Targets(index + 1))?;
                 } else {
                     let row = self.rooms.get_mut(r)?;
-                    if v.previous != [0; 64] && !row.queues.frontier.contains(&v.previous) {
-                        row.queues.frontier.push(v.previous)?;
+                    if v.previous != [0; 64] {
+                        row.history
+                            .insert_tip(v.candidate.ok_or(Fault::Authentication)?)?;
                     }
                     v.set_stage(Stage::Normalize(0))?;
                 }
             }
             Stage::Normalize(index) => {
                 let row = self.rooms.get_mut(r)?;
-                if let Some(hash) = row.queues.frontier.get(index) {
+                if let Some(hash) = row.history.frontier().get(index) {
                     if *hash != v.previous && row.find_node(hash).is_some_and(|slot| v.seen(slot)) {
-                        row.queues.frontier.swap_remove(index)?;
+                        row.history.remove_tip(index)?;
                     } else {
                         v.set_stage(Stage::Normalize(index + 1))?;
                     }
@@ -151,9 +152,11 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             }
             Stage::Commit => {
                 let row = self.rooms.get_mut(r)?;
-                if v.previous != [0; 64] {
+                let candidate = if v.previous == [0; 64] {
+                    None
+                } else {
                     let candidate = v.candidate.ok_or(Fault::Authentication)?;
-                    let node = row.nodes.get(candidate)?;
+                    let node = row.history.get(candidate)?;
                     if node.hash != v.previous
                         || node.epoch != v.epoch
                         || node.auth.is_none()
@@ -162,9 +165,10 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                     {
                         return Err(Fault::Authentication.into());
                     }
-                }
+                    Some(candidate)
+                };
                 if v.epoch != [0; 64] {
-                    let anchor = row.nodes.get(v.anchor.ok_or(Fault::Authentication)?)?;
+                    let anchor = row.history.get(v.anchor.ok_or(Fault::Authentication)?)?;
                     if anchor.hash != v.epoch
                         || anchor.auth.is_none()
                         || !anchor.complete
@@ -172,13 +176,13 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                         || !row
                             .find_epoch(&v.epoch)
                             .and_then(|slot| row.epochs.get(slot).ok())
-                            .is_some_and(|e| e.complete)
+                            .is_some_and(|e| e.is_complete())
                     {
                         return Err(Fault::Authentication.into());
                     }
                 }
-                if v.previous != [0; 64] && !row.queues.frontier.contains(&v.previous) {
-                    row.queues.frontier.push(v.previous)?;
+                if let Some(candidate) = candidate {
+                    row.history.insert_tip(candidate)?;
                 }
                 // Advance only a paired cursor actually covered by this proof.
                 // A newer uncovered observation retains its own epoch pairing.

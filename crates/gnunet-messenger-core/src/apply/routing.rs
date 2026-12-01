@@ -17,7 +17,7 @@ impl<const ROOMS: usize> Core<'_, ROOMS> {
         archive: Option<&CommittedRoomHistory<'_, '_>>,
     ) -> Result<(), Error> {
         let row = self.rooms.get(room)?;
-        let node = row.nodes.get(message)?;
+        let node = row.history.get(message)?;
         if !node.meta.requested {
             return Ok(());
         }
@@ -64,7 +64,8 @@ impl<const ROOMS: usize> Core<'_, ROOMS> {
         } else if !row.graph_complete(message, archive)? {
             // Admission keeps signed links and asks for missing parents. Parent
             // completion requeues this vertex without withholding CADET credit.
-            self.rooms.get_mut(room)?.nodes.get_mut(message)?.phase = MessagePhase::AwaitingParents;
+            self.rooms.get_mut(room)?.history.get_mut(message)?.phase =
+                MessagePhase::AwaitingParents;
             return Err(Fault::NotReady.into());
         }
         Ok(())

@@ -1,10 +1,9 @@
 //! Actual PEERSTORE monitor/STORE sources and bounded public HELLO snapshots.
 //! These public addresses are dial candidates, never authenticated peer owners.
-type Address<'a> = ([u8; 32], &'a [u8]);
 use crate::{Error, Limits, budget::Bound};
 use gnunet_client_host::EndpointSource;
 use gnunet_crypto::EddsaPublicKey;
-use gnunet_hello::Hello;
+use gnunet_hello::{BLOCK_HEADER_LEN, MESSAGE_FIXED_LEN, VerifiedHello, Workspace};
 use gnunet_peerstore_client_host as ps;
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_types::Error as Fault;
@@ -14,17 +13,51 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+#[cfg(test)]
+mod tests;
 const SUBSYSTEM: &[u8] = b"peerstore";
 const KEY: &[u8] = b"peerstore-peer-hello-uri";
 pub(crate) struct Record {
     pub peer: [u8; 32],
     pub expiration: u64,
-    pub message: Vec<u8>,
-    pub block: Vec<u8>,
-    pub url: Vec<u8>,
-    pub next_address: usize,
+    message: Vec<u8>,
+    address_cursor: usize,
     pub cache_pending: bool,
     pub store_pending: bool,
+}
+impl Record {
+    fn new(verified: VerifiedHello<'_>, store_pending: bool) -> Result<Self, Error> {
+        let hello = verified.hello();
+        let mut message = buffer(hello.message_len()?)?;
+        hello.encode_message(&mut message)?;
+        Ok(Self {
+            peer: *hello.peer().as_bytes(),
+            expiration: hello.expiration().as_micros(),
+            message,
+            address_cursor: MESSAGE_FIXED_LEN,
+            cache_pending: true,
+            store_pending,
+        })
+    }
+
+    pub(super) fn block(&self) -> &[u8] {
+        &self.message[MESSAGE_FIXED_LEN - BLOCK_HEADER_LEN..]
+    }
+
+    pub(super) fn try_address(
+        &mut self,
+        settle: impl FnOnce([u8; 32], &[u8]) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        let rest = &self.message[self.address_cursor..];
+        let Some(end) = rest.iter().position(|byte| *byte == 0) else {
+            return Ok(false);
+        };
+        if !settle(self.peer, &rest[..end])? {
+            return Ok(false);
+        }
+        self.address_cursor += end + 1;
+        Ok(true)
+    }
 }
 pub(crate) struct Hint {
     pub peer: [u8; 32],
@@ -55,7 +88,7 @@ pub(crate) struct Discovery<'id> {
     pub records: Vec<Record>,
     pub hints: Vec<Hint>,
     pub hint_first: bool,
-    scratch: Vec<u8>,
+    hello: Workspace,
     closed: bool,
     first: bool,
     deferred: Option<ps::Progress<'id>>,
@@ -91,7 +124,7 @@ impl<'id> Discovery<'id> {
             records: Vec::new(),
             hints: Vec::new(),
             hint_first: true,
-            scratch: buffer(limits.hello.maximum_address_bytes)?,
+            hello: Workspace::default(),
             closed: false,
             first: false,
             deferred: None,
@@ -104,13 +137,12 @@ impl<'id> Discovery<'id> {
         now: u64,
         offer: bool,
     ) -> Result<bool, Error> {
-        let hello = Hello::parse_message(
+        let hello = self.hello.parse_message(
             bytes,
             claimed.map(EddsaPublicKey::from_bytes),
-            &mut self.scratch,
             self.limits.hello,
         )?;
-        hello.verify_at(
+        let verified = hello.verify_at(
             self.limits.pils_profile.hello(),
             AbsoluteTime::from_micros(now),
         )?;
@@ -118,62 +150,82 @@ impl<'id> Discovery<'id> {
         if claimed.is_some_and(|p| p != peer) {
             return Err(Fault::Authentication.into());
         }
+        Self::admit(
+            &mut self.records,
+            &self.hints,
+            &self.limits,
+            verified,
+            offer && self.writer.is_some(),
+        )
+    }
+
+    pub(super) fn offer_url(&mut self, url: &[u8], now: u64) -> Result<bool, Error> {
+        let hello = self.hello.parse_url(url, self.limits.hello)?;
+        let verified = hello.verify_at(
+            self.limits.pils_profile.hello(),
+            AbsoluteTime::from_micros(now),
+        )?;
+        if hello.message_len()? > self.limits.hello.maximum_input_bytes {
+            return Err(Fault::Capacity.into());
+        }
+        Self::admit(
+            &mut self.records,
+            &self.hints,
+            &self.limits,
+            verified,
+            self.writer.is_some(),
+        )
+    }
+
+    fn admit(
+        records: &mut Vec<Record>,
+        hints: &[Hint],
+        limits: &Limits,
+        verified: VerifiedHello<'_>,
+        store_pending: bool,
+    ) -> Result<bool, Error> {
+        let hello = verified.hello();
+        let peer = *hello.peer().as_bytes();
         let expiration = hello.expiration().as_micros();
-        let old = self.records.iter().position(|r| r.peer == peer);
-        if old.is_some_and(|i| self.records[i].expiration >= expiration) {
+        let old = records.iter().position(|r| r.peer == peer);
+        if old.is_some_and(|i| records[i].expiration >= expiration) {
             return Ok(false);
         }
-        let mut message = buffer(hello.message_len()?)?;
-        hello.encode_message(&mut message)?;
-        let mut block = buffer(hello.block_len()?)?;
-        hello.encode_block(&mut block)?;
-        let mut url = buffer(hello.url_len()?)?;
-        hello.write_url(&mut url)?;
-        let new_bytes = message
-            .capacity()
-            .checked_add(block.capacity())
-            .and_then(|n| n.checked_add(url.capacity()))
-            .ok_or(Fault::Overflow)?;
-        let used = self
-            .records
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| Some(*i) != old)
-            .try_fold(new_bytes, |n, (_, r)| {
-                n.checked_add(r.message.capacity())
-                    .and_then(|n| n.checked_add(r.block.capacity()))
-                    .and_then(|n| n.checked_add(r.url.capacity()))
-                    .ok_or(Fault::Overflow)
-            })?;
-        let used = self.hints.iter().try_fold(used, |n, h| {
-            n.checked_add(h.uri.capacity()).ok_or(Fault::Overflow)
-        })?;
-        if used > self.limits.address_bytes
-            || (old.is_none()
-                && self
-                    .records
-                    .len()
-                    .checked_add(self.hints.len())
-                    .ok_or(Fault::Overflow)?
-                    >= self.limits.addresses)
+        if old.is_none()
+            && records
+                .len()
+                .checked_add(hints.len())
+                .ok_or(Fault::Overflow)?
+                >= limits.addresses
         {
             return Err(Fault::Capacity.into());
         }
-        let record = Record {
-            peer,
-            expiration,
-            message,
-            block,
-            url,
-            next_address: 0,
-            cache_pending: true,
-            store_pending: offer && self.writer.is_some(),
-        };
+        let used = records
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != old)
+            .try_fold(0usize, |n, (_, r)| {
+                n.checked_add(r.message.capacity()).ok_or(Fault::Overflow)
+            })?;
+        let used = hints.iter().try_fold(used, |n, h| {
+            n.checked_add(h.uri.capacity()).ok_or(Fault::Overflow)
+        })?;
+        let remaining = limits
+            .address_bytes
+            .checked_sub(used)
+            .ok_or(Fault::Capacity)?;
+        if hello.message_len()? > remaining {
+            return Err(Fault::Capacity.into());
+        }
+        let record = Record::new(verified, store_pending)?;
+        if record.message.capacity() > remaining {
+            return Err(Fault::Capacity.into());
+        }
         if let Some(i) = old {
-            self.records[i] = record;
+            records[i] = record;
         } else {
-            self.records.try_reserve(1).map_err(|_| Fault::Capacity)?;
-            self.records.push(record);
+            records.try_reserve(1).map_err(|_| Fault::Capacity)?;
+            records.push(record);
         }
         Ok(true)
     }
@@ -182,7 +234,7 @@ impl<'id> Discovery<'id> {
     /// Each new real observation may request a new candidate validation; no old
     /// exposed APPLICATION frame or processing result is reconstructed.
     pub fn observe_block(&mut self, payload: &[u8], now: u64) -> Result<(), Error> {
-        let hello = Hello::parse_block(payload, &mut self.scratch, self.limits.hello)?;
+        let hello = self.hello.parse_block(payload, self.limits.hello)?;
         hello.verify_at(
             self.limits.pils_profile.hello(),
             AbsoluteTime::from_micros(now),
@@ -211,10 +263,7 @@ impl<'id> Discovery<'id> {
             return Err(Fault::Capacity.into());
         }
         let mut used = self.records.iter().try_fold(0usize, |n, r| {
-            n.checked_add(r.message.capacity())
-                .and_then(|n| n.checked_add(r.block.capacity()))
-                .and_then(|n| n.checked_add(r.url.capacity()))
-                .ok_or(Fault::Overflow)
+            n.checked_add(r.message.capacity()).ok_or(Fault::Overflow)
         })?;
         used = self.hints.iter().try_fold(used, |n, h| {
             n.checked_add(h.uri.capacity()).ok_or(Fault::Overflow)
@@ -263,13 +312,6 @@ impl<'id> Discovery<'id> {
         }
         self.hints.extend(staged);
         Ok(())
-    }
-    pub fn address(&mut self, index: usize) -> Result<Option<Address<'_>>, Error> {
-        let r = self.records.get(index).ok_or(Fault::Stale)?;
-        let h = Hello::parse_message(&r.message, None, &mut self.scratch, self.limits.hello)?;
-        Ok(h.addresses()
-            .nth(r.next_address)
-            .map(|a| (r.peer, a.as_bytes())))
     }
     pub fn expire(&mut self, now: u64) {
         self.records.retain(|r| r.expiration >= now);

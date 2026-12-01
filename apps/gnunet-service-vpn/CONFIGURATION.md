@@ -261,15 +261,15 @@ describes the remote endpoint's Linux, macOS, FreeBSD or Windows AF values.
 
 ## Resource bounds and scheduling
 
-Shared resource defaults are8 local MQs,32 request debts per MQ,256 shared
-request rows,200 leases and200 flows. All flows share16 packets of2048 bytes and4
-surplus packets of65575 bytes; the process does not allocate maximum packet
-vectors per possible channel. `[vpn-rust]` overrides are `MAX_CLIENTS`,
+Shared resource defaults are 8 local MQs, 32 request debts per MQ, 256 shared
+request rows, 200 leases and 200 flows. All flows share 16 slots of 2,048 bytes
+and 4 larger slots of 65,575 bytes. `[vpn-rust]` overrides are `MAX_CLIENTS`,
 `REQUESTS_PER_CLIENT`, `REQUEST_SLOTS`, `PACKET_SLOTS`, `PACKET_SLOT_BYTES`,
-`LARGE_PACKET_SLOTS`, `LARGE_PACKET_BYTES`, and `PACKET_BYTES`. Payload backing is
-fallibly allocated and capped at64MiB; other metadata/source capacities are
-explicitly checked. Actual incoming envelopes and the single immutable native
-TX per port remain owned until writing or source loss. The native CADET carrier
+`LARGE_PACKET_SLOTS`, `LARGE_PACKET_BYTES`, and `PACKET_BYTES`. Startup allocates
+slot metadata. Packet bodies grow as needed within the configured slot sizes,
+whose sum is capped at 64 MiB. A released slot retains backing up to
+`PACKET_SLOT_BYTES` for reuse. Actual incoming envelopes and the single immutable
+native TX per port remain owned until writing or source loss. The native CADET carrier
 has its actual64348-byte application limit; no private fragmentation is added.
 
 Other local knobs are `MTU` (direct native default1280; helper default observes

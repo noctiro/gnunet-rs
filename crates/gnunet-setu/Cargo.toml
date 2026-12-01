@@ -6,13 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = []
-alloc = []
+alloc = ["dep:gnunet-resources"]
 zlib = ["alloc", "dep:gnunet-compression", "gnunet-compression/alloc"]
 fixed-zlib = ["dep:gnunet-compression", "gnunet-compression/fixed-zlib"]
 [dependencies]
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 gnunet-crypto.workspace = true
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 libm.workspace = true
 gnunet-compression = { workspace = true, optional = true }
 [lints]

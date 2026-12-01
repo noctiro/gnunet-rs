@@ -2,7 +2,7 @@
 use crate::{
     helpers::Paths,
     manager::Failure,
-    server::{self, Event, Mode, Progress, Report, Server},
+    server::{self, Event, Progress, ProviderMode, Report, Server},
 };
 use gnunet_config::Configuration;
 use gnunet_resolver_broker::{BrokerError, Driver, DriverEvent, LiveConfiguration};
@@ -26,7 +26,10 @@ use std::{
 use tokio::time::Instant;
 
 mod settings;
+#[cfg(feature = "program")]
 pub use settings::Settings;
+#[cfg(feature = "program")]
+pub(crate) use settings::Work;
 
 /// Explicit authority to use the installed NAT observer and sender programs.
 ///
@@ -156,7 +159,7 @@ type Resolver = Driver<64, 1024>;
 
 pub(crate) struct Drive<'a, 's> {
     pub server: &'a mut Server,
-    pub resolver: &'a mut Resolver,
+    pub resolver: Option<&'a mut Resolver>,
     pub listeners: &'a [Listener<'s>],
     pub until: Option<Instant>,
     pub resolver_first: bool,
@@ -181,14 +184,18 @@ pub(crate) async fn turn(
         until,
         resolver_first,
     } = input;
-    let mut resolving = std::pin::pin!(resolver.drive_waiting(until, observe_resolver));
+    let mut resolving = std::pin::pin!(
+        resolver.map(|resolver| { resolver.drive_waiting(until, observe_resolver) })
+    );
     poll_fn(|cx| {
         for n in 0..2 {
             if let Poll::Ready(result) = should_stop(cx) {
                 return Poll::Ready(result.map(|()| Turn::Stop));
             }
             if (n == 0) == resolver_first {
-                if let Poll::Ready(result) = resolving.as_mut().poll(cx) {
+                if let Some(resolving) = resolving.as_mut().as_pin_mut()
+                    && let Poll::Ready(result) = resolving.poll(cx)
+                {
                     return Poll::Ready(result.map(|_| Turn::Resolver).map_err(Into::into));
                 }
             } else if let Poll::Ready(result) = server.poll(cx, listeners, until, &mut observe) {
@@ -229,9 +236,9 @@ pub async fn serve_embedded(
             )
             .into());
         }
-        let settings = Settings::embedded(config, helper_programs)?;
+        let settings = settings::embedded(config, helper_programs)?;
         let listeners =
-            BoundListeners::bind_configured(config, b"nat", settings.unix.into()).await?;
+            BoundListeners::bind_configured(config, b"nat", settings.0.ports.unix.into()).await?;
         Ok::<_, Failure>((settings, listeners))
     };
     let Some(bound) = until_stop(bind, stop.as_mut()).await? else {
@@ -269,7 +276,7 @@ pub async fn serve_embedded(
 )]
 async fn serve_listening(
     config: &Configuration,
-    settings: Settings,
+    settings: (settings::ListenerSettings, settings::ProviderSettings),
     bound: &BoundListeners,
     clock: Arc<dyn RuntimeClock>,
     ready: impl FnOnce(&BoundListeners) -> io::Result<()>,
@@ -279,6 +286,7 @@ async fn serve_listening(
     changes: NetworkChanges,
     socket_policy: SocketPolicy,
 ) -> Result<Report, Failure> {
+    let (listener, providers) = settings;
     if until_stop(std::future::ready(()), stop.as_mut())
         .await?
         .is_none()
@@ -288,26 +296,20 @@ async fn serve_listening(
     let service_config = config.duplicate()?;
     let live = LiveConfiguration::new(config.duplicate()?);
     let profile = gnunet_resolver_broker::native_profile()?;
-    let (context, mut resolver) = gnunet_resolver_broker::broker::<64, 1024>(
-        live,
-        settings.resolver,
-        profile,
-        clock.clone(),
-    )?;
-    let mut server = match Server::new_with_socket_policy(
+    let (context, mut resolver) =
+        gnunet_resolver_broker::broker::<64, 1024>(live, providers.resolver, profile, clock)?;
+    let mut server = match Server::new_managed(
         service_config,
-        settings.discovery,
-        settings.core,
-        settings.native,
-        server::Ports {
-            options: settings.options,
-            unix: settings.unix,
-            clock,
+        providers.discovery,
+        providers.core,
+        listener.native,
+        listener.ports,
+        server::ProviderPorts {
             resolver: context.resolution_context(),
+            changes,
+            socket_policy,
         },
-        Mode::Nat,
-        changes,
-        socket_policy,
+        ProviderMode::Nat,
     ) {
         Ok(server) => server,
         Err(error) => {
@@ -335,7 +337,7 @@ async fn serve_listening(
             let progress = turn(
                 Drive {
                     server: &mut server,
-                    resolver: &mut resolver,
+                    resolver: Some(&mut resolver),
                     listeners: &listeners,
                     until,
                     resolver_first,
@@ -349,7 +351,7 @@ async fn serve_listening(
             match progress {
                 Turn::Stop => {
                     let deadline = Instant::now()
-                        .checked_add(settings.grace)
+                        .checked_add(listener.grace)
                         .ok_or("NAT retirement deadline overflow")?;
                     server.request_shutdown(ShutdownMode::Soft);
                     until = Some(deadline);

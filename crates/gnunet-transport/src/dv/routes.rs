@@ -1,17 +1,28 @@
-//! Bounded caller-storage DV route/probe/replay state. Source observations and
-//! durable completion declarations must come from the original actual providers.
+//! Bounded DV route, probe and replay-source state. Source observations and
+//! durable completion declarations must come from the original providers.
 use super::{MAX_HOPS, VerifiedLearn};
-use crate::PeerId;
-use core::{cell::Cell, fmt, ptr};
+use crate::{PeerId, time::DeadlineSweep};
+use core::{cell::Cell, cmp::Ordering, fmt, num::NonZeroU64, ptr};
 use gnunet_types::{Duration, Error, MonoInstant};
+
+mod storage;
+mod table;
+pub use storage::RouteSlot;
+use storage::Slots;
+#[cfg(feature = "alloc")]
+pub use storage::{CompactMemory, CompactStorage};
+use table::Table;
 
 /// Maximum peers after the local source: one direct receiver and at most
 /// sixteen additional box route entries, including the ultimate target.
 pub const MAX_ROUTE_PEERS: usize = MAX_HOPS + 1;
 
+/// Maximum retained alternatives for one final peer.
+pub const MAX_PATHS_PER_TARGET: usize = 3;
+
 /// Caller-owned identity domain. Serial allocation is local metadata, not entropy.
 pub struct Instance {
-    next: Cell<u64>,
+    next: Cell<NonZeroU64>,
 }
 impl Default for Instance {
     fn default() -> Self {
@@ -21,9 +32,11 @@ impl Default for Instance {
 impl Instance {
     /// New independent domain with no process-global state.
     pub const fn new() -> Self {
-        Self { next: Cell::new(1) }
+        Self {
+            next: Cell::new(NonZeroU64::MIN),
+        }
     }
-    fn next(&self) -> Result<u64, Error> {
+    fn next(&self) -> Result<NonZeroU64, Error> {
         let n = self.next.get();
         self.next.set(n.checked_add(1).ok_or(Error::Overflow)?);
         Ok(n)
@@ -35,11 +48,14 @@ macro_rules! identity {
         #[derive(Clone, Copy)]
         pub struct $name<'id> {
             domain: &'id Instance,
-            serial: u64,
+            index: usize,
+            serial: NonZeroU64,
         }
         impl PartialEq for $name<'_> {
             fn eq(&self, other: &Self) -> bool {
-                ptr::eq(self.domain, other.domain) && self.serial == other.serial
+                self.index == other.index
+                    && self.serial == other.serial
+                    && ptr::eq(self.domain, other.domain)
             }
         }
         impl Eq for $name<'_> {}
@@ -93,26 +109,51 @@ impl SendPolicy {
 // cannot install a path or bind it to a replacement source generation.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Evidence {
-    Probe(u64),
+    Probe {
+        serial: NonZeroU64,
+        rtt: Duration,
+    },
     Reverse {
         index: usize,
-        source: u64,
+        source: NonZeroU64,
         stamp: u64,
     },
 }
-fn evidence_live(sources: &[SourceSlot], evidence: Option<Evidence>) -> bool {
+impl Evidence {
+    fn freshness(self) -> Freshness {
+        match self {
+            Self::Probe { .. } => Freshness::Confirmed,
+            Self::Reverse { .. } => Freshness::Passive,
+        }
+    }
+
+    fn rtt(self) -> Option<Duration> {
+        match self {
+            Self::Probe { rtt, .. } => Some(rtt),
+            Self::Reverse { .. } => None,
+        }
+    }
+
+    fn same_admission(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Probe { serial: left, .. }, Self::Probe { serial: right, .. }) => left == right,
+            _ => self == other,
+        }
+    }
+}
+
+fn evidence_live(sources: &[SourceSlot], evidence: Evidence) -> bool {
     match evidence {
-        Some(Evidence::Probe(_)) => true,
-        Some(Evidence::Reverse {
+        Evidence::Probe { .. } => true,
+        Evidence::Reverse {
             index,
             source,
             stamp,
-        }) => sources.get(index).is_some_and(|s| {
+        } => sources.get(index).is_some_and(|s| {
             s.id == Some(source)
                 && s.loaded
                 && s.committed.is_some_and(|committed| committed >= stamp)
         }),
-        None => false,
     }
 }
 /// Finite local policy. It changes no external message or signature format.
@@ -130,44 +171,14 @@ impl Default for Limits {
         Self {
             probe_lifetime: Duration(60_000_000),
             route_lifetime: Duration(300_000_000),
-            paths_per_target: 3,
-        }
-    }
-}
-/// Caller-provided route storage. Unused identity bytes are never sent or trusted.
-#[derive(Clone)]
-pub struct RouteSlot {
-    id: Option<u64>,
-    path: [PeerId; MAX_ROUTE_PEERS],
-    len: usize,
-    until: MonoInstant,
-    rtt: Option<Duration>,
-    freshness: Freshness,
-    evidence: Option<Evidence>,
-}
-impl Default for RouteSlot {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-impl RouteSlot {
-    /// One unused route slot; it grants no peer or authentication authority.
-    pub const fn empty() -> Self {
-        Self {
-            id: None,
-            path: [PeerId([0; 32]); MAX_ROUTE_PEERS],
-            len: 0,
-            until: MonoInstant(0),
-            rtt: None,
-            freshness: Freshness::Passive,
-            evidence: None,
+            paths_per_target: MAX_PATHS_PER_TARGET,
         }
     }
 }
 /// Caller-provided original probe storage. Expiration does not prove native stop.
 #[derive(Clone)]
 pub struct ProbeSlot {
-    id: Option<u64>,
+    id: Option<NonZeroU64>,
     challenge: [u8; 32],
     stamp: u64,
     sent: Option<MonoInstant>,
@@ -193,7 +204,7 @@ impl ProbeSlot {
 /// Caller-provided persistent-source state. Missing data is distinct from zero.
 #[derive(Clone)]
 pub struct SourceSlot {
-    id: Option<u64>,
+    id: Option<NonZeroU64>,
     peer: PeerId,
     loaded: bool,
     committed: Option<u64>,
@@ -264,29 +275,220 @@ pub struct Route<'id, 'a> {
     /// Whether this route was freshly probed by this process.
     pub freshness: Freshness,
 }
-/// Noalloc route book. It owns no sockets, keys, cryptographic worker or storage.
+
+/// Borrowed route candidate for bulk ranking without copying path metadata.
+#[derive(Clone, Copy)]
+pub struct Candidate<'id, 'table> {
+    domain: &'id Instance,
+    index: usize,
+    stored: storage::Stored<'table>,
+}
+
+impl<'id, 'table> Candidate<'id, 'table> {
+    /// Admitted final peer.
+    pub fn target(&self) -> &'table PeerId {
+        self.stored.target()
+    }
+
+    /// Compare alternatives for the same target. The preferred route sorts
+    /// first; ties retain original caller slot order.
+    pub fn cmp_preference(&self, other: &Self) -> Ordering {
+        self.stored
+            .rank()
+            .cmp(&other.stored.rank())
+            .then_with(|| self.index.cmp(&other.index))
+    }
+
+    /// Original immutable route lease.
+    pub fn route(self) -> Route<'id, 'table> {
+        self.stored.view(self.domain, self.index)
+    }
+}
+
+fn rank(freshness: Freshness, len: usize, rtt: Option<Duration>) -> (bool, usize, u64) {
+    (
+        freshness == Freshness::Passive,
+        len,
+        rtt.map_or(u64::MAX, |Duration(rtt)| rtt),
+    )
+}
+
+/// Identity of the live route metadata in one book, after applying expiration.
+/// Equality says nothing about the caller's first-hop providers.
+#[derive(Clone, Copy)]
+pub struct Revision<'id> {
+    domain: &'id Instance,
+    book: NonZeroU64,
+    changes: NonZeroU64,
+}
+
+impl PartialEq for Revision<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        ptr::eq(self.domain, other.domain)
+            && self.book == other.book
+            && self.changes == other.changes
+    }
+}
+
+impl Eq for Revision<'_> {}
+
+impl fmt::Debug for Revision<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RouteRevision")
+            .field(&self.book)
+            .field(&self.changes)
+            .finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Observation<'id, 'table> {
+    domain: &'id Instance,
+    sources: &'table [SourceSlot],
+    now: MonoInstant,
+    revision: Option<Revision<'id>>,
+}
+
+/// Read multiple routes against one monotonic sample and one immutable book.
+/// Exact send admission must still check the current route and first hop.
+pub struct View<'id, 'table> {
+    table: table::View<'table>,
+    observation: Observation<'id, 'table>,
+}
+
+impl<'id, 'table> View<'id, 'table> {
+    /// Return the version usable for local change detection, if available.
+    pub const fn revision(&self) -> Option<Revision<'id>> {
+        self.observation.revision
+    }
+
+    /// Retained route targets in original slot order. Alternatives may repeat
+    /// a target; this does not check the caller's first-hop reachability.
+    pub fn targets(&self) -> impl Iterator<Item = PeerId> + use<'table> {
+        let sources = self.observation.sources;
+        self.table.targets(self.observation.now, move |evidence| {
+            evidence_live(sources, evidence)
+        })
+    }
+
+    /// Select the best eligible route at this observation's original time.
+    pub fn select(
+        &self,
+        target: PeerId,
+        policy: SendPolicy,
+        reachable: impl FnMut(PeerId) -> bool,
+    ) -> Option<Route<'id, 'table>> {
+        self.candidate(target, policy, reachable)
+            .map(Candidate::route)
+    }
+
+    /// Select one preferred eligible alternative without copying its metadata.
+    pub fn candidate(
+        &self,
+        target: PeerId,
+        policy: SendPolicy,
+        reachable: impl FnMut(PeerId) -> bool,
+    ) -> Option<Candidate<'id, 'table>> {
+        self.table.select(
+            self.observation.domain,
+            target,
+            policy,
+            self.observation.now,
+            |evidence| evidence_live(self.observation.sources, evidence),
+            reachable,
+        )
+    }
+
+    /// Enumerate eligible routes in one pass, including alternatives.
+    /// Use [`Candidate::cmp_preference`] to choose one per target.
+    pub fn candidates(
+        &self,
+        policy: SendPolicy,
+        reachable: impl FnMut(PeerId) -> bool,
+    ) -> impl Iterator<Item = Candidate<'id, 'table>> {
+        self.table.candidates(
+            self.observation.domain,
+            policy,
+            self.observation.now,
+            |evidence| evidence_live(self.observation.sources, evidence),
+            reachable,
+        )
+    }
+
+    /// Use the same observation's compact destination index. Inline backing
+    /// returns None; it keeps no per-target index.
+    #[cfg(feature = "alloc")]
+    pub fn indexed(self) -> Option<IndexedView<'id, 'table>> {
+        Some(IndexedView {
+            table: self.table.indexed()?,
+            observation: self.observation,
+        })
+    }
+}
+
+/// A route observation with a borrowed destination index.
+#[cfg(feature = "alloc")]
+pub struct IndexedView<'id, 'table> {
+    table: table::Indexed<'table>,
+    observation: Observation<'id, 'table>,
+}
+
+#[cfg(feature = "alloc")]
+impl<'id, 'table> IndexedView<'id, 'table> {
+    /// Return the version usable for local change detection, if available.
+    pub const fn revision(&self) -> Option<Revision<'id>> {
+        self.observation.revision
+    }
+
+    /// Select a target's preferred eligible route from this observation.
+    pub fn candidate(
+        &self,
+        target: PeerId,
+        policy: SendPolicy,
+        reachable: impl FnMut(PeerId) -> bool,
+    ) -> Option<Candidate<'id, 'table>> {
+        View {
+            table: self.table.as_view(),
+            observation: self.observation,
+        }
+        .candidate(target, policy, reachable)
+    }
+
+    /// Yield the preferred eligible route per target in ascending peer order.
+    /// Visits the indexed routes once without allocating or sorting.
+    pub fn preferred(
+        &self,
+        policy: SendPolicy,
+        reachable: impl FnMut(PeerId) -> bool,
+    ) -> impl Iterator<Item = Candidate<'id, 'table>> {
+        let observation = self.observation;
+        self.table.preferred(
+            observation.domain,
+            policy,
+            observation.now,
+            move |evidence| evidence_live(observation.sources, evidence),
+            reachable,
+        )
+    }
+}
+
+/// Route book over caller-provided storage. It owns no sockets, keys or workers.
 pub struct Routes<'id, 'slots> {
     instance: &'id Instance,
+    book: NonZeroU64,
     local: PeerId,
-    slots: &'slots mut [RouteSlot],
+    table: Table<'slots>,
     probes: &'slots mut [ProbeSlot],
     sources: &'slots mut [SourceSlot],
     limits: Limits,
     now: MonoInstant,
+    probe_expiry: DeadlineSweep,
 }
 impl<'id, 'slots> Routes<'id, 'slots> {
     /// Retained candidate targets, without allocation or reachability claims.
     /// Caller must still select current usable evidence under original time.
     pub fn targets(&self) -> impl Iterator<Item = PeerId> + '_ {
-        self.slots
-            .iter()
-            .filter(|r| {
-                r.id.is_some()
-                    && r.len > 0
-                    && r.until.0 > self.now.0
-                    && evidence_live(self.sources, r.evidence)
-            })
-            .map(|r| r.path[r.len - 1])
+        self.current_view().targets()
     }
     /// Adopt empty caller directories. Reinitialization cannot silently discard
     /// still-live native obligations or persisted-source load state.
@@ -298,43 +500,99 @@ impl<'id, 'slots> Routes<'id, 'slots> {
         sources: &'slots mut [SourceSlot],
         limits: Limits,
     ) -> Result<Self, Error> {
-        if slots.is_empty() || probes.is_empty() || sources.is_empty() {
+        Self::with_slots(
+            instance,
+            local,
+            Slots::Inline(slots),
+            probes,
+            sources,
+            limits,
+        )
+    }
+
+    /// Adopt empty compact slots. Paths are allocated fallibly on admission
+    /// and released on retirement; probe and source storage stays caller-owned.
+    #[cfg(feature = "alloc")]
+    pub fn new_compact(
+        instance: &'id Instance,
+        local: PeerId,
+        slots: &'slots mut CompactStorage,
+        probes: &'slots mut [ProbeSlot],
+        sources: &'slots mut [SourceSlot],
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        Self::with_slots(
+            instance,
+            local,
+            Slots::Compact(slots),
+            probes,
+            sources,
+            limits,
+        )
+    }
+
+    fn with_slots(
+        instance: &'id Instance,
+        local: PeerId,
+        slots: Slots<'slots>,
+        probes: &'slots mut [ProbeSlot],
+        sources: &'slots mut [SourceSlot],
+        limits: Limits,
+    ) -> Result<Self, Error> {
+        if slots.len() == 0 || probes.is_empty() || sources.is_empty() {
             return Err(Error::Capacity);
         }
         if limits.probe_lifetime.0 == 0
             || limits.route_lifetime.0 == 0
-            || !(1..=3).contains(&limits.paths_per_target)
+            || !(1..=MAX_PATHS_PER_TARGET).contains(&limits.paths_per_target)
         {
             return Err(Error::InvalidInput);
         }
-        if slots.iter().any(|s| s.id.is_some())
-            || probes.iter().any(|s| s.id.is_some())
-            || sources.iter().any(|s| s.id.is_some())
-        {
+        if probes.iter().any(|s| s.id.is_some()) || sources.iter().any(|s| s.id.is_some()) {
             return Err(Error::Conflict);
         }
+        let table = Table::new(slots)?;
         Ok(Self {
             instance,
+            book: instance.next()?,
             local,
-            slots,
+            table,
             probes,
             sources,
             limits,
             now: MonoInstant(0),
+            probe_expiry: DeadlineSweep::default(),
         })
     }
+
+    /// Apply expiration once and borrow the result for a batch of lookups.
+    pub fn view(&mut self, now: MonoInstant) -> Result<View<'id, '_>, Error> {
+        self.advance(now)?;
+        Ok(self.current_view())
+    }
+
+    fn current_view(&self) -> View<'id, '_> {
+        View {
+            table: self.table.view(),
+            observation: Observation {
+                domain: self.instance,
+                sources: self.sources,
+                now: self.now,
+                revision: self.table.revision().map(|changes| Revision {
+                    domain: self.instance,
+                    book: self.book,
+                    changes,
+                }),
+            },
+        }
+    }
+
     fn advance(&mut self, now: MonoInstant) -> Result<(), Error> {
         if now.0 < self.now.0 {
             return Err(Error::TimeUncertain);
         }
         self.now = now;
-        for slot in self.slots.iter_mut() {
-            if slot.id.is_some()
-                && (slot.until.0 <= now.0 || !evidence_live(self.sources, slot.evidence))
-            {
-                *slot = RouteSlot::empty();
-            }
-        }
+        self.table.advance(now);
         Ok(())
     }
     fn check_domain(&self, domain: &Instance) -> Result<(), Error> {
@@ -374,8 +632,10 @@ impl<'id, 'slots> Routes<'id, 'slots> {
             sent: None,
             until,
         };
+        self.probe_expiry.include(until);
         Ok(ProbeId {
             domain: self.instance,
+            index: i,
             serial,
         })
     }
@@ -387,8 +647,8 @@ impl<'id, 'slots> Routes<'id, 'slots> {
         self.advance(now)?;
         let slot = self
             .probes
-            .iter_mut()
-            .find(|p| p.id == Some(id.serial))
+            .get_mut(id.index)
+            .filter(|p| p.id == Some(id.serial))
             .ok_or(Error::StaleGeneration)?;
         if slot.until.0 <= now.0 {
             return Err(Error::Deadline);
@@ -402,23 +662,34 @@ impl<'id, 'slots> Routes<'id, 'slots> {
     /// Merely reaching its deadline does not free/rebind the native obligation.
     pub fn expired_probe(&mut self, now: MonoInstant) -> Result<Option<ProbeId<'id>>, Error> {
         self.advance(now)?;
-        Ok(self
-            .probes
-            .iter()
-            .find(|p| p.id.is_some() && p.until.0 <= now.0)
-            .and_then(|p| p.id)
-            .map(|serial| ProbeId {
-                domain: self.instance,
-                serial,
-            }))
+        if !self.probe_expiry.due(now) {
+            return Ok(None);
+        }
+        let mut next_expiry = DeadlineSweep::default();
+        for (index, probe) in self.probes.iter().enumerate() {
+            let Some(serial) = probe.id else {
+                continue;
+            };
+            if probe.until <= now {
+                // Until the host retires this probe, the sweep stays due.
+                return Ok(Some(ProbeId {
+                    domain: self.instance,
+                    index,
+                    serial,
+                }));
+            }
+            next_expiry.include(probe.until);
+        }
+        self.probe_expiry = next_expiry;
+        Ok(None)
     }
     /// Retire only after the original native operation has stopped or completed.
     pub fn retire_probe(&mut self, id: ProbeId<'id>) -> Result<(), Error> {
         self.check_domain(id.domain)?;
         let slot = self
             .probes
-            .iter_mut()
-            .find(|p| p.id == Some(id.serial))
+            .get_mut(id.index)
+            .filter(|p| p.id == Some(id.serial))
             .ok_or(Error::StaleGeneration)?;
         *slot = ProbeSlot::empty();
         Ok(())
@@ -448,8 +719,9 @@ impl<'id, 'slots> Routes<'id, 'slots> {
     fn source_index(&self, id: SourceId<'id>) -> Result<usize, Error> {
         self.check_domain(id.domain)?;
         self.sources
-            .iter()
-            .position(|s| s.id == Some(id.serial))
+            .get(id.index)
+            .filter(|s| s.id == Some(id.serial))
+            .map(|_| id.index)
             .ok_or(Error::StaleGeneration)
     }
     /// Read the public peer bound to this exact live source generation. A
@@ -489,19 +761,12 @@ impl<'id, 'slots> Routes<'id, 'slots> {
         // original lease until actual source loss, replacement or expiration.
         Ok(())
     }
-    fn invalidate_source(&mut self, serial: u64) {
-        for slot in self.slots.iter_mut() {
-            if matches!(slot.evidence, Some(Evidence::Reverse { source, .. }) if source == serial) {
-                *slot = RouteSlot::empty();
-            }
-        }
-    }
     /// Original source was physically retired after failure/unknown mutation.
     /// A later source requires a fresh identity and actual load, never replay.
     pub fn source_lost(&mut self, id: SourceId<'id>) -> Result<(), Error> {
         let i = self.source_index(id)?;
         self.sources[i] = SourceSlot::empty();
-        self.invalidate_source(id.serial);
+        self.table.source_lost(id.serial);
         Ok(())
     }
     fn reverse_evidence(&self, peer: PeerId, stamp: u64) -> Result<Evidence, Error> {
@@ -529,6 +794,7 @@ impl<'id, 'slots> Routes<'id, 'slots> {
         let s = &mut self.sources[i];
         let source = SourceId {
             domain: self.instance,
+            index: i,
             serial: s.id.ok_or(Error::Conflict)?,
         };
         if fresh {
@@ -553,88 +819,16 @@ impl<'id, 'slots> Routes<'id, 'slots> {
         &mut self,
         path: &[PeerId],
         until: MonoInstant,
-        rtt: Option<Duration>,
-        freshness: Freshness,
         evidence: Evidence,
     ) -> Result<bool, Error> {
-        if !(2..=MAX_ROUTE_PEERS).contains(&path.len()) {
-            return Err(Error::InvalidInput);
-        }
-        for (i, p) in path.iter().enumerate() {
-            if *p == self.local || path[..i].contains(p) {
-                return Err(Error::Malformed);
-            }
-        }
-        let target = path[path.len() - 1];
-        if let Some(i) = self
-            .slots
-            .iter()
-            .position(|s| s.id.is_some() && s.len == path.len() && &s.path[..s.len] == path)
-        {
-            if freshness == Freshness::Confirmed || self.slots[i].freshness == Freshness::Passive {
-                let serial = if self.slots[i].evidence != Some(evidence) {
-                    Some(self.instance.next()?)
-                } else {
-                    self.slots[i].id
-                };
-                let s = &mut self.slots[i];
-                s.id = serial;
-                s.until = until;
-                s.rtt = rtt;
-                s.freshness = freshness;
-                s.evidence = Some(evidence);
-            }
-            return Ok(true);
-        }
-        let count = self
-            .slots
-            .iter()
-            .filter(|s| s.id.is_some() && s.path[s.len - 1] == target)
-            .count();
-        let same_worst = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.id.is_some() && s.path[s.len - 1] == target)
-            .max_by_key(|(_, s)| {
-                (
-                    s.freshness == Freshness::Passive,
-                    s.len,
-                    s.rtt.map_or(u64::MAX, |r| r.0),
-                )
-            })
-            .map(|(i, _)| i);
-        let i = if count >= self.limits.paths_per_target {
-            let i = same_worst.ok_or(Error::Conflict)?;
-            let old = &self.slots[i];
-            if (
-                freshness == Freshness::Passive,
-                path.len(),
-                rtt.map_or(u64::MAX, |r| r.0),
-            ) >= (
-                old.freshness == Freshness::Passive,
-                old.len,
-                old.rtt.map_or(u64::MAX, |r| r.0),
-            ) {
-                return Ok(false);
-            }
-            i
-        } else {
-            self.slots
-                .iter()
-                .position(|s| s.id.is_none())
-                .ok_or(Error::Capacity)?
-        };
-        let mut slot = RouteSlot::empty();
-        slot.id = Some(self.instance.next()?);
-        slot.len = path.len();
-        slot.path[..path.len()].copy_from_slice(path);
-        slot.until = until;
-        slot.rtt = rtt;
-        slot.freshness = freshness;
-        slot.evidence = Some(evidence);
-        self.slots[i] = slot;
-        Ok(true)
+        self.table.insert(
+            self.instance,
+            self.limits.paths_per_target,
+            self.local,
+            path,
+            until,
+            evidence,
+        )
     }
     /// Admit signed routes only after original probe freshness or actual source
     /// watermark load/commit. A signed inverse path is usable only through
@@ -670,7 +864,7 @@ impl<'id, 'slots> Routes<'id, 'slots> {
                         && p.until.0 > now.0
                 })
                 .ok_or(Error::StaleGeneration)?;
-            let evidence = Evidence::Probe(probe.id.ok_or(Error::Conflict)?);
+            let serial = probe.id.ok_or(Error::Conflict)?;
             let start = probe.sent.ok_or(Error::NotReady)?;
             let elapsed = now.duration_since(start)?.0;
             let network = elapsed
@@ -685,9 +879,10 @@ impl<'id, 'slots> Routes<'id, 'slots> {
                     && self.insert(
                         &path[..i + 1],
                         until,
-                        Some(Duration(per_hop.saturating_mul((i + 1) as u64))),
-                        Freshness::Confirmed,
-                        evidence,
+                        Evidence::Probe {
+                            serial,
+                            rtt: Duration(per_hop.saturating_mul((i + 1) as u64)),
+                        },
                     )?
                 {
                     changed += 1;
@@ -714,7 +909,7 @@ impl<'id, 'slots> Routes<'id, 'slots> {
                 } else {
                     packet.hop(packet.hop_count() - i - 2)?.peer
                 };
-                if self.insert(&path[..i + 2], until, None, Freshness::Passive, evidence)? {
+                if self.insert(&path[..i + 2], until, evidence)? {
                     changed += 1;
                 }
             }
@@ -755,33 +950,9 @@ impl<'id, 'slots> Routes<'id, 'slots> {
         target: PeerId,
         policy: SendPolicy,
         now: MonoInstant,
-        mut reachable: impl FnMut(PeerId) -> bool,
+        reachable: impl FnMut(PeerId) -> bool,
     ) -> Result<Option<Route<'id, '_>>, Error> {
-        self.advance(now)?;
-        let best = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| {
-                s.id.is_some()
-                    && s.len > 0
-                    && s.path[s.len - 1] == target
-                    && policy.permits(s.freshness)
-                    && evidence_live(self.sources, s.evidence)
-                    && reachable(s.path[0])
-            })
-            .min_by_key(|(_, s)| {
-                (
-                    s.freshness == Freshness::Passive,
-                    s.len,
-                    s.rtt.map_or(u64::MAX, |r| r.0),
-                )
-            })
-            .map(|(i, _)| i);
-        let Some(i) = best else {
-            return Ok(None);
-        };
-        Ok(Some(self.view(i)?))
+        Ok(self.view(now)?.select(target, policy, reachable))
     }
     /// Revalidate the SAME selected generation and final target before actual
     /// send admission. A new best route cannot silently replace this one.
@@ -795,57 +966,27 @@ impl<'id, 'slots> Routes<'id, 'slots> {
     ) -> Result<Route<'id, '_>, Error> {
         self.check_domain(id.domain)?;
         self.advance(now)?;
-        let i = self
-            .slots
-            .iter()
-            .position(|s| s.id == Some(id.serial))
-            .ok_or(Error::StaleGeneration)?;
-        let s = &self.slots[i];
-        if s.len == 0 || s.path[s.len - 1] != target {
+        let route = self
+            .table
+            .current(id, now, |evidence| evidence_live(self.sources, evidence))?;
+        if route.path.last() != Some(&target) {
             return Err(Error::Authentication);
         }
-        if !policy.permits(s.freshness)
-            || !evidence_live(self.sources, s.evidence)
-            || !reachable(s.path[0])
-        {
+        if !policy.permits(route.freshness) || !reachable(route.path[0]) {
             return Err(Error::NotReady);
         }
-        self.view(i)
-    }
-    fn view(&self, i: usize) -> Result<Route<'id, '_>, Error> {
-        let s = self.slots.get(i).ok_or(Error::StaleGeneration)?;
-        Ok(Route {
-            id: RouteId {
-                domain: self.instance,
-                serial: s.id.ok_or(Error::StaleGeneration)?,
-            },
-            path: &s.path[..s.len],
-            until: s.until,
-            rtt: s.rtt,
-            freshness: s.freshness,
-        })
+        Ok(route)
     }
     /// Exact still-current route generation; expiration/removal cannot retag a
     /// previously admitted native send under the reused path slot.
     pub fn route(&mut self, id: RouteId<'id>, now: MonoInstant) -> Result<Route<'id, '_>, Error> {
         self.check_domain(id.domain)?;
         self.advance(now)?;
-        let i = self
-            .slots
-            .iter()
-            .position(|s| s.id == Some(id.serial))
-            .ok_or(Error::StaleGeneration)?;
-        self.view(i)
+        self.table
+            .current(id, now, |evidence| evidence_live(self.sources, evidence))
     }
     /// Invalidate all paths whose actual first-hop provider was lost.
     pub fn neighbour_lost(&mut self, peer: PeerId) -> usize {
-        let mut count = 0;
-        for s in self.slots.iter_mut() {
-            if s.id.is_some() && s.path[0] == peer {
-                *s = RouteSlot::empty();
-                count += 1;
-            }
-        }
-        count
+        self.table.neighbour_lost(peer)
     }
 }

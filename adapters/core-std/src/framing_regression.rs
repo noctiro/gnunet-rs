@@ -27,7 +27,10 @@ async fn actual_partial_original_survives_cancellation_and_later_frame_admission
     let mut actual = [0; 1];
     peer.read_exact(&mut actual).await?;
     assert_eq!(actual[0], first[0]);
-    assert_eq!(link.cancel_unwritten(|_| true), 1);
+    assert_eq!(
+        link.send_queue().remove_unwritten(|(), _| true, |(), _| {}),
+        1
+    );
     link.enqueue(next.clone())?;
     for _ in 0..15 {
         write_step(&mut link).await?;

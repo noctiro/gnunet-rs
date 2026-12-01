@@ -2,23 +2,27 @@
 //! DNS-only recursive owner. No DNS response is redirected back into GNS.
 //! AD never grants authentication; required security uses an explicit real provider.
 mod bootstrap;
+mod decode;
 pub mod dnssec;
+mod exchange;
 #[cfg(test)]
 mod tests;
 use crate::{
     Bounds, Close, Operation, Value,
     native::{Error as NativeError, Report},
 };
-use gnunet_dns::{Arena, Header, Name, Packet, Query as DnsQuestion, RData};
-use gnunet_gns::{Origin, Record, RecordFlags, RecordType};
+use exchange::QueryFlags;
+use gnunet_dns::{Arena, Name};
+use gnunet_gns::{DnsAttempt, Origin, Record, RecordFlags, RecordType};
 use gnunet_service_runtime::clock::{ClockSample, ClockSubscription, Deadline, RuntimeClock};
+use gnunet_service_runtime::network::DatagramScratch;
 use gnunet_types::{AbsoluteTime, Error as CoreError};
 use std::{
     cell::{OnceCell, RefCell},
     future::{Future, poll_fn},
     io,
     marker::PhantomData,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     pin::Pin,
     rc::Rc,
     sync::{
@@ -27,11 +31,7 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
-    time::{Instant, Sleep},
-};
+use tokio::time::{Instant, Sleep};
 
 /// Exact original DNS cause. It is never a fabricated empty answer.
 #[derive(Debug)]
@@ -227,6 +227,7 @@ struct Shared {
     clock: Arc<dyn RuntimeClock>,
     bootstrap: bootstrap::Source,
     limits: DnsLimits,
+    datagrams: DatagramScratch,
     active: AtomicUsize,
     closing: AtomicBool,
 }
@@ -242,47 +243,18 @@ impl Drop for Permit {
         self.0.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
-/// Borrowed current pure GNS2DNS effect. No additional wire or policy state.
-pub struct Request<'r> {
-    /// Original IDNA question.
-    pub name: &'r str,
-    /// Original IDNA delegated authority.
-    pub authority: &'r str,
-    /// Original desired type.
-    pub record_type: RecordType,
-    /// Selected original server.
-    pub server: IpAddr,
-    /// Original authenticated GNS security records.
-    pub security: &'r [Record],
-    /// Remaining original work.
-    pub remaining_steps: u32,
-}
-/// Full owned secured request, including the original delegation namespace.
-pub struct SecuredRequest {
-    /// Original IDNA question.
-    pub name: String,
-    /// Original GNS2DNS DNS authority before prepending unresolved labels.
-    pub authority: String,
-    /// Original requested type.
-    pub record_type: RecordType,
-    /// Actual selected server.
-    pub server: IpAddr,
-    /// Actual authenticated GNS security records.
-    pub security: Vec<Record>,
-    /// Original remaining recursion/work.
-    pub remaining_steps: u32,
-}
 /// A real security-capable DNS resolver. It must validate the actual DNS chain,
 /// use the same original budget/clock, and never trust AD or create a GNS loop.
 /// No implementation or fake-success validator is installed by default.
 pub trait Secure {
     /// Exact clock source used by the secured owner.
     fn clock(&self) -> Arc<dyn RuntimeClock>;
-    /// Admit a genuine owned secured operation. Required security may not be
-    /// silently downgraded. Its native retirement is part of the returned owner.
+    /// Admit a secured operation with the original, nonempty GNS trust records.
+    /// The operation owns its original request until retirement, including on
+    /// cancellation, and must enforce the supplied security policy.
     fn query<'id>(
         &self,
-        request: SecuredRequest,
+        request: DnsAttempt,
         bounds: Bounds,
     ) -> Result<
         Box<dyn Operation<Error = NativeError<'id>, Report = Report<'id>> + 'id>,
@@ -336,7 +308,7 @@ pub struct DnsLimits {
     pub records: usize,
     /// Maximum input packet and final record payload bytes.
     pub bytes: usize,
-    /// Arena for decompressed packet names and payloads.
+    /// Maximum workspace bytes for names and fields that require expansion.
     pub arena_bytes: usize,
     /// Maximum unrelated/malformed UDP datagrams consumed per exchange.
     pub rejected_packets: usize,
@@ -383,7 +355,6 @@ impl Budget {
         self.initial - self.left
     }
 }
-#[derive(Clone)]
 struct OwnedRecord {
     signed: Option<Vec<u8>>,
     ttl: u32,
@@ -412,11 +383,6 @@ enum Decision {
     },
     Negative,
     Lame,
-}
-#[derive(Clone, Copy)]
-struct QueryFlags {
-    recursion_desired: bool,
-    dnssec: bool,
 }
 struct Question {
     name: Vec<u8>,
@@ -480,6 +446,7 @@ impl RecursiveDns {
                 clock,
                 bootstrap,
                 limits,
+                datagrams: DatagramScratch::new(limits.bytes)?,
                 active: AtomicUsize::new(0),
                 closing: AtomicBool::new(false),
             }),
@@ -642,284 +609,6 @@ impl Run {
         })
         .await
     }
-    async fn exchange(
-        &self,
-        name: &[u8],
-        kind: u16,
-        server: SocketAddr,
-        budget: &mut Budget,
-        deadline: AbsoluteTime,
-        flags: QueryFlags,
-    ) -> Result<Reply, Error> {
-        valid_server(server)?;
-        budget.spend()?;
-        cooperate().await;
-        // Capture this exchange's native cap before sampling/setup. UDP and its
-        // TCP fallback share both this cap and the original whole-query bounds.
-        let native_hard = Instant::now()
-            .checked_add(std::time::Duration::from_micros(
-                self.shared.limits.timeout_micros,
-            ))
-            .ok_or(CoreError::Overflow)?
-            .min(self.bounds.hard());
-        let now = self.now(deadline)?;
-        let end = AbsoluteTime::from_micros(
-            deadline
-                .as_micros()
-                .min(self.bounds.until().as_micros())
-                .min(
-                    now.as_micros()
-                        .saturating_add(self.shared.limits.timeout_micros),
-                ),
-        );
-        self.native(native_hard)?;
-        let mut id = [0; 2];
-        getrandom::fill(&mut id).map_err(Error::entropy)?;
-        self.native(native_hard)?;
-        self.state.trace.borrow_mut().exchanges += 1;
-        let mut query = query_bytes(name, kind, id, flags.recursion_desired)?;
-        if flags.dnssec {
-            // EDNS0 with DO, and CD so a forwarding server cannot discard the
-            // original evidence before this independent validator sees it.
-            query[3] |= 0x10;
-            query[11] = 1;
-            query.try_reserve_exact(11).map_err(Error::allocation)?;
-            let advertised = u16::try_from(self.shared.limits.bytes.min(1232))
-                .map_err(|_| CoreError::Overflow)?;
-            query.extend_from_slice(&[0, 0, 41]);
-            query.extend_from_slice(&advertised.to_be_bytes());
-            query.extend_from_slice(&[0, 0, 128, 0, 0, 0]);
-        }
-        let (data, received) = self
-            .bounded(end, native_hard, async {
-                let bind = match server.ip() {
-                    IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                    IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-                };
-                self.native(native_hard)?;
-                let socket = UdpSocket::bind(bind).await?;
-                self.state.trace.borrow_mut().udp_bindings += 1;
-                self.native(native_hard)?;
-                let sent = socket.send_to(&query, server).await?;
-                self.state.trace.borrow_mut().written_bytes += sent as u64;
-                if sent != query.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "DNS UDP datagram incomplete",
-                    )
-                    .into());
-                }
-                let mut input = zeroes(self.shared.limits.bytes + 1)?;
-                let mut rejected = 0;
-                loop {
-                    self.native(native_hard)?;
-                    let (n, source) = socket.recv_from(&mut input).await?;
-                    self.state.trace.borrow_mut().read_bytes += n as u64;
-                    self.native(native_hard)?;
-                    if source == server
-                        && n <= self.shared.limits.bytes
-                        && matches_question(&input[..n], name, kind, id)
-                    {
-                        input.truncate(n);
-                        break Ok(input);
-                    }
-                    rejected += 1;
-                    self.state.trace.borrow_mut().rejected_datagrams += 1;
-                    if rejected == self.shared.limits.rejected_packets {
-                        return Err(CoreError::Malformed.into());
-                    }
-                    cooperate().await;
-                }
-            })
-            .await?;
-        if Header::decode(&data)?.flags.message_truncated() {
-            budget.spend()?;
-            cooperate().await;
-            self.native(native_hard)?;
-            let (data, received) = self
-                .bounded(end, native_hard, async {
-                    self.native(native_hard)?;
-                    let mut socket = TcpStream::connect(server).await?;
-                    self.state.trace.borrow_mut().tcp_connections += 1;
-                    self.native(native_hard)?;
-                    let n = u16::try_from(query.len()).map_err(|_| CoreError::TooLarge)?;
-                    self.write(&mut socket, &n.to_be_bytes(), native_hard)
-                        .await?;
-                    self.write(&mut socket, &query, native_hard).await?;
-                    let mut prefix = [0; 2];
-                    self.read(&mut socket, &mut prefix, native_hard).await?;
-                    let n = usize::from(u16::from_be_bytes(prefix));
-                    if n < 12 || n > self.shared.limits.bytes {
-                        return Err(CoreError::Capacity.into());
-                    }
-                    let mut bytes = zeroes(n)?;
-                    self.read(&mut socket, &mut bytes, native_hard).await?;
-                    if !matches_question(&bytes, name, kind, id)
-                        || Header::decode(&bytes)?.flags.message_truncated()
-                    {
-                        return Err(CoreError::Malformed.into());
-                    }
-                    Ok(bytes)
-                })
-                .await?;
-            self.parse(&data, received, flags.dnssec)
-        } else {
-            self.parse(&data, received, flags.dnssec)
-        }
-    }
-    async fn write(
-        &self,
-        socket: &mut TcpStream,
-        mut input: &[u8],
-        hard: Instant,
-    ) -> Result<(), Error> {
-        while !input.is_empty() {
-            self.native(hard)?;
-            let n = socket.write(input).await?;
-            self.state.trace.borrow_mut().written_bytes += n as u64;
-            if n == 0 {
-                return Err(io::Error::from(io::ErrorKind::WriteZero).into());
-            }
-            input = &input[n..];
-            cooperate().await;
-        }
-        self.native(hard)
-    }
-    async fn read(
-        &self,
-        socket: &mut TcpStream,
-        mut output: &mut [u8],
-        hard: Instant,
-    ) -> Result<(), Error> {
-        while !output.is_empty() {
-            self.native(hard)?;
-            let n = socket.read(output).await?;
-            self.state.trace.borrow_mut().read_bytes += n as u64;
-            if n == 0 {
-                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
-            }
-            let (_, tail) = output.split_at_mut(n);
-            output = tail;
-            cooperate().await;
-        }
-        self.native(hard)
-    }
-    fn parse(&self, input: &[u8], now: u64, dnssec: bool) -> Result<Reply, Error> {
-        let mut bytes = input.len().max(255).min(self.shared.limits.arena_bytes);
-        loop {
-            self.native(self.bounds.hard())?;
-            match self.parse_in(input, now, bytes, dnssec) {
-                Err(Error {
-                    cause: Cause::Protocol(CoreError::Capacity),
-                    ..
-                }) if bytes < self.shared.limits.arena_bytes => {
-                    bytes = bytes
-                        .checked_mul(2)
-                        .ok_or(CoreError::Overflow)?
-                        .min(self.shared.limits.arena_bytes);
-                }
-                result => return result,
-            }
-        }
-    }
-    fn parse_in(
-        &self,
-        input: &[u8],
-        now: u64,
-        arena_bytes: usize,
-        dnssec: bool,
-    ) -> Result<Reply, Error> {
-        let limits = self.shared.limits;
-        let header = Header::decode(input)?;
-        let count = usize::from(header.counts.answers)
-            .checked_add(usize::from(header.counts.authority))
-            .and_then(|n| n.checked_add(usize::from(header.counts.additional)))
-            .ok_or(CoreError::Overflow)?;
-        if header.counts.queries != 1 || count > limits.records {
-            return Err(CoreError::Capacity.into());
-        }
-        let mut storage = zeroes(arena_bytes)?;
-        let mut arena = Arena::new(&mut storage);
-        let mut queries = [DnsQuestion::EMPTY; 1];
-        let mut records = Vec::new();
-        records
-            .try_reserve_exact(count)
-            .map_err(Error::allocation)?;
-        records.resize(count, gnunet_dns::Record::EMPTY);
-        let packet = Packet::parse(
-            input,
-            AbsoluteTime::from_micros(now),
-            &mut arena,
-            &mut queries,
-            &mut records,
-            gnunet_dns::Limits {
-                maximum_packet_bytes: limits.bytes,
-                maximum_queries: 1,
-                maximum_records: limits.records,
-                maximum_compression_hops: 33,
-                maximum_work: limits
-                    .arena_bytes
-                    .checked_mul(16)
-                    .ok_or(CoreError::Overflow)?,
-                maximum_text_input_bytes: 255,
-            },
-        )?;
-        if packet.consumed != input.len() {
-            return Err(CoreError::Malformed.into());
-        }
-        let convert = |rs: &[gnunet_dns::Record<'_>]| -> Result<Vec<OwnedRecord>, Error> {
-            let mut out = Vec::new();
-            out.try_reserve_exact(rs.len()).map_err(Error::allocation)?;
-            for r in rs {
-                let mut data = zeroes(r.data_len()?)?;
-                r.data.encode(&mut data)?;
-                let signed = if dnssec {
-                    let mut canonical = zeroes(data.len())?;
-                    gnunet_dns::dnssec::canonical_rdata(r.kind.0, &data, &mut canonical)?;
-                    Some(canonical)
-                } else {
-                    None
-                };
-                if r.kind.0 == 16 {
-                    data = txt(&data)?;
-                }
-                let target = if let RData::Hostname(name) = r.data {
-                    Some(canonical(name.wire())?)
-                } else {
-                    None
-                };
-                // RFC2181 TTL high bit is not a 136-year caching authority.
-                let expiration =
-                    if r.expiration.as_micros().saturating_sub(now) / 1_000_000 > i32::MAX as u64 {
-                        now
-                    } else {
-                        r.expiration.as_micros()
-                    };
-                out.push(OwnedRecord {
-                    signed,
-                    ttl: u32::try_from(expiration.saturating_sub(now) / 1_000_000)
-                        .map_err(|_| CoreError::Overflow)?,
-                    name: canonical(r.name.wire())?,
-                    kind: r.kind.0,
-                    class: r.class,
-                    expiration,
-                    data,
-                    target,
-                });
-            }
-            Ok(out)
-        };
-        let code = response_code(input, limits.records)?;
-        self.state.trace.borrow_mut().last_response_code = Some(code);
-        self.state.trace.borrow_mut().last_flags = Some(packet.flags);
-        Ok(Reply {
-            at: now,
-            code,
-            answers: convert(packet.answers)?,
-            authority: convert(packet.authority)?,
-            additional: convert(packet.additional)?,
-        })
-    }
     fn decision(
         &self,
         reply: Reply,
@@ -931,7 +620,8 @@ impl Run {
         if code != 0 && code != 3 {
             return Err(Error::response_code(code));
         }
-        let answers: Vec<_> = reply.answers.into_iter().filter(|r| r.class == 1).collect();
+        let mut answers = reply.answers;
+        answers.retain(|record| record.class == 1);
         if let Some(alias) = answers.iter().find(|r| r.name == name && r.kind == 5) {
             let target = alias.target.as_ref().ok_or(CoreError::Malformed)?;
             if answers.iter().any(|r| {
@@ -942,48 +632,30 @@ impl Run {
                 return Err(CoreError::Malformed.into());
             }
         }
-        let direct: Vec<_> = answers
-            .iter()
-            .filter(|r| r.name == name && (kind == 255 || r.kind == kind))
-            .cloned()
-            .collect();
-        if !direct.is_empty() && code == 0 {
-            return Ok(Decision::Answer(direct));
+        let matches_question = |r: &OwnedRecord| r.name == name && (kind == 255 || r.kind == kind);
+        if code == 0 && answers.iter().any(matches_question) {
+            answers.retain(matches_question);
+            return Ok(Decision::Answer(answers));
         }
         // A matching DNS response may already carry the complete CNAME chain.
         // Consume its actual target RRset instead of requiring a new external
         // lookup that can fail for the selected server's legitimate split view.
         if let Some((target, expiration)) = inline_target(&answers, name, kind)? {
-            let count = answers
-                .iter()
-                .filter(|r| r.name == target && (kind == 255 || r.kind == kind))
-                .count();
-            let mut direct = Vec::new();
-            direct.try_reserve_exact(count).map_err(Error::allocation)?;
-            for mut record in answers {
-                if record.name == target && (kind == 255 || record.kind == kind) {
-                    record.expiration = record.expiration.min(expiration);
-                    direct.push(record);
+            answers.retain_mut(|record| {
+                if record.name != target || (kind != 255 && record.kind != kind) {
+                    return false;
                 }
-            }
-            return Ok(Decision::Answer(direct));
+                record.expiration = record.expiration.min(expiration);
+                true
+            });
+            return Ok(Decision::Answer(answers));
         }
-        let cnames: Vec<_> = answers
-            .iter()
-            .filter(|r| r.name == name && r.kind == 5)
-            .collect();
-        if let Some(first) = cnames.first() {
+        let mut cnames = answers.iter().filter(|r| r.name == name && r.kind == 5);
+        if let Some(first) = cnames.next() {
             let target = first.target.as_ref().ok_or(CoreError::Malformed)?;
-            if cnames.iter().any(|r| r.target.as_ref() != Some(target)) {
-                return Err(CoreError::Malformed.into());
-            }
             return Ok(Decision::Alias(
                 copy_slice(target)?,
-                cnames
-                    .iter()
-                    .map(|r| r.expiration)
-                    .min()
-                    .ok_or(CoreError::Malformed)?,
+                cnames.fold(first.expiration, |expires, r| expires.min(r.expiration)),
             ));
         }
         if let Some(dname) = answers
@@ -1420,52 +1092,6 @@ fn suffix(name: &[u8], zone: &[u8]) -> bool {
         at += usize::from(n) + 1;
     }
 }
-fn query_bytes(
-    name: &[u8],
-    kind: u16,
-    id: [u8; 2],
-    recursion_desired: bool,
-) -> Result<Vec<u8>, Error> {
-    Name::from_wire(name)?;
-    let mut out = zeroes(12)?;
-    out[..2].copy_from_slice(&id);
-    if recursion_desired {
-        out[2] = 1;
-    }
-    out[5] = 1;
-    out.try_reserve_exact(name.len() + 4)
-        .map_err(Error::allocation)?;
-    out.extend_from_slice(name);
-    out.extend_from_slice(&kind.to_be_bytes());
-    out.extend_from_slice(&1_u16.to_be_bytes());
-    Ok(out)
-}
-fn matches_question(input: &[u8], name: &[u8], kind: u16, id: [u8; 2]) -> bool {
-    let Ok(header) = Header::decode(input) else {
-        return false;
-    };
-    if header.id != id || header.flags.bits() & 0xf800 != 0x8000 || header.counts.queries != 1 {
-        return false;
-    }
-    let mut b = [0; 255];
-    let mut a = Arena::new(&mut b);
-    let Ok(mut reader) = gnunet_dns::Reader::at(
-        input,
-        12,
-        input.len(),
-        gnunet_dns::Limits {
-            maximum_queries: 1,
-            maximum_records: 0,
-            ..gnunet_dns::Limits::DNS
-        },
-    ) else {
-        return false;
-    };
-    let Ok(q) = reader.query(&mut a) else {
-        return false;
-    };
-    q.class == 1 && q.kind.0 == kind && q.name.wire().eq_ignore_ascii_case(name)
-}
 fn address(record: &OwnedRecord) -> Result<Option<IpAddr>, Error> {
     address_data(u32::from(record.kind), &record.data)
 }
@@ -1520,25 +1146,6 @@ fn stable_clock(
             Poll::Ready(Ok(sample))
         }
     }
-}
-
-fn txt(input: &[u8]) -> Result<Vec<u8>, Error> {
-    if input.is_empty() {
-        return Err(CoreError::Malformed.into());
-    }
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(input.len())
-        .map_err(Error::allocation)?;
-    let mut at = 0usize;
-    while at < input.len() {
-        let n = usize::from(input[at]);
-        at += 1;
-        let end = at.checked_add(n).ok_or(CoreError::Overflow)?;
-        output.extend_from_slice(input.get(at..end).ok_or(CoreError::Truncated)?);
-        at = end;
-    }
-    Ok(output)
 }
 
 impl DnsReport {
@@ -1622,17 +1229,11 @@ impl RecursiveDns {
     /// to a real installed provider or explicitly fails, never trusts AD.
     pub fn query<'id>(
         &self,
-        request: Request<'_>,
+        request: &DnsAttempt,
         bounds: Bounds,
     ) -> Result<Query<'id>, NativeError<'id>> {
-        let Request {
-            name,
-            authority,
-            record_type,
-            server,
-            security,
-            remaining_steps,
-        } = request;
+        let question = request.question();
+        let security = question.security();
         super::guard(bounds)?;
         let permit = self.permit().map_err(NativeError::Dns)?;
         if !security.is_empty() {
@@ -1640,30 +1241,8 @@ impl RecursiveDns {
                 .security
                 .as_ref()
                 .ok_or_else(|| NativeError::Dns(Error::security_unavailable(security.len())))?;
-            let mut records = Vec::new();
-            records
-                .try_reserve_exact(security.len())
-                .map_err(Error::allocation)
-                .map_err(NativeError::Dns)?;
-            for record in security {
-                records.push(Record {
-                    origin: record.origin,
-                    expiration_time: record.expiration_time,
-                    record_type: record.record_type,
-                    flags: record.flags,
-                    data: copy_slice(&record.data).map_err(NativeError::Dns)?,
-                });
-            }
-            let request = SecuredRequest {
-                name: owned(name).map_err(NativeError::Dns)?,
-                authority: owned(authority).map_err(NativeError::Dns)?,
-                record_type,
-                server,
-                security: records,
-                remaining_steps,
-            };
             super::guard(bounds)?;
-            let operation = provider.query(request, bounds)?;
+            let operation = provider.query(request.clone(), bounds)?;
             return Ok(Query {
                 inner: Inner::Secured {
                     operation,
@@ -1671,19 +1250,21 @@ impl RecursiveDns {
                 },
             });
         }
-        let kind = kind(record_type).map_err(NativeError::Dns)?;
-        let name = wire_name(name).map_err(NativeError::Dns)?;
-        let authority = wire_name(authority).map_err(NativeError::Dns)?;
+        let kind = kind(question.record_type()).map_err(NativeError::Dns)?;
+        let name = wire_name(question.name()).map_err(NativeError::Dns)?;
+        let authority = wire_name(question.authority()).map_err(NativeError::Dns)?;
         if !suffix(&name, &authority) {
             return Err(CoreError::InvalidInput.into());
         }
         if name.len() + 16 > self.shared.limits.bytes {
             return Err(CoreError::Capacity.into());
         }
-        let server = SocketAddr::new(server, self.shared.limits.port);
+        let server = SocketAddr::new(request.server(), self.shared.limits.port);
         valid_server(server).map_err(NativeError::Dns)?;
         let run = Run::new(self.shared.clone(), bounds);
-        let mut budget = run.budget(remaining_steps).map_err(NativeError::Dns)?;
+        let mut budget = run
+            .budget(request.remaining_steps())
+            .map_err(NativeError::Dns)?;
         let work = run.clone();
         super::guard(bounds)?;
         Ok(self.ordinary(bounds, permit, run, async move {
@@ -1903,119 +1484,53 @@ impl<'id> Operation for Query<'id> {
         }
     }
 }
-fn owned(input: &str) -> Result<String, Error> {
-    let mut value = String::new();
-    value
-        .try_reserve_exact(input.len())
-        .map_err(Error::allocation)?;
-    value.push_str(input);
-    Ok(value)
-}
-
-// Packet already checked every counted object. Reuse the public name reader
-// only to locate original RR control words, which Record.expiration translates
-// into time and therefore cannot faithfully expose for EDNS extended RCODE.
-fn response_code(input: &[u8], maximum_records: usize) -> Result<u16, Error> {
-    let header = Header::decode(input)?;
-    let limits = gnunet_dns::Limits {
-        maximum_packet_bytes: 65535,
-        maximum_queries: 1,
-        maximum_records,
-        maximum_compression_hops: 33,
-        maximum_work: 65535 * 16,
-        maximum_text_input_bytes: 255,
-    };
-    let mut bytes = [0; 255];
-    let mut arena = Arena::new(&mut bytes);
-    let mut reader = gnunet_dns::Reader::at(input, 12, input.len(), limits)?;
-    let _question = reader.query(&mut arena)?;
-    let mut at = reader.position();
-    let before_additional = usize::from(header.counts.answers)
-        .checked_add(usize::from(header.counts.authority))
-        .ok_or(CoreError::Overflow)?;
-    let count = before_additional
-        .checked_add(usize::from(header.counts.additional))
-        .ok_or(CoreError::Overflow)?;
-    if count > maximum_records {
-        return Err(CoreError::Capacity.into());
-    }
-    let mut extension = None;
-    for index in 0..count {
-        let mut bytes = [0; 255];
-        let mut arena = Arena::new(&mut bytes);
-        let mut reader = gnunet_dns::Reader::at(input, at, input.len(), limits)?;
-        let name = reader.name(&mut arena)?;
-        at = reader.position();
-        let tail = at.checked_add(10).ok_or(CoreError::Overflow)?;
-        let control = input.get(at..tail).ok_or(CoreError::Truncated)?;
-        let kind = u16::from_be_bytes([control[0], control[1]]);
-        let ttl = u32::from_be_bytes([control[4], control[5], control[6], control[7]]);
-        let length = usize::from(u16::from_be_bytes([control[8], control[9]]));
-        if kind == 41 {
-            if index < before_additional || name.wire() != [0] || extension.is_some() {
-                return Err(CoreError::Malformed.into());
-            }
-            extension = Some((ttl >> 24) as u16);
-        }
-        at = tail.checked_add(length).ok_or(CoreError::Overflow)?;
-        if at > input.len() {
-            return Err(CoreError::Truncated.into());
-        }
-    }
-    if at != input.len() {
-        return Err(CoreError::Malformed.into());
-    }
-    Ok((extension.unwrap_or(0) << 4) | u16::from(header.flags.return_code()))
-}
-
 fn inline_target(
     answers: &[OwnedRecord],
     name: &[u8],
     kind: u16,
 ) -> Result<Option<(Vec<u8>, u64)>, Error> {
-    let mut current = copy_slice(name)?;
+    let mut current = name;
     let mut seen = Vec::new();
-    seen.try_reserve(1).map_err(Error::allocation)?;
-    seen.push(copy_slice(name)?);
     let mut expiration = u64::MAX;
     for _ in 0..answers.len() {
         let mut aliases = answers.iter().filter(|r| r.name == current && r.kind == 5);
         let first = aliases.next();
-        if let Some(first) = first {
-            let target = first.target.as_ref().ok_or(CoreError::Malformed)?;
+        let next = if let Some(first) = first {
+            let target = first.target.as_deref().ok_or(CoreError::Malformed)?;
             if answers
                 .iter()
                 .any(|r| r.name == current && !matches!(r.kind, 5 | 24 | 25 | 30 | 46 | 47 | 50))
-                || aliases.any(|r| r.target.as_ref() != Some(target))
             {
                 return Err(CoreError::Malformed.into());
             }
-        }
+            let mut alias_expiration = first.expiration;
+            for alias in aliases {
+                if alias.target.as_deref() != Some(target) {
+                    return Err(CoreError::Malformed.into());
+                }
+                alias_expiration = alias_expiration.min(alias.expiration);
+            }
+            Some((target, alias_expiration))
+        } else {
+            None
+        };
         if current != name
             && answers
                 .iter()
                 .any(|r| r.name == current && (kind == 255 || r.kind == kind))
         {
-            return Ok(Some((current, expiration)));
+            return Ok(Some((copy_slice(current)?, expiration)));
         }
-        let Some(first) = first else {
+        let Some((target, alias_expiration)) = next else {
             return Ok(None);
         };
-        let target = first.target.as_ref().ok_or(CoreError::Malformed)?;
-        expiration = expiration.min(
-            answers
-                .iter()
-                .filter(|r| r.name == current && r.kind == 5)
-                .map(|r| r.expiration)
-                .min()
-                .ok_or(CoreError::Malformed)?,
-        );
-        if seen.contains(target) {
+        expiration = expiration.min(alias_expiration);
+        if target == name || seen.contains(&target) {
             return Err(CoreError::Malformed.into());
         }
         seen.try_reserve(1).map_err(Error::allocation)?;
-        seen.push(copy_slice(target)?);
-        current = copy_slice(target)?;
+        seen.push(target);
+        current = target;
     }
     Ok(None)
 }

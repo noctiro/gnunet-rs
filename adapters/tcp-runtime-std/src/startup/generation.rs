@@ -20,13 +20,7 @@ use gnunet_service_runtime::{
     network_change::NetworkChanges,
     service::PeerAddress,
 };
-use gnunet_tcp_communicator_core::{
-    registry::Slot,
-    session::{
-        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, KeyRing, REPLAY_CAPACITY, Scope,
-    },
-    wire,
-};
+use gnunet_tcp_communicator_core::session::{Identity, KeyRing, REPLAY_CAPACITY, Scope};
 use gnunet_tcp_communicator_host::{Clock, CreateId, HostError, ManagerCapacity, OwnedFailure};
 use gnunet_types::Error;
 use std::{
@@ -231,33 +225,16 @@ where
             }).await?;
             if stopped { cleanup_hard = Some(tokio::time::Instant::now() + Duration::from_secs(30)); return Ok(Report::default()); }
         }
-        let mut storage = Vec::new();
-        storage
-            .try_reserve_exact(limits.sessions)
-            .map_err(|_| Error::Capacity)?;
-        let mut slots = Vec::new();
-        let registry_slots=limits.sessions.checked_mul(2).ok_or(Error::Capacity)?;
-        slots.try_reserve_exact(registry_slots).map_err(|_|Error::Capacity)?;
-        slots.resize_with(registry_slots,Slot::new);
-        for _ in 0..limits.sessions {
-            let stopped = poll_fn(|cx| Poll::Ready(if failed() { drop(retained.take()); Ok(true) } else {
-                match shutdown.as_mut().poll(cx) {
-                    Poll::Ready(result) => { drop(retained.take()); result.map(|()| true) }, Poll::Pending => Ok(false),
-                }
-            })).await?;
-            if stopped { cleanup_hard=Some(tokio::time::Instant::now()+Duration::from_secs(30)); return Ok(Report::default()); }
-            storage.push(Storage::new(limits.ipc.callbacks)?);
-            tokio::task::yield_now().await;
-        }
-        let mut buffers = Vec::new();
-        buffers
-            .try_reserve_exact(limits.sessions)
-            .map_err(|_| Error::Capacity)?;
-        buffers.extend(storage.iter_mut().map(Storage::buffers));
+        let stopped = poll_fn(|cx| Poll::Ready(if failed() { drop(retained.take()); Ok(true) } else {
+            match shutdown.as_mut().poll(cx) {
+                Poll::Ready(result) => { drop(retained.take()); result.map(|()| true) }, Poll::Pending => Ok(false),
+            }
+        })).await?;
+        if stopped { cleanup_hard=Some(tokio::time::Instant::now()+Duration::from_secs(30)); return Ok(Report::default()); }
         let mut scope = Scope::new();
         let setup = Setup {
             services: (), identity: Identity::from_keys(&keys), scope: &mut scope,
-            slots: &mut slots, buffers, policy: settings.policy, ipc: limits.ipc,
+            policy: settings.policy, ipc: limits.ipc,
             capacity: ManagerCapacity { sessions: limits.sessions,
                 pending_sends: limits.pending_sends, commands: limits.commands },
             disable_v6: settings.disable_v6(),
@@ -267,7 +244,7 @@ where
         } else {
             let mut pool = Pool::new(Setup {
                 services: connections.ok_or(Error::NotReady)?, identity: setup.identity,
-                scope: setup.scope, slots: setup.slots, buffers: setup.buffers,
+                scope: setup.scope,
                 policy: setup.policy, ipc: setup.ipc, capacity: setup.capacity,
                 disable_v6: setup.disable_v6,
             })?.with_socket_policy(listeners.socket_policy().clone());
@@ -897,42 +874,6 @@ where
         replacing = false;
     }
     Ok(Exit { report, replacing })
-}
-
-struct Storage {
-    rx: Vec<u8>,
-    tx: Vec<u8>,
-    plain: Vec<u8>,
-    completions: Vec<CompletionSlot>,
-}
-fn zeroes(n: usize) -> Result<Vec<u8>, Error> {
-    let mut b = Vec::new();
-    b.try_reserve_exact(n).map_err(|_| Error::Capacity)?;
-    b.resize(n, 0);
-    Ok(b)
-}
-impl Storage {
-    fn new(callbacks: usize) -> Result<Self, Error> {
-        let mut completions = Vec::new();
-        completions
-            .try_reserve_exact(callbacks)
-            .map_err(|_| Error::Capacity)?;
-        completions.resize_with(callbacks, CompletionSlot::default);
-        Ok(Self {
-            rx: zeroes(wire::MAX_RECORD)?,
-            tx: zeroes(CIPHERTEXT_CAPACITY)?,
-            plain: zeroes(wire::MAX_RECORD)?,
-            completions,
-        })
-    }
-    fn buffers(&mut self) -> Buffers<'_> {
-        Buffers {
-            receive: &mut self.rx,
-            transmit: &mut self.tx,
-            plaintext: &mut self.plain,
-            completions: &mut self.completions,
-        }
-    }
 }
 
 struct Random;

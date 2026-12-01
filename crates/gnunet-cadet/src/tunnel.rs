@@ -12,9 +12,10 @@ pub mod controller;
 pub mod identity_dh;
 pub use context::{Context, Scope};
 mod keys;
+mod storage;
 use gnunet_crypto::{EddsaPrivateKey, Entropy, hash512};
 use gnunet_session_crypto::{
-    aead::{xchacha20poly1305_open, xchacha20poly1305_seal},
+    aead::{Payload, open_xchacha, seal_xchacha, xchacha20poly1305_seal},
     exchange::{EcdhePublic, EcdheSecret},
 };
 use gnunet_types::Error;
@@ -27,6 +28,8 @@ use gnunet_wire::official::{
     message_type,
 };
 use keys::{Keys, Secret};
+use storage::{MessageIndex, Staged};
+pub use storage::{SkippedChainSlot, SkippedSlot, Storage};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -100,42 +103,7 @@ pub struct Exchange {
     pub ratchet_key: [u8; 32],
 }
 
-struct Skipped {
-    header: Secret,
-    message: Secret,
-    ratchet: [u8; 32],
-    number: u32,
-}
-/// One caller-owned skipped-key slot; secrets are erased when retired or dropped.
-/// The slot exposes no key bytes and cannot be cloned or formatted.
-pub struct SkippedSlot {
-    value: Option<Skipped>,
-}
-impl SkippedSlot {
-    /// Empty fixed storage, without allocation or a global key cache.
-    #[must_use]
-    pub const fn new() -> Self {
-        Self { value: None }
-    }
-    fn clear(&mut self) {
-        self.value = None;
-    }
-}
-impl Default for SkippedSlot {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Explicit caller-owned committed and transactional skipped-key storage.
-pub struct Storage<'slots> {
-    /// Current unconsumed authenticated-session skipped message keys.
-    pub skipped: &'slots mut [SkippedSlot],
-    /// Separate staging slots, at least as many as committed slots. Cleared on
-    /// every refused packet; no speculative key enters the committed cache.
-    pub staging: &'slots mut [SkippedSlot],
-}
-/// Explicit resource limits; no clock, automatic eviction or hidden allocator.
+/// Explicit tunnel framing and receive-gap limits.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// Maximum complete tunnel plaintext bytes, at least four.
@@ -149,6 +117,16 @@ impl Default for Limits {
             plaintext_bytes: MAX_TUNNEL_PLAINTEXT_LEN,
             maximum_gap: 256,
         }
+    }
+}
+impl Limits {
+    /// Check the plaintext and gap bounds before admitting a tunnel.
+    pub fn validate(self) -> Result<(), Error> {
+        if !(4..=MAX_TUNNEL_PLAINTEXT_LEN).contains(&self.plaintext_bytes) || self.maximum_gap > 256
+        {
+            return Err(Error::InvalidInput);
+        }
+        Ok(())
     }
 }
 /// Public observations only; no master/header/chain key is disclosed.
@@ -263,7 +241,7 @@ impl<'id, 'slots> Session<'id, 'slots> {
         if binding.local != identity.peer {
             return Err(Error::PermissionDenied);
         }
-        Self::validate_storage(&storage, limits)?;
+        limits.validate()?;
         let candidate = Self::candidate_keys(binding, identity, &local, remote)?;
         let mut session =
             Self::from_candidate(context.into_scope(), local, candidate, storage, limits);
@@ -272,25 +250,6 @@ impl<'id, 'slots> Session<'id, 'slots> {
     }
     // Private controller hooks retain the original peer Context, never expose
     // reset/clone/restore publicly, and derive before consuming original keys.
-    fn validate_storage(storage: &Storage<'_>, limits: Limits) -> Result<(), Error> {
-        if !(4..=MAX_TUNNEL_PLAINTEXT_LEN).contains(&limits.plaintext_bytes)
-            || limits.maximum_gap > 256
-        {
-            return Err(Error::InvalidInput);
-        }
-        if storage.staging.len() < storage.skipped.len() {
-            return Err(Error::Capacity);
-        }
-        if storage
-            .skipped
-            .iter()
-            .chain(storage.staging.iter())
-            .any(|slot| slot.value.is_some())
-        {
-            return Err(Error::Conflict);
-        }
-        Ok(())
-    }
     fn candidate_keys(
         context: Scope<'_>,
         identity: &Identity,
@@ -376,17 +335,8 @@ impl<'id, 'slots> Session<'id, 'slots> {
         }
     }
     fn recycle_storage(mut self) -> Storage<'slots> {
-        for slot in self.storage.skipped.iter_mut() {
-            slot.clear();
-        }
-        self.clear_staging();
-        core::mem::replace(
-            &mut self.storage,
-            Storage {
-                skipped: &mut [],
-                staging: &mut [],
-            },
-        )
+        self.storage.reset();
+        core::mem::take(&mut self.storage)
     }
     /// Original current context capability; caller still checks real CORE source.
     #[must_use]
@@ -406,12 +356,7 @@ impl<'id, 'slots> Session<'id, 'slots> {
             sent: self.sent,
             received: self.received,
             previous_sent: self.previous_sent,
-            skipped: self
-                .storage
-                .skipped
-                .iter()
-                .filter(|s| s.value.is_some())
-                .count(),
+            skipped: self.storage.len(),
             peer_confirmed: self.peer_confirmed,
             ratchet_allowed: self.ratchet_allowed,
             ratchet_pending: self.ratchet_pending,
@@ -466,11 +411,7 @@ impl<'id, 'slots> Session<'id, 'slots> {
     /// This never rewinds a chain or makes an already accepted packet reusable.
     pub fn forget_skipped(&mut self, scope: Scope<'id>) -> Result<usize, Error> {
         self.authorize(scope)?;
-        let count = self.snapshot().skipped;
-        for slot in self.storage.skipped.iter_mut() {
-            slot.clear();
-        }
-        Ok(count)
+        Ok(self.storage.clear())
     }
     /// Seal one whole plaintext frame. Preflight precedes output/key changes.
     /// On success the key/counter are consumed regardless of later exposure,
@@ -535,8 +476,8 @@ impl<'id, 'slots> Session<'id, 'slots> {
             prefix[4..8].fill(0);
             prefix[8..40].copy_from_slice(&connection);
             let (ciphertext, mac) = body.split_at_mut(plaintext.len());
-            ciphertext.copy_from_slice(plaintext);
-            let tag = xchacha20poly1305_seal(&message_key, &message_nonce, &[], ciphertext)?;
+            let payload = Payload::separate(plaintext, ciphertext)?;
+            let tag = seal_xchacha(&message_key, &message_nonce, &[], payload)?;
             mac.copy_from_slice(&tag);
             header.encode(&mut prefix[56..96])?;
             let tag = xchacha20poly1305_seal(header_key, &header_nonce, body, &mut prefix[56..96])?;
@@ -608,9 +549,6 @@ impl<'id, 'slots> Session<'id, 'slots> {
             return Err(Error::Capacity);
         }
         let result = self.open_checked(&header_mac, &encrypted_header, body, &mut output[..size]);
-        if result.is_err() {
-            self.clear_staging();
-        }
         if matches!(result, Err(Error::Authentication)) {
             output[..size].zeroize();
         }
@@ -639,8 +577,11 @@ impl<'id, 'slots> Session<'id, 'slots> {
                 return Err(Error::Authentication);
             }
             if header.sent < self.received {
-                let current = keys::copy(current);
-                return self.open_saved(Some((&current, header)), mac, encrypted_header, body, out);
+                let message = self
+                    .storage
+                    .current_message(header.sent)
+                    .ok_or(Error::Replay)?;
+                return self.open_saved(header, message, body, out);
             }
             return self.open_live(header, false, body, out);
         }
@@ -649,49 +590,37 @@ impl<'id, 'slots> Session<'id, 'slots> {
         {
             return self.open_live(header, true, body, out);
         }
-        self.open_saved(None, mac, encrypted_header, body, out)
+        let (header, message) = self
+            .storage
+            .historical_chains()
+            .find_map(|(index, chain)| {
+                let header = decrypt_header(&chain.header, mac, encrypted_header, body).ok()?;
+                if header.ratchet_key != chain.ratchet {
+                    return None;
+                }
+                Some((header, self.storage.message(index, header.sent)?))
+            })
+            .ok_or(Error::Authentication)?;
+        self.open_saved(header, message, body, out)
     }
 
     fn open_saved(
         &mut self,
-        known: Option<(&Secret, AxHeader)>,
-        mac: &[u8; 16],
-        encrypted_header: &[u8; 40],
+        header: AxHeader,
+        message: MessageIndex,
         body: EncryptedBody<'_>,
         out: &mut [u8],
     ) -> Result<AxHeader, Error> {
-        for index in 0..self.storage.skipped.len() {
-            let Some(saved) = self.storage.skipped[index].value.as_ref() else {
-                continue;
-            };
-            let header = if let Some((key, header)) = known {
-                if !bool::from(key.ct_eq(&saved.header[..])) {
-                    continue;
-                }
-                header
-            } else {
-                let Ok(header) = decrypt_header(&saved.header, mac, encrypted_header, body) else {
-                    continue;
-                };
-                header
-            };
-            if header.sent != saved.number || header.ratchet_key != saved.ratchet {
-                continue;
-            }
-            decrypt_body(&saved.message, body, out)?;
-            self.context
+        let context = self.context;
+        self.storage.consume_after(message, |key| {
+            decrypt_body(key, body, out)?;
+            context
                 .statistics()
                 .bytes(crate::statistics::Metric::DecryptedBytes, out.len());
-            validate_plaintext(out)?;
-            self.storage.skipped[index].clear();
-            self.peer_confirmed = true;
-            return Ok(header);
-        }
-        Err(if known.is_some() {
-            Error::Replay
-        } else {
-            Error::Authentication
-        })
+            validate_plaintext(out)
+        })?;
+        self.peer_confirmed = true;
+        Ok(header)
     }
 
     fn open_live(
@@ -705,6 +634,8 @@ impl<'id, 'slots> Session<'id, 'slots> {
         let mut keys = self.keys.clone();
         let mut received = self.received;
         let mut remote = self.remote_ratchet;
+        let maximum_gap = self.limits.maximum_gap;
+        let mut staged = self.storage.stage();
         if advanced {
             if header.ratchet_key == *remote.as_bytes() {
                 return Err(Error::Replay);
@@ -713,13 +644,13 @@ impl<'id, 'slots> Session<'id, 'slots> {
                 return Err(Error::Replay);
             }
             if header.previous_sent > received {
-                let old_header = keys::copy(keys.receive_header.as_ref().ok_or(Error::Malformed)?);
-                self.stage_gap(
+                Self::stage_gap(
+                    &mut staged,
+                    maximum_gap,
                     &mut keys,
                     &mut received,
                     header.previous_sent,
-                    &old_header,
-                    *remote.as_bytes(),
+                    remote.as_bytes(),
                 )?;
             }
             let next_header = keys::copy(&keys.next_receive_header);
@@ -731,14 +662,15 @@ impl<'id, 'slots> Session<'id, 'slots> {
             keys.next_receive_header = following_header;
             keys.receive_chain = Some(chain);
             received = 0;
+            staged.advance();
         }
-        let header_key = keys::copy(keys.receive_header.as_ref().ok_or(Error::NotReady)?);
-        self.stage_gap(
+        Self::stage_gap(
+            &mut staged,
+            maximum_gap,
             &mut keys,
             &mut received,
             header.sent,
-            &header_key,
-            *remote.as_bytes(),
+            remote.as_bytes(),
         )?;
         let (message_key, next_chain) =
             keys::chain(keys.receive_chain.as_ref().ok_or(Error::NotReady)?)?;
@@ -748,23 +680,7 @@ impl<'id, 'slots> Session<'id, 'slots> {
             .bytes(crate::statistics::Metric::DecryptedBytes, out.len());
         validate_plaintext(out)?;
         keys.receive_chain = Some(next_chain);
-        // Every staged key was preflighted against currently empty committed
-        // slots. Exclusive slice borrows prevent changes before this infallible
-        // transfer; no crypto or allocation can fail after the first commit.
-        for (target, staged) in self
-            .storage
-            .skipped
-            .iter_mut()
-            .filter(|s| s.value.is_none())
-            .zip(
-                self.storage
-                    .staging
-                    .iter_mut()
-                    .filter(|s| s.value.is_some()),
-            )
-        {
-            target.value = staged.value.take();
-        }
+        staged.commit();
         self.keys = keys;
         self.received = next_received;
         self.remote_ratchet = remote;
@@ -776,68 +692,32 @@ impl<'id, 'slots> Session<'id, 'slots> {
     }
 
     fn stage_gap(
-        &mut self,
+        staged: &mut Staged<'_, '_>,
+        maximum_gap: u32,
         keys: &mut Keys,
         received: &mut u32,
         target: u32,
-        header: &Secret,
-        ratchet: [u8; 32],
+        ratchet: &[u8; 32],
     ) -> Result<(), Error> {
         let gap = target.checked_sub(*received).ok_or(Error::Replay)?;
-        if gap > self.limits.maximum_gap {
+        if gap > maximum_gap {
             return Err(Error::Capacity);
         }
-        let staged = self
-            .storage
-            .staging
-            .iter()
-            .filter(|s| s.value.is_some())
-            .count();
-        let free = self
-            .storage
-            .skipped
-            .iter()
-            .filter(|s| s.value.is_none())
-            .count();
-        let available = free.checked_sub(staged).ok_or(Error::Capacity)?;
-        let gap = usize::try_from(gap).map_err(|_| Error::Overflow)?;
-        if gap > available {
-            return Err(Error::Capacity);
-        }
-        let end = staged.checked_add(gap).ok_or(Error::Overflow)?;
-        // Staging begins empty; each successful range is a contiguous prefix.
-        // Index the next range once rather than repeatedly scanning all slots.
-        let slots = self
-            .storage
-            .staging
-            .get_mut(staged..end)
-            .ok_or(Error::Capacity)?;
-        for slot in slots {
-            let (message, next) =
-                keys::chain(keys.receive_chain.as_ref().ok_or(Error::Malformed)?)?;
-            slot.value = Some(Skipped {
-                header: keys::copy(header),
-                message,
-                ratchet,
-                number: *received,
-            });
-            keys.receive_chain = Some(next);
-            *received += 1;
+        if gap != 0 {
+            let header = keys.receive_header.as_ref().ok_or(Error::Malformed)?;
+            let chain = keys.receive_chain.as_mut().ok_or(Error::Malformed)?;
+            staged.extend(header, ratchet, *received..target, || {
+                let (message, next) = keys::chain(chain)?;
+                *chain = next;
+                Ok(message)
+            })?;
+            *received = target;
         }
         Ok(())
-    }
-    fn clear_staging(&mut self) {
-        for slot in self.storage.staging.iter_mut() {
-            slot.clear();
-        }
     }
 }
 impl Drop for Session<'_, '_> {
     fn drop(&mut self) {
-        for slot in self.storage.skipped.iter_mut() {
-            slot.clear();
-        }
-        self.clear_staging();
         if self.owns_lease {
             self.context.revoke();
         }
@@ -851,15 +731,15 @@ fn decrypt_header(
     body: EncryptedBody<'_>,
 ) -> Result<AxHeader, Error> {
     let nonce = keys::nonce(key)?;
-    let mut plaintext = Zeroizing::new(*encrypted);
-    xchacha20poly1305_open(key, &nonce, body.bytes(), plaintext.as_mut(), mac)?;
-    AxHeader::decode(plaintext.as_ref())
+    let mut plaintext = Zeroizing::new([0; 40]);
+    let payload = Payload::separate(encrypted, plaintext.as_mut())?;
+    AxHeader::decode(open_xchacha(key, &nonce, body.bytes(), payload, mac)?)
 }
 fn decrypt_body(key: &Secret, body: EncryptedBody<'_>, output: &mut [u8]) -> Result<(), Error> {
     let nonce = keys::nonce(key)?;
     let mac: &[u8; 16] = body.mac().try_into().map_err(|_| Error::Malformed)?;
-    output.copy_from_slice(body.ciphertext());
-    xchacha20poly1305_open(key, &nonce, &[], output, mac)
+    let payload = Payload::separate(body.ciphertext(), output)?;
+    open_xchacha(key, &nonce, &[], payload, mac).map(|_| ())
 }
 
 fn validate_plaintext(output: &mut [u8]) -> Result<(), Error> {

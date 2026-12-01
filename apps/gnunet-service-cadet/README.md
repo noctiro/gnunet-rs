@@ -66,7 +66,7 @@ These `[cadet-rust]` settings are local resource policy:
 
 | Key | Default | Constraint |
 | --- | ---: | --- |
-| CLIENTS | 16 | positive; native RX allocated only at accepted-MQ admission |
+| CLIENTS | 16 | positive |
 | PORTS | 128 | positive |
 | CHANNELS | 128 | at least 2 for a usable own-peer pair |
 | SOURCE_BUFFERS | CHANNELS | at least CHANNELS; surplus shares source capacity up to WINDOW |
@@ -76,9 +76,10 @@ These `[cadet-rust]` settings are local resource policy:
 | REMOTE_PAYLOAD_BYTES | 64348 | from 4 through 64348, whole remote message bound |
 | PILS_STARTUP_TIMEOUT | 10 s | finite and nonzero, on the shared logical clock |
 
-Application backing uses shared contiguous pools rather than large arrays per
-channel. A baseline source buffer is reserved per channel; surplus can raise
-outstanding credit up to WINDOW. Native RX is allocated at client admission.
+The application service reserves slot counts at startup. It allocates backing
+before advertising a source credit or when it retains an incoming payload.
+Surplus source slots raise outstanding credit up to `WINDOW`. Native IPC
+allocates receive storage after validating each frame header.
 
 | Peer key | Default | Constraint |
 | --- | ---: | --- |
@@ -86,7 +87,7 @@ outstanding credit up to WINDOW. Native RX is allocated at client admission.
 | PEER_CHANNELS | 64 | 1 through 4096 |
 | PEER_ROUTES / PEER_ORIGINS | 128 each | 1 through 4096 |
 | PEER_FRAMES | 32 | 1 through 4096 |
-| PEER_SKIPPED_KEYS | 32 | 1 through 256 per tunnel |
+| PEER_SKIPPED_KEYS | 32 | 1 through 256 per session, for both confirmed and candidate sessions |
 | PEER_WINDOW | 1 | 1 through 4 |
 | PEER_USED_CHANNELS | 4096 | at least PEER_CHANNELS, at most 1048576 |
 | PEER_MONOTIME_RESERVATION | 1024 | 1 through 1048576 timestamps |
@@ -99,10 +100,11 @@ outstanding credit up to WINDOW. Native RX is allocated at client admission.
 | PEER_SEND_RETIRE_GRACE | 5 s | physical MQ retirement after an unsettled send |
 | PEER_SHUTDOWN_GRACE / PEER_FORCED_DRAIN | 5 s each | finite and positive |
 
-Peer payload/frame regions are capped at 128 MiB and combined application/peer
-payload pools at 256 MiB. Metadata and native framing are additional; these are
-allocation bounds, not measured resident memory. Returned channel packages are
-reused only after their effects and IO retire.
+Peer payload and frame limits are capped at 128 MiB, with a 256 MiB combined
+application and peer budget. These are configured capacity bounds. Peer slots
+acquire backing on use and release it with the original payload or frame.
+Skipped-key buffers grow on receive gaps and are released when their session
+retires. Metadata and native framing are additional.
 
 ## Discovery and monitoring
 

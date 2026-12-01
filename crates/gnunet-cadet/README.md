@@ -1,15 +1,19 @@
 # CADET protocol owners
 
-Allocation-free `no_std` owners implement the official application IPC, local
-service and reliable peer channels. Callers supply tables, buffers, clocks and
-physical I/O. The [native adapter](../../adapters/cadet-std/) composes them with
-sockets, authenticated tunnels, discovery and routing.
+These `no_std` owners implement the official application IPC, local service and
+reliable peer channels. Callers supply tables, clocks and physical I/O. Payload
+slots borrow caller buffers by default; the `alloc` feature adds bounded slots
+that allocate on demand. With `shared-frame`, an I/O owner can retain the same
+immutable heap frame as the routing book. The [native adapter](../../adapters/cadet-std/)
+composes the owners with sockets, authenticated tunnels, discovery and routing.
 
 ## Application client
 
 `client::Client` uses caller-owned port and channel slots. `Instance`, `Epoch`,
 `Port`, `Channel`, `Transmit` and `Delivery` tokens identify their original owner;
 wire channel integers never replace that authority.
+The channel slots also hold a radix index for wire dispatch. Removing or
+recycling a slot leaves all other channel handles in place.
 
 Prepare writes into caller storage, retain those bytes immutably, report actual
 physical exposure, then report the complete original write. Only a service ACK
@@ -36,7 +40,7 @@ socket or replacement source is created by these transitions.
 
 ## Peer channels and send selection
 
-`peer::ChannelOwner` uses caller send/receive buffers for OPEN proof, wrapping
+`peer::ChannelOwner` uses bounded send and receive slots for OPEN proof, wrapping
 message numbers, ordering, selective ACKs, application credit and original-message
 retransmission. Its tunnel port supplies authenticated input and retains
 immutable output through physical settlement. Peer acceptance is separate from
@@ -44,10 +48,36 @@ remote application delivery.
 
 `Service::next_send_where` considers each ready channel's oldest unadmitted
 payload, applies caller eligibility and preserves global order among candidates.
-`send_admitted` checks that queued head again. The four existing TX records avoid
-an additional queue. A head copied to its peer owner remains in that reliable
-FIFO; later window slots can admit subsequent payloads. One full peer window
-does not block unrelated ready channels.
+`admit_send` checks the queued head and transfers it to the bound peer owner.
+The four existing TX records track admissions without a second queue. A full
+peer window does not block sends on unrelated ready channels.
+
+## Peer routing
+
+`connection::Book` takes a `RouteStorage` with two `u32` index words per route
+slot. The CID index uses the full 256-bit connection label. The endpoint index
+groups origin and destination routes by full peer identity, so selection,
+keepalives and peer closure visit only that peer's paths. Both indexes leave
+route records in their original slots until all frames and notices drain and
+the caller releases the route. Input still requires the original CORE neighbor
+generation; lookup does not authenticate a peer.
+
+`Book::next_frame` selects from the eligible heads of the neighbors' queues.
+Control and key exchange frames precede encrypted traffic; publication order
+breaks ties within a class. Each neighbor must be ready and have no active
+physical write. Closing the port's shared output capacity also pauses frame
+starts, route selection and keepalives without changing the queued frames.
+
+`Book::releasable_route` returns the next route in the order its work drained.
+A terminal frame still pins its route until `release_frame` returns its slot.
+Other retired routes can be released while that frame or a teardown notice is
+still outstanding.
+
+Each route also takes a `RouteWorkSlot` for its alarm and control output
+indexes. Drive `Book::tick` at `next_maintenance()` and after a frame release
+makes output eligible. Opening deadlines and relay idle expiry remain armed
+while a CREATE retry or teardown notice waits for frame storage. A shorter
+control frame can use an available slot that cannot hold a longer CREATE.
 
 ## Diagnostic drops
 

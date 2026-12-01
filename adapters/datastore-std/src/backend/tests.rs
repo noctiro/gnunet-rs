@@ -5,6 +5,7 @@
 use super::*;
 use gnunet_wire::official::AbsoluteTime;
 use std::{
+    ffi::OsStr,
     fs,
     io::{Seek, Write},
     path::PathBuf,
@@ -68,6 +69,90 @@ fn get(key: &[u8; 64], kind: u32, uid: u64) -> Selection<'_> {
 }
 
 #[test]
+fn interrupted_value_publication_does_not_poison_uid_reuse_or_collection() -> TestResult {
+    let directory = Directory::new()?;
+    let limits = Limits {
+        garbage_entries: 1,
+        ..Limits::default()
+    };
+    let mut store = Store::open(&directory.0, limits)?;
+    store.put(input(&[1; 64], b"live", 1, 0, 0, 0, 100), policy())?;
+    drop(store);
+
+    let values_path = directory.0.join("values");
+    let values = gnunet_native::filesystem::Directory::open(&values_path)?;
+    // Persist the real names left before linking, after linking and after
+    // retiring the stage but before appending to the WAL.
+    for (uid, linked) in [(2, true), (3, true), (4, false)] {
+        let name = format!("{uid:016x}");
+        let staging = format!(".put-{name}");
+        let mut file = values.create_private_file(OsStr::new(&staging))?;
+        file.write_all(b"uncommitted")?;
+        file.sync_all()?;
+        if linked {
+            values.link_file_from(&values, OsStr::new(&staging), &file, OsStr::new(&name))?;
+        }
+    }
+    values
+        .create_private_file(OsStr::new("0000000000000005"))?
+        .sync_all()?;
+    let _barrier = values.sync()?;
+    drop(values);
+
+    let mut store = Store::open(&directory.0, limits)?;
+    let key = [2; 64];
+    store.put(input(&key, b"new", 1, 0, 0, 0, 100), policy())?;
+    assert!(
+        !values_path.join(".put-0000000000000002").exists(),
+        "the reused UID must not keep an alias"
+    );
+    let mut removed = 0;
+    for _ in 0..16 {
+        let (count, more) = store.collect_garbage()?;
+        removed += count;
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(removed, 4);
+    assert_eq!(fs::read_dir(&values_path)?.count(), 2);
+    drop(store);
+
+    let mut store = Store::open(&directory.0, limits)?;
+    assert!(store.select(get(&[1; 64], 1, 0), 0)?.is_some());
+    let record = store
+        .select(get(&key, 1, 0), 0)?
+        .ok_or(ProtocolError::NotFound)?;
+    assert_eq!(record.metadata().uid, 2);
+    let mut body = [0; 3];
+    record.read(&mut body)?;
+    assert_eq!(&body, b"new");
+    Ok(())
+}
+
+#[test]
+fn staged_value_recovery_refuses_an_unowned_third_link() -> TestResult {
+    let directory = Directory::new()?;
+    let mut store = Store::open(&directory.0, Limits::default())?;
+    let values = gnunet_native::filesystem::Directory::open(&directory.0.join("values"))?;
+    let staging = OsStr::new(".put-0000000000000001");
+    let file = values.create_private_file(staging)?;
+    for name in ["0000000000000001", "outside-publication"] {
+        values.link_file_from(&values, staging, &file, OsStr::new(name))?;
+    }
+    let error = store
+        .put(input(&[1; 64], b"new", 1, 0, 0, 0, 100), policy())
+        .err()
+        .ok_or(ProtocolError::Conflict)?;
+    assert_eq!(error.stage, "staged-value-authority");
+    assert_eq!(store.usage(), Usage::default());
+    assert!(values.same_file(staging, &file)?);
+    assert!(values.same_file(OsStr::new("0000000000000001"), &file)?);
+    assert!(values.same_file(OsStr::new("outside-publication"), &file)?);
+    Ok(())
+}
+
+#[test]
 fn arbitrary_values_merge_original_identity_and_stable_uid_restart() -> TestResult {
     let directory = Directory::new()?;
     let key = [0x71; 64]; // Deliberately unrelated to the value's content digest.
@@ -81,7 +166,7 @@ fn arbitrary_values_merge_original_identity_and_stable_uid_restart() -> TestResu
     let first = store
         .select(get(&key, 0, 0), 0)?
         .ok_or(ProtocolError::NotFound)?
-        .meta;
+        .metadata();
     assert_eq!(first.uid, 1);
     assert!(
         !store
@@ -94,24 +179,36 @@ fn arbitrary_values_merge_original_identity_and_stable_uid_restart() -> TestResu
     let record = store
         .select(get(&key, 123, 0), 0)?
         .ok_or(ProtocolError::NotFound)?;
-    assert_eq!(record.value, value);
-    assert_eq!(record.meta.uid, first.uid);
-    assert_eq!(record.meta.kind, 123);
-    assert_eq!(record.meta.anonymity, 7);
-    assert_eq!(record.meta.priority, u32::MAX);
-    assert_eq!(record.meta.replication, u32::MAX);
-    assert_eq!(record.meta.expiration, AbsoluteTime::from_micros(200));
-    let selected = store
+    let meta = record.metadata();
+    let mut body = vec![0; record.value_bytes()];
+    record.read(&mut body)?;
+    assert_eq!(body, value);
+    assert_eq!(meta.uid, first.uid);
+    assert_eq!(meta.kind, 123);
+    assert_eq!(meta.anonymity, 7);
+    assert_eq!(meta.priority, u32::MAX);
+    assert_eq!(meta.replication, u32::MAX);
+    assert_eq!(meta.expiration, AbsoluteTime::from_micros(200));
+    let refused = store
         .select(Selection::Replication, 3)?
         .ok_or(ProtocolError::NotFound)?
-        .meta;
-    assert_eq!(selected.replication, u32::MAX); // Old score is returned, decrement is durable.
+        .read(&mut []);
+    assert_eq!(
+        refused.err().ok_or(ProtocolError::Conflict)?.certainty(),
+        Failure::BeforeCommit
+    );
+    let selected = store
+        .select(Selection::Replication, 3)?
+        .ok_or(ProtocolError::NotFound)?;
+    assert_eq!(selected.metadata().replication, u32::MAX);
+    selected.read(&mut body)?;
+    assert_eq!(body, value);
     drop(store);
     let mut store = Store::open(&directory.0, Limits::default())?;
     let meta = store
         .select(get(&key, 123, 1), 0)?
         .ok_or(ProtocolError::NotFound)?
-        .meta;
+        .metadata();
     assert_eq!(meta.uid, first.uid);
     assert_eq!(meta.replication, u32::MAX - 1);
     assert!(store.select(get(&key, 0, first.uid + 1), 0)?.is_none());
@@ -137,7 +234,7 @@ fn arbitrary_values_merge_original_identity_and_stable_uid_restart() -> TestResu
             0,
         )?
         .ok_or(ProtocolError::NotFound)?
-        .meta;
+        .metadata();
     assert!(second.uid > first.uid);
     assert!(
         store
@@ -157,7 +254,7 @@ fn arbitrary_values_merge_original_identity_and_stable_uid_restart() -> TestResu
     let third = store
         .select(get(&key, 42, 0), 0)?
         .ok_or(ProtocolError::NotFound)?
-        .meta;
+        .metadata();
     assert!(third.uid > second.uid);
     assert_eq!(store.usage().entries, 2);
     Ok(())
@@ -239,6 +336,62 @@ fn quota_is_atomic_expiry_and_low_priority_reclaim_and_writer_fence() -> TestRes
 }
 
 #[test]
+fn reclamation_uses_only_committed_orders_and_counts_each_record_once() -> TestResult {
+    let directory = Directory::new()?;
+    let mut store = Store::open(&directory.0, Limits::default())?;
+    let first = [1; 64];
+    let due = [2; 64];
+    let valuable = [3; 64];
+    store.put(input(&first, b"a", 9, 0, 0, 0, 10), policy())?;
+    store.put(input(&due, b"b", 9, 0, 0, 0, 20), policy())?;
+    store.put(input(&valuable, b"c", 9, 0, 5, 0, 70), policy())?;
+    store.put(input(&first, b"a", 9, 0, 0, 0, 50), policy())?;
+
+    store.test_fault = Some(TestFault::BeforeWal);
+    let refused = store
+        .put(input(&due, b"b", 9, 0, 9, 0, 100), policy())
+        .err()
+        .ok_or(ProtocolError::Conflict)?;
+    assert_eq!(refused.certainty(), Failure::BeforeCommit);
+
+    let one = 1 + gnunet_datastore::backend::ENTRY_OVERHEAD;
+    let now = AbsoluteTime::from_micros(30);
+    let expired = store.maintain(MaintenancePolicy {
+        now,
+        ceiling_bytes: 2 * one,
+        target_bytes: 2 * one,
+        max_evictions: 1,
+    })?;
+    assert_eq!(expired.removed_entries, 1);
+    assert_eq!(expired.min_expiration, Some(now));
+    assert!(store.select(get(&due, 9, 0), 0)?.is_none());
+    assert_eq!(
+        store
+            .select(get(&first, 9, 0), 0)?
+            .ok_or(ProtocolError::NotFound)?
+            .metadata()
+            .expiration,
+        AbsoluteTime::from_micros(50)
+    );
+
+    let later_due = [4; 64];
+    store.put(input(&later_due, b"d", 9, 0, 0, 0, 40), policy())?;
+    let mixed = store.maintain(MaintenancePolicy {
+        now: AbsoluteTime::from_micros(45),
+        ceiling_bytes: one,
+        target_bytes: one,
+        max_evictions: 2,
+    })?;
+    assert_eq!(mixed.removed_entries, 2);
+    assert_eq!(mixed.min_expiration, Some(AbsoluteTime::from_micros(50)));
+    assert!(!mixed.more);
+    assert!(store.select(get(&first, 9, 0), 0)?.is_none());
+    assert!(store.select(get(&later_due, 9, 0), 0)?.is_none());
+    assert!(store.select(get(&valuable, 9, 0), 0)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn uncertain_wal_is_fenced_until_explicit_recovery_and_complete_corruption_is_not_torn()
 -> TestResult {
     let directory = Directory::new()?;
@@ -292,15 +445,17 @@ fn uncertain_wal_is_fenced_until_explicit_recovery_and_complete_corruption_is_no
     let candidate = store
         .select(get(&[3; 64], 99, 0), 0)?
         .ok_or(ProtocolError::NotFound)?;
-    assert_eq!(candidate.value, b"candidate");
-    assert_eq!(candidate.meta.uid, 2);
+    assert_eq!(candidate.metadata().uid, 2);
+    let mut body = [0; b"candidate".len()];
+    candidate.read(&mut body)?;
+    assert_eq!(&body, b"candidate");
     // A swapped temporary name must never be published and followed by WAL
     // truncation. The original owned inode and replacement are kept distinct.
     let before_wal = fs::metadata(directory.0.join(files::WAL))?.len();
-    let mut temporary = store.files.temporary(false)?;
+    let mut temporary = store.files.temporary_snapshot()?;
     codec::write_snapshot(
         &mut temporary.file,
-        &store.index.rows,
+        store.index.rows().iter(),
         store.index.sequence,
         store.index.highwater,
     )?;
@@ -352,5 +507,51 @@ fn uncertain_wal_is_fenced_until_explicit_recovery_and_complete_corruption_is_no
     file.write_all(b"!")?;
     file.sync_all()?;
     assert!(Store::open(&directory.0, limits).is_err()); // Complete bad footer is corruption.
+    Ok(())
+}
+
+#[test]
+fn replay_checks_operation_shape_only_for_sealed_transactions_after_the_checkpoint() -> TestResult {
+    let directory = Directory::new()?;
+    let limits = Limits::default();
+    let wal = directory.0.join(files::WAL);
+    let mut store = Store::open(&directory.0, limits)?;
+    store.put(input(&[1; 64], b"one", 1, 0, 0, 0, 100), policy())?;
+    store.put(input(&[2; 64], b"two", 1, 0, 0, 0, 100), policy())?;
+    store.checkpoint()?;
+    drop(store);
+
+    // Encode two individually valid slots that cannot form one transaction.
+    let malformed_transaction = |sequence| -> Result<Vec<u8>, codec::CodecError> {
+        let mut clear = Vec::new();
+        let mut batch = Vec::new();
+        codec::write_tx(&mut clear, sequence, 2, Mutation::Clear)?;
+        codec::write_tx(&mut batch, sequence, 2, Mutation::delete(&[1, 2]))?;
+        let slot = codec::HEADER_BYTES..clear.len() - codec::TRAILER_BYTES;
+        batch[slot.clone()].copy_from_slice(&clear[slot]);
+        let seal = batch.len() - codec::TRAILER_BYTES;
+        let digest = hash256(&batch[..seal]);
+        batch[seal..seal + digest.len()].copy_from_slice(&digest);
+        Ok(batch)
+    };
+    let covered = malformed_transaction(2)?;
+    let active = malformed_transaction(3)?;
+    let mut contents = covered.clone();
+    contents.extend_from_slice(&active[..active.len() - 1]);
+    fs::write(&wal, contents)?;
+
+    let recovered = Store::open(&directory.0, limits)?;
+    assert_eq!(recovered.usage().entries, 2);
+    assert_eq!(fs::read(&wal)?, covered);
+    drop(recovered);
+
+    let mut contents = covered;
+    contents.extend_from_slice(&active);
+    fs::write(&wal, &contents)?;
+    let error = Store::open(&directory.0, limits)
+        .err()
+        .ok_or(ProtocolError::InvalidInput)?;
+    assert_eq!(error.stage, "wal-operation-shape");
+    assert_eq!(fs::read(&wal)?, contents);
     Ok(())
 }

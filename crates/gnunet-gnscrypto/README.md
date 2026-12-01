@@ -1,12 +1,19 @@
 # gnunet-gnscrypto
 
-Official GNUnet v0.29.1 PKEY and EDKEY GNS encrypted record blocks in safe,
-allocation-free `no_std` Rust. Includes Unicode 18 NFC labels, public/private
+Official GNUnet v0.29.1 PKEY and EDKEY GNS encrypted record blocks in safe
+`no_std` Rust. The default interface is allocation-free. It covers Unicode 18 NFC labels, public/private
 label blinding, signature-bound DHT queries, AES256CTR and XSalsa20Poly1305
 sealing, authenticated zone/name-bound opening, publication preparation and
 record expiry/shadow selection.
 
-All storage and UTC values are explicit caller inputs. See [UPSTREAM.md](UPSTREAM.md)
+Block buffers and UTC values are explicit caller inputs. `Label::normalize`
+uses caller storage; `LabelArray` stores a normalized label inline, and
+`LabelBuf` owns it on the heap with `alloc`. An `Authority` derives the expected
+signer once for query generation and later block verification.
+With `shared-frame`, `OwnedSignedFrame` and `SignedFrame` retain the
+exact ciphertext that passed a signature check in owned or shared storage.
+Before opening records, the receiver binds the carried key to its zone and
+label. See [UPSTREAM.md](UPSTREAM.md)
 for the versioned algorithms, C interoperability oracle, Unicode sources and
 boundary differences. A successful block verification proves the selected
 zone/name signature; application authorization and trusted UTC remain owner

@@ -4,7 +4,7 @@ use crate::{
     service::{Host, Limits},
 };
 use gnunet_config::{Configuration, ProcessEnvironment, ProjectData};
-use gnunet_pils::{HeapService, HelloLimits, MasterKey, Profile};
+use gnunet_pils::{HelloLimits, MasterKey, Profile, SharedService};
 use gnunet_service_runtime::{
     clock::RuntimeClock, credentials::UnixAccess, service::ShutdownMode, service_options,
 };
@@ -139,7 +139,7 @@ fn prepare_using(
     // preserves secret-before-fence cleanup on an original clock refusal.
     let now = clock.sample()?.now.as_micros();
     let InitialRoot { master, lease } = root;
-    let service = HeapService::<ANNOUNCEMENT_BYTES>::new_heap(
+    let service = SharedService::<ANNOUNCEMENT_BYTES>::new_shared(
         master,
         profile,
         now,
@@ -149,7 +149,7 @@ fn prepare_using(
             maximum_addresses: limits.addresses,
         },
     )?;
-    let host = Host::new_heap(service, lease, clock, limits, options, unix)?;
+    let host = Host::new(service, lease, clock, limits, options, unix)?;
     Ok(Prepared {
         config: copied,
         host,

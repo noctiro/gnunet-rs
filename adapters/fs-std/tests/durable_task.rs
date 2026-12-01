@@ -110,19 +110,23 @@ fn directory_bytes(entries: &[(Content, Vec<u8>)]) -> TestResult<Vec<u8>> {
         &mut md::NoCodec,
         md::Limits::default(),
     )?;
-    let mut arenas: Vec<_> = entries
+    let mut prefixes: Vec<_> = entries
         .iter()
-        .map(|(_, bytes)| vec![0; bytes.len() + 512])
-        .collect();
+        .map(|(content, _)| Ok(vec![0; dir::PreparedEntry::prefix_bytes(content.uri())?]))
+        .collect::<Result<_, dir::Error>>()?;
     let mut records = Vec::new();
-    for ((content, bytes), arena) in entries.iter().zip(arenas.iter_mut()) {
+    for ((content, bytes), prefix) in entries.iter().zip(&mut prefixes) {
         let metadata = dir::PreparedMetadata::validate(
             bytes,
             &mut [],
             &mut md::NoCodec,
             md::Limits::default(),
         )?;
-        records.push(dir::PreparedEntry::prepare(content.uri(), metadata, arena)?);
+        records.push(dir::PreparedEntry::prepare(
+            content.uri(),
+            metadata,
+            prefix,
+        )?);
     }
     let mut placements = vec![dir::Placement::default(); records.len()];
     let plan = dir::plan(

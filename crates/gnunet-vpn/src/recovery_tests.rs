@@ -10,18 +10,20 @@ use gnunet_types::Error;
 fn retained_owned_routes_require_fresh_verification() -> Result<(), Error> {
     let mut instance = Instance::new();
     let mut clients = [ClientSlot::new(); 1];
-    let mut requests = [RequestSlot::new(); 1];
+    let mut requests = [RequestSlot::new()];
     let mut leases = [LeaseSlot::new(); 1];
+    let mut leases_order = [0; 1];
     let mut flows = [FlowSlot::new(); 1];
+    let mut flows_order = [0; 1];
     let mut backing = [0u8; 2048];
     let mut packets = [PacketSlot::new(&mut backing)];
     let mut engine = Engine::new(
         &mut instance,
         Storage {
             clients: &mut clients,
-            requests: &mut requests,
-            leases: &mut leases,
-            flows: &mut flows,
+            requests: RequestStorage::fixed(&mut requests)?,
+            leases: crate::IndexedStorage::new(&mut leases, &mut leases_order)?,
+            flows: crate::IndexedStorage::new(&mut flows, &mut flows_order)?,
             packets: &mut packets,
         },
         Limits {

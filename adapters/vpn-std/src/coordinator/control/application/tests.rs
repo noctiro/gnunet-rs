@@ -2,7 +2,10 @@ use super::*;
 use gnunet_service_runtime::{
     clock::SystemClock, credentials::UnixAccess, service::ServiceOptions,
 };
-use provider::{CloseOutcome, PacketCompletion, PacketOutcome, PacketRequest, Provider, RequestId};
+use provider::{
+    CloseOutcome, PacketCompletion, PacketOutcome, PacketRequest, Provider, ReadBuffer, ReadPacket,
+    RequestId,
+};
 use std::{cell::RefCell, rc::Rc, task::Waker};
 
 #[derive(Default)]
@@ -55,7 +58,11 @@ impl Provider for TestProvider {
         }
     }
 
-    fn poll_read(&mut self, _: &mut Context<'_>, _: usize) -> Poll<io::Result<Option<Vec<u8>>>> {
+    fn poll_read<'packet>(
+        &mut self,
+        _: &mut Context<'_>,
+        _: ReadBuffer<'packet>,
+    ) -> Poll<io::Result<Option<ReadPacket<'packet>>>> {
         self.0.borrow_mut().reads += 1;
         Poll::Pending
     }
@@ -81,7 +88,9 @@ fn original_install_and_revoke_receipts_control_provider_readiness()
     let mut clients = [core::ClientSlot::new()];
     let mut requests = [core::RequestSlot::new()];
     let mut leases = [core::LeaseSlot::new()];
+    let mut leases_order = [0; 1];
     let mut flows = [core::FlowSlot::new()];
+    let mut flows_order = [0; 1];
     let mut slab = [0; 1284];
     let mut packets = [core::PacketSlot::new(&mut slab)];
     let prefix = core::Prefix {
@@ -93,9 +102,9 @@ fn original_install_and_revoke_receipts_control_provider_readiness()
         &mut domain,
         core::Storage {
             clients: &mut clients,
-            requests: &mut requests,
-            leases: &mut leases,
-            flows: &mut flows,
+            requests: core::RequestStorage::fixed(&mut requests)?,
+            leases: gnunet_vpn::IndexedStorage::new(&mut leases, &mut leases_order)?,
+            flows: gnunet_vpn::IndexedStorage::new(&mut flows, &mut flows_order)?,
             packets: &mut packets,
         },
         core::Limits {

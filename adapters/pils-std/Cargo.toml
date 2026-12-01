@@ -7,8 +7,8 @@ license.workspace = true
 
 [features]
 default = []
-service = ["gnunet-pils/alloc", "dep:gnunet-config", "dep:gnunet-service-runtime", "dep:gnunet-service-startup", "dep:socket2", "dep:tokio", "tokio/net"]
-client = ["gnunet-pils/alloc", "dep:gnunet-hello", "dep:gnunet-client-host", "dep:gnunet-service-runtime", "dep:tokio"]
+service = ["gnunet-pils/shared-frame", "dep:gnunet-config", "dep:gnunet-resources", "dep:gnunet-service-runtime", "dep:gnunet-service-startup", "dep:socket2", "dep:tokio", "tokio/net"]
+client = ["gnunet-pils/shared-frame", "dep:gnunet-hello", "dep:gnunet-client-host", "dep:gnunet-service-runtime", "dep:tokio"]
 
 [dependencies]
 gnunet-pils = { path = "../../crates/gnunet-pils", default-features = false }
@@ -21,8 +21,9 @@ zeroize = { workspace = true, features = ["alloc"] }
 
 gnunet-config = { workspace = true, optional = true }
 gnunet-service-startup = { workspace = true, optional = true }
-gnunet-hello = { workspace = true, optional = true }
+gnunet-hello = { workspace = true, features = ["alloc"], optional = true }
 gnunet-client-host = { workspace = true, optional = true }
+gnunet-resources = { workspace = true, features = ["alloc"], optional = true }
 gnunet-service-runtime = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true, features = ["rt", "time"] }
 

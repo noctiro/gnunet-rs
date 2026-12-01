@@ -23,7 +23,7 @@ fn synchronous_mq_admission_precedes_unrelated_due_scheduler_work() -> Result<()
     )?;
     let epoch = core.begin_connection(AbsoluteTime::from_micros(1000))?;
     let mut out = [0; 128];
-    let first = core.next_request_inline(epoch, &mut out)?;
+    let first = core.next_request_inline(epoch, |_| Ok(&mut out))?;
     assert_eq!(first.request, warm);
     let mut end = [0; 8];
     encode_response(first.wire_id, Reply::End, &mut end)?;
@@ -47,7 +47,14 @@ fn synchronous_mq_admission_precedes_unrelated_due_scheduler_work() -> Result<()
         core.next_request(epoch, &mut out, AbsoluteTime::from_micros(1002)),
         Err(Error::WouldBlock)
     );
-    let frame = core.next_request_inline(epoch, &mut out)?;
+    assert_eq!(
+        core.next_request_inline(epoch, |_| Err(Error::Capacity)),
+        Err(Error::Capacity)
+    );
+    let frame = core.next_request_inline(epoch, |id| {
+        assert_eq!(id, remote);
+        Ok(&mut out)
+    })?;
     assert_eq!(frame.request, remote);
     core.request_cancel(remote, AbsoluteTime::from_micros(1002))?;
     assert!(core.owns_request(remote));
@@ -68,7 +75,7 @@ fn sole_canceled_head_reconnect_schedules_original_retry_before_next_admission()
     )?;
     let epoch = core.begin_connection(AbsoluteTime::from_micros(1000))?;
     let mut out = [0; 128];
-    core.next_request_inline(epoch, &mut out)?;
+    core.next_request_inline(epoch, |_| Ok(&mut out))?;
     core.request_cancel(first, AbsoluteTime::from_micros(1001))?;
     core.connection_lost(epoch, AbsoluteTime::from_micros(1002))?;
     core.reconnect_inline(AbsoluteTime::from_micros(1002))?;
@@ -82,7 +89,10 @@ fn sole_canceled_head_reconnect_schedules_original_retry_before_next_admission()
     assert!(!core.connection_needed(AbsoluteTime::from_micros(3001)));
     assert!(core.connection_needed(AbsoluteTime::from_micros(3002)));
     let epoch = core.begin_connection(AbsoluteTime::from_micros(3002))?;
-    assert_eq!(core.next_request_inline(epoch, &mut out)?.request, second);
+    assert_eq!(
+        core.next_request_inline(epoch, |_| Ok(&mut out))?.request,
+        second
+    );
     Ok(())
 }
 #[test]

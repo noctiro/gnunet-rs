@@ -11,7 +11,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         let Some(mut admin) = self.admin.take() else {
             return Poll::Pending;
         };
-        if (self.closing || self.peer(admin.client).is_none())
+        if (self.closing || !self.clients.contains(admin.client))
             && admin.output.is_none()
             && admin.pending.as_ref().is_none_or(|job| !job.admitted())
         {
@@ -31,7 +31,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 }
             }
         }
-        if self.peer(admin.client).is_none() {
+        if !self.clients.contains(admin.client) {
             if let Some(Err(error)) = admin.output {
                 self.fault(Some(admin.client.value()), error, observe);
             }
@@ -74,13 +74,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
             };
             match result {
                 Ok(true) => self.admin = Some(admin),
-                Ok(false) => {
-                    if let Some(i) = self.peer(admin.client)
-                        && let Some(p) = &mut self.peers[i]
-                    {
-                        p.control = false;
-                    }
-                }
+                Ok(false) => self.clients.end_control(admin.client),
                 Err(error) => {
                     self.fault(Some(admin.client.value()), error, observe);
                     self.close_client(admin.client, observe);
@@ -122,7 +116,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
                 }
             }
         }
-        if self.peer(client).is_none() {
+        if !self.clients.contains(client) {
             self.sign_client = None;
             self.signed = None;
             return Poll::Ready(());
@@ -141,13 +135,7 @@ impl<'id, 'slots, 'seen, S: StorePort, L: LocationSigner, R: PeerRouter>
         })
         .and_then(|f| self.queue(client, f));
         match result {
-            Ok(()) => {
-                if let Some(i) = self.peer(client)
-                    && let Some(p) = &mut self.peers[i]
-                {
-                    p.control = false;
-                }
-            }
+            Ok(()) => self.clients.end_control(client),
             Err(error) => {
                 self.fault(Some(client.value()), error, observe);
                 self.close_client(client, observe);

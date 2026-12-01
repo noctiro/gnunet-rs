@@ -420,20 +420,19 @@ async fn original_local_stream_rearms_accept_and_read_and_preserves_eof() -> io:
             let mut ack = [0; 3];
             client.read_exact(&mut ack).await?;
             assert_eq!(&ack, b"ack");
-            // A second read occurs after readiness was consumed and cleared.
+            // Verify a nonconsuming probe can rearm after the first read.
             let mut second = [0u8; 6];
-            let mut read = std::pin::pin!(server.read_exact(&mut second));
-            poll_fn(|cx| match read.as_mut().poll(cx) {
+            poll_fn(|cx| match server.poll_has_input(cx) {
                 Poll::Pending => Poll::Ready(Ok(())),
-                Poll::Ready(_) => {
-                    Poll::Ready(Err(io::Error::other("second empty read did not wait")))
-                }
+                Poll::Ready(_) => Poll::Ready(Err(io::Error::other("empty probe did not wait"))),
             })
             .await?;
             client.write_all(b"second").await?;
-            read.await?;
+            assert!(poll_fn(|cx| server.poll_has_input(cx)).await?);
+            server.read_exact(&mut second).await?;
             assert_eq!(&second, b"second");
             client.shutdown().await?;
+            assert!(!poll_fn(|cx| server.poll_has_input(cx)).await?);
             let mut eof = [0u8; 1];
             assert_eq!(server.read(&mut eof).await?, 0);
         }

@@ -8,6 +8,10 @@ cloned, debug formatted or serialized through this API.
 
 ## Public interface
 
+`fingerprint::Original` and `fingerprint::Buffer` cache a SHA-256 digest for an
+immutable original. The borrowed view lends the bytes without hashing and
+computes the digest on demand for local identity checks.
+
 The signature behavior is pinned to GNUnet v0.29.1, commit
 `346358e26d4dcc2dc4f51bef5d52dca29c7d8165`,
 `src/lib/util/crypto_ecc.c`. `GNUNET_CRYPTO_eddsa_key_get_public` derives the public

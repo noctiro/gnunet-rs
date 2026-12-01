@@ -8,7 +8,7 @@ use crate::{
 };
 use alloc::rc::Rc;
 use core::{cell::Cell, fmt};
-use gnunet_gnsrecord::{RecordType, ZoneKey};
+use gnunet_gnsrecord::{RecordSet, RecordType, ZoneKey};
 use gnunet_types::Error;
 use gnunet_wire::official::{identity::SecretKeyView, namestore::Records};
 /// Explicit aggregate business resources; no background IO or allocation domain.
@@ -268,7 +268,6 @@ pub struct Prepared<'a> {
 }
 /// One actual provider completion. Trusted adapters must bind this data to the
 /// exact admitted native operation/source; raw bytes are not a signature proof.
-#[derive(Debug)]
 pub enum Completion<'a> {
     /// Actual key-derivation result.
     PublicKey(ZoneKey),
@@ -277,7 +276,7 @@ pub enum Completion<'a> {
     /// Actual original NAMESTORE scan END.
     ScanEnd,
     /// Original complete scoped GNS result (absence stays absence).
-    Records(Records<'a>),
+    Records(RecordSet<'a>),
     /// Actual original NAMESTORE status, success only code0.
     Stored(u32),
     /// Actual presentation preserving original credential id/kind.
@@ -286,6 +285,23 @@ pub enum Completion<'a> {
     Failed(Error),
     /// Provider write outcome is genuinely indeterminate.
     Unknown,
+}
+impl fmt::Debug for Completion<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PublicKey(key) => f.debug_tuple("PublicKey").field(key).finish(),
+            Self::Identifier(id) => f.debug_tuple("Identifier").field(id).finish(),
+            Self::ScanEnd => f.write_str("ScanEnd"),
+            Self::Records(records) => f
+                .debug_struct("Records")
+                .field("count", &records.len())
+                .finish_non_exhaustive(),
+            Self::Stored(code) => f.debug_tuple("Stored").field(code).finish(),
+            Self::Presentation(value) => f.debug_tuple("Presentation").field(value).finish(),
+            Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
 }
 /// Local termination/status independent of the official response layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

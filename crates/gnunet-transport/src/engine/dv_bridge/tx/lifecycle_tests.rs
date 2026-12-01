@@ -2,6 +2,7 @@
 //! Installed routes and decoded inter-Engine bytes are pure fixture inputs,
 //! not AEAD grants, physical writes, native callbacks or C interoperability.
 use super::*;
+use crate::engine::dv_bridge::test_box_mtu;
 use alloc::vec;
 
 struct NoSigning(PeerId);
@@ -23,6 +24,9 @@ impl Entropy for Random {
 }
 fn check(value: bool) -> Result<(), Error> {
     if value { Ok(()) } else { Err(Error::Conflict) }
+}
+fn admit(engine: &mut Engine, id: &VirtualId) -> Result<VirtualAttempt, Error> {
+    engine.dv_try_virtual(id, |claim, _| Ok(claim))?
 }
 fn core(engine: &mut Engine) -> Result<ClientId, Error> {
     let id = engine.accept()?;
@@ -46,13 +50,21 @@ fn fixture(
     peer: PeerId,
     mtu: usize,
 ) -> Result<(Engine, Source, ClientId, PathId), Error> {
-    let mut engine = Engine::new(local, Limits::default())?;
+    fixture_with_limits(local, peer, mtu, Limits::default())
+}
+fn fixture_with_limits(
+    local: PeerId,
+    peer: PeerId,
+    mtu: usize,
+    limits: Limits,
+) -> Result<(Engine, Source, ClientId, PathId), Error> {
+    let mut engine = Engine::new(local, limits)?;
     let core = core(&mut engine)?;
     let source = engine.dv_attach_source(local)?;
     let path = engine.dv_install_path(
         &source,
         peer,
-        mtu,
+        test_box_mtu(mtu)?,
         Duration(1_000),
         Times::shared_coordinate(0),
     )?;
@@ -98,6 +110,62 @@ fn send(engine: &mut Engine, core: &ClientId, peer: PeerId, payload: &[u8]) -> R
 }
 
 #[test]
+fn virtual_admission_charges_the_loan_and_keeps_the_retryable_job() -> Result<(), Error> {
+    let local = PeerId([1; 32]);
+    let peer = PeerId([2; 32]);
+    let payload = message(64, 32 * 1024)?;
+    let inner = payload.len() + p2p::RELIABLE_HEADER_LEN;
+    let box_prefix = test_box_mtu(inner)?.overhead();
+    for headroom in [0, box_prefix, box_prefix + communicator::SEND_PREFIX_LEN] {
+        let limits = Limits {
+            bytes: payload.len() + inner + headroom,
+            ..Limits::default()
+        };
+        let (mut engine, _, core, _) = fixture_with_limits(local, peer, inner, limits)?;
+        let _ = announcements(&mut engine, &core, peer)?;
+        let job = send(&mut engine, &core, peer, &payload)?;
+        let packet = engine.dv_virtual_packet().ok_or(Error::NotFound)?;
+        let id = packet.id();
+        let until = packet.until;
+        let address = packet.bytes.as_ptr();
+        let uuid = p2p::Reliable::decode(packet.bytes)?.uuid;
+        check(engine.buffered_bytes() == limits.bytes)?;
+
+        let refused = engine.dv_try_virtual(&id, |_, _| Err::<(), _>(Error::WouldBlock))?;
+        check(refused == Err(Error::WouldBlock))?;
+        let packet = engine.dv_virtual_packet().ok_or(Error::NotFound)?;
+        check(packet.id() == id && packet.until == until && packet.bytes.as_ptr() == address)?;
+        check(p2p::Reliable::decode(packet.bytes)?.uuid == uuid)?;
+        check(engine.buffered_bytes() == limits.bytes)?;
+
+        let claim = engine.dv_try_virtual(&id, |claim, mut frame| {
+            let loan = frame.take_buffer_with_prefix(box_prefix, limits.bytes);
+            if headroom == 0 {
+                check(loan.is_none() && p2p::Reliable::decode(frame.bytes())?.uuid == uuid)?;
+            } else {
+                let loan = loan.ok_or(Error::Capacity)?;
+                check(loan.retained_bytes() == inner + headroom)?;
+                check(loan[box_prefix..].as_ptr() == address)?;
+                check(p2p::Reliable::decode(&loan[box_prefix..])?.uuid == uuid)?;
+            }
+            Ok::<_, Error>(claim)
+        })??;
+        check(
+            engine.buffered_bytes() == payload.len() && engine.snapshot().pending_remote_acks == 1,
+        )?;
+        let original = engine
+            .jobs
+            .iter()
+            .find(|j| j.id == job)
+            .ok_or(Error::Stale)?;
+        check(*original.message == payload)?;
+        engine.dv_finish_virtual(claim).map_err(|r| r.reason)?;
+        check(engine.snapshot().pending_remote_acks == 1)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn withdrawal_closes_visibility_but_original_admitted_claim_still_retires() -> Result<(), Error> {
     let local = PeerId([1; 32]);
     let peer = PeerId([2; 32]);
@@ -106,16 +174,15 @@ fn withdrawal_closes_visibility_but_original_admitted_claim_still_retires() -> R
     let payload = message(64, 40)?;
     let job = send(&mut engine, &core, peer, &payload)?;
     let packet = engine.dv_virtual_packet().ok_or(Error::NotFound)?;
-    let id = packet.id;
+    let id = packet.id();
     let original_until = packet.until;
-    let claim = engine.dv_claim_virtual(&id)?;
-    engine.dv_virtual_queued(&id)?;
+    let claim = admit(&mut engine, &id)?;
     let _credits = announcements(&mut engine, &core, peer)?;
     engine.dv_withdraw_path(&path)?;
+    let slot = engine.peers.position(peer).ok_or(Error::NotFound)?;
     check(
-        engine.dv_bridge.virtual_path(peer, 0).is_none()
-            && !engine.dv_bridge.has_peer(peer, 0)
-            && !engine.payload_route_live(peer, 0)
+        test_virtual_path(&engine, peer, 0).is_none()
+            && engine.peer_paths(slot, 0) != PathState::Reachable
             && engine.snapshot().connected == 0,
     )?;
     check(announcements(&mut engine, &core, peer)? == (0, 1))?;
@@ -127,18 +194,15 @@ fn withdrawal_closes_visibility_but_original_admitted_claim_still_retires() -> R
                 .dv_bridge
                 .tx
                 .virtuals
-                .iter()
-                .find(|row| row.id == id)
+                .get(id.key)
                 .is_some_and(|row| row.expires == original_until.0),
     )?;
     // This is the production final payload gate with trusted-host bytes. No
     // raw inbound packet can recreate the withdrawn reverse reachability.
     check(matches!(
-        engine.network_peer(
-            None,
+        engine.network_box(
             peer,
-            &payload,
-            PacketTiming::unbound(0),
+            &mut payload.as_slice().into(),
             Times::shared_coordinate(0),
             &mut NoSigning(local)
         ),
@@ -155,17 +219,16 @@ fn replacement_preserves_connection_jobs_budgets_and_original_callback_debt() ->
     let local = PeerId([1; 32]);
     let peer = PeerId([2; 32]);
     let (mut engine, source, core, old) = fixture(local, peer, 64)?;
+    let slot = engine.peers.position(peer).ok_or(Error::NotFound)?;
     let _connected = announcements(&mut engine, &core, peer)?;
     let payload = message(64, 200)?;
     let job = send(&mut engine, &core, peer, &payload)?;
     let first_packet = engine.dv_virtual_packet().ok_or(Error::NotFound)?;
-    let first = first_packet.id;
+    let first = first_packet.id();
     let original_until = first_packet.until;
-    let claim = engine.dv_claim_virtual(&first)?;
-    engine.dv_virtual_queued(&first)?;
+    let claim = admit(&mut engine, &first)?;
     engine.pump(0, &mut Random(2), false)?;
-    let staged = engine.dv_virtual_packet().ok_or(Error::NotFound)?.id;
-    let staging_claim = engine.dv_claim_virtual(&staged)?;
+    let staged = engine.dv_virtual_packet().ok_or(Error::NotFound)?.id();
     let original_job_until = engine
         .jobs
         .iter()
@@ -174,23 +237,21 @@ fn replacement_preserves_connection_jobs_budgets_and_original_callback_debt() ->
         .expires;
     let used = engine
         .peers
-        .iter()
-        .find(|p| p.id == peer)
+        .find(peer)
         .ok_or(Error::NotFound)?
         .outbound_used;
     let _credits = announcements(&mut engine, &core, peer)?;
     let new = engine.dv_install_path(
         &source,
         peer,
-        128,
+        test_box_mtu(128)?,
         Duration(2_000),
         Times::shared_coordinate(10),
     )?;
     check(
         new != old
-            && engine.dv_bridge.virtual_path(peer, 10) == Some((new.clone(), 128))
-            && engine.dv_bridge.has_peer(peer, 10)
-            && engine.payload_route_live(peer, 10)
+            && test_virtual_path(&engine, peer, 10) == Some((new.clone(), test_box_mtu(128)?))
+            && engine.peer_paths(slot, 10) == PathState::Reachable
             && engine.snapshot().connected == 1,
     )?;
     check(announcements(&mut engine, &core, peer)? == (0, 0))?;
@@ -202,8 +263,7 @@ fn replacement_preserves_connection_jobs_budgets_and_original_callback_debt() ->
             .is_some_and(|j| j.expires == original_job_until)
             && engine
                 .peers
-                .iter()
-                .find(|p| p.id == peer)
+                .find(peer)
                 .is_some_and(|p| p.outbound_used == used)
             && engine.dv_source_debts(&source) == 2
             && !engine.dv_virtual_canceled(&first)
@@ -212,27 +272,23 @@ fn replacement_preserves_connection_jobs_budgets_and_original_callback_debt() ->
                 .dv_bridge
                 .tx
                 .virtuals
-                .iter()
-                .find(|row| row.id == first)
-                .is_some_and(|row| row.path == old && row.expires == original_until.0),
+                .get(first.key)
+                .is_some_and(|row| row.path == old.key && row.expires == original_until.0),
     )?;
     check(
         matches!(engine.dv_withdraw_path(&old), Err(Error::Stale))
-            && engine.payload_route_live(peer, 10),
+            && engine.peer_paths(slot, 10) == PathState::Reachable,
     )?;
     engine
         .dv_finish_virtual(claim)
         .map_err(|refused| refused.reason)?;
-    check(matches!(engine.dv_virtual_get(&staged), Err(Error::Stale)))?;
-    engine
-        .dv_reject_virtual(staging_claim)
-        .map_err(|refused| refused.reason)?;
+    check(matches!(admit(&mut engine, &staged), Err(Error::NotReady)))?;
     engine.dv_discard_unadmitted(&staged)?;
     check(engine.dv_source_debts(&source) == 0)?;
     engine.pump(10, &mut Random(3), false)?;
     let next = engine.dv_virtual_packet().ok_or(Error::NotFound)?;
     check(
-        next.path == new
+        next.path() == new
             && next.until.0 <= original_job_until
             && engine.jobs.iter().any(|j| j.id == job),
     )
@@ -247,21 +303,20 @@ fn withdrawal_revokes_superseded_admission_for_the_original_peer_only() -> Resul
     let _ = announcements(&mut engine, &core, peer)?;
     let payload = message(64, 20)?;
     send(&mut engine, &core, peer, &payload)?;
-    let first = engine.dv_virtual_packet().ok_or(Error::NotFound)?.id;
-    let original = engine.dv_claim_virtual(&first)?;
-    engine.dv_virtual_queued(&first)?;
+    let first = engine.dv_virtual_packet().ok_or(Error::NotFound)?.id();
+    let original = admit(&mut engine, &first)?;
 
     let new = engine.dv_install_path(
         &source,
         peer,
-        128,
+        test_box_mtu(128)?,
         Duration(2_000),
         Times::shared_coordinate(10),
     )?;
     let other_path = engine.dv_install_path(
         &source,
         other,
-        64,
+        test_box_mtu(64)?,
         Duration(2_000),
         Times::shared_coordinate(10),
     )?;
@@ -270,9 +325,8 @@ fn withdrawal_revokes_superseded_admission_for_the_original_peer_only() -> Resul
     let untouched = engine
         .dv_virtual_packet_where(|packet| packet.target == other)
         .ok_or(Error::NotFound)?
-        .id;
-    let unrelated = engine.dv_claim_virtual(&untouched)?;
-    engine.dv_virtual_queued(&untouched)?;
+        .id();
+    let unrelated = admit(&mut engine, &untouched)?;
 
     check(matches!(engine.dv_withdraw_path(&old), Err(Error::Stale)))?;
     check(!engine.dv_virtual_canceled(&first) && !engine.dv_virtual_canceled(&untouched))?;
@@ -280,7 +334,7 @@ fn withdrawal_revokes_superseded_admission_for_the_original_peer_only() -> Resul
     check(
         engine.dv_virtual_canceled(&first)
             && !engine.dv_virtual_canceled(&untouched)
-            && engine.dv_bridge.virtual_path(other, 10) == Some((other_path, 64))
+            && test_virtual_path(&engine, other, 10) == Some((other_path, test_box_mtu(64)?))
             && announcements(&mut engine, &core, peer)? == (0, 1),
     )?;
     engine
@@ -314,7 +368,7 @@ fn full_original_notification_capacity_refuses_before_path_withdrawal() -> Resul
     let path = engine.dv_install_path(
         &source,
         peer,
-        64,
+        test_box_mtu(64)?,
         Duration(1_000),
         Times::shared_coordinate(0),
     )?;
@@ -323,8 +377,7 @@ fn full_original_notification_capacity_refuses_before_path_withdrawal() -> Resul
     check(
         matches!(engine.dv_withdraw_path(&path), Err(Error::WouldBlock))
             && engine.snapshot().connected == 1
-            && engine.dv_bridge.has_peer(peer, 0)
-            && engine.dv_bridge.virtual_path(peer, 0).is_some(),
+            && test_virtual_path(&engine, peer, 0).is_some(),
     )?;
     let mut announcements = 0;
     while let Some(Output::Frame { client, bytes }) = engine.output() {
@@ -339,8 +392,88 @@ fn full_original_notification_capacity_refuses_before_path_withdrawal() -> Resul
     check(
         engine.snapshot().connected == 0
             && engine.snapshot().outputs == 9
-            && !engine.dv_bridge.has_peer(peer, 0),
+            && test_virtual_path(&engine, peer, 0).is_none(),
     )
+}
+
+#[test]
+fn deadline_closes_the_route_but_keeps_its_original_withdrawal_id() -> Result<(), Error> {
+    let local = PeerId([1; 32]);
+    let peer = PeerId([2; 32]);
+    let (mut engine, _, core, path) = fixture(local, peer, 64)?;
+    check(announcements(&mut engine, &core, peer)? == (1, 0))?;
+    let slot = engine.peers.position(peer).ok_or(Error::NotFound)?;
+    check(engine.peer_paths(slot, 999) == PathState::Reachable)?;
+    // Check both eligibility boundaries before a maintenance tick can close
+    // CORE. Neither a new payload nor a new carrier send can use this path.
+    engine.time_at(Times::shared_coordinate(1_000))?;
+    check(
+        engine.peers[slot].is_connected()
+            && engine.peer_paths(slot, 1_000) != PathState::Reachable
+            && engine.virtual_path(slot, 1_000).is_none(),
+    )?;
+    let _tick = engine.tick(1_000, &mut Random(0))?;
+    check(announcements(&mut engine, &core, peer)? == (0, 1))?;
+    engine.dv_withdraw_path(&path)?;
+    check(
+        announcements(&mut engine, &core, peer)? == (0, 0)
+            && matches!(engine.dv_withdraw_path(&path), Err(Error::Stale)),
+    )
+}
+
+#[test]
+fn path_ids_are_local_to_an_engine_and_never_reopen_after_source_retirement() -> Result<(), Error> {
+    let local = PeerId([1; 32]);
+    let peer = PeerId([2; 32]);
+    let (mut engine, source, _, original) = fixture(local, peer, 64)?;
+    let (_foreign, _, _, foreign) = fixture(local, peer, 64)?;
+    check(original != foreign && matches!(engine.dv_withdraw_path(&foreign), Err(Error::Stale)))?;
+    engine.dv_begin_retire_source(&source)?;
+    engine.dv_retire_source(&source)?;
+    let replacement = engine.dv_attach_source(local)?;
+    let path = engine.dv_install_path(
+        &replacement,
+        peer,
+        test_box_mtu(128)?,
+        Duration(1_000),
+        Times::shared_coordinate(0),
+    )?;
+    check(
+        matches!(engine.dv_withdraw_path(&original), Err(Error::Stale))
+            && test_virtual_path(&engine, peer, 0) == Some((path, test_box_mtu(128)?)),
+    )
+}
+
+#[test]
+fn peer_directory_growth_preserves_path_ids_and_core_announcement_order() -> Result<(), Error> {
+    let local = PeerId([1; 32]);
+    let mut engine = Engine::new(local, Limits::default())?;
+    let source = engine.dv_attach_source(local)?;
+    let peers = [18, 5, 9, 7, 3, 16, 2, 8, 10, 4].map(|byte| PeerId([byte; 32]));
+    let mut ids = Vec::new();
+    for peer in peers {
+        ids.push(engine.dv_install_path(
+            &source,
+            peer,
+            test_box_mtu(64)?,
+            Duration(1_000),
+            Times::shared_coordinate(0),
+        )?);
+    }
+    let core = core(&mut engine)?;
+    for peer in peers {
+        let Some(Output::Frame { client, bytes }) = engine.output() else {
+            return Err(Error::NotFound);
+        };
+        check(client == core && CoreResponse::decode(&bytes)? == CoreResponse::Connected(peer))?;
+    }
+    check(engine.output().is_none())?;
+    engine.dv_withdraw_path(&ids[0])?;
+    check(announcements(&mut engine, &core, peers[0])? == (0, 1))?;
+    for (peer, id) in peers.into_iter().zip(ids).skip(1) {
+        check(test_virtual_path(&engine, peer, 0) == Some((id, test_box_mtu(64)?)))?;
+    }
+    Ok(())
 }
 
 fn exchange_acknowledgements(payload_bytes: usize, mtu: usize) -> Result<(), Error> {
@@ -357,7 +490,7 @@ fn exchange_acknowledgements(payload_bytes: usize, mtu: usize) -> Result<(), Err
     let mut complete = false;
     for turn in 0..16_u64 {
         let packet = sender.dv_virtual_packet().ok_or(Error::NotFound)?;
-        let id = packet.id;
+        let id = packet.id();
         let bytes = copy(packet.bytes)?;
         let uuid = if payload_bytes + 24 <= mtu {
             let reliable = p2p::Reliable::decode(&bytes)?;
@@ -366,20 +499,22 @@ fn exchange_acknowledgements(payload_bytes: usize, mtu: usize) -> Result<(), Err
         } else {
             p2p::Fragment::decode(&bytes)?.ack
         };
-        claims.push(sender.dv_claim_virtual(&id)?);
-        sender.dv_virtual_queued(&id)?;
+        claims.push(admit(&mut sender, &id)?);
         let received_at = turn * 3 + 1;
         receiver.time_at(Times::shared_coordinate(received_at))?;
-        let input = receiver.network_peer(
-            None,
+        let mut frame = bytes.as_slice().into();
+        let input = receiver.network_box(
             a,
-            &bytes,
-            PacketTiming::unbound(0),
+            &mut frame,
             Times::shared_coordinate(received_at),
             &mut NoSigning(b),
         )?;
-        if let NetworkStep::OwnedMessage(body, _) = input {
-            check(body.as_slice() == payload.as_slice())?;
+        if let NetworkStep::Decapsulated { inner, .. } = input {
+            let message = match &inner {
+                InnerMessage::Suffix => frame.bytes(),
+                InnerMessage::Owned(body) => body.bytes(),
+            };
+            check(message == payload)?;
             complete = true;
         }
         check(receiver.snapshot().pending_fragment_acks == 1)?;
@@ -388,20 +523,17 @@ fn exchange_acknowledgements(payload_bytes: usize, mtu: usize) -> Result<(), Err
         let ack = receiver
             .dv_virtual_packet_where(|packet| packet.without_fc)
             .ok_or(Error::NotFound)?;
-        let ack_id = ack.id;
+        let ack_id = ack.id();
         let ack_bytes = copy(ack.bytes)?;
         check(ack_bytes.len() <= mtu && ack_bytes.len() == 32)?;
         let entries = p2p::acknowledgements(&ack_bytes)?.collect::<Vec<_>>();
         check(entries == vec![(0, uuid)])?;
-        acknowledgements.push(receiver.dv_claim_virtual(&ack_id)?);
-        receiver.dv_virtual_queued(&ack_id)?;
+        acknowledgements.push(admit(&mut receiver, &ack_id)?);
         let acknowledged_at = received_at + 1;
         sender.time_at(Times::shared_coordinate(acknowledged_at))?;
-        sender.network_peer(
-            None,
+        sender.network_box(
             b,
-            &ack_bytes,
-            PacketTiming::unbound(0),
+            &mut ack_bytes.as_slice().into(),
             Times::shared_coordinate(acknowledged_at),
             &mut NoSigning(a),
         )?;
@@ -451,14 +583,14 @@ fn oversized_old_ack_batch_expires_without_canceling_another_original_claim() ->
     engine.dv_install_path(
         &source,
         remote,
-        128,
+        test_box_mtu(128)?,
         Duration(crate::fragment::EXPIRY * 2),
         Times::shared_coordinate(0),
     )?;
     engine.dv_install_path(
         &source,
         other,
-        64,
+        test_box_mtu(64)?,
         Duration(crate::fragment::EXPIRY * 2),
         Times::shared_coordinate(0),
     )?;
@@ -474,11 +606,9 @@ fn oversized_old_ack_batch_expires_without_canceling_another_original_claim() ->
         }
         .encode(&mut wire)?;
         engine.time_at(Times::shared_coordinate(at))?;
-        engine.network_peer(
-            None,
+        engine.network_box(
             remote,
-            &wire,
-            PacketTiming::unbound(0),
+            &mut wire.as_slice().into(),
             Times::shared_coordinate(at),
             &mut NoSigning(local),
         )?;
@@ -489,7 +619,7 @@ fn oversized_old_ack_batch_expires_without_canceling_another_original_claim() ->
         .jobs
         .iter()
         .find(|job| {
-            job.peer == remote
+            engine.peers[job.peer_slot].id() == remote
                 && Frame::decode(&job.message)
                     .is_ok_and(|f| f.header().message_type().value() == 1217)
         })
@@ -502,7 +632,7 @@ fn oversized_old_ack_batch_expires_without_canceling_another_original_claim() ->
     engine.dv_install_path(
         &source,
         remote,
-        64,
+        test_box_mtu(64)?,
         Duration(crate::fragment::EXPIRY * 2),
         Times::shared_coordinate(13),
     )?;
@@ -516,11 +646,9 @@ fn oversized_old_ack_batch_expires_without_canceling_another_original_claim() ->
     }
     .encode(&mut wire)?;
     engine.time_at(Times::shared_coordinate(100))?;
-    engine.network_peer(
-        None,
+    engine.network_box(
         other,
-        &wire,
-        PacketTiming::unbound(0),
+        &mut wire.as_slice().into(),
         Times::shared_coordinate(100),
         &mut NoSigning(local),
     )?;
@@ -528,18 +656,16 @@ fn oversized_old_ack_batch_expires_without_canceling_another_original_claim() ->
     let other_id = engine
         .dv_virtual_packet_where(|packet| packet.target == other)
         .ok_or(Error::NotFound)?
-        .id;
+        .id();
     let other_job = engine
         .dv_bridge
         .tx
         .virtuals
-        .iter()
-        .find(|row| row.id == other_id)
+        .get(other_id.key)
         .ok_or(Error::NotFound)?
         .job;
     check(other_job != 0 && other_job != old_id)?;
-    let claim = engine.dv_claim_virtual(&other_id)?;
-    engine.dv_virtual_queued(&other_id)?;
+    let claim = admit(&mut engine, &other_id)?;
     check(
         engine
             .jobs

@@ -9,7 +9,8 @@ task is created here.
 
 ## Public interface
 
-Each bounded slot owns its original query future through full-name routing,
+Request slots are allocated on demand up to the configured limit. A slot owns
+its original query future through full-name routing,
 ordinary DNS only after `NotGns`, optional VPN allocation, and the reply on the
 original listener. On Linux, FreeBSD, macOS and Windows, wildcard listeners retain
 the local address and ingress from each datagram. Replies use that address and
@@ -31,11 +32,16 @@ allocations. It validates upstream source, original request token, wire
 ID, response/question fields and label case semantics before restoring the
 client ID. The current common UDP packet budget is at most 65507 bytes, and the
 independent encoded GNS-record budget defaults to 65535 bytes. Opaque VPN service
-identifiers use the latter budget rather than a DNS-name length restriction. Temporary input/IDNA work and the original GNS frame are released before their
-next asynchronous phase when an owned query or projection replaces them.
+identifiers use the latter budget rather than a DNS-name length restriction.
+The DNS parser applies its expanded size limit to both borrowed and expanded
+fields. A query owns the original bytes across asynchronous phases, with an
+expanded wire name only when its question was compressed. The parser borrows
+the datagram during validation and packing. Parsing scratch and GNS reply
+frames are released before the next phase.
 
 Endpoint metadata is shared; each client obtains a fallible provider
 copy and its own Instance/operations. This does not clone live I/O or native
-operation authority. The public with-TLD recursion limit is 128. Connection
+operation authority. Ordinary DNS requests keep separate sockets and retry state
+and share one receive workspace. The public with-TLD recursion limit is 128. Connection
 retries retain each source's first owned error and bounded counts alongside
 terminal cleanup observations.

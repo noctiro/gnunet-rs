@@ -2,6 +2,12 @@
 use gnunet_gnsrecord::{RecordData, RecordFlags as Flags, RecordType as Type};
 use gnunet_idna::{NativeProfile, normalize_nfc_scalars};
 use gnunet_types::Error;
+
+mod read;
+mod serialized;
+pub(crate) use read::ReadPolicy;
+pub(crate) use serialized::{expiration_at_offsets, has_non_tombstone, public_expiry};
+
 /// Official NAMESTORE client label limit, excluding its final NUL.
 pub const MAX_LABEL_BYTES: usize = 255;
 /// Maximum record headers fitting in one official 16-bit serialized field.
@@ -41,9 +47,9 @@ impl Filter {
     }
 }
 /// Normalize a case-preserving Unicode NFC label, without IDNA or identity
-/// lowercase conversion. Caller supplies all scalar/order/output storage. Input
-/// may be a longer decomposed lookup string if caller storage permits it; the
-/// canonical result must fit maximum and contain no dot/NUL. Capacity failure
+/// lowercase conversion. ASCII labels need only output storage. Other inputs
+/// use caller-owned scalar and ordering buffers. The canonical result must fit
+/// `maximum` and contain neither a dot nor a NUL. Capacity failure
 /// does not publish a successful partial label; scalar buffers remain scratch.
 pub fn normalize_label(
     input: &[u8],
@@ -53,46 +59,86 @@ pub fn normalize_label(
     ordering: &mut [u32],
     maximum: usize,
 ) -> Result<usize, Error> {
-    if input.len() > 65530 {
-        return Err(Error::TooLarge);
+    LabelInput::check(input, maximum)?.write(out, scalars, normalized, ordering)
+}
+
+pub(crate) struct LabelInput<'a> {
+    text: &'a str,
+    ascii: bool,
+    maximum: usize,
+}
+
+impl<'a> LabelInput<'a> {
+    pub(crate) fn check(input: &'a [u8], maximum: usize) -> Result<Self, Error> {
+        if input.len() > 65530 {
+            return Err(Error::TooLarge);
+        }
+        if maximum > MAX_LABEL_BYTES || input.contains(&0) || input.contains(&b'.') {
+            return Err(Error::InvalidInput);
+        }
+        let text = core::str::from_utf8(input).map_err(|_| Error::InvalidInput)?;
+        let ascii = text.is_ascii();
+        if ascii && input.len() > maximum {
+            return Err(Error::TooLarge);
+        }
+        Ok(Self {
+            text,
+            ascii,
+            maximum,
+        })
     }
-    if maximum > MAX_LABEL_BYTES || input.contains(&0) || input.contains(&b'.') {
-        return Err(Error::InvalidInput);
+
+    pub(crate) fn canonical_ascii(&self) -> Option<&'a [u8]> {
+        self.ascii.then_some(self.text.as_bytes())
     }
-    let text = core::str::from_utf8(input).map_err(|_| Error::InvalidInput)?;
-    let mut count = 0;
-    for c in text.chars() {
-        *scalars.get_mut(count).ok_or(Error::Capacity)? = u32::from(c);
-        count += 1;
+
+    pub(crate) fn write(
+        self,
+        out: &mut [u8],
+        scalars: &mut [u32],
+        normalized: &mut [u32],
+        ordering: &mut [u32],
+    ) -> Result<usize, Error> {
+        if let Some(bytes) = self.canonical_ascii() {
+            out.get_mut(..bytes.len())
+                .ok_or(Error::Capacity)?
+                .copy_from_slice(bytes);
+            return Ok(bytes.len());
+        }
+        let mut count = 0;
+        for c in self.text.chars() {
+            *scalars.get_mut(count).ok_or(Error::Capacity)? = u32::from(c);
+            count += 1;
+        }
+        let n = normalize_nfc_scalars(
+            &scalars[..count],
+            normalized,
+            ordering,
+            NativeProfile::Libunistring1_5Unicode18_0,
+        )
+        .map_err(|_| Error::Capacity)?;
+        let mut bytes = 0usize;
+        for cp in &normalized[..n] {
+            bytes = bytes
+                .checked_add(char::from_u32(*cp).ok_or(Error::InvalidInput)?.len_utf8())
+                .ok_or(Error::Overflow)?;
+        }
+        if bytes > self.maximum {
+            return Err(Error::TooLarge);
+        }
+        if out.len() < bytes {
+            return Err(Error::Capacity);
+        }
+        let mut at = 0;
+        for cp in &normalized[..n] {
+            let c = char::from_u32(*cp).ok_or(Error::InvalidInput)?;
+            let mut b = [0; 4];
+            let b = c.encode_utf8(&mut b).as_bytes();
+            out[at..at + b.len()].copy_from_slice(b);
+            at += b.len();
+        }
+        Ok(bytes)
     }
-    let n = normalize_nfc_scalars(
-        &scalars[..count],
-        normalized,
-        ordering,
-        NativeProfile::Libunistring1_5Unicode18_0,
-    )
-    .map_err(|_| Error::Capacity)?;
-    let mut bytes = 0usize;
-    for cp in &normalized[..n] {
-        bytes = bytes
-            .checked_add(char::from_u32(*cp).ok_or(Error::InvalidInput)?.len_utf8())
-            .ok_or(Error::Overflow)?;
-    }
-    if bytes > maximum {
-        return Err(Error::TooLarge);
-    }
-    if out.len() < bytes {
-        return Err(Error::Capacity);
-    }
-    let mut at = 0;
-    for cp in &normalized[..n] {
-        let c = char::from_u32(*cp).ok_or(Error::InvalidInput)?;
-        let mut b = [0; 4];
-        let b = c.encode_utf8(&mut b).as_bytes();
-        out[at..at + b.len()].copy_from_slice(b);
-        at += b.len();
-    }
-    Ok(bytes)
 }
 /// Convert one relative duration to this explicit absolute source time. Forever
 /// and overflow saturate as official GNUnet time arithmetic does.
@@ -134,10 +180,23 @@ fn expiration_selected(
             count += 1;
         }
     }
-    if count == 0 {
-        return Ok(minimum);
+    Ok(expiration_indexed(
+        records,
+        now,
+        minimum,
+        &mut indices[..count],
+    ))
+}
+
+pub(crate) fn expiration_indexed(
+    records: &[RecordData<'_>],
+    now: u64,
+    minimum: u64,
+    indices: &mut [usize],
+) -> u64 {
+    if indices.is_empty() {
+        return minimum;
     }
-    let indices = &mut indices[..count];
     indices.sort_unstable_by_key(|i| records[*i].record_type.value());
     let mut expiry = u64::MAX;
     let mut at = 0;
@@ -154,7 +213,7 @@ fn expiration_selected(
         expiry = expiry.min(greatest);
         at = end;
     }
-    Ok(expiry.max(minimum))
+    expiry.max(minimum)
 }
 
 pub(crate) fn visible(record: RecordData<'_>, now: u64) -> bool {
@@ -208,17 +267,29 @@ pub fn normalize_records<'out, 'data>(
     filter: Filter,
     out: &'out mut [RecordData<'data>],
     indices: &mut [usize],
-    critical: impl FnMut(Type) -> bool,
+    mut critical: impl FnMut(Type) -> bool,
 ) -> Result<Normalized<'out, 'data>, Error> {
-    normalize_records_for_view(
-        label,
-        records,
-        now,
-        RecordView::Standard(filter),
-        out,
-        indices,
-        critical,
-    )
+    if records.len() > MAX_RECORDS || out.len() < records.len() || indices.len() < records.len() {
+        return Err(Error::Capacity);
+    }
+    consistency(label, records, now, |_| true)?;
+    let view = RecordView::Standard(filter);
+    let mut count = 0;
+    let mut minimum = 0;
+    for &record in records {
+        minimum = tombstone_floor(record, now, minimum);
+        if let Some(record) = view.select(label, record, now, &mut critical) {
+            out[count] = record;
+            count += 1;
+        }
+    }
+    let expires = expiration_selected(&out[..count], now, minimum, indices, |r| {
+        view.contributes_expiry(label, r)
+    })?;
+    Ok(Normalized {
+        records: &out[..count],
+        expires,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -277,36 +348,6 @@ fn mark_critical<'data>(
     record
 }
 
-pub(crate) fn normalize_records_for_view<'out, 'data>(
-    label: &[u8],
-    records: &[RecordData<'data>],
-    now: u64,
-    view: RecordView,
-    out: &'out mut [RecordData<'data>],
-    indices: &mut [usize],
-    mut critical: impl FnMut(Type) -> bool,
-) -> Result<Normalized<'out, 'data>, Error> {
-    if records.len() > MAX_RECORDS || out.len() < records.len() || indices.len() < records.len() {
-        return Err(Error::Capacity);
-    }
-    consistency(label, records, now, |_| true)?;
-    let mut count = 0;
-    let mut minimum = 0;
-    for &record in records {
-        minimum = tombstone_floor(record, now, minimum);
-        if let Some(record) = view.select(label, record, now, &mut critical) {
-            out[count] = record;
-            count += 1;
-        }
-    }
-    let expires = expiration_selected(&out[..count], now, minimum, indices, |r| {
-        view.contributes_expiry(label, r)
-    })?;
-    Ok(Normalized {
-        records: &out[..count],
-        expires,
-    })
-}
 /// Append a live apex nickname to a non-apex normalized view. The synthetic
 /// supplemental nickname uses an absolute latest payload expiry, clears PRIVATE
 /// and RELATIVE, and never extends payload expiration or exposes its original

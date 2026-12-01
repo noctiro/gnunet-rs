@@ -39,6 +39,11 @@ every platform's error number as Unix errno.
 Windows opens a log file directly first and creates parents only for a missing
 path before one retry. A successful open needs no directory metadata permission.
 
+The shared clock allocates subscription rows as listeners join, up to the
+configured limit. An adjustment publishes the revision and takes the registered
+wakers under the state lock, then wakes them after releasing it. Dropping a
+subscription retires its own waker and returns its slot.
+
 Logging BRE has separate POSIX and Windows backends. The Windows grammar and
 bounded boolean machine are safe Rust; native character properties and collation
 belong to the native adapter. Parsed syntax uses an arena and is discarded after

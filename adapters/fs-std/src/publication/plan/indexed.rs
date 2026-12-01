@@ -253,7 +253,8 @@ pub fn prepare(
     if crate::input::named_info(&path)? != stamp {
         return Err(crate::Error::SourceChanged.into());
     }
-    let file_id = hash_file(input, stamp.bytes, &mut buffers.plain, &mut control)?;
+    buffers.prepare(stamp.bytes, limits.file)?;
+    let file_id = hash_file(input, stamp.bytes, &mut buffers.block, &mut control)?;
     let source = Source {
         path: crate::input::owned_path(&path)?,
         file_id,
@@ -367,7 +368,6 @@ struct Reader<'a> {
     puts: &'a [Put],
     map: HashMap<Position, usize>,
     seen: Vec<bool>,
-    plain: Vec<u8>,
     descriptor: [u8; 72],
     hash: Hash512State,
     hashed: u64,
@@ -405,13 +405,16 @@ impl BlockSource for Reader<'_> {
                 .file
                 .seek(SeekFrom::Start(request.node().range().start))?;
             let bytes = request.node().plaintext_bytes();
-            self.source.file.read_exact(&mut self.plain[..bytes])?;
-            self.hash.update(&self.plain[..bytes]);
+            let block = output
+                .get_mut(..bytes + content::TAG_BYTES)
+                .ok_or(crate::Error::Limit)?;
+            self.source.file.read_exact(&mut block[..bytes])?;
+            self.hash.update(&block[..bytes]);
             self.hashed = self
                 .hashed
                 .checked_add(bytes as u64)
                 .ok_or(crate::Error::Limit)?;
-            let encoded = content::encode_data(&self.plain[..bytes], output)?;
+            let encoded = content::encode_data_in_place(block, bytes)?;
             if encoded.key().query != put.key {
                 self.failure = Some(Error::Binding);
                 return Err(crate::Error::Corrupt);
@@ -458,7 +461,6 @@ pub fn verify(
         puts,
         map,
         seen,
-        plain: super::owned(&[0; content::BLOCK_BYTES])?,
         descriptor: [0; 72],
         hash: Hash512State::new(),
         hashed: 0,

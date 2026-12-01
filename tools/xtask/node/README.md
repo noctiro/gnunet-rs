@@ -23,6 +23,37 @@ target triple with `--target TRIPLE` when its Rust target and native linker are
 available. Use the target platform's packaging tools to preserve Unix
 executable modes when distributing a prefix assembled on Windows.
 
+## Desktop archives
+
+[Desktop node packages](../../../.github/workflows/desktop-packages.yml)
+runs on version tags and can be started manually for a candidate revision.
+Each runner builds a prefix with release symbols stripped and tests the
+extracted archive before uploading it. Checks cover foreground and native
+service startup, orderly stop, IPC cleanup and identity recovery. The native
+manager starts the node under an unprivileged account. A local profile exercises
+ARM on-demand activation and persistent STATISTICS across an orderly restart
+using the shipped commands and service binaries.
+
+The `desktop-evidence-*` artifacts retain each attempted probe's `package.json`
+or `service.json` result and available logs, including on failure. Successful
+results identify the tested archive by SHA-256. Logs cover the foreground
+node, ARM and its client commands, and the service manager check.
+
+Linux, macOS and FreeBSD produce tar.gz archives; Windows produces ZIP
+archives. Extract the single `gnunet-node` directory on the corresponding
+platform.
+
+Linux and FreeBSD archives include the [GNUnet URI handler](../../../apps/gnunet-uri/README.md)
+at `share/applications/gnunet-uri.desktop`. For a custom prefix, add its
+`share` directory to the desktop session's `XDG_DATA_DIRS` and its `bin`
+directory to `PATH`. To select it as the default handler, run
+`xdg-mime default gnunet-uri.desktop x-scheme-handler/gnunet`.
+
+On Unix the included service recipe expects `/usr/local`. To use another
+managed install location, stage your own prefix with `--install-prefix`.
+See the [release criteria](../../../spec/gnunet/external/RELEASE.md#native-and-sdk-qualification)
+for service-manager, interoperability and distribution qualification.
+
 ## Deploy as an operating-system service
 
 Each desktop prefix includes the selected platform's service assets and
@@ -41,7 +72,9 @@ given when registering the service, so it does not take `--install-prefix`.
 Follow the staged `README.md` to
 prepare the service account, state and IPC directories, and install the
 manager configuration. The manager runs `bin/gnunet-node` (or
-`bin/gnunet-node.exe`) as a single process.
+`bin/gnunet-node.exe`) in the foreground with the host's system DNS policy
+by default. See the [node options](../../../apps/gnunet-node/README.md#configuration-and-lifecycle)
+to select explicit upstreams or disable DNS.
 
 | Target | Service manager and deployment guide |
 | --- | --- |

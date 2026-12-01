@@ -29,6 +29,21 @@ pub const TUNNEL_INFO_LEN: usize = 48;
 /// Known prefix of the current channel information reply.
 pub const CHANNEL_INFO_PREFIX: usize = 68;
 
+/// Write the LOCAL_DATA prefix around a complete message sequence already in `output`.
+/// The suffix starts at [`DATA_PREFIX`] and stays unchanged.
+///
+/// # Errors
+/// Refuses a short prefix, an invalid nested message sequence or a frame wider
+/// than the wire size field, without modifying `output`.
+pub fn encode_data_in_place(channel: u32, priority: u32, output: &mut [u8]) -> Result<(), Error> {
+    let messages = output.get(DATA_PREFIX..).ok_or(Error::Capacity)?;
+    message_sequence(messages, true)?;
+    let size = output.len();
+    let bytes = prepare(output, mt::CADET_LOCAL_DATA, size)?;
+    put_data_fields(bytes, channel, priority);
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug)]
 enum PeerStorage<'a> {
     Identities(&'a [[u8; 32]]),
@@ -597,9 +612,12 @@ fn creation(bytes: &mut [u8], channel: u32, peer: [u8; 32], port: [u8; 64], opti
 fn put_channel(bytes: &mut [u8], channel: u32) {
     bytes[4..8].copy_from_slice(&channel.to_be_bytes());
 }
-fn data(bytes: &mut [u8], channel: u32, priority: u32, messages: &[u8]) {
+fn put_data_fields(bytes: &mut [u8], channel: u32, priority: u32) {
     put_channel(bytes, channel);
     bytes[8..12].copy_from_slice(&priority.to_be_bytes());
+}
+fn data(bytes: &mut [u8], channel: u32, priority: u32, messages: &[u8]) {
+    put_data_fields(bytes, channel, priority);
     bytes[DATA_PREFIX..].copy_from_slice(messages);
 }
 fn exact(bytes: &[u8], size: usize) -> Result<(), Error> {

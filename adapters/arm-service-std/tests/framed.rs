@@ -90,16 +90,20 @@ fn fragmented_header_and_body_survive_cancel_and_do_not_advance_until_consumed()
 #[test]
 fn zero_small_and_over_capacity_frames_retire_without_synthetic_empty_buffer_eof() -> Test {
     runtime()?.block_on(async {
-        for (header, capacity) in [
-            (vec![0, 0, 0, 8], 64),
-            (vec![0, 3, 0, 8], 64),
-            (vec![0, 8, 0, 8], 4),
+        for (header, capacity, malformed) in [
+            ([0, 0, 0, 8], 64, true),
+            ([0, 3, 0, 8], 64, true),
+            ([0, 8, 0, 8], 4, false),
         ] {
             let (a, mut peer) = pair().await?;
             let mut io = FramedConnection::new(a, capacity, 64, 4, 8)?;
             peer.write_all(&header).await?;
             let first = frame(&mut io).await;
-            assert!(matches!(first, Err(Error::Malformed | Error::Capacity)));
+            if malformed {
+                assert!(matches!(first, Err(Error::Malformed)));
+            } else {
+                assert!(matches!(first, Err(Error::Capacity)));
+            }
             assert!(matches!(frame(&mut io).await, Err(Error::Closed)));
             assert!(matches!(io.enqueue(&[0, 4, 0, 15]), Err(Error::Closed)));
         }

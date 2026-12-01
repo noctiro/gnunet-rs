@@ -18,9 +18,9 @@ pub fn maximum_service_bytes(limits: Limits) -> Result<usize, Error> {
     const OPT_HASH: usize = TAG + HASH;
     const CONTACT: usize = SLOT + PUBLIC + OPT_WORD + OPT_HASH + TAG;
     const ROOM: usize = SLOT + 3 * HASH + PROFILE + 9 * WORD;
-    const SESSION: usize = 3 * SLOT + SHORT + 2 * PUBLIC + 4 * WORD + 3 * TAG + 2 * HASH;
+    const SESSION: usize = 2 * SLOT + SHORT + 3 * PUBLIC + 4 * WORD + 3 * TAG + 3 * HASH;
     const SOURCE: usize = 2 * SLOT + TAG + SHORT;
-    const AUTH: usize = TAG + SLOT + 2 * WORD + TAG + SLOT + PUBLIC + TAG + SHORT;
+    const AUTH: usize = TAG + SLOT + 2 * WORD + PUBLIC + TAG + SHORT;
     const LAYOUT: usize = 2 * TAG + 2 * PROFILE + PUBLIC;
     const EPOCH: usize = 2 * SLOT + 3 * HASH + 2 * TAG + 4 * WORD;
     const PEER: usize = SHORT + TAG + 2 * WORD;
@@ -59,7 +59,7 @@ pub fn maximum_service_bytes(limits: Limits) -> Result<usize, Error> {
     )?;
     let contact = total(CONTACT, &[(1, limits.name_bytes)])?;
     total(
-        MAGIC.len() + PROFILE + TAG + SHORT + 3 * WORD,
+        MAGIC.len() + PROFILE + TAG + SHORT + 4 * WORD,
         &[
             (limits.own_signers, SHORT),
             (limits.contacts, contact),
@@ -71,17 +71,20 @@ pub fn maximum_service_bytes(limits: Limits) -> Result<usize, Error> {
 impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     pub(super) fn write_archive(
         &self,
-        w: &mut Encoder<impl ArchiveSink>,
+        w: &mut Encoder<impl CheckpointSink>,
         selection: Option<Selection<'_>>,
     ) -> Result<(), Error> {
-        w.size(self.contacts.len())?;
-        for (slot, c) in self.contacts.iter() {
-            w.slot(slot)?;
+        w.u64(self.contacts.issued())?;
+        let contacts = self.contacts.iter().filter(|(key, _)| {
+            !selection.is_some_and(|selection| selection.retires_contact(*key))
+        });
+        w.counted_rows(contacts, |w, (key, c)| {
+            w.contact(key)?;
             w.raw(&c.key)?;
-            w.opt_bytes(self.contact_name_at(slot)?)?;
+            w.opt_bytes(self.contact_name_at(key)?)?;
             w.opt_array(c.anonymous_context.as_ref())?;
-            w.bool(c.canonical)?;
-        }
+            w.bool(c.canonical)
+        })?;
         w.size(self.rooms.len())?;
         for (slot, room) in self.rooms.iter() {
             let detached =
@@ -96,67 +99,55 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             w.raw(&room.last_message)?;
             w.u64(room.sequence)?;
             w.u64(room.lineage)?;
-            w.size(room.sessions.len())?;
-            for (slot, s) in room.sessions.iter() {
-                w.slot(slot)?;
-                w.slot(s.contact)?;
+            w.counted_rows(room.sessions.iter().filter(|(_, row)| {
+                !selection.is_some_and(|selection| selection.contains_session(slot, row.key))
+            }), |w, (member, s)| {
+                w.slot(member)?;
+                w.contact(s.contact)?;
                 w.raw(&s.id)?;
                 w.raw(&s.public)?;
                 w.raw(&s.hpke)?;
-                w.u64(s.lineage)?;
-                w.u64(s.generation)?;
+                w.raw(&s.entry_hpke)?;
+                w.u64(s.key.lineage())?;
+                w.u64(s.key.generation())?;
                 w.u64(s.known_from)?;
-                w.u8(session_phase(if s.archived {
-                    s.historical_phase
-                } else {
-                    s.phase
-                }))?;
+                w.u8(session_phase(s.original_phase()))?;
                 w.raw(&s.first_bound)?;
                 w.raw(&s.last_bound)?;
-                w.opt_slot(s.successor)?;
-                w.opt_u64(s.completed_at)?;
-            }
-            let messages = || {
-                room.nodes
-                    .iter()
-                    .filter(|(_, node)| !detached(&node.hash))
-                    .filter_map(|(slot, node)| {
-                        AuthenticatedMessageRow::from_node(&room.key, slot, node)
-                    })
-            };
-            w.size(messages().count())?;
-            for message in messages() {
-                message.write(w, &self.frames)?;
-            }
-            w.size(room.queues.frontier.len())?;
-            for h in &room.queues.frontier {
+                w.bool(s.transition.is_some())?;
+                if let Some(transition) = s.transition {
+                    w.raw(&transition.anchor)?;
+                }
+                w.opt_u64(s.completed_at)
+            })?;
+            let messages = room
+                .history
+                .iter()
+                .filter(|(_, node)| !detached(&node.hash))
+                .filter_map(|(slot, node)| {
+                    AuthenticatedMessageRow::from_node(&room.key, slot, node)
+                });
+            w.counted_rows(messages, |w, message| message.write(w, &self.frames))?;
+            w.size(room.history.frontier().len())?;
+            for h in room.history.frontier() {
                 w.raw(h)?
             }
             let durable_alias = |key: &Hash| {
                 !detached(key)
                     && !room
                         .find_node(key)
-                        .and_then(|s| room.nodes.get(s).ok())
+                        .and_then(|s| room.history.get(s).ok())
                         .is_some_and(|n| crate::graph::discourse_kind(n.kind))
             };
-            w.size(
-                room.epoch_aliases
-                    .iter()
-                    .flatten()
-                    .filter(|a| durable_alias(&a.key))
-                    .count(),
-            )?;
-            for alias in room
+            let aliases = room
                 .epoch_aliases
                 .iter()
-                .flatten()
-                .filter(|a| durable_alias(&a.key))
-            {
+                .filter(|alias| durable_alias(&alias.key));
+            w.counted_rows(aliases, |w, alias| {
                 w.raw(&alias.key)?;
-                w.raw(&alias.epoch)?
-            }
-            w.size(room.epochs.len())?;
-            for (slot, e) in room.epochs.iter() {
+                w.raw(&alias.epoch)
+            })?;
+            w.counted_rows(room.epochs.iter().filter(|(_, epoch)| !detached(&epoch.hash)), |w, (slot, e)| {
                 if e.has_client_secrets() {
                     return Err(Error::Permission);
                 }
@@ -165,28 +156,18 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
                 for p in &e.parents {
                     w.raw(p)?
                 }
-                match e.mutation {
-                    crate::epoch::EpochMutation::Join(c) => {
-                        w.u8(0)?;
-                        w.slot(c)?
-                    }
-                    crate::epoch::EpochMutation::Leave(c) => {
-                        w.u8(1)?;
-                        w.slot(c)?
-                    }
-                    crate::epoch::EpochMutation::Merge => w.u8(2)?,
-                }
+                super::epochs::write_mutation(w, e.mutation)?;
                 let members = room.epoch_members(e);
                 w.size(members.len())?;
                 for c in members {
-                    w.slot(c)?
+                    w.contact(c)?
                 }
-                w.bool(e.complete)?;
+                w.bool(e.is_complete())?;
                 w.u64(e.revision)?;
                 // Reserved counts for client replay and group key state.
                 w.u64(0)?;
-                w.u64(0)?;
-            }
+                w.u64(0)
+            })?;
             // Discourse subscriptions are live/temporary intervals. Recovering
             // old intervals would silently restore audience/renewal authority.
             w.size(0)?;

@@ -25,7 +25,7 @@ mod monitor;
     target_os = "macos",
     target_os = "freebsd"
 ))]
-pub use monitor::RouteMonitor;
+pub use monitor::{RouteEvent, RouteMonitor};
 
 const MINIMUM_HINT_SPACING: Duration = Duration::from_millis(250);
 

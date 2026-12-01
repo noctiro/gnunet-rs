@@ -28,6 +28,7 @@ pub enum Recovery {
 /// Borrowed validated complete body or explicitly identified accepted prefix.
 #[derive(Clone, Copy, Debug)]
 pub struct Metadata<'a> {
+    wire: &'a [u8],
     body: &'a [u8],
     total: usize,
     accepted: usize,
@@ -71,6 +72,16 @@ impl<'a> Metadata<'a> {
     pub const fn body(self) -> &'a [u8] {
         self.body
     }
+    /// Original encoding of a complete container, including its header.
+    /// A recovered prefix cannot be reused as an encoded container.
+    #[must_use]
+    pub const fn wire(self) -> Option<Wire<'a>> {
+        if self.is_complete() {
+            Some(Wire(self.wire))
+        } else {
+            None
+        }
+    }
     /// Only already-validated entries, including raw names and duplicate records.
     #[must_use]
     pub fn items(self) -> Items<'a> {
@@ -81,6 +92,17 @@ impl<'a> Metadata<'a> {
             index: 0,
             left: self.body.len() - self.total * ENTRY_BYTES,
         }
+    }
+}
+
+/// Validated wire bytes of a complete v2 container, with its original encoding.
+#[derive(Clone, Copy, Debug)]
+pub struct Wire<'a>(&'a [u8]);
+impl<'a> Wire<'a> {
+    /// Complete artifact including its header, in its original wire order.
+    #[must_use]
+    pub const fn bytes(self) -> &'a [u8] {
+        self.0
     }
 }
 
@@ -175,6 +197,7 @@ pub fn decode<'a>(
         recovery = Some(Recovery::Trailing);
     }
     Ok(Decoded::Present(Metadata {
+        wire: input,
         body,
         total: count,
         accepted,

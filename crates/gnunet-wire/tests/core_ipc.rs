@@ -153,6 +153,49 @@ fn send_allows_complete_message_sequences_and_rejects_partial_suffix_atomically(
     Ok(())
 }
 
+#[cfg(feature = "alloc")]
+#[test]
+fn received_send_keeps_validation_and_the_original_exact_allocation() -> Result<(), Error> {
+    use gnunet_wire::official::{FrameInput, core::ReceivedRequest};
+    use zeroize::Zeroizing;
+
+    let messages = [MSG.as_slice(), &[0, 4, 0x12, 0x34]].concat();
+    let mut wire = Zeroizing::new(vec![0; core::SEND_PREFIX + messages.len()]);
+    Request::Send {
+        peer: PEER,
+        priority: 7,
+        deadline: 2,
+        messages: &messages,
+    }
+    .encode(&mut wire)?;
+    let original = wire[core::SEND_PREFIX..].as_ptr();
+
+    let ReceivedRequest::Send {
+        messages: input, ..
+    } = ReceivedRequest::decode(wire.as_slice().into())?
+    else {
+        return Err(Error::Malformed);
+    };
+    assert_eq!(input.messages().bytes().as_ptr(), original);
+    let borrowed = input.retain()?;
+    assert_eq!(borrowed.bytes(), messages);
+    assert_ne!(borrowed.bytes().as_ptr(), original);
+
+    let transfer = FrameInput::transferable(&mut wire, 0).ok_or(Error::NotReady)?;
+    let ReceivedRequest::Send {
+        messages: input, ..
+    } = ReceivedRequest::decode(transfer)?
+    else {
+        return Err(Error::Malformed);
+    };
+    let owned = input.retain()?;
+    assert!(wire.is_empty());
+    assert_eq!(owned.bytes().as_ptr(), original);
+    assert_eq!(owned.messages().bytes(), borrowed.bytes());
+    assert_eq!(owned.messages().sequence().largest(), MSG.len());
+    Ok(())
+}
+
 #[test]
 fn full_wire_limit_and_subscription_limit_have_no_silent_truncation() -> Result<(), Error> {
     let mut payload = vec![0; core::MAX_SEND_BYTES];

@@ -6,7 +6,7 @@
     reason = "Fallible native signer model asserts exact source/book/job, real signature, original partial cancellation and no reissue"
 )]
 use gnunet_cadet::connection::{
-    self, Authentication, Book, Frame, FrameSlot, NeighborSlot, OriginSlot, RouteSlot,
+    self, Authentication, Book, Frame, FrameSlot, NeighborSlot, OriginSlot, RouteSlot, RouteStorage,
 };
 use gnunet_cadet_host::{
     signing::{Completion, Connecting, JobSlot, Limits, Step},
@@ -164,6 +164,9 @@ fn actual_signer_retains_capacity_result_and_drains_original_partial_cancel_on_o
         let mut book_instance = connection::Instance::new();
         let mut neighbors = [NeighborSlot::new(); 1];
         let mut routes = [RouteSlot::<4>::new(); 4];
+        let mut cid_order = [0; 4];
+        let mut endpoint_order = [0; 4];
+        let mut route_work = [Default::default(); 4];
         let mut origins = [OriginSlot::new(); 1];
         let mut bytes = [0; 512];
         let mut frames = [FrameSlot::new(&mut bytes)];
@@ -171,7 +174,12 @@ fn actual_signer_retains_capacity_result_and_drains_original_partial_cancel_on_o
             &mut book_instance,
             local,
             &mut neighbors,
-            &mut routes,
+            RouteStorage::new(
+                &mut routes,
+                &mut cid_order,
+                &mut endpoint_order,
+                &mut route_work,
+            )?,
             &mut origins,
             &mut frames,
             now,

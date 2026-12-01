@@ -274,38 +274,9 @@ impl Client<'_, '_, '_> {
             if retained.len() > self.limits.records {
                 return Err(Fault::Capacity.into());
             }
-            let mut encoded = Zeroizing::new(Vec::new());
-            let length = gnunet_gnsrecord::serialized_len(&retained)?;
-            encoded
-                .try_reserve_exact(length)
-                .map_err(|_| Fault::Capacity)?;
-            encoded.resize(length, 0);
-            gnunet_gnsrecord::serialize(&retained, &mut encoded)?;
-            let set = wire::StoreSet {
-                label: wire::CString::new(did::DOCUMENT_LABEL)?,
-                records: wire::Records::new(
-                    &encoded,
-                    u16::try_from(retained.len()).map_err(|_| Fault::TooLarge)?,
-                )?,
-                reserved: 0,
-            };
-            let mut sets = Zeroizing::new(Vec::new());
-            let length = set.encoded_len()?;
-            sets.try_reserve_exact(length)
-                .map_err(|_| Fault::Capacity)?;
-            sets.resize(length, 0);
-            set.encode(&mut sets)?;
-            let sets = wire::RecordSets::new(&sets, 1)?;
-            wire::Request::Store {
-                rid: 0,
-                zone: key.view()?,
-                single_tx: 1,
-                reserved: 0,
-                sets,
-            }
-            .encoded_len()?;
             checkpoint(deadline, cancel.as_mut()).await?;
-            let store = client.store(key, sets, true, deadline.until)?;
+            let store =
+                client.store_records(key, did::DOCUMENT_LABEL, &retained, true, deadline.until)?;
             pending = Some(store);
             let reply = ns_reply(&mut client, store, deadline, cancel.as_mut(), observe).await?;
             pending = None;

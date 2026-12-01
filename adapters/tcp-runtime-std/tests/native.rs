@@ -16,13 +16,7 @@ use gnunet_service_runtime::{
     clock::{RuntimeClock, SystemClock},
     connection::Connection,
 };
-use gnunet_tcp_communicator_core::{
-    registry::Slot,
-    session::{
-        Buffers, CIPHERTEXT_CAPACITY, CompletionSlot, Identity, KeyRing, Phase, Policy, Scope, Time,
-    },
-    wire,
-};
+use gnunet_tcp_communicator_core::session::{Identity, KeyRing, Phase, Policy, Scope, Time};
 use gnunet_tcp_communicator_host::history::{HistoryProgress, ReplayHistory, ReplayTask};
 use gnunet_tcp_communicator_host::{Capacity, Clock, HostError, ManagerCapacity, OwnedFailure};
 use gnunet_tcp_communicator_runtime::{NativeConnect, Pool, PoolProgress, Setup};
@@ -86,30 +80,6 @@ impl ReplayHistory for TimePort {
         self.1.poll_history(cx)
     }
 }
-struct Storage {
-    rx: Vec<u8>,
-    tx: Vec<u8>,
-    plain: Vec<u8>,
-    completions: Vec<CompletionSlot>,
-}
-impl Storage {
-    fn new() -> Self {
-        Self {
-            rx: vec![0; wire::MAX_RECORD],
-            tx: vec![0; CIPHERTEXT_CAPACITY],
-            plain: vec![0; wire::MAX_RECORD],
-            completions: (0..8).map(|_| CompletionSlot::default()).collect(),
-        }
-    }
-    fn buffers(&mut self) -> Buffers<'_> {
-        Buffers {
-            receive: &mut self.rx,
-            transmit: &mut self.tx,
-            plaintext: &mut self.plain,
-            completions: &mut self.completions,
-        }
-    }
-}
 async fn ipc() -> Result<(Connection, TcpStream), Failure> {
     let (a, b) = stream::pair().await?;
     Ok((Connection::from_tcp(a), b))
@@ -155,17 +125,13 @@ async fn fixed_one_slot_recycles_128_actual_native_generations_with_new_future_s
     let keys = KeyRing::from_seed([1; 32]);
     let identity = Identity::from_keys(&keys);
     let target = EddsaPrivateKey::from_seed([2; 32]).public_key();
-    let mut storage = [Storage::new()];
     let mut scope = Scope::new();
-    let mut slots = [Slot::new(), Slot::new()];
     let (ps, _ps_peer) = ipc().await?;
     let (tr, _tr_peer) = ipc().await?;
     let mut pool = Pool::new(Setup {
         services: [ps, tr],
         identity,
         scope: &mut scope,
-        slots: &mut slots,
-        buffers: storage.iter_mut().map(Storage::buffers).collect(),
         policy: Policy::reference(NonZeroUsize::new(128).ok_or(Error::InvalidInput)?),
         ipc: Capacity {
             ipc_bytes: 1024 * 1024,
@@ -222,17 +188,13 @@ async fn actual_peer_reset_returns_original_failure_token_and_keeps_other_native
 -> Result<(), Failure> {
     let keys = KeyRing::from_seed([1; 32]);
     let target = EddsaPrivateKey::from_seed([2; 32]).public_key();
-    let mut backing = [Storage::new(), Storage::new()];
     let mut scope = Scope::new();
-    let mut slots = [Slot::new(), Slot::new(), Slot::new(), Slot::new()];
     let (ps, _ps_peer) = ipc().await?;
     let (tr, _tr_peer) = ipc().await?;
     let mut pool = Pool::new(Setup {
         services: [ps, tr],
         identity: Identity::from_keys(&keys),
         scope: &mut scope,
-        slots: &mut slots,
-        buffers: backing.iter_mut().map(Storage::buffers).collect(),
         policy: Policy::reference(NonZeroUsize::new(128).ok_or(Error::InvalidInput)?),
         ipc: Capacity {
             ipc_bytes: 1024 * 1024,
@@ -478,6 +440,122 @@ async fn join_public_clock(
     }
     Ok(())
 }
+
+struct ScanCapture<'a> {
+    ports: &'a mut gnunet_tcp_communicator_runtime::process_ports::ProcessPorts,
+    scans: Vec<ReplayTask>,
+}
+impl ReplayHistory for ScanCapture<'_> {
+    fn local_floor(&mut self, task: &ReplayTask) -> Result<Option<u64>, Error> {
+        let floor = self.ports.local_floor(task)?;
+        self.scans.push(task.clone());
+        Ok(floor)
+    }
+    fn poll_store(
+        &mut self,
+        cx: &mut Context<'_>,
+        task: &ReplayTask,
+        value: u64,
+    ) -> Poll<Result<(), Error>> {
+        self.ports.poll_store(cx, task, value)
+    }
+    fn store_admitted(&mut self, task: &ReplayTask, value: u64) {
+        self.ports.store_admitted(task, value);
+    }
+    fn retire_history(&mut self, task: &ReplayTask) -> Result<(), Error> {
+        self.ports.retire_history(task)
+    }
+    fn poll_history(&mut self, cx: &mut Context<'_>) -> Poll<Result<HistoryProgress, Error>> {
+        self.ports.poll_history(cx)
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn replay_retirement_keeps_original_busy_write_and_scan_only_tasks_distinct()
+-> Result<(), Failure> {
+    use gnunet_tcp_communicator_core::session::{Buffers, Session};
+    use gnunet_tcp_communicator_host::Communicator;
+    use gnunet_tcp_communicator_runtime::clock::ClockPort;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let scratch = Scratch::new()?;
+        let path = scratch.0.join("frontier");
+        let keys = KeyRing::from_seed([7; 32]);
+        let clock = ClockPort::new(std::sync::Arc::new(SystemClock), path.clone())?;
+        let mut ports = paired(clock, &path, keys.public()).await?;
+        let _epoch = ports.begin_epoch(keys.public())?;
+        let time = ports.read()?;
+        let mut scopes = [1_u8, 2, 3].map(|_| Scope::new());
+        let (ps, _ps_server) = ipc().await?;
+        let (tr, _tr_server) = ipc().await?;
+        let mut host = Communicator::new(
+            [ps, tr],
+            Capacity { ipc_bytes: 65535, ipc_frames: 8, callbacks: 1 },
+            ManagerCapacity { sessions: scopes.len(), pending_sends: 1, commands: 1 },
+        )?;
+        let mut rng = Random(5);
+        let mut policy = Policy::reference(NonZeroUsize::new(256).ok_or(Error::InvalidInput)?);
+        policy.max_backpressure = 1;
+        let mut remotes = Vec::new();
+        for (seed, scope) in (1_u8..=3).zip(&mut scopes) {
+            let remote_keys = KeyRing::from_seed([seed; 32]);
+            let mut remote_scope = Scope::new();
+            let mut remote = Session::new(
+                &mut remote_scope, Identity::from_keys(&remote_keys), Some(keys.public()),
+                Buffers::allocate(NonZeroUsize::MIN)?, policy, time, &mut rng,
+            )?;
+            let ticket = remote.write_ready(time, &mut rng)?.ok_or(Error::NotReady)?;
+            let (socket, mut wire) = ipc().await?;
+            wire.write_all(remote.write_bytes(ticket)?).await?;
+            remotes.push(wire);
+            let inbound = Session::new(
+                scope, Identity::from_keys(&keys), None,
+                Buffers::allocate(NonZeroUsize::MIN)?, policy, time, &mut rng,
+            )?;
+            let _id = host.admit(Box::new(inbound), socket, b"tcp-127.0.0.1:1", 1)
+                .map_err(|rejected| rejected.reason)?;
+        }
+        let mut capture = ScanCapture { ports: &mut ports, scans: Vec::new() };
+        while capture.scans.len() < remotes.len() {
+            let _progress = host.step(time, &mut capture, &mut rng).await?;
+        }
+        let [writing, scan_only, next]: [ReplayTask; 3] =
+            capture.scans.try_into().map_err(|_| Error::Conflict)?;
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(ports.poll_store(&mut cx, &writing, writing.stamp()).is_pending());
+        ports.retire_history(&writing)?;
+        ports.retire_history(&scan_only)?;
+        assert!(matches!(ports.retire_history(&next), Err(Error::WouldBlock)));
+        assert!(matches!(
+            ports.poll_history(&mut cx),
+            Poll::Ready(Ok(HistoryProgress::Retired { task, uncertain: false })) if task == scan_only
+        ));
+        assert!(matches!(
+            poll_fn(|cx| ports.poll_history(cx)).await?, HistoryProgress::Activity
+        ));
+        assert!(matches!(
+            ports.poll_history(&mut cx),
+            Poll::Ready(Ok(HistoryProgress::Retired { task, uncertain: false })) if task == writing
+        ));
+        assert_eq!(ports.local_floor(&writing)?, Some(writing.stamp()));
+
+        // The next real write can obtain and keep its own frontier permit.
+        assert!(ports.poll_store(&mut cx, &next, next.stamp()).is_pending());
+        assert!(matches!(
+            poll_fn(|cx| ports.poll_history(cx)).await?, HistoryProgress::Activity
+        ));
+        assert!(matches!(ports.poll_store(&mut cx, &next, next.stamp()), Poll::Ready(Ok(()))));
+        ports.retire_history(&next)?;
+        assert!(matches!(
+            ports.poll_history(&mut cx),
+            Poll::Ready(Ok(HistoryProgress::Retired { task, uncertain: false })) if task == next
+        ));
+        join_public_clock(&mut ports).await
+    })
+    .await?
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn actual_clock_refusal_retires_original_socket_before_typed_clean_proof_without_fresh_time()
 -> Result<(), Failure> {
@@ -491,17 +569,13 @@ async fn actual_clock_refusal_retires_original_socket_before_typed_clean_proof_w
     let clock = ClockPort::new(std::sync::Arc::new(canonical.clone()), path.clone())?;
     let keys = KeyRing::from_seed([1; 32]);
     let target = EddsaPrivateKey::from_seed([2; 32]).public_key();
-    let mut backing = [Storage::new()];
     let mut scope = Scope::new();
-    let mut slots = [Slot::new(), Slot::new()];
     let (ps, mut ps_peer) = ipc().await?;
     let (tr, mut tr_peer) = ipc().await?;
     let mut pool = Pool::new(Setup {
         services: [ps, tr],
         identity: Identity::from_keys(&keys),
         scope: &mut scope,
-        slots: &mut slots,
-        buffers: backing.iter_mut().map(Storage::buffers).collect(),
         policy: Policy::reference(NonZeroUsize::new(128).ok_or(Error::InvalidInput)?),
         ipc: Capacity {
             ipc_bytes: 1024 * 1024,

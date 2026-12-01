@@ -564,7 +564,7 @@ fn verify_stage(stage: Stage, recorder: &mut Recorder) -> CheckResult<()> {
         recorder.check("features", crate::checks::check_features)?;
         recorder.check("lint-policy", crate::checks::check_lints)?;
         recorder.check("external-status", || {
-            crate::external_contracts::check_external_release(false)
+            crate::external_contracts::check_external_release([])
         })?;
     }
     #[cfg(unix)]
@@ -594,7 +594,7 @@ fn verify_stage(stage: Stage, recorder: &mut Recorder) -> CheckResult<()> {
         let output = PathBuf::from(format!("target/{folder}/{nanos}-{}", std::process::id()));
         if let Some(receipt) = reference_build {
             recorder.check("external-status", || {
-                crate::external_contracts::check_external_release(false)
+                crate::external_contracts::check_external_release([])
             })?;
             recorder.command("python3", &daemon_reference_args(&receipt, &output))?;
         } else {

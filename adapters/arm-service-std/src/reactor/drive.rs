@@ -7,12 +7,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
     pub(super) fn settle(&mut self, cx: &mut Context<'_>) -> Result<bool, Error> {
         let resource_client = self.owner.resource_closures().next();
         if let Some(client) = resource_client {
-            let index = self
-                .state
-                .sessions
-                .iter()
-                .position(|s| s.id == client)
-                .ok_or(Error::Mapping)?;
+            let index = self.state.sessions.position(client).ok_or(Error::Mapping)?;
             self.close(index, true)?;
             return Ok(true);
         }
@@ -85,17 +80,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
             return Ok(true);
         }
         if let Some(ticket) = self.owner.take_runtime_shutdown() {
-            drop(self.state.control.take());
-            while let Some(session) = self.state.sessions.first() {
-                let persisted = self.owner.client_persisted(session.id)?;
-                let session = self.state.sessions.remove(0);
-                if persisted {
-                    self.state.persisted.push(session.io.into_connection());
-                } else {
-                    drop(session);
-                    self.state.counters.closed = self.state.counters.closed.saturating_add(1);
-                }
-            }
+            self.close_runtime_streams()?;
             self.state.timer = None;
             self.owner.runtime_shutdown_applied(ticket)?;
             return Ok(true);
@@ -103,10 +88,8 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
         Ok(false)
     }
     pub(super) fn ordinary_ready(&self) -> Result<bool, Error> {
-        for session in &self.state.sessions {
-            if session.io.ordinary_ready().map_err(Error::Io)? {
-                return Ok(true);
-            }
+        if self.state.sessions.ordinary_ready().map_err(Error::Io)? {
+            return Ok(true);
         }
         if matches!(self.owner.phase(), Phase::Serving | Phase::Draining) {
             if self.owner.phase() == Phase::Serving && self.managed.ordinary_ready()? {
@@ -115,7 +98,7 @@ impl<'view, 'scope, 'spec, 'slots, 'bytes, C: Clock>
             if self.state.control_accept.ready()
                 && let Some(control) = self.state.control.as_ref()
             {
-                for listener in control.listeners() {
+                for listener in control.iter() {
                     if listener.level_readiness().map_err(Error::Io)?.is_some() {
                         return Ok(true);
                     }

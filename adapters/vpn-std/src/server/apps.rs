@@ -1,5 +1,35 @@
 //! Canonical admission and per-original-MQ frame/output/debt ownership.
 use super::*;
+
+impl<'id> App<'id> {
+    fn retire_request(
+        &mut self,
+        core: &mut Engine<'id, '_, '_>,
+        request: Request<'id>,
+    ) -> Result<Event<'id>, Fault> {
+        if core.request_client(request)? != self.client {
+            return Err(Fault::StaleGeneration);
+        }
+        let replies = self.replies.as_mut().ok_or(Fault::Conflict)?;
+        let remaining = NonZeroUsize::new(replies.count.get() - 1);
+        if remaining.is_none() && !matches!(replies.next, Reply::Unprepared) {
+            return Err(Fault::Conflict);
+        }
+        let info = core.request_info(request)?;
+        core.retire_request(request)?;
+        if let Some(count) = remaining {
+            replies.count = count;
+        } else {
+            self.replies = None;
+        }
+        Ok(Event::Retired {
+            client: self.client,
+            request,
+            info,
+        })
+    }
+}
+
 impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
     /// Admit an actual canonical Unix/TCP accepted stream. ACL and real Unix
     /// credentials precede pure attach_client. Any rejection closes that source.
@@ -25,12 +55,9 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
             drop(connection);
             return Err(Fault::Closed.into());
         }
-        let index = self
-            .apps
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::Capacity)?;
-        let mut io = Framed::new(connection, self.framing())?;
+        let framing = self.framing();
+        let entry = self.apps.reserve_entry()?;
+        let mut io = Framed::new(connection, framing)?;
         let client = match self.core.attach_client() {
             Ok(c) => c,
             Err(e) => {
@@ -38,15 +65,12 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
                 return Err(e.into());
             }
         };
-        self.apps[index] = Some(App {
+        entry.insert(App {
             client,
             io,
-            requests: 0,
             blocked: false,
-            held: None,
-            queued: None,
+            replies: None,
             read_hard: None,
-            send_hard: None,
             cursor: 0,
         });
         self.report.accepted = self.report.accepted.saturating_add(1);
@@ -55,119 +79,101 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
     }
     fn retire(
         &mut self,
-        client: Client<'id>,
+        slot: PackedSlot,
         request: Request<'id>,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Error> {
-        if self.core.request_client(request)? != client {
-            return Err(Fault::StaleGeneration.into());
-        }
-        let info = self.core.request_info(request)?;
-        self.core.retire_request(request)?;
-        if let Some(app) = self
+        let event = self
             .apps
-            .iter_mut()
-            .flatten()
-            .find(|app| app.client == client)
-        {
-            app.requests = app.requests.checked_sub(1).ok_or(Fault::Conflict)?;
-            if app.requests == 0 {
-                app.send_hard = None;
-            }
-        }
-        self.report.retired_requests = self.report.retired_requests.saturating_add(1);
-        observe(Event::Retired {
-            client,
-            request,
-            info,
-        });
+            .get_mut(slot)
+            .ok_or(Fault::StaleGeneration)?
+            .retire_request(&mut self.core, request)?;
+        Self::note_retirement(&mut self.report, event, observe);
         Ok(())
     }
+    fn note_retirement(
+        report: &mut Report,
+        event: Event<'id>,
+        observe: &mut impl FnMut(Event<'id>),
+    ) {
+        report.retired_requests = report.retired_requests.saturating_add(1);
+        observe(event);
+    }
+
     pub(super) fn stop(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         cause: CloseCause,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Error> {
-        let mut app = self.apps[index].take().ok_or(Fault::StaleGeneration)?;
+        let mut app = self
+            .apps
+            .remove_retaining_initial_capacity(slot)
+            .ok_or(Fault::StaleGeneration)?;
         // Real close before core.client_lost and before original metadata release.
         app.io.retire();
-        app.held = None;
-        app.queued = None;
+        let client = app.client;
+        drop(app);
+        self.apps.reclaim_sparse_capacity();
         self.accept.client_closed();
         self.report.closed = self.report.closed.saturating_add(1);
-        let loss = self.core.client_lost(app.client, cause.fault());
-        let mut failure = match loss {
-            Ok(_) => None,
-            Err(e) => {
-                observe(Event::CleanupFailed(e));
-                Some(e.into())
+        let mut loss = match self.core.client_lost(client, cause.fault()) {
+            Ok(loss) => loss,
+            Err(error) => {
+                observe(Event::CleanupFailed(error));
+                observe(Event::Closed {
+                    client,
+                    cause,
+                    loss: None,
+                });
+                return Err(error.into());
             }
         };
         observe(Event::Closed {
-            client: app.client,
+            client,
             cause,
-            loss: loss.ok(),
+            loss: Some(loss.report()),
         });
-        loop {
-            let next = self
-                .core
-                .requests()
-                .find(|request| self.core.request_client(*request) == Ok(app.client));
-            let Some(request) = next else {
-                break;
-            };
-            if let Err(error) = self.retire(app.client, request, observe) {
-                if failure.is_none() {
-                    failure = Some(error);
-                }
-                break;
-            }
+        while let Some((request, info)) = loss.retire_next()? {
+            Self::note_retirement(
+                &mut self.report,
+                Event::Retired {
+                    client,
+                    request,
+                    info,
+                },
+                observe,
+            );
         }
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        Ok(())
     }
     pub(super) fn hard_limits(
         &mut self,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
         let now = Instant::now();
-        for i in 0..self.apps.len() {
-            let Some(app) = &self.apps[i] else {
-                continue;
-            };
-            let expired = app.read_hard.is_some_and(|at| now >= at)
-                || app.send_hard.is_some_and(|at| now >= at)
-                || app.held.as_ref().is_some_and(|h| now >= h.output.hard)
-                || app.queued.is_some_and(|q| now >= q.hard);
-            let drained = self.shutdown.is_some()
-                && app.requests == 0
-                && app.held.is_none()
-                && app.queued.is_none();
-            if expired || drained {
-                self.stop(
-                    i,
-                    if expired {
-                        CloseCause::Deadline
-                    } else {
-                        CloseCause::Shutdown
-                    },
-                    observe,
-                )?;
-                return Ok(true);
+        let due = self.apps.ordered_from(0).find_map(|(slot, app)| {
+            if app.deadline().is_some_and(|until| now >= until) {
+                Some((slot, CloseCause::Deadline))
+            } else if self.shutdown.is_some() && app.replies.is_none() {
+                Some((slot, CloseCause::Shutdown))
+            } else {
+                None
             }
+        });
+        if let Some((slot, cause)) = due {
+            self.stop(slot, cause, observe)?;
+            return Ok(true);
         }
         Ok(false)
     }
     fn input(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         now: AbsoluteTime,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        let app = self.apps[index].as_ref().ok_or(Fault::StaleGeneration)?;
+        let app = self.apps.get(slot).ok_or(Fault::StaleGeneration)?;
         let Some(bytes) = app.io.frame() else {
             return Ok(false);
         };
@@ -177,7 +183,7 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
             && kind != mt::VPN_CLIENT_REDIRECT_TO_IP
             && kind != mt::VPN_CLIENT_REDIRECT_TO_SERVICE
         {
-            let app = self.apps[index].as_mut().ok_or(Fault::StaleGeneration)?;
+            let app = self.apps.get_mut(slot).ok_or(Fault::StaleGeneration)?;
             if !app.io.release_frame() {
                 return Err(Fault::Conflict.into());
             }
@@ -187,22 +193,35 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
         let request = match WireRequest::decode_with_profile(bytes, self.core.ipc_af()) {
             Ok(r) => r,
             Err(e) => {
-                self.stop(index, CloseCause::Fault(e.into()), observe)?;
+                self.stop(slot, CloseCause::Fault(e.into()), observe)?;
                 return Ok(true);
             }
         };
-        if app.requests >= self.limits.requests_per_client {
-            return self.backpressure(index, observe);
-        }
+        let (count, until) = match &app.replies {
+            Some(replies) if replies.count.get() >= self.limits.requests_per_client => {
+                return self.backpressure(slot, observe);
+            }
+            Some(replies) => (
+                replies.count.checked_add(1).ok_or(Fault::Overflow)?,
+                replies.until,
+            ),
+            None => (NonZeroUsize::MIN, Self::hard(self.limits.send_timeout)?),
+        };
         // Core guarantees every Capacity/validation/overflow refusal is before
         // business mutation. Retain this complete original RX while TX drains.
-        let send_hard = Self::hard(self.limits.send_timeout)?;
         match self.core.redirect(client, request, now) {
             Ok(request) => {
                 let info = self.core.request_info(request)?;
-                let app = self.apps[index].as_mut().ok_or(Fault::StaleGeneration)?;
-                app.requests = app.requests.checked_add(1).ok_or(Fault::Overflow)?;
-                app.send_hard.get_or_insert(send_hard);
+                let app = self.apps.get_mut(slot).ok_or(Fault::StaleGeneration)?;
+                if let Some(replies) = &mut app.replies {
+                    replies.count = count;
+                } else {
+                    app.replies = Some(Replies {
+                        count,
+                        until,
+                        next: Reply::Unprepared,
+                    });
+                }
                 if !app.io.release_frame() {
                     return Err(Fault::Conflict.into());
                 }
@@ -216,19 +235,19 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
                 });
                 Ok(true)
             }
-            Err(Fault::Capacity | Fault::WouldBlock) => self.backpressure(index, observe),
+            Err(Fault::Capacity | Fault::WouldBlock) => self.backpressure(slot, observe),
             Err(e) => {
-                self.stop(index, CloseCause::Fault(e.into()), observe)?;
+                self.stop(slot, CloseCause::Fault(e.into()), observe)?;
                 Ok(true)
             }
         }
     }
     fn backpressure(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        let app = self.apps[index].as_mut().ok_or(Fault::StaleGeneration)?;
+        let app = self.apps.get_mut(slot).ok_or(Fault::StaleGeneration)?;
         if app.blocked {
             return Ok(false);
         }
@@ -238,69 +257,58 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
     }
     fn output(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        let app = self.apps[index].as_ref().ok_or(Fault::StaleGeneration)?;
+        let app = self.apps.get_mut(slot).ok_or(Fault::StaleGeneration)?;
         let client = app.client;
-        if app.queued.is_some() || app.requests == 0 {
+        let Some(replies) = &mut app.replies else {
             return Ok(false);
-        }
-        if app.held.is_none() {
-            let hard = app.send_hard.ok_or(Fault::Conflict)?;
-            let Some(prepared) = self.core.prepare_client(client)? else {
-                return Ok(false);
-            };
-            let effect = prepared.effect;
-            let request = effect.request().ok_or(Fault::Conflict)?;
-            let frame = match OwnedFrame::copy_from(prepared.bytes) {
-                Ok(frame) => frame,
-                Err(e) => {
-                    self.core.reject_prepared(effect)?;
-                    return Err(e.into());
+        };
+        let held = match std::mem::take(&mut replies.next) {
+            Reply::Unprepared => {
+                let Some(prepared) = self.core.prepare_client(client)? else {
+                    return Ok(false);
+                };
+                let effect = prepared.effect;
+                let request = effect.request().ok_or(Fault::Conflict)?;
+                let frame = match OwnedFrame::copy_from(prepared.bytes) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        self.core.reject_prepared(effect)?;
+                        return Err(e.into());
+                    }
+                };
+                Held {
+                    frame,
+                    output: Output { effect, request },
                 }
-            };
-            self.apps[index]
-                .as_mut()
-                .ok_or(Fault::StaleGeneration)?
-                .held = Some(Held {
-                frame,
-                output: Output {
-                    effect,
-                    request,
-                    hard,
-                },
-            });
-        }
-        let held = self.apps[index]
-            .as_mut()
-            .ok_or(Fault::StaleGeneration)?
-            .held
-            .take()
-            .ok_or(Fault::Conflict)?;
+            }
+            Reply::Held(held) => held,
+            Reply::Queued(output) => {
+                replies.next = Reply::Queued(output);
+                return Ok(false);
+            }
+        };
         match self.core.can_queue(held.output.effect) {
             Ok(()) => {}
             Err(Fault::Closed) => {
                 self.core.reject_prepared(held.output.effect)?;
-                self.retire(client, held.output.request, observe)?;
+                self.retire(slot, held.output.request, observe)?;
                 return Ok(true);
             }
             Err(e) => {
-                self.apps[index]
-                    .as_mut()
-                    .ok_or(Fault::StaleGeneration)?
-                    .held = Some(held);
+                replies.next = Reply::Held(held);
                 return Err(e.into());
             }
         }
         let output = held.output;
-        let app = self.apps[index].as_mut().ok_or(Fault::StaleGeneration)?;
         match app
             .io
             .enqueue_owned(held.frame, output.effect, Class::Ordinary)
         {
             Ok(()) => {
-                app.queued = Some(output);
+                replies.next = Reply::Queued(output);
                 self.report.queued = self.report.queued.saturating_add(1);
                 observe(Event::Queued {
                     client,
@@ -312,7 +320,7 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
             }
             Err(rejected) => {
                 let error = rejected.reason;
-                app.held = Some(Held {
+                replies.next = Reply::Held(Held {
                     frame: rejected.value.0,
                     output,
                 });
@@ -327,20 +335,25 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
     fn write(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        let app = self.apps[index].as_mut().ok_or(Fault::StaleGeneration)?;
+        let app = self.apps.get_mut(slot).ok_or(Fault::StaleGeneration)?;
+        let Some(replies) = &mut app.replies else {
+            return Poll::Pending;
+        };
+        let Reply::Queued(output) = replies.next else {
+            return Poll::Pending;
+        };
         let client = app.client;
         let progress = match app.io.poll_write(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(e)) => {
-                self.stop(index, CloseCause::Fault(e.into()), observe)?;
+                self.stop(slot, CloseCause::Fault(e.into()), observe)?;
                 return Poll::Ready(Ok(Progress::Activity));
             }
             Poll::Ready(Ok(progress)) => progress,
         };
-        let output = app.queued.ok_or(Fault::Conflict)?;
         if progress.origin != output.effect {
             return Poll::Ready(Err(Fault::StaleGeneration.into()));
         }
@@ -360,110 +373,96 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
         self.core.exposed(output.effect)?;
         if progress.complete {
             self.core.written(output.effect)?;
-            self.apps[index]
-                .as_mut()
-                .ok_or(Fault::StaleGeneration)?
-                .queued = None;
-            self.retire(client, output.request, observe)?;
+            replies.next = Reply::Unprepared;
+            self.retire(slot, output.request, observe)?;
         }
         Poll::Ready(Ok(Progress::Activity))
     }
     fn retired(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<bool, Error> {
-        let client = self.apps[index]
-            .as_ref()
-            .ok_or(Fault::StaleGeneration)?
-            .client;
-        let next = self.core.requests().find(|request| {
-            self.core.request_client(*request) == Ok(client)
-                && self.core.request_info(*request).is_ok_and(|info| {
-                    matches!(
-                        info.outcome,
-                        Outcome::Written
-                            | Outcome::Unsent
-                            | Outcome::Canceled
-                            | Outcome::Lost { .. }
-                    )
-                })
-        });
-        if let Some(request) = next {
-            self.retire(client, request, observe)?;
+        let app = self.apps.get(slot).ok_or(Fault::StaleGeneration)?;
+        if app.replies.is_none() {
+            return Ok(false);
+        }
+        if let Some(request) = self.core.settled_request(app.client)? {
+            self.retire(slot, request, observe)?;
             Ok(true)
         } else {
             Ok(false)
         }
     }
-    fn app(
+    fn read(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        slot: PackedSlot,
         now: AbsoluteTime,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
+        if self.shutdown.is_some() {
+            return Poll::Pending;
+        }
+        let app = self.apps.get_mut(slot).ok_or(Fault::StaleGeneration)?;
+        if app.io.frame().is_some() {
+            return if self.input(slot, now, observe)? {
+                Poll::Ready(Ok(Progress::Activity))
+            } else {
+                Poll::Pending
+            };
+        }
+        match app.io.poll_read(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(ReadStep::Eof)) => {
+                self.stop(slot, CloseCause::Eof, observe)?;
+                Poll::Ready(Ok(Progress::Activity))
+            }
+            Poll::Ready(Err(e)) => {
+                self.stop(slot, CloseCause::Fault(e.into()), observe)?;
+                Poll::Ready(Ok(Progress::Activity))
+            }
+            Poll::Ready(Ok(ReadStep::Progress { .. })) => {
+                if app.read_hard.is_none() {
+                    app.read_hard = Some(Self::hard(self.limits.input_timeout)?);
+                }
+                Poll::Ready(Ok(Progress::Activity))
+            }
+        }
+    }
+    fn app(
+        &mut self,
+        cx: &mut Context<'_>,
+        slot: PackedSlot,
+        now: AbsoluteTime,
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Poll<Result<Progress, Error>> {
+        const READ: usize = 2;
+        let app = self.apps.get(slot).ok_or(Fault::StaleGeneration)?;
+        if app.replies.is_none() {
+            let result = self.read(cx, slot, now, observe);
+            if result.is_ready()
+                && let Some(app) = self.apps.get_mut(slot)
+            {
+                app.cursor = READ + 1;
+            }
+            return result;
+        }
+        let cursor = app.cursor;
         for n in 0..4 {
-            let class = (self.apps[index]
-                .as_ref()
-                .ok_or(Fault::StaleGeneration)?
-                .cursor
-                + n)
-                % 4;
+            let class = (cursor + n) % 4;
             let result = match class {
-                0 => self.write(cx, index, observe),
+                0 => self.write(cx, slot, observe),
                 1 => {
-                    if self.output(index, observe)? {
+                    if self.output(slot, observe)? {
                         Poll::Ready(Ok(Progress::Activity))
                     } else {
                         Poll::Pending
                     }
                 }
-                2 => {
-                    if self.shutdown.is_some() {
-                        Poll::Pending
-                    } else if self.apps[index]
-                        .as_ref()
-                        .ok_or(Fault::StaleGeneration)?
-                        .io
-                        .frame()
-                        .is_some()
-                    {
-                        if self.input(index, now, observe)? {
-                            Poll::Ready(Ok(Progress::Activity))
-                        } else {
-                            Poll::Pending
-                        }
-                    } else {
-                        match self.apps[index]
-                            .as_mut()
-                            .ok_or(Fault::StaleGeneration)?
-                            .io
-                            .poll_read(cx)
-                        {
-                            Poll::Pending => Poll::Pending,
-                            Poll::Ready(Ok(ReadStep::Eof)) => {
-                                self.stop(index, CloseCause::Eof, observe)?;
-                                Poll::Ready(Ok(Progress::Activity))
-                            }
-                            Poll::Ready(Err(e)) => {
-                                self.stop(index, CloseCause::Fault(e.into()), observe)?;
-                                Poll::Ready(Ok(Progress::Activity))
-                            }
-                            Poll::Ready(Ok(ReadStep::Progress { .. })) => {
-                                let hard = Self::hard(self.limits.input_timeout)?;
-                                self.apps[index]
-                                    .as_mut()
-                                    .ok_or(Fault::StaleGeneration)?
-                                    .read_hard
-                                    .get_or_insert(hard);
-                                Poll::Ready(Ok(Progress::Activity))
-                            }
-                        }
-                    }
-                }
+                READ => self.read(cx, slot, now, observe),
                 _ => {
-                    if self.retired(index, observe)? {
+                    if self.retired(slot, observe)? {
                         Poll::Ready(Ok(Progress::Activity))
                     } else {
                         Poll::Pending
@@ -471,7 +470,7 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
                 }
             };
             if result.is_ready() {
-                if let Some(app) = &mut self.apps[index] {
+                if let Some(app) = self.apps.get_mut(slot) {
                     app.cursor = (class + 1) % 4;
                 }
                 return result;
@@ -485,14 +484,12 @@ impl<'id, 'store, 'bytes> Server<'id, 'store, 'bytes> {
         now: AbsoluteTime,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        for n in 0..self.apps.len() {
-            let i = (self.app_cursor + n) % self.apps.len();
-            if self.apps[i].is_some() {
-                let result = self.app(cx, i, now, observe);
-                if result.is_ready() {
-                    self.app_cursor = (i + 1) % self.apps.len();
-                    return result;
-                }
+        let mut round = self.apps.round_from(self.app_cursor);
+        while let Some(slot) = round.next(&self.apps) {
+            let result = self.app(cx, slot, now, observe);
+            if result.is_ready() {
+                self.app_cursor = slot.after();
+                return result;
             }
         }
         Poll::Pending

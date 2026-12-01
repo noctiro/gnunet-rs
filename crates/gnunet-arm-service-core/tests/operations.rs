@@ -362,6 +362,47 @@ fn per_client_output_order_pinned_lease_and_stale_ticket() {
         assert_eq!(frames(o).len(), 1);
     });
 }
+
+#[cfg(feature = "alloc")]
+#[test]
+fn owned_list_handoff_moves_the_original_buffer() {
+    let mut scope = OwnerScope::new();
+    let mut services = [ServiceSlot::new(), ServiceSlot::new()];
+    let mut clients = [ClientSlot::new()];
+    let mut frames = [FrameSlot::owned(16), FrameSlot::owned(512)];
+    let mut owner = Owner::new(
+        &mut scope,
+        &SPECS,
+        &mut services,
+        &mut clients,
+        &mut [],
+        &mut frames,
+        ArmAbi::U64Align8,
+    )
+    .expect("configured owner");
+    assert_eq!(owner.startup_next(), Ok(false));
+    let client = owner.connect().expect("client");
+    owner
+        .list(client, WireId(1), &mut empty_rows())
+        .expect("queued LIST");
+    owner.test(client).expect("smaller free slot");
+    let list = owner.frame().expect("early LIST");
+    let pointer = list.bytes.as_ptr();
+    let ticket = list.ticket;
+    assert!(owner.frame().is_none());
+    let bytes = owner.take_frame(ticket).expect("original owned LIST");
+    assert_eq!(bytes.as_ptr(), pointer);
+    assert_eq!(bytes.len(), owner.maximum_list_bytes());
+    assert_eq!(
+        wire::List::decode(ArmAbi::U64Align8, &bytes)
+            .expect("official LIST")
+            .id(),
+        Ok(WireId(1))
+    );
+    assert_eq!(owner.take_frame(ticket), Err(Error::Stale));
+    let test = owner.frame().expect("queued TEST").ticket;
+    assert_eq!(owner.take_frame(test), Ok(vec![0, 4, 0, 15]));
+}
 #[test]
 fn shutdown_during_pending_spawn_really_requests_term_after_actual_admission() {
     fixture(4, 128, |o| {

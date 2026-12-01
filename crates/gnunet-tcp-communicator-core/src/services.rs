@@ -3,9 +3,20 @@
 use crate::session::{ADDRESS_VALIDITY_US, ReplayKind, Role};
 use gnunet_crypto::EddsaPublicKey;
 use gnunet_types::Error;
-use gnunet_wire::official::message_type as mt;
+use gnunet_wire::official::{
+    communicator::{INCOMING_PREFIX, IncomingHeader},
+    message_type as mt,
+};
 /// Source PEERSTORE subsystem, without its terminating NUL.
 pub const SUBSYSTEM: &[u8] = b"transport_tcp_communicator";
+const REPLAY_STORE_PREFIX: usize = 60;
+const QUEUE_SETUP_PREFIX: usize = 64;
+const ADDRESS_ADD_PREFIX: usize = 20;
+/// Largest PEERSTORE replay request: STORE with the acknowledgement key.
+pub const MAX_REPLAY_FRAME_BYTES: usize =
+    REPLAY_STORE_PREFIX + SUBSYSTEM.len() + 1 + ReplayKind::Acknowledgement.key().len() + 1 + 8;
+/// Longest address that fits a QUEUE_SETUP with its C string terminator.
+pub const MAX_QUEUE_ADDRESS_BYTES: usize = u16::MAX as usize - QUEUE_SETUP_PREFIX - 1;
 fn frame(input: &[u8]) -> Result<u16, Error> {
     if input.len() < 4 {
         return Err(Error::Truncated);
@@ -70,6 +81,13 @@ fn str_size(input: &[u8]) -> Result<usize, Error> {
         .filter(|n| *n <= u16::MAX as usize)
         .ok_or(Error::Overflow)
 }
+
+fn address_frame_size(prefix: usize, address: &[u8]) -> Result<usize, Error> {
+    prefix
+        .checked_add(str_size(address)?)
+        .filter(|n| *n <= u16::MAX as usize)
+        .ok_or(Error::Overflow)
+}
 /// Encode actual PEERSTORE iterator START with peer_set=YES and exact key.
 pub fn replay_start(
     rid: u32,
@@ -113,7 +131,7 @@ pub fn replay_store(
 ) -> Result<usize, Error> {
     let ss = SUBSYSTEM.len() + 1;
     let ks = kind.key().len() + 1;
-    let n = 60 + ss + ks + 8;
+    let n = REPLAY_STORE_PREFIX + ss + ks + value.len();
     let b = prepare(out, n, mt::PEERSTORE_STORE.value())?;
     b[4..36].copy_from_slice(peer.as_bytes());
     b[36..44].copy_from_slice(&u64::MAX.to_be_bytes());
@@ -122,8 +140,8 @@ pub fn replay_store(
     b[52..54].copy_from_slice(&(ks as u16).to_be_bytes());
     b[54..56].copy_from_slice(&8u16.to_be_bytes());
     b[56..58].copy_from_slice(&(ss as u16).to_be_bytes());
-    b[60..60 + ss - 1].copy_from_slice(SUBSYSTEM);
-    b[60 + ss..60 + ss + ks - 1].copy_from_slice(kind.key());
+    b[REPLAY_STORE_PREFIX..REPLAY_STORE_PREFIX + ss - 1].copy_from_slice(SUBSYSTEM);
+    b[REPLAY_STORE_PREFIX + ss..REPLAY_STORE_PREFIX + ss + ks - 1].copy_from_slice(kind.key());
     b[n - 8..].copy_from_slice(&value);
     Ok(n)
 }
@@ -219,15 +237,19 @@ impl<'a> Queue<'a> {
             address,
         }
     }
+    /// Size of the original queue announcement, including its terminated address.
+    pub fn setup_len(&self) -> Result<usize, Error> {
+        address_frame_size(QUEUE_SETUP_PREFIX, self.address)
+    }
     /// Advertise the caller's actual finite send capacity, MTU65535 and role.
     pub fn setup(&self, capacity: u64, out: &mut [u8]) -> Result<usize, Error> {
         if capacity == 0 || capacity == u64::MAX {
             return Err(Error::InvalidInput);
         }
-        let n = 64 + str_size(self.address)?;
+        let n = self.setup_len()?;
         let b = prepare(out, n, mt::TRANSPORT_QUEUE_SETUP.value())?;
         self.attributes(b, capacity);
-        b[64..n - 1].copy_from_slice(self.address);
+        b[QUEUE_SETUP_PREFIX..n - 1].copy_from_slice(self.address);
         Ok(n)
     }
     /// Return finite additive capacity on this exact queue after a local send
@@ -263,23 +285,44 @@ impl<'a> Queue<'a> {
         Ok(40)
     }
 }
-/// Encode source receive with callback, opaque original native-endian fcID,4h.
-/// Fixed C leaves neighbour_sender zero. This profile retains that actual field.
+/// Encode the original receive continuation and a header covering `message`.
+/// The neighbour sender field stays zero, as in the TCP communicator wire profile.
+///
+/// # Errors
+/// Rejects invalid inner framing or an envelope too large for the wire header.
+pub fn incoming_prefix(
+    peer: EddsaPublicKey,
+    flow_id: [u8; 8],
+    message: &[u8],
+) -> Result<[u8; INCOMING_PREFIX], Error> {
+    frame(message)?;
+    IncomingHeader {
+        flow_control: true,
+        flow_id,
+        validity: ADDRESS_VALIDITY_US,
+        peer: *peer.as_bytes(),
+        neighbour: [0; 32],
+    }
+    .encode(message.len())
+    .map(|(prefix, _)| prefix)
+    .map_err(|error| {
+        if error == Error::TooLarge {
+            Error::Overflow
+        } else {
+            error
+        }
+    })
+}
+
+/// Encode a contiguous INCOMING_MSG with the original callback ID and message.
 pub fn incoming(
     peer: EddsaPublicKey,
     flow_id: [u8; 8],
     message: &[u8],
     out: &mut [u8],
 ) -> Result<usize, Error> {
-    frame(message)?;
-    let n = 88usize.checked_add(message.len()).ok_or(Error::Overflow)?;
-    let b = prepare(out, n, mt::TRANSPORT_INCOMING_MSG.value())?;
-    b[4..8].copy_from_slice(&1u32.to_be_bytes());
-    b[8..16].copy_from_slice(&flow_id);
-    b[16..24].copy_from_slice(&ADDRESS_VALIDITY_US.to_be_bytes());
-    b[24..56].copy_from_slice(peer.as_bytes());
-    b[88..].copy_from_slice(message);
-    Ok(n)
+    let prefix = incoming_prefix(peer, flow_id, message)?;
+    gnunet_wire::official::FrameParts::new(&prefix, message)?.encode(out)
 }
 /// Actual transport request/callback, with opaque wire IDs retained for replies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -382,6 +425,11 @@ pub fn sent_result(
     b[20..52].copy_from_slice(peer.as_bytes());
     Ok(52)
 }
+/// Size of the original address announcement, including its terminated address.
+pub fn address_add_len(address: &[u8]) -> Result<usize, Error> {
+    address_frame_size(ADDRESS_ADD_PREFIX, address)
+}
+
 /// Source add-address message. C currently leaves transmitted aid zero even though
 /// its local identifier increments; this precise discrepancy remains explicit.
 pub fn address_add(
@@ -390,11 +438,11 @@ pub fn address_add(
     lifetime: u64,
     out: &mut [u8],
 ) -> Result<usize, Error> {
-    let n = 20 + str_size(address)?;
+    let n = address_add_len(address)?;
     let b = prepare(out, n, mt::TRANSPORT_ADD_ADDRESS.value())?;
     b[8..16].copy_from_slice(&lifetime.to_be_bytes());
     b[16..20].copy_from_slice(&network.to_be_bytes());
-    b[20..n - 1].copy_from_slice(address);
+    b[ADDRESS_ADD_PREFIX..n - 1].copy_from_slice(address);
     Ok(n)
 }
 /// Encode one caller-owned official address id. This uses the same public

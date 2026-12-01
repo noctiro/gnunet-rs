@@ -150,10 +150,12 @@ fn late_parent(depth: usize, bad_child_mac: bool) -> Result<(), Error> {
         core.pending_decryption(address.0)?
             .any(|hash| hash == &message)
     );
-    assert!(matches!(
-        core.decrypt_message(address.0, &message, &mut SensitiveBuffer::<8192>::new()),
-        Err(Error::Protocol(Fault::NotReady))
-    ));
+    let mut scratch = SensitiveBuffer::<8192>::new();
+    assert_eq!(
+        core.advance_decryption(address.0, &mut scratch)?,
+        DecryptionStep::Deferred
+    );
+    assert!(!core.has_ready_decryption(address.0)?);
     // Relocate the actually admitted epoch owners through their generational
     // table, without changing signed messages, membership or confirmations.
     // Descendants now precede parents, so one forward sweep cannot suffice.
@@ -164,7 +166,7 @@ fn late_parent(depth: usize, bad_child_mac: bool) -> Result<(), Error> {
         epochs.push(row.epochs.remove(slot)?);
     }
     for epoch in epochs {
-        row.epochs.insert(epoch).map_err(|(error, _)| error)?;
+        row.epochs.prepare_admission(0)?.insert(epoch);
     }
     // Admit the original provider job only after the storage-layout fixture.
     // No already-issued capability is retargeted to a new slot generation.
@@ -176,6 +178,7 @@ fn late_parent(depth: usize, bad_child_mac: bool) -> Result<(), Error> {
     assert_eq!(binding.operation, original);
     let charged = core.charged_bytes();
     core.complete_shared_key(binding, root_key, 100)?;
+    assert!(!core.has_ready_decryption(address.0)?);
     // One unit per caller turn demonstrates persistent, fair graph/derivation
     // progress rather than a recursive transitive scan in one advance call.
     core.limits.work_per_turn = 1;
@@ -194,16 +197,19 @@ fn late_parent(depth: usize, bad_child_mac: bool) -> Result<(), Error> {
     let state = core.group_state(address.0, &epoch, &IDENTIFIER)?;
     if bad_child_mac {
         assert_eq!(state.0, KeyPhase::Missing);
-        assert!(matches!(
-            core.decrypt_message(address.0, &message, &mut SensitiveBuffer::<8192>::new()),
-            Err(Error::Protocol(Fault::NotReady))
-        ));
+        assert_eq!(
+            core.advance_decryption(address.0, &mut scratch)?,
+            DecryptionStep::Idle
+        );
     } else {
         assert_eq!(
             (state.0, state.2, state.3),
             (KeyPhase::Present, depth + 1, depth + 1)
         );
-        core.decrypt_message(address.0, &message, &mut SensitiveBuffer::<8192>::new())?;
+        assert_eq!(
+            core.advance_decryption(address.0, &mut scratch)?,
+            DecryptionStep::PlaintextReady
+        );
         drain(&mut core, address.0)?;
         assert!(
             !core
@@ -485,7 +491,7 @@ fn expired_group_slot_reopens_before_a_queued_proposal_without_releasing_its_ide
     let row = core.rooms.get(room.slot)?;
     assert!(row.epochs.get(epoch_slot)?.groups.get(old_slot).is_err());
     assert!(
-        row.nodes
+        row.history
             .get(row.find_node(&replacement).ok_or(Fault::NotReady)?)?
             .semantic_applied
     );
@@ -519,7 +525,7 @@ fn expired_group_slot_reopens_before_a_queued_proposal_without_releasing_its_ide
     )?;
     let row = core.rooms.get(room.slot)?;
     assert_eq!(
-        row.nodes
+        row.history
             .get(row.find_node(&replay).ok_or(Fault::NotReady)?)?
             .phase,
         MessagePhase::Rejected

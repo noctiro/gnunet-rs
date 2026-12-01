@@ -2,7 +2,10 @@
 use super::Client;
 use crate::{Cause, Command, Error, Step, Submission};
 use gnunet_client_host::channel::ConnectionStep;
-use gnunet_service_runtime::{clock::Deadline, framing::ReadStep};
+use gnunet_service_runtime::{
+    clock::Deadline,
+    framing::{ReadStep, ReceiveStorage},
+};
 use gnunet_types::Error as ProtocolError;
 use std::{
     future::{Future, poll_fn},
@@ -44,28 +47,26 @@ impl<'id> Client<'id> {
         let original = progress.origin;
         let index = original.operation.map(|op| self.index(op)).transpose()?;
         if let Some(index) = index {
-            let s = self.operations[index]
-                .as_mut()
-                .ok_or(ProtocolError::Stale)?;
+            let s = self.operations.get_mut(index).ok_or(ProtocolError::Stale)?;
             s.exposed |= progress.bytes > 0;
         }
         self.read_first = true;
         if !progress.complete {
             return Poll::Ready(Ok(Step::Activity(0, progress.bytes)));
         }
-        let position = self
+        if self
             .writes
-            .iter()
-            .position(|q| q.origin.write == original.write)
-            .ok_or(ProtocolError::Stale)?;
-        self.writes.remove(position).ok_or(ProtocolError::Stale)?;
+            .front()
+            .is_none_or(|q| q.write != original.write)
+        {
+            return Poll::Ready(Err(ProtocolError::Stale.into()));
+        }
+        let _ = self.writes.pop_front();
         if matches!(original.command, Command::Create | Command::Listen) {
             self.initialized = true;
         }
         if let Some(index) = index {
-            let s = self.operations[index]
-                .as_mut()
-                .ok_or(ProtocolError::Stale)?;
+            let s = self.operations.get_mut(index).ok_or(ProtocolError::Stale)?;
             s.pending = s.pending.checked_sub(1).ok_or(ProtocolError::Stale)?;
             if original.command == Command::Cancel {
                 let reason = s.reason.ok_or(ProtocolError::Stale)?;
@@ -86,7 +87,7 @@ impl<'id> Client<'id> {
         cx: &mut Context<'_>,
         wait: Option<Instant>,
     ) -> Poll<Result<Step<'id>, Error>> {
-        if let Some(event) = self.events.pop_front() {
+        if let Some(event) = self.next_event() {
             return Poll::Ready(Ok(event));
         }
         if self.closed {
@@ -140,7 +141,10 @@ impl<'id> Client<'id> {
             self.alarm_at = None;
         }
         if self.epoch.is_none() {
-            match self.channel.poll_connect(cx) {
+            match self
+                .channel
+                .poll_connect_with_receive_storage(cx, ReceiveStorage::TransferLarge)
+            {
                 Poll::Pending => {
                     return self
                         .channel

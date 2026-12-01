@@ -152,10 +152,7 @@ impl<'provider> Runtime<'provider> {
                         return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock).into());
                     }
                     let flow = loan.adopt()?;
-                    let upstream = TcpUpstream::native(Connection::tcp_in_provider(
-                        &flow,
-                        self.session.lease()?,
-                    )?);
+                    let upstream = TcpUpstream::native(Connection::tcp(&flow)?);
                     if let Err(refused) = self.relays.admit(flow, upstream) {
                         return Err(refused.error.into());
                     }

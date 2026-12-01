@@ -266,9 +266,10 @@ fn observed_positive_survives_its_hard_and_another_routes_actual_source_retireme
                 timeout: QUERY_LIFETIME,
             },
         )?;
-        let mut storage = [0; 256];
-        let encoded = gnunet_fs::content::encode_data(b"retained local fixture", &mut storage)?;
-        let mut reply = vec![0; 16 + encoded.bytes().len()];
+        let block = [0x2a; 8192];
+        let mut storage = [0; 8192 + gnunet_fs::content::TAG_BYTES];
+        let encoded = gnunet_fs::content::encode_data(&block, &mut storage)?;
+        let mut reply = vec![0; REPLY_PREFIX + encoded.bytes().len()];
         Reply {
             block_type: BlockType::DBLOCK,
             expiration: AbsoluteTime::NEVER,
@@ -289,16 +290,29 @@ fn observed_positive_survives_its_hard_and_another_routes_actual_source_retireme
         let channel = opened(&mut peer).await?;
         drive_until(&mut router, |r| r.routes[0].metadata.is_some()).await?;
         let _query = frame(&mut peer).await?;
-        response(
-            &mut peer,
-            Response::Data {
-                channel,
-                priority: 0,
-                messages: &reply,
-            },
-        )
-        .await?;
-        drive_until(&mut router, |r| r.retained_results() == 1).await?;
+        tokio::try_join!(
+            response(
+                &mut peer,
+                Response::Data {
+                    channel,
+                    priority: 0,
+                    messages: &reply
+                }
+            ),
+            drive_until(&mut router, |r| r.retained_results() == 1),
+        )?;
+        let held = &router.routes[0]
+            .reply
+            .as_ref()
+            .ok_or("missing held reply")?
+            .frame;
+        let pointer = held.as_ptr();
+        assert_eq!(held.bytes(), reply);
+        assert_eq!(
+            held.retained_bytes(),
+            DATA_HEADROOM + DATA_PREFIX + reply.len()
+        );
+        assert!(router.routes[0].receipt.is_some());
         assert!(router.native_target().is_none());
         sleep_until(first_hard + Duration::from_millis(5)).await;
         match poll_fn(|cx| Poll::Ready(router.poll_inner(cx, false))).await {
@@ -321,19 +335,122 @@ fn observed_positive_survives_its_hard_and_another_routes_actual_source_retireme
         assert_eq!(router.report.hard_timeouts, 1);
         assert_eq!(router.retained_results(), 1);
         assert!(router.routes[0].channel.is_none());
-        assert!(
-            router.routes[0]
-                .packet
-                .as_ref()
-                .is_some_and(|p| !p.needs_ack)
-        );
+        assert!(router.routes[0].receipt.is_none());
         assert!(router.native_target().is_none());
         let result = timeout(WAIT, poll_fn(|cx| router.poll_inner(cx, true))).await??;
-        let PeerProgress::CadetReply { route, frame, .. } = result else {
+        let PeerProgress::CadetReply {
+            route,
+            mut frame,
+            metadata,
+        } = result
+        else {
             return Err("retired-source positive did not reach its original consumer".into());
         };
         assert_eq!(route, 1);
         assert_eq!(frame.bytes(), reply);
+        assert_eq!(frame.as_ptr(), pointer);
+        let payload = frame[REPLY_PREFIX..].as_ptr();
+        let mut prefix = [0; CLIENT_PUT_PREFIX];
+        gnunet_wire::official::fs::ClientPut {
+            block_type: BlockType::DBLOCK,
+            expiration: AbsoluteTime::NEVER,
+            last_transmission: metadata.last_transmission,
+            num_transmissions: metadata.num_transmissions,
+            respect_offered: metadata.respect_offered,
+            block: &frame[REPLY_PREFIX..],
+        }
+        .encode_prefix(&mut prefix)?;
+        frame.replace_prefix(
+            REPLY_PREFIX,
+            &prefix,
+            CLIENT_PUT_PREFIX + encoded.bytes().len(),
+        )?;
+        assert_eq!(frame[CLIENT_PUT_PREFIX..].as_ptr(), payload);
+        assert_eq!(&frame[CLIENT_PUT_PREFIX..], encoded.bytes());
+        PeerRouter::close(&mut router)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn small_reply_releases_envelope_before_consumer_and_keeps_receipt_until_ack() -> Result<(), Failure>
+{
+    runtime()?.block_on(async {
+        let (socket, listener) = Socket::bind()?;
+        let mut instance = Instance::new();
+        let mut ports = [];
+        let mut slots = [ChannelSlot::new()];
+        let client = native(&mut instance, &mut ports, &mut slots, socket.source(), 701)?;
+        let mut router = Router::new(client, Limits::default())?;
+        let block = [0x5a; 32];
+        assert_eq!(
+            router.admit(1, search(hash512(&block)))?,
+            RouteAdmission::Queued
+        );
+        drive_until(&mut router, |r| r.client.epoch().is_some()).await?;
+        let (mut peer, _) = timeout(WAIT, listener.accept()).await??;
+        drive_until(&mut router, |r| {
+            r.routes[0].channel.is_some() && r.client.pending_transmit().is_none()
+        })
+        .await?;
+        let channel = opened(&mut peer).await?;
+        drive_until(&mut router, |r| r.routes[0].metadata.is_some()).await?;
+        let _query = frame(&mut peer).await?;
+
+        let mut messages = vec![0; REPLY_PREFIX + 8192];
+        Reply {
+            block_type: BlockType::DBLOCK,
+            expiration: AbsoluteTime::NEVER,
+            block: &[0xa5; 8192],
+        }
+        .encode(&mut messages)?;
+        let mut matching = [0; REPLY_PREFIX + 32];
+        Reply {
+            block_type: BlockType::DBLOCK,
+            expiration: AbsoluteTime::NEVER,
+            block: &block,
+        }
+        .encode(&mut matching)?;
+        messages.extend_from_slice(&matching);
+        tokio::try_join!(
+            response(
+                &mut peer,
+                Response::Data {
+                    channel,
+                    priority: 0,
+                    messages: &messages
+                }
+            ),
+            drive_until(&mut router, |r| r.retained_results() == 1),
+        )?;
+
+        let route = &router.routes[0];
+        let receipt = route.receipt.ok_or("missing original receipt")?;
+        let held = &route.reply.as_ref().ok_or("missing held reply")?.frame;
+        assert_eq!(held.bytes(), matching);
+        assert_eq!(held.retained_bytes(), matching.len());
+        let pointer = held.as_ptr();
+        assert!(router.client.pending_transmit().is_none());
+
+        let result = timeout(WAIT, poll_fn(|cx| router.poll_inner(cx, true))).await??;
+        let PeerProgress::CadetReply {
+            route: 1,
+            frame: reply,
+            ..
+        } = result
+        else {
+            return Err("matching reply did not reach its consumer".into());
+        };
+        assert_eq!(reply.as_ptr(), pointer);
+        assert!(router.routes[0].reply.is_none());
+        assert_eq!(router.routes[0].receipt, Some(receipt));
+        drop(reply);
+        drive_until(&mut router, |r| {
+            r.routes[0].receipt.is_none() && r.client.pending_transmit().is_none()
+        })
+        .await?;
+        let ack = frame(&mut peer).await?;
+        assert_eq!(Request::decode(&ack)?, Request::Ack { channel });
         PeerRouter::close(&mut router)?;
         Ok(())
     })

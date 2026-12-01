@@ -48,7 +48,7 @@ peer-refusal and unadmitted-record counters and the latest protocol-loss cause.
 
 The record receiver classifies the two public epoch-policy refusals at the
 record-open boundary. Too-far future and expired-ring epochs discard only
-their original RECV, increment the existing rejected-record count, wipe scratch
+their original RECV, increment the existing rejected-record count, wipe the frame
 and enqueue the existing one RECV_OK. They do not retire the TRANSPORT MQ, other
 peers, the association, pending SENDs or original flow credits; rejected input
 does not refresh liveness or alter replay state. The plaintext epoch is not
@@ -86,21 +86,35 @@ Applications receive INIT_REPLY and the existing authenticated peer snapshot. Th
 CONNECT. Registered inbound types, full inbound/outbound, header previews and
 the current empty-subscription wildcard behavior follow the official service. A slow client exceeding its explicit output capacity is closed; other clients
 continue. Application payloads are not guaranteed remote delivery by this IPC.
+Subscribers to the same full notification or header preview can share its
+immutable bytes through partial writes. Each client retains its own FIFO,
+write cursor and queue limits.
 
-SEND_REQUEST reserves bounded body capacity and queues its original READY ID. A replacement request cancels the old reservation. SEND consumes only its
-original peer reservation; a legal old partially written SEND arriving after
+SEND_REQUEST waits for both body capacity and room for its READY reply.
+A replacement cancels the previous claim. SEND consumes only its original
+peer reservation; a legal old partially written SEND arriving after
 that peer's disconnect is discarded. Before DISCONNECT, unissued reservations
 are removed; already queued READY stays ahead of it in the same FIFO. A later
-same-identity CONNECT starts fresh request ownership. A blocked peer does not
-stall another peer, while each peer's submission order stays intact. The current source's SEND_REQUEST deadline is scheduling metadata and does not
-expire the reservation; the host does not invent a hard cancellation timeout.
+same-identity CONNECT starts fresh request ownership. The scheduler indexes the
+heads of authenticated peers with TRANSPORT credit and no pending control frame.
+It sends the oldest indexed head that fits the link, preserving each peer's FIFO
+order. The SEND_REQUEST deadline is scheduling metadata and does not expire the
+reservation.
+
+An admitted large remote SEND can move its receive allocation directly into
+the submission queue. The queue charges the plaintext body and retains at
+most the fixed SEND prefix in addition. If the queue is full, the complete
+frame and its reservation stay on the original application connection.
 
 Plaintext stays queued until TRANSPORT credit and immutable FIFO capacity
-are available. Storage/metadata preflight precedes consuming a sender nonce;
-the encoded frame is retained unchanged through partial writes. There is no
-large backlog pre-encrypted under an association that might be replaced. Unadmitted old control flights and plaintext reservations are discarded on
-association loss. Already admitted partial frames drain unchanged or their
-whole original MQ closes. Cancellation never claims definite remote non-delivery.
+are available. The host reserves frame storage and queue metadata before
+consuming a sender nonce, then seals the record in the final SEND frame.
+Control records enter the peer queue as complete SEND frames. The link takes
+those same buffers on admission and retains them through partial writes.
+Sessions release retransmission storage when the flight is confirmed or retired.
+Association loss discards unadmitted control flights and plaintext reservations.
+Already admitted partial frames drain unchanged or their whole original MQ
+closes. Cancellation never claims definite remote non-delivery.
 
 ## Monitoring
 
@@ -108,9 +122,11 @@ Monitor connections start independently of INIT, include handshakes in progress,
 finish the initial snapshot with state11/zeropeer/FOREVER, and then continue with
 state/deadline updates. Deadlines stay in the shared absolute source
 domain. Rollback preserves original targets; adjustment subscriptions re-arm
-native wakes. Clock errors remain errors and never become a fake FOREVER. An FOREVER target is never immediately due, including when a trusted
-clock reaches u64::MAX. Only the initial ready phase runs immediately; saturated
-retransmit, probe and idle targets remain unscheduled.
+native wakes. Clock errors remain errors. A `FOREVER` target remains unscheduled
+even when the clock reaches `u64::MAX`. The peer directory indexes due work and
+controls with send credit. Each pass visits eligible peers in peer ID order, at
+most once per turn. A full control queue suspends that peer's timer until it can
+generate the next frame.
 
 ## Native startup and cleanup
 
@@ -133,12 +149,13 @@ real host construction, with a fixed native deadline and the same shutdown
 future. Readiness failure still closes the current host and retains its counters.
 All foreground exits explicitly disconnect the original Resolver and retain
 independent I/O, connection and cleanup errors. Whole-future cancellation also
-runs `Host::Drop` shutdown and scratch erasure.
+runs `Host::Drop` shutdown and erases retained input.
 
 The read-only master loader is `gnunet-pils-host::identity::load_existing`:
 existing raw32 files must be private regular files. The host verifies actual
 PILS1831 framing, HELLO signature/expiration, announced context hash and the
-derived public identity before publishing it. `MasterKey::with_active_seed`
+derived public identity before publishing it. HELLO address scratch grows on
+demand with the received address data. `MasterKey::with_active_seed`
 constructs the CORE key owner without exporting or logging the master.
 
 Node-wide `[PILS] PROFILE` selects one explicit profile, defaulting to Reference029. Its current HELLO
@@ -146,14 +163,17 @@ profile signs metadata using the source's empty address hash: this does **not**
 authenticate address contents. Direct feeds can use `PilsFeed::with_profile`; failure never triggers a different profile. An identity change closes/drops the old host and its key associations before
 constructing the new one. PILS loss retires that epoch and retries with backoff.
 
-Limits are host capabilities, not invented configuration/wire fields. Each app
-has a 65535-byte RX buffer and separate bounded router/physical TX queues. The
+Limits are host capabilities, not invented configuration/wire fields. App IPC
+accepts frames up to 65535 bytes, allocates receive bodies on demand and uses
+separate bounded router and physical TX queues. The
 TRANSPORT FIFO reserves `4*max_peers+2` additional fixed40-byte credit frames;
 these are resource reserves, not a claimed per-peer RECV protocol maximum. Peer control queues reserve four extra entries/4096 bytes beyond their base
 limits. Exhausting even those reserves explicitly retires the MQ rather than
 deadlocking a RECV before its own later SEND_OK. Default local info is empty;
-the selected Session1024 profile allows up to830 local info bytes. Incoming
-handshake parsing uses shared65535 scratch. Larger local-info storage and full
+the selected Session1024 profile allows up to 830 local info bytes. The host opens
+incoming handshake bodies and records in the retained TRANSPORT frame. It consumes
+the plaintext within that loan; the framing owner wipes the input on release.
+Larger local-info storage and full
 independent-node acceptance remain explicit work, not inferred from this profile.
 
 The shared startup/listener/ACL/activation runtime owns Connection and accepted

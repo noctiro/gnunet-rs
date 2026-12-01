@@ -7,6 +7,7 @@ use crate::{
     wire::{self, Abi, Options, Peer, Request, Response, Status},
 };
 use alloc::{rc::Rc, vec::Vec};
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_types::Error;
 #[derive(Debug)]
 struct Stamp {
@@ -20,6 +21,7 @@ macro_rules! handle {
         pub struct $name {
             owner: Rc<Stamp>,
             serial: u64,
+            slot: PackedSlot,
         }
         impl PartialEq for $name {
             fn eq(&self, other: &Self) -> bool {
@@ -89,14 +91,17 @@ enum State {
     },
     Incoming {
         count: u32,
-        context: Option<Vec<u8>>,
         incoming: u32,
-        reported: bool,
+        notice: IncomingNotice,
     },
     Running(Union),
     Cancelling(Option<Union>),
     AwaitRetirement(Error),
     RetiredFailure(Option<Error>),
+}
+enum IncomingNotice {
+    Pending(Option<Vec<u8>>),
+    Taken,
 }
 struct Entry {
     id: Operation,
@@ -107,6 +112,55 @@ struct Entry {
     expires: u64,
     state: State,
     close_issued: bool,
+}
+#[derive(Clone, Copy)]
+enum PeerEffect {
+    Open,
+    Send,
+    Close,
+}
+impl Entry {
+    fn pending_effect(&self) -> Option<PeerEffect> {
+        match &self.state {
+            State::Connecting { issued: false, .. } => Some(PeerEffect::Open),
+            State::Running(union) if union.close_needed() => {
+                (!self.close_issued).then_some(PeerEffect::Close)
+            }
+            State::Running(union) if union.has_unleased_output() => Some(PeerEffect::Send),
+            State::Cancelling(_) | State::AwaitRetirement(_) if !self.close_issued => {
+                Some(PeerEffect::Close)
+            }
+            _ => None,
+        }
+    }
+
+    fn take_effect(&mut self, effect: PeerEffect) -> Option<Effect<'_>> {
+        let operation = self.id.clone();
+        match (effect, &mut self.state) {
+            (PeerEffect::Open, State::Connecting { issued, .. }) => {
+                let peer = self.peer?;
+                *issued = true;
+                Some(Effect::Open {
+                    operation,
+                    peer,
+                    app: self.app,
+                })
+            }
+            (PeerEffect::Send, State::Running(union)) => {
+                let output = union.outbound()?;
+                Some(Effect::Send {
+                    operation,
+                    transmission: output.transmission,
+                    bytes: output.bytes,
+                })
+            }
+            (PeerEffect::Close, _) => {
+                self.close_issued = true;
+                Some(Effect::Close { operation })
+            }
+            _ => None,
+        }
+    }
 }
 /// Original host action. Sending/binding/opening is requested, never fabricated.
 pub enum Effect<'a> {
@@ -179,6 +233,11 @@ impl Incoming {
             context: self.context.as_deref(),
         }
     }
+    /// Exact size of the original observation under its source ABI.
+    pub fn encoded_len(&self) -> Result<usize, Error> {
+        self.response().encoded_len(self.abi)
+    }
+
     /// Encode the actual original observation; not a local write receipt.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Error> {
         self.response().encode(self.abi, out)
@@ -214,6 +273,11 @@ impl ServiceResult {
                 }),
         }
     }
+    /// Exact size of the original result under its source ABI.
+    pub fn encoded_len(&self) -> Result<usize, Error> {
+        self.response().encoded_len(self.abi)
+    }
+
     /// Encode the original complete result, preserving source ABI padding.
     pub fn encode(&self, out: &mut [u8]) -> core::result::Result<usize, Error> {
         self.response().encode(self.abi, out)
@@ -226,66 +290,50 @@ pub struct Service {
     next_client: u64,
     next_operation: u64,
     next_incoming: u64,
-    clients: Vec<Option<ClientState>>,
-    operations: Vec<Option<Entry>>,
+    clients: PackedSlots<ClientState>,
+    operations: PackedSlots<Entry>,
     limits: Limits,
     abi: Abi,
     cursor: usize,
     shutting_down: bool,
 }
 impl Service {
-    /// Reserve fixed small client/operation slots, without any native effects.
+    /// Set client and operation limits without allocating backing rows.
     pub fn new(limits: Limits, abi: Abi) -> core::result::Result<Self, Error> {
         abi.validate()?;
         if limits.clients == 0 || limits.operations == 0 {
             return Err(Error::Capacity);
         }
-        let mut clients = Vec::new();
-        clients
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Error::Capacity)?;
-        clients.resize_with(limits.clients, || None);
-        let mut operations = Vec::new();
-        operations
-            .try_reserve_exact(limits.operations)
-            .map_err(|_| Error::Capacity)?;
-        operations.resize_with(limits.operations, || None);
         Ok(Self {
             stamp: Rc::new(Stamp { _nonzero: 0 }),
             next_client: 0,
             next_operation: 0,
             next_incoming: 0,
-            clients,
-            operations,
+            clients: PackedSlots::new(limits.clients)?,
+            operations: PackedSlots::new(limits.operations)?,
             limits,
             abi,
             cursor: 0,
             shutting_down: false,
         })
     }
-    fn client_index(&self, client: &Client) -> core::result::Result<usize, Error> {
-        if !Rc::ptr_eq(&self.stamp, &client.owner) {
-            return Err(Error::Stale);
-        }
+    fn client_slot(&self, client: &Client) -> Result<PackedSlot, Error> {
         self.clients
-            .iter()
-            .position(|state| state.as_ref().is_some_and(|state| state.id == *client))
+            .get(client.slot)
+            .filter(|state| state.id == *client)
+            .map(|_| client.slot)
             .ok_or(Error::Stale)
     }
-    fn op_index(&self, operation: &Operation) -> core::result::Result<usize, Error> {
-        if !Rc::ptr_eq(&self.stamp, &operation.owner) {
-            return Err(Error::Stale);
-        }
+    fn op_slot(&self, operation: &Operation) -> Result<PackedSlot, Error> {
         self.operations
-            .iter()
-            .position(|entry| entry.as_ref().is_some_and(|entry| entry.id == *operation))
+            .get(operation.slot)
+            .filter(|entry| entry.id == *operation)
+            .map(|_| operation.slot)
             .ok_or(Error::Stale)
     }
-    fn vacant(&self) -> core::result::Result<usize, Error> {
-        self.operations
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)
+    fn remove_operation(&mut self, slot: PackedSlot) {
+        drop(self.operations.remove_retaining_initial_capacity(slot));
+        self.operations.reclaim_sparse_capacity();
     }
     fn deadline(now: u64, expires: u64) -> core::result::Result<(), Error> {
         if expires <= now || expires == u64::MAX {
@@ -302,58 +350,63 @@ impl Service {
         copied.extend_from_slice(bytes);
         Ok(copied)
     }
-    fn usable(&self, client: &Client) -> core::result::Result<usize, Error> {
-        let index = self.client_index(client)?;
-        let state = self.clients[index].as_ref().ok_or(Error::Stale)?;
+    fn usable(&self, client: &Client) -> Result<PackedSlot, Error> {
+        let slot = self.client_slot(client)?;
+        let state = self.clients.get(slot).ok_or(Error::Stale)?;
         if self.shutting_down || state.retiring || state.close.is_some() {
             Err(Error::Closed)
         } else {
-            Ok(index)
+            Ok(slot)
         }
     }
     fn snapshot(&self, client: &Client) -> core::result::Result<Snapshot, Error> {
-        self.clients[self.usable(client)?]
-            .as_ref()
+        let set = self
+            .clients
+            .get(self.usable(client)?)
             .and_then(|state| state.set.as_ref())
-            .ok_or(Error::NotReady)?
-            .snapshot()
+            .ok_or(Error::NotReady)?;
+        Ok(set.snapshot())
     }
     fn unique_request(&self, client: &Client, request: u32) -> core::result::Result<(), Error> {
         if request == 0
-            || self.operations.iter().any(|entry| {
-                entry
-                    .as_ref()
-                    .is_some_and(|entry| entry.client == *client && entry.request == request)
-            })
+            || self
+                .operations
+                .values()
+                .any(|entry| entry.client == *client && entry.request == request)
         {
             Err(Error::Conflict)
         } else {
             Ok(())
         }
     }
-    fn id(&mut self) -> core::result::Result<Operation, Error> {
-        self.next_operation = self.next_operation.checked_add(1).ok_or(Error::Overflow)?;
-        Ok(Operation {
+    fn insert_operation(
+        &mut self,
+        build: impl FnOnce(Operation) -> Entry,
+    ) -> Result<Operation, Error> {
+        let entry = self.operations.reserve_entry()?;
+        let serial = self.next_operation.checked_add(1).ok_or(Error::Overflow)?;
+        let operation = Operation {
             owner: self.stamp.clone(),
-            serial: self.next_operation,
-        })
+            serial,
+            slot: entry.slot(),
+        };
+        entry.insert(build(operation.clone()));
+        self.next_operation = serial;
+        Ok(operation)
     }
     /// Register one actual external application MQ supplied by the native host.
     pub fn connect(&mut self) -> core::result::Result<Client, Error> {
         if self.shutting_down {
             return Err(Error::Closed);
         }
-        let index = self
-            .clients
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Error::Capacity)?;
+        let entry = self.clients.reserve_entry()?;
         let next = self.next_client.checked_add(1).ok_or(Error::Overflow)?;
         let id = Client {
             owner: self.stamp.clone(),
             serial: next,
+            slot: entry.slot(),
         };
-        self.clients[index] = Some(ClientState {
+        entry.insert(ClientState {
             id: id.clone(),
             set: None,
             listener: None,
@@ -367,8 +420,8 @@ impl Service {
     }
     /// Create one actual local union set on the original application owner.
     pub fn create(&mut self, client: &Client) -> core::result::Result<(), Error> {
-        let index = self.usable(client)?;
-        let state = self.clients[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.usable(client)?;
+        let state = self.clients.get_mut(slot).ok_or(Error::Stale)?;
         if state.set.is_some() || state.listener.is_some() {
             return Err(Error::Conflict);
         }
@@ -381,9 +434,9 @@ impl Service {
         client: &Client,
         element: wire::Element<'_>,
     ) -> core::result::Result<bool, Error> {
-        let index = self.usable(client)?;
-        self.clients[index]
-            .as_mut()
+        let slot = self.usable(client)?;
+        self.clients
+            .get_mut(slot)
             .and_then(|state| state.set.as_mut())
             .ok_or(Error::NotReady)?
             .add(element)
@@ -394,25 +447,25 @@ impl Service {
         client: &Client,
         element: wire::Element<'_>,
     ) -> core::result::Result<bool, Error> {
-        let index = self.usable(client)?;
-        self.clients[index]
-            .as_mut()
+        let slot = self.usable(client)?;
+        self.clients
+            .get_mut(slot)
             .and_then(|state| state.set.as_mut())
             .ok_or(Error::NotReady)?
             .remove(element)
     }
     /// Register an application port intent; actual bind follows through Effect.
     pub fn listen(&mut self, client: &Client, app: [u8; 64]) -> core::result::Result<(), Error> {
-        if self.clients.iter().any(|state| {
+        if self.clients.values().any(|state| {
             state
+                .listener
                 .as_ref()
-                .and_then(|state| state.listener.as_ref())
                 .is_some_and(|listener| listener.app == app)
         }) {
             return Err(Error::Conflict);
         }
-        let index = self.usable(client)?;
-        let state = self.clients[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.usable(client)?;
+        let state = self.clients.get_mut(slot).ok_or(Error::Stale)?;
         if state.set.is_some() || state.listener.is_some() {
             return Err(Error::Conflict);
         }
@@ -431,8 +484,8 @@ impl Service {
         client: &Client,
         result: core::result::Result<(), Error>,
     ) -> core::result::Result<(), Error> {
-        let index = self.client_index(client)?;
-        let state = self.clients[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.client_slot(client)?;
+        let state = self.clients.get_mut(slot).ok_or(Error::Stale)?;
         if state.retiring {
             return Err(Error::Cancelled);
         }
@@ -474,12 +527,13 @@ impl Service {
             }
             gnunet_wire::official::Frame::decode(context)?;
         }
-        let index = self.vacant()?;
+        if self.operations.is_full() {
+            return Err(Error::Capacity);
+        }
         let snapshot = self.snapshot(client)?;
         let context = context.map(Self::copy).transpose()?;
-        let id = self.id()?;
-        self.operations[index] = Some(Entry {
-            id: id.clone(),
+        self.insert_operation(|id| Entry {
+            id,
             client: client.clone(),
             request,
             peer: Some(peer),
@@ -492,8 +546,7 @@ impl Service {
                 issued: false,
             },
             close_issued: false,
-        });
-        Ok(id)
+        })
     }
     /// Bind actual successful peer-channel creation to its original operation.
     /// Actual host identity must equal the expected original remote peer.
@@ -502,8 +555,8 @@ impl Service {
         operation: &Operation,
         actual_peer: [u8; 32],
     ) -> core::result::Result<(), Error> {
-        let index = self.op_index(operation)?;
-        let entry = self.operations[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.op_slot(operation)?;
+        let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
         if !matches!(entry.state, State::Connecting { issued: true, .. }) {
             return Err(Error::Stale);
         }
@@ -546,8 +599,8 @@ impl Service {
         operation: &Operation,
         error: Error,
     ) -> core::result::Result<(), Error> {
-        let index = self.op_index(operation)?;
-        let entry = self.operations[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.op_slot(operation)?;
+        let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
         if !matches!(entry.state, State::Connecting { issued: true, .. }) {
             return Err(Error::Stale);
         }
@@ -566,9 +619,10 @@ impl Service {
         expires: u64,
     ) -> core::result::Result<Operation, Error> {
         Self::deadline(now, expires)?;
-        let client_index = self.usable(listener)?;
-        let app = self.clients[client_index]
-            .as_ref()
+        let listener_slot = self.usable(listener)?;
+        let app = self
+            .clients
+            .get(listener_slot)
             .and_then(|state| state.listener.as_ref())
             .filter(|listener| listener.ready)
             .ok_or(Error::NotReady)?
@@ -576,13 +630,14 @@ impl Service {
         let Peer::Operation { count, context, .. } = Peer::decode(bytes, self.abi)? else {
             return Err(Error::Malformed);
         };
+        if self.operations.is_full() {
+            return Err(Error::Capacity);
+        }
         let context = context.map(Self::copy).transpose()?;
-        let index = self.vacant()?;
         let incoming = u32::try_from(self.next_incoming.checked_add(1).ok_or(Error::Overflow)?)
             .map_err(|_| Error::Overflow)?;
-        let id = self.id()?;
-        self.operations[index] = Some(Entry {
-            id: id.clone(),
+        let operation = self.insert_operation(|id| Entry {
+            id,
             client: listener.clone(),
             request: 0,
             peer: Some(actual_peer),
@@ -590,37 +645,36 @@ impl Service {
             expires,
             state: State::Incoming {
                 count,
-                context,
                 incoming,
-                reported: false,
+                notice: IncomingNotice::Pending(context),
             },
             close_issued: false,
-        });
+        })?;
         self.next_incoming = u64::from(incoming);
-        Ok(id)
+        Ok(operation)
     }
     /// Take one original incoming suggestion. Host must retain/copy it until
     /// real output admission or source retirement; no application receive ACK.
     pub fn next_incoming(&mut self) -> core::result::Result<Option<Incoming>, Error> {
-        for entry in self.operations.iter_mut().flatten() {
+        let mut next = 0;
+        while let Some(slot) = self.operations.first_slot_from(next) {
+            next = slot.after();
+            let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
             if let State::Incoming {
-                context,
-                incoming,
-                reported,
-                ..
+                incoming, notice, ..
             } = &mut entry.state
             {
-                if *reported {
+                let IncomingNotice::Pending(context) =
+                    core::mem::replace(notice, IncomingNotice::Taken)
+                else {
                     continue;
-                }
-                let copied = context.as_deref().map(Self::copy).transpose()?;
-                *reported = true;
+                };
                 return Ok(Some(Incoming {
                     client: entry.client.clone(),
                     operation: entry.id.clone(),
                     incoming: *incoming,
                     peer: entry.peer.ok_or(Error::NotReady)?,
-                    context: copied,
+                    context,
                     abi: self.abi,
                 }));
             }
@@ -638,8 +692,8 @@ impl Service {
         union::validate_options(options)?;
         self.unique_request(client, request)?;
         let snapshot = self.snapshot(client)?;
-        let index = self.op_index(operation)?;
-        let entry = self.operations[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.op_slot(operation)?;
+        let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
         let State::Incoming { count, .. } = entry.state else {
             return Err(Error::Stale);
         };
@@ -656,8 +710,8 @@ impl Service {
     }
     /// Reject one original incoming suggestion; actual channel close follows.
     pub fn reject(&mut self, operation: &Operation) -> core::result::Result<(), Error> {
-        let index = self.op_index(operation)?;
-        let entry = self.operations[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.op_slot(operation)?;
+        let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
         if !matches!(entry.state, State::Incoming { .. }) {
             return Err(Error::Stale);
         }
@@ -666,10 +720,10 @@ impl Service {
     }
     /// Cancel only the original scoped operation, retaining native close debt.
     pub fn cancel(&mut self, operation: &Operation) -> core::result::Result<(), Error> {
-        let index = self.op_index(operation)?;
-        let entry = self.operations[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.op_slot(operation)?;
+        let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
         if Self::cancel_entry(entry) {
-            self.operations[index] = None;
+            self.remove_operation(slot);
         }
         Ok(())
     }
@@ -697,8 +751,8 @@ impl Service {
     /// Record an actual original peer/open failure while retaining its physical
     /// close debt. This is distinct from cancellation, which suppresses reports.
     pub fn abort(&mut self, operation: &Operation, error: Error) -> Result<(), Error> {
-        let index = self.op_index(operation)?;
-        let entry = self.operations[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.op_slot(operation)?;
+        let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
         match &mut entry.state {
             State::Running(union) => union.abort(error),
             State::Connecting { issued: false, .. } => {
@@ -717,8 +771,8 @@ impl Service {
         bytes: &[u8],
         codec: &mut impl Codec,
     ) -> core::result::Result<(), Error> {
-        let index = self.op_index(operation)?;
-        let entry = self.operations[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.op_slot(operation)?;
+        let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
         let State::Running(union) = &mut entry.state else {
             return Err(Error::Stale);
         };
@@ -732,38 +786,57 @@ impl Service {
     ) -> core::result::Result<usize, Error> {
         let mut work = 0;
         for _ in 0..budget {
-            let mut progressed = false;
-            for offset in 0..self.operations.len() {
-                let index = (self.cursor + offset) % self.operations.len();
+            let Some(advanced) = self.advance_one(codec) else {
+                break;
+            };
+            work += advanced;
+        }
+        Ok(work)
+    }
+    fn advance_one(&mut self, codec: &mut impl Codec) -> Option<usize> {
+        let limit = self.operations.limit();
+        for (start, end) in [(self.cursor, limit), (0, self.cursor)] {
+            let mut next = start;
+            while let Some(slot) = self.operations.first_slot_from(next)
+                && slot.offset() < end
+            {
+                next = slot.after();
                 if let Some(Entry {
                     state: State::Running(union),
                     ..
-                }) = &mut self.operations[index]
+                }) = self.operations.get_mut(slot)
                 {
                     match union.advance(codec, 1) {
                         Ok(0) => {}
-                        Ok(n) => {
-                            work += n;
-                            progressed = true
+                        result => {
+                            self.cursor = next % limit;
+                            // Union owned any state change from a failure; give
+                            // the next original operation its turn before retry.
+                            return Some(result.unwrap_or(0));
                         }
-                        Err(_) => progressed = true,
-                    }
-                    if progressed {
-                        self.cursor = (index + 1) % self.operations.len();
-                        break;
                     }
                 }
             }
-            if !progressed {
-                break;
-            }
         }
-        Ok(work)
+        None
     }
     /// Take one actual host action. Each original operation has at most one
     /// leased immutable peer frame; original tokens cannot cross source scopes.
     pub fn next_effect(&mut self) -> Option<Effect<'_>> {
-        for client in self.clients.iter_mut().flatten() {
+        if let Some(effect) = self.next_client_effect() {
+            return Some(effect);
+        }
+        let (slot, effect) = self
+            .operations
+            .ordered_from(0)
+            .find_map(|(slot, entry)| entry.pending_effect().map(|effect| (slot, effect)))?;
+        self.operations.get_mut(slot)?.take_effect(effect)
+    }
+    fn next_client_effect(&mut self) -> Option<Effect<'static>> {
+        let mut next = 0;
+        while let Some(slot) = self.clients.first_slot_from(next) {
+            next = slot.after();
+            let client = self.clients.get_mut(slot)?;
             if client.retiring {
                 if let Some(listener) = &client.listener
                     && listener.issued
@@ -797,39 +870,6 @@ impl Service {
                 });
             }
         }
-        for entry in self.operations.iter_mut().flatten() {
-            let operation = entry.id.clone();
-            match &mut entry.state {
-                State::Connecting { issued, .. } if !*issued => {
-                    *issued = true;
-                    return Some(Effect::Open {
-                        operation,
-                        peer: entry.peer?,
-                        app: entry.app,
-                    });
-                }
-                State::Running(union) => {
-                    if union.close_needed() {
-                        if !entry.close_issued {
-                            entry.close_issued = true;
-                            return Some(Effect::Close { operation });
-                        }
-                    } else if union.has_unleased_output() {
-                        let output = union.outbound()?;
-                        return Some(Effect::Send {
-                            operation,
-                            transmission: output.transmission,
-                            bytes: output.bytes,
-                        });
-                    }
-                }
-                State::Cancelling(_) | State::AwaitRetirement(_) if !entry.close_issued => {
-                    entry.close_issued = true;
-                    return Some(Effect::Close { operation });
-                }
-                _ => {}
-            }
-        }
         None
     }
     /// Report actual original complete local peer-frame writing.
@@ -838,8 +878,8 @@ impl Service {
         operation: &Operation,
         transmission: &Transmission,
     ) -> core::result::Result<(), Error> {
-        let index = self.op_index(operation)?;
-        match &mut self.operations[index].as_mut().ok_or(Error::Stale)?.state {
+        let slot = self.op_slot(operation)?;
+        match &mut self.operations.get_mut(slot).ok_or(Error::Stale)?.state {
             State::Running(union) | State::Cancelling(Some(union)) => union.sent(transmission),
             _ => Err(Error::Stale),
         }
@@ -847,11 +887,11 @@ impl Service {
     /// Actual original channel close callback. Cancellation suppresses results;
     /// successful completion requires the Union's actual end/debt conditions.
     pub fn retired(&mut self, operation: &Operation) -> core::result::Result<(), Error> {
-        let index = self.op_index(operation)?;
-        let entry = self.operations[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.op_slot(operation)?;
+        let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
         match &mut entry.state {
             State::Running(union) => union.retired(),
-            State::Cancelling(_) | State::Incoming { .. } => self.operations[index] = None,
+            State::Cancelling(_) | State::Incoming { .. } => self.remove_operation(slot),
             State::Connecting { .. } => entry.state = State::RetiredFailure(Some(Error::Io)),
             State::AwaitRetirement(error) => entry.state = State::RetiredFailure(Some(*error)),
             State::RetiredFailure(_) => return Err(Error::Stale),
@@ -861,10 +901,10 @@ impl Service {
     /// Consume one original actual result for the application host port. Moving
     /// it transfers immutable bytes/ownership, not an application write receipt.
     pub fn next_result(&mut self) -> Option<ServiceResult> {
-        for index in 0..self.operations.len() {
-            let Some(entry) = self.operations[index].as_mut() else {
-                continue;
-            };
+        let mut next = 0;
+        while let Some(slot) = self.operations.first_slot_from(next) {
+            next = slot.after();
+            let entry = self.operations.get_mut(slot)?;
             let result = match &mut entry.state {
                 State::Running(union) => union.next_result(),
                 State::RetiredFailure(error) => Some(ResultEntry {
@@ -885,7 +925,7 @@ impl Service {
                     abi: self.abi,
                 };
                 if terminal {
-                    self.operations[index] = None
+                    self.remove_operation(slot);
                 }
                 return Some(output);
             }
@@ -895,8 +935,8 @@ impl Service {
     /// Actual application MQ retirement cancels its own operations/listener. Any
     /// active peer output retains original cancellation/physical-close debt.
     pub fn client_closed(&mut self, client: &Client) -> core::result::Result<(), Error> {
-        let index = self.client_index(client)?;
-        let state = self.clients[index].as_mut().ok_or(Error::Stale)?;
+        let slot = self.client_slot(client)?;
+        let state = self.clients.get_mut(slot).ok_or(Error::Stale)?;
         if state.retiring {
             return Err(Error::Stale);
         }
@@ -910,19 +950,14 @@ impl Service {
             .as_ref()
             .is_some_and(|listener| listener.issued)
         {
-            self.clients[index] = None;
+            self.remove_client(slot);
         }
-        for index in 0..self.operations.len() {
-            if self.operations[index]
-                .as_ref()
-                .is_some_and(|entry| entry.client == *client)
-            {
-                let operation = self.operations[index]
-                    .as_ref()
-                    .ok_or(Error::Stale)?
-                    .id
-                    .clone();
-                self.cancel(&operation)?;
+        let mut next = 0;
+        while let Some(slot) = self.operations.first_slot_from(next) {
+            next = slot.after();
+            let entry = self.operations.get_mut(slot).ok_or(Error::Stale)?;
+            if entry.client == *client && Self::cancel_entry(entry) {
+                self.remove_operation(slot);
             }
         }
         Ok(())
@@ -930,41 +965,50 @@ impl Service {
     /// Report actual retirement of the original listener port or outstanding
     /// bind attempt after Unlisten. A late successful bind must be closed first.
     pub fn listener_closed(&mut self, client: &Client) -> core::result::Result<(), Error> {
-        let index = self.client_index(client)?;
-        let state = self.clients[index].as_ref().ok_or(Error::Stale)?;
+        let slot = self.client_slot(client)?;
+        let state = self.clients.get(slot).ok_or(Error::Stale)?;
         if !state.retiring || !state.unlisten_issued {
             return Err(Error::Stale);
         }
-        self.clients[index] = None;
+        self.remove_client(slot);
         Ok(())
+    }
+    fn remove_client(&mut self, slot: PackedSlot) {
+        drop(self.clients.remove_retaining_initial_capacity(slot));
+        self.clients.reclaim_sparse_capacity();
     }
     /// Request shutdown through each actual source's original close effect.
     /// Caller must continue draining Close/Unlisten and report real callbacks.
     pub fn shutdown(&mut self) {
         self.shutting_down = true;
-        for client in self.clients.iter_mut().flatten() {
+        for client in self.clients.values_mut() {
             if !client.retiring {
                 client.close.get_or_insert(Error::Closed);
             }
         }
-        for slot in &mut self.operations {
-            if slot.as_mut().is_some_and(Self::cancel_entry) {
-                *slot = None;
+        let mut next = 0;
+        while let Some(slot) = self.operations.first_slot_from(next) {
+            next = slot.after();
+            if self
+                .operations
+                .get_mut(slot)
+                .is_some_and(Self::cancel_entry)
+            {
+                self.remove_operation(slot);
             }
         }
     }
     /// All original app, port and peer source debt has actually retired.
     #[must_use]
     pub fn is_quiescent(&self) -> bool {
-        self.clients.iter().all(Option::is_none) && self.operations.iter().all(Option::is_none)
+        self.clients.is_empty() && self.operations.is_empty()
     }
     /// Original earliest operation/open/accept absolute deadline. The host owns
     /// its canonical clock listener and must call expire with actual source time.
     #[must_use]
     pub fn next_deadline(&self) -> Option<u64> {
         self.operations
-            .iter()
-            .flatten()
+            .values()
             .filter(|entry| match &entry.state {
                 State::Running(union) => !union.is_retired() && !union.close_needed(),
                 State::Connecting { .. } | State::Incoming { .. } => true,
@@ -978,7 +1022,7 @@ impl Service {
     /// Expire original sources without resetting their deadline. Active channels
     /// request physical close; no fabricated source quiescence/DONE is produced.
     pub fn expire(&mut self, now: u64) {
-        for entry in self.operations.iter_mut().flatten() {
+        for entry in self.operations.values_mut() {
             if now < entry.expires {
                 continue;
             }
@@ -994,6 +1038,12 @@ impl Service {
                 _ => {}
             }
         }
+    }
+    fn incoming_operation(&self, incoming: u32) -> Option<Operation> {
+        self.operations
+            .values()
+            .find(|entry| matches!(entry.state, State::Incoming { incoming: id, .. } if id == incoming))
+            .map(|entry| entry.id.clone())
     }
     /// Apply complete actual application bytes using only active official IPC.
     /// The host supplies original finite open/accept deadline and peer port binding.
@@ -1027,48 +1077,44 @@ impl Service {
                 options,
             } => {
                 union::validate_options(options)?;
-                let operation=self.operations.iter().flatten().find(|entry|matches!(entry.state,State::Incoming{incoming:id,..}if id==incoming)).map(|entry|entry.id.clone());
-                if let Some(operation) = operation {
+                if let Some(operation) = self.incoming_operation(incoming) {
                     self.accept(client, &operation, request, options)?;
                     return Ok(Some(operation));
                 }
                 // The original incoming source is already absent. Active C
                 // returns FAILURE to the accepting set without opening a peer.
                 self.unique_request(client, request)?;
-                let ci = self.usable(client)?;
-                if self.clients[ci]
-                    .as_ref()
+                let slot = self.usable(client)?;
+                if self
+                    .clients
+                    .get(slot)
                     .and_then(|state| state.set.as_ref())
                     .is_none()
                 {
                     return Err(Error::NotReady);
                 }
-                let index = self.vacant()?;
-                let operation = self.id()?;
-                self.operations[index] = Some(Entry {
-                    id: operation.clone(),
-                    client: client.clone(),
-                    request,
-                    peer: None,
-                    app: [0; 64],
-                    expires,
-                    state: State::RetiredFailure(Some(Error::NotFound)),
-                    close_issued: false,
-                });
-                return Ok(Some(operation));
+                return self
+                    .insert_operation(|id| Entry {
+                        id,
+                        client: client.clone(),
+                        request,
+                        peer: None,
+                        app: [0; 64],
+                        expires,
+                        state: State::RetiredFailure(Some(Error::NotFound)),
+                        close_issued: false,
+                    })
+                    .map(Some);
             }
             Request::Reject { incoming } => {
-                if let Some(operation)=self.operations.iter().flatten().find(|entry|matches!(entry.state,State::Incoming{incoming:id,..}if id==incoming)).map(|entry|entry.id.clone()) {
+                if let Some(operation) = self.incoming_operation(incoming) {
                     self.reject(&operation)?;
                 }
             }
             Request::Cancel { request } => {
-                let operation = self
-                    .operations
-                    .iter()
-                    .flatten()
-                    .find(|entry| entry.client == *client && entry.request == request)
-                    .map(|entry| entry.id.clone());
+                let operation = self.operations.ordered_from(0).find_map(|(_, entry)| {
+                    (entry.client == *client && entry.request == request).then(|| entry.id.clone())
+                });
                 if let Some(operation) = operation {
                     self.cancel(&operation)?;
                 }

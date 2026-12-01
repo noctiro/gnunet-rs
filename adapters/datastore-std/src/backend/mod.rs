@@ -2,24 +2,27 @@
 //!
 //! On-disk framing is internal Rust storage, never a GNUnet wire extension.
 //! Values are not required to hash to their lookup keys. Only metadata indexes
-//! remain resident; one reusable IPC-sized selected-value buffer is retained.
+//! remain resident. Selected values go directly into caller-provided storage.
 mod codec;
 mod files;
+mod index;
 mod policy;
+mod recovery;
+mod rows;
 use files::Files;
+pub use files::RecoveryRecord;
 use gnunet_crypto::hash256;
 use gnunet_datastore::backend::{
     Backend, BackendError, Failure, Lifecycle, Maintenance, MaintenancePolicy, Meta, Put,
-    PutPolicy, PutReport, Record, Selection, Usage,
+    PutPolicy, PutReport, SelectedValue, Selection, Usage,
 };
 pub use gnunet_native::DirectorySync;
 use gnunet_types::Error as ProtocolError;
 use gnunet_wire::official::datastore::MAX_VALUE_BYTES;
+use index::Index;
 use std::{
-    collections::HashMap,
     fmt,
     io::{self, Seek, SeekFrom},
-    path::Path,
     sync::Arc,
 };
 
@@ -147,197 +150,54 @@ struct Stored {
     len: u64,
     digest: [u8; 32],
 }
+impl Stored {
+    fn valid_for(&self, highwater: u64) -> bool {
+        self.meta.uid != 0 && self.meta.uid <= highwater && self.len <= MAX_VALUE_BYTES as u64
+    }
+
+    fn value_bytes(&self) -> Result<usize, Error> {
+        usize::try_from(self.len)
+            .map_err(|_| Error::protocol("value-length", ProtocolError::Overflow))
+    }
+}
 #[derive(Clone, Copy, Debug)]
-enum Op {
-    Upsert(Stored),
-    Delete(u64),
+enum Mutation<'data> {
     Clear,
-}
-struct Index {
-    sequence: u64,
-    highwater: u64,
-    rows: Vec<Stored>,
-    keys: HashMap<[u8; 64], Vec<u64>>,
-    usage: Usage,
-}
-impl Index {
-    fn empty() -> Self {
-        Self {
-            sequence: 0,
-            highwater: 0,
-            rows: Vec::new(),
-            keys: HashMap::new(),
-            usage: Usage::default(),
-        }
-    }
-    fn position(&self, uid: u64) -> Result<usize, usize> {
-        self.rows.binary_search_by_key(&uid, |row| row.meta.uid)
-    }
-    fn row(&self, uid: u64) -> Option<Stored> {
-        self.position(uid).ok().map(|index| self.rows[index])
-    }
-    fn from_rows(
-        sequence: u64,
-        highwater: u64,
-        rows: Vec<Stored>,
-        limits: Limits,
-    ) -> Result<Self, Error> {
-        let mut index = Self::empty();
-        index.sequence = sequence;
-        index.highwater = highwater;
-        let mut last = 0;
-        for row in rows {
-            if row.meta.uid <= last || row.meta.uid > highwater || row.len > MAX_VALUE_BYTES as u64
-            {
-                return Err(Error::protocol("snapshot-order", ProtocolError::Malformed));
-            }
-            last = row.meta.uid;
-            index.reserve(&[Op::Upsert(row)], limits)?;
-            index.apply(&[Op::Upsert(row)]);
-        }
-        Ok(index)
-    }
-    fn reserve(&mut self, ops: &[Op], limits: Limits) -> Result<(), Error> {
-        let additions = ops
-            .iter()
-            .filter(|op| matches!(op, Op::Upsert(row) if self.position(row.meta.uid).is_err()))
-            .count();
-        // The transaction can insert then evict its new item. One temporary
-        // metadata row is bounded separately from the final live-entry ceiling.
-        if self
-            .rows
-            .len()
-            .checked_add(additions)
-            .is_none_or(|count| count > limits.max_records.saturating_add(1))
-        {
-            return Err(Error::protocol("index-capacity", ProtocolError::Capacity));
-        }
-        self.rows
-            .try_reserve_exact(additions)
-            .map_err(|_| Error::protocol("index-allocation", ProtocolError::Capacity))?;
-        self.keys
-            .try_reserve(additions)
-            .map_err(|_| Error::protocol("key-index-allocation", ProtocolError::Capacity))?;
-        for op in ops {
-            if let Op::Upsert(row) = op
-                && self.position(row.meta.uid).is_err()
-            {
-                let values = self.keys.entry(row.meta.key).or_default();
-                values.try_reserve_exact(1).map_err(|_| {
-                    Error::protocol("key-values-allocation", ProtocolError::Capacity)
-                })?;
-            }
-        }
-        Ok(())
-    }
-    fn apply(&mut self, ops: &[Op]) {
-        if matches!(ops, [Op::Clear]) {
-            self.rows.clear();
-            self.keys.clear();
-            self.usage = Usage::default();
-            return;
-        }
-        let mut start = 0;
-        if let Some(Op::Upsert(row)) = ops.first() {
-            match self.position(row.meta.uid) {
-                Ok(index) => self.rows[index] = *row,
-                Err(_) => {
-                    // New UIDs are strictly above the committed high-water mark.
-                    self.rows.push(*row);
-                    if let Some(values) = self.keys.get_mut(&row.meta.key) {
-                        values.push(row.meta.uid);
-                    }
-                    self.usage.entries += 1;
-                    self.usage.value_bytes += row.len;
-                }
-            }
-            start = 1;
-        }
-        let deleted = &ops[start..];
-        if !deleted.is_empty() {
-            let removed_uid = |uid: u64| {
-                deleted
-                    .binary_search_by_key(&uid, |op| match op {
-                        Op::Delete(uid) => *uid,
-                        _ => 0,
-                    })
-                    .is_ok()
-            };
-            let usage = &mut self.usage;
-            self.rows.retain(|row| {
-                let removed = removed_uid(row.meta.uid);
-                if removed {
-                    usage.entries -= 1;
-                    usage.value_bytes -= row.len;
-                }
-                !removed
-            });
-            // A key may own many values. Filter each UID bucket once, rather
-            // than rescanning a large bucket separately for every deletion.
-            for values in self.keys.values_mut() {
-                values.retain(|uid| !removed_uid(*uid));
-            }
-        }
-        if !deleted.is_empty() {
-            self.keys.retain(|_, values| !values.is_empty());
-        }
-    }
-    fn validate(&self, ops: &[Op], highwater: u64, limits: Limits) -> Result<(), Error> {
-        if highwater < self.highwater {
-            return Err(Error::protocol("uid-regression", ProtocolError::Malformed));
-        }
-        if ops.iter().any(|op| matches!(op, Op::Clear)) {
-            if !matches!(ops, [Op::Clear]) {
-                return Err(Error::protocol(
-                    "clear-transaction",
-                    ProtocolError::Malformed,
-                ));
-            }
-            return Ok(());
-        }
-        let offset = usize::from(matches!(ops.first(), Some(Op::Upsert(_))));
-        let mut last_delete = 0;
-        for op in &ops[offset..] {
-            match op {
-                Op::Delete(uid) if *uid > last_delete && *uid <= highwater => last_delete = *uid,
-                _ => {
-                    return Err(Error::protocol(
-                        "transaction-order",
-                        ProtocolError::Malformed,
-                    ));
-                }
-            }
-        }
-        for op in ops {
-            if let Op::Upsert(row) = *op {
-                if row.meta.uid == 0 || row.meta.uid > highwater || row.len > MAX_VALUE_BYTES as u64
-                {
-                    return Err(Error::protocol("row-shape", ProtocolError::Malformed));
-                }
-                if let Some(old) = self.row(row.meta.uid) {
-                    if old.len != row.len
-                        || old.digest != row.digest
-                        || old.meta.key != row.meta.key
-                        || old.meta.kind != row.meta.kind
-                        || old.meta.anonymity != row.meta.anonymity
-                    {
-                        return Err(Error::protocol("uid-identity", ProtocolError::Malformed));
-                    }
-                } else if row.meta.uid <= self.highwater {
-                    return Err(Error::protocol("uid-reuse", ProtocolError::Malformed));
-                }
-            }
-        }
-        if ops.len() > limits.max_transaction_ops {
-            return Err(Error::protocol(
-                "transaction-capacity",
-                ProtocolError::Capacity,
-            ));
-        }
-        Ok(())
-    }
+    Batch {
+        upsert: Option<&'data Stored>,
+        deletes: &'data [u64],
+    },
 }
 
+impl<'data> Mutation<'data> {
+    const fn delete(deletes: &'data [u64]) -> Self {
+        Self::Batch {
+            upsert: None,
+            deletes,
+        }
+    }
+
+    const fn upsert(row: &'data Stored) -> Self {
+        Self::Batch {
+            upsert: Some(row),
+            deletes: &[],
+        }
+    }
+
+    fn operation_count(self) -> usize {
+        match self {
+            Self::Clear => 1,
+            Self::Batch { upsert, deletes } => deletes.len() + usize::from(upsert.is_some()),
+        }
+    }
+
+    fn deletes(self) -> &'data [u64] {
+        match self {
+            Self::Clear => &[],
+            Self::Batch { deletes, .. } => deletes,
+        }
+    }
+}
 /// One actual fenced disk backend. Use on a serialized blocking service worker.
 /// Append/log-sync success is required before logical results become visible.
 /// Unknown refuses selects/mutations/checkpoints until explicit recovery/reopen.
@@ -345,9 +205,8 @@ pub struct Store {
     files: Files,
     limits: Limits,
     index: Index,
-    heaps: policy::Heaps,
+    reclamation: policy::Reclamation,
     wal_bytes: u64,
-    value: Vec<u8>,
     unknown: Option<Error>,
     pending_sequence: Option<u64>,
     last_unknown: Option<Error>,
@@ -356,36 +215,6 @@ pub struct Store {
     test_fault: Option<TestFault>,
 }
 impl Store {
-    /// Open/create only this versioned Rust directory, acquire its real writer
-    /// lock and replay its complete WAL prefix. A torn final append is truncated
-    /// and synced; a complete corrupt record is refused, not silently discarded.
-    pub fn open(path: impl AsRef<Path>, limits: Limits) -> Result<Self, Error> {
-        if limits.max_records == 0
-            || limits.max_transaction_ops == 0
-            || limits.max_wal_bytes < 224
-            || limits.checkpoint_bytes == 0
-            || limits.checkpoint_bytes > limits.max_wal_bytes
-        {
-            return Err(Error::protocol("limits", ProtocolError::InvalidInput));
-        }
-        let mut files = Files::open(path.as_ref())?;
-        let (index, wal_bytes) = Self::load(&mut files, limits)?;
-        let heaps = policy::Heaps::new(&index.rows)?;
-        Ok(Self {
-            files,
-            limits,
-            index,
-            heaps,
-            wal_bytes,
-            value: Vec::new(),
-            unknown: None,
-            pending_sequence: None,
-            last_unknown: None,
-            cleanup: None,
-            #[cfg(test)]
-            test_fault: None,
-        })
-    }
     /// Last successful observation covering the values, root and parent names.
     /// This is independent of file-data synchronization and logical WAL commit.
     /// A pending naming operation or fenced owner has no current observation.
@@ -425,176 +254,44 @@ impl Store {
         self.last_unknown = Some(error.clone());
         error
     }
-    fn ready(&mut self) -> Result<(), Error> {
+    /// Verify the original store authority without selecting a record.
+    ///
+    /// # Errors
+    /// Returns the original failure if the store is fenced. An uncertain
+    /// directory or WAL authority check fences new work until recovery.
+    pub fn check_ready(&mut self) -> Result<(), Error> {
         if let Some(error) = &self.unknown {
             return Err(error.clone());
         }
-        if let Err(error) = self.files.verify() {
-            return Err(self.fence(error, None));
+        match Self::files_ready(&self.files, self.wal_bytes) {
+            Err(error) if error.certainty == Failure::Unknown => Err(self.fence(error, None)),
+            result => result,
         }
-        let actual = self
-            .files
+    }
+    fn files_ready(files: &Files, wal_bytes: u64) -> Result<(), Error> {
+        files.verify().map_err(Error::unknown)?;
+        Self::wal_ready(files, wal_bytes)
+    }
+    fn wal_ready(files: &Files, wal_bytes: u64) -> Result<(), Error> {
+        let actual = files
             .wal
             .metadata()
             .map_err(|e| Error::io("wal-authority-size", e))?
             .len();
-        if actual != self.wal_bytes {
-            return Err(self.fence(
-                Error::protocol("wal-authority-size", ProtocolError::Conflict),
-                None,
-            ));
+        if actual != wal_bytes {
+            return Err(Error::protocol("wal-authority-size", ProtocolError::Conflict).unknown());
         }
         Ok(())
-    }
-    fn load(files: &mut Files, limits: Limits) -> Result<(Index, u64), Error> {
-        files.verify()?;
-        let mut index = if let Some(mut snapshot) = files.snapshot()? {
-            let (sequence, highwater, rows) = codec::read_snapshot(&mut snapshot, limits)
-                .map_err(|e| Error::codec("snapshot-read", e))?;
-            Index::from_rows(sequence, highwater, rows, limits)?
-        } else {
-            Index::empty()
-        };
-        let size = files
-            .wal
-            .metadata()
-            .map_err(|e| Error::io("wal-read-size", e))?
-            .len();
-        if size > limits.max_wal_bytes {
-            return Err(Error::protocol(
-                "wal-read-capacity",
-                ProtocolError::Capacity,
-            ));
-        }
-        files
-            .wal
-            .seek(SeekFrom::Start(0))
-            .map_err(|e| Error::io("wal-read-seek", e))?;
-        let checkpoint_sequence = index.sequence;
-        let checkpoint_highwater = index.highwater;
-        let mut last_wal_sequence = 0_u64;
-        let mut valid = 0_u64;
-        loop {
-            match codec::read_tx(&mut files.wal, limits).map_err(|e| Error::codec("wal-read", e))? {
-                codec::TxRead::End => break,
-                codec::TxRead::Torn { bytes_read } => {
-                    if valid.checked_add(bytes_read) != Some(size) {
-                        return Err(Error::protocol("wal-tail-size", ProtocolError::Malformed));
-                    }
-                    files
-                        .wal
-                        .set_len(valid)
-                        .map_err(|e| Error::io("wal-tail-truncate", e))?;
-                    files
-                        .wal
-                        .sync_all()
-                        .map_err(|e| Error::io("wal-tail-sync", e))?;
-                    break;
-                }
-                codec::TxRead::Complete {
-                    seq,
-                    hwm,
-                    ops,
-                    bytes,
-                } => {
-                    valid = valid
-                        .checked_add(bytes)
-                        .ok_or_else(|| Error::protocol("wal-length", ProtocolError::Overflow))?;
-                    if valid > limits.max_wal_bytes {
-                        return Err(Error::protocol("wal-length", ProtocolError::Capacity));
-                    }
-                    if seq <= last_wal_sequence {
-                        return Err(Error::protocol("wal-order", ProtocolError::Malformed));
-                    }
-                    last_wal_sequence = seq;
-                    if seq <= checkpoint_sequence {
-                        if hwm > checkpoint_highwater
-                            || (seq == checkpoint_sequence && hwm != checkpoint_highwater)
-                        {
-                            return Err(Error::protocol(
-                                "checkpoint-highwater",
-                                ProtocolError::Malformed,
-                            ));
-                        }
-                        continue;
-                    }
-                    if index.sequence.checked_add(1) != Some(seq) {
-                        return Err(Error::protocol("wal-sequence", ProtocolError::Malformed));
-                    }
-                    index.validate(&ops, hwm, limits)?;
-                    index.reserve(&ops, limits)?;
-                    index.apply(&ops);
-                    if index.rows.len() > limits.max_records {
-                        return Err(Error::protocol(
-                            "replay-entry-capacity",
-                            ProtocolError::Capacity,
-                        ));
-                    }
-                    index.sequence = seq;
-                    index.highwater = hwm;
-                }
-            }
-        }
-        // Settle the selected prefix before exposing any ordinary record. The
-        // selected snapshot and WAL data are synced. Naming availability is
-        // recorded separately by the native directory barriers.
-        if let Some(snapshot) = files.snapshot()? {
-            snapshot
-                .sync_all()
-                .map_err(|e| Error::io("recovery-snapshot-sync", e))?;
-        }
-        files
-            .wal
-            .sync_all()
-            .map_err(|e| Error::io("recovery-wal-sync", e))?;
-        files.sync_names()?;
-        for row in &index.rows {
-            files.check_object(row.meta.uid, row.len)?;
-        }
-        files.adopt_snapshot()?;
-        files
-            .wal
-            .seek(SeekFrom::Start(valid))
-            .map_err(|e| Error::io("wal-append-seek", e))?;
-        Ok((index, valid))
-    }
-    /// Re-read and durably settle only the original fenced store. A physical
-    /// authority mismatch remains a refusal. Rebuild the service core/MQs after
-    /// recovery; the core's global Unknown latch intentionally has no clear API.
-    pub fn recover(&mut self) -> Result<Recovery, Error> {
-        if self.unknown.is_none() {
-            return Err(Error::protocol(
-                "recovery-not-required",
-                ProtocolError::NotReady,
-            ));
-        }
-        let pending = self.pending_sequence;
-        let loaded = Self::load(&mut self.files, self.limits);
-        let (index, bytes) = match loaded {
-            Ok(value) => value,
-            Err(error) => return Err(error.unknown()),
-        };
-        let heaps = policy::Heaps::new(&index.rows).map_err(Error::unknown)?;
-        let report = Recovery {
-            sequence: index.sequence,
-            candidate_committed: pending.map(|candidate| index.sequence >= candidate),
-        };
-        self.index = index;
-        self.heaps = heaps;
-        self.wal_bytes = bytes;
-        self.unknown = None;
-        self.pending_sequence = None;
-        Ok(report)
     }
     /// Stream one metadata checkpoint, then sync/truncate the obsolete WAL.
     /// Values are never copied. Ordinary PUTs do not rewrite this snapshot.
     pub fn checkpoint(&mut self) -> Result<(), Error> {
-        self.ready()?;
+        self.check_ready()?;
         self.files.reset_garbage();
-        let mut temporary = self.files.temporary(false)?;
+        let mut temporary = self.files.temporary_snapshot()?;
         codec::write_snapshot(
             &mut temporary.file,
-            &self.index.rows,
+            self.index.rows().iter(),
             self.index.sequence,
             self.index.highwater,
         )
@@ -625,24 +322,22 @@ impl Store {
     /// A bounded physical orphan cleanup slice. It removes no live value and
     /// reports errors independently of previous known committed mutations.
     pub fn collect_garbage(&mut self) -> Result<(usize, bool), Error> {
-        self.ready()?;
-        let rows = &self.index.rows;
-        let result = self.files.collect_orphans(
-            |uid| rows.binary_search_by_key(&uid, |row| row.meta.uid).is_ok(),
-            self.limits.garbage_entries,
-        )?;
+        self.check_ready()?;
+        let rows = self.index.rows();
+        let result = self
+            .files
+            .collect_orphans(|uid| rows.get(uid).is_some(), self.limits.garbage_entries)?;
         if !result.1 {
             self.cleanup = None;
         }
         Ok(result)
     }
-    fn cleanup_ops(&mut self, ops: &[Op]) {
-        if !ops.iter().any(|op| matches!(op, Op::Delete(_))) {
+    fn cleanup_values(&mut self, deletes: &[u64]) {
+        if deletes.is_empty() {
             return;
         }
-        for op in ops {
-            if let Op::Delete(uid) = op
-                && let Err(error) = self.files.remove_object(*uid)
+        for &uid in deletes {
+            if let Err(error) = self.files.remove_object(uid)
                 && self.cleanup.is_none()
             {
                 self.cleanup = Some(CleanupFailure { source: error });
@@ -654,22 +349,42 @@ impl Store {
             self.cleanup = Some(CleanupFailure { source: error });
         }
     }
-    fn commit(&mut self, ops: &[Op], highwater: u64) -> Result<(), Error> {
-        self.ready()?;
-        if ops.is_empty() {
+    fn commit(
+        &mut self,
+        mutation: Mutation<'_>,
+        highwater: u64,
+        new_value: Option<&[u8]>,
+    ) -> Result<(), Error> {
+        // Fresh PUTs verify the retained files immediately before the WAL
+        // append, after publishing the value in the original directory.
+        if new_value.is_none() {
+            self.check_ready()?;
+        } else if let Some(error) = &self.unknown {
+            return Err(error.clone());
+        }
+        if mutation.operation_count() == 0 && new_value.is_none() {
             return Ok(());
         }
-        self.index.validate(ops, highwater, self.limits)?;
-        self.index.reserve(ops, self.limits)?;
+        let change = self.index.validate(mutation, highwater, self.limits)?;
+        let new_object = match (change.new_row(), new_value) {
+            (Some(row), Some(value)) if row.len == value.len() as u64 => {
+                Some((row.meta.uid, value))
+            }
+            (None, None) => None,
+            _ => {
+                return Err(Error::protocol(
+                    "transaction-object",
+                    ProtocolError::InvalidInput,
+                ));
+            }
+        };
         let sequence = self
             .index
             .sequence
             .checked_add(1)
             .ok_or_else(|| Error::protocol("sequence-exhausted", ProtocolError::Overflow))?;
-        let bytes = 144_u64
-            .checked_mul(ops.len() as u64)
-            .and_then(|n| n.checked_add(80))
-            .ok_or_else(|| Error::protocol("transaction-length", ProtocolError::Overflow))?;
+        let bytes = codec::transaction_size(mutation.operation_count())
+            .map_err(|error| Error::codec("transaction-length", error))?;
         if bytes > self.limits.max_wal_bytes {
             return Err(Error::protocol(
                 "transaction-length",
@@ -684,51 +399,61 @@ impl Store {
         {
             self.checkpoint()?;
         }
-        self.files
-            .wal
-            .seek(SeekFrom::Start(self.wal_bytes))
-            .map_err(|error| Error::io("wal-append-position", error))?;
-        #[cfg(test)]
-        if self.test_fault == Some(TestFault::BeforeWal) {
-            self.test_fault = None;
-            return Err(Error::io("test-before-wal", io::Error::other("injected")));
-        }
-        if let Err(error) = codec::write_tx(&mut self.files.wal, sequence, highwater, ops) {
-            return Err(self.fence(Error::codec("wal-append", error), Some(sequence)));
-        }
-        #[cfg(test)]
-        if self.test_fault == Some(TestFault::AfterWal) {
-            self.test_fault = None;
-            return Err(self.fence(
-                Error::io("test-after-wal", io::Error::other("injected")),
-                Some(sequence),
-            ));
-        }
-        if let Err(error) = self.files.wal.sync_all() {
-            return Err(self.fence(Error::io("wal-commit-sync", error), Some(sequence)));
-        }
-        if let Err(error) = self.files.verify() {
-            return Err(self.fence(error, Some(sequence)));
+        let mut orders = self
+            .reclamation
+            .prepare(self.index.rows(), change.upsert())?;
+        let mut pending = None;
+        // The index holds the original insertion slot across object and WAL
+        // publication. No candidate rows become live on any error here.
+        let append = self.index.transact(
+            change,
+            sequence,
+            self.limits,
+            |event| orders.publish(event),
+            || {
+                if let Some((uid, value)) = new_object {
+                    self.files.reset_garbage();
+                    self.files.put_object(uid, value)?;
+                    Self::files_ready(&self.files, self.wal_bytes)?;
+                }
+                self.files
+                    .wal
+                    .seek(SeekFrom::Start(self.wal_bytes))
+                    .map_err(|error| Error::io("wal-append-position", error))?;
+                #[cfg(test)]
+                if self.test_fault == Some(TestFault::BeforeWal) {
+                    self.test_fault = None;
+                    return Err(Error::io("test-before-wal", io::Error::other("injected")));
+                }
+                pending = Some(sequence);
+                codec::write_tx(&mut self.files.wal, sequence, highwater, mutation)
+                    .map_err(|error| Error::codec("wal-append", error).unknown())?;
+                #[cfg(test)]
+                if self.test_fault == Some(TestFault::AfterWal) {
+                    self.test_fault = None;
+                    return Err(Error::io("test-after-wal", io::Error::other("injected")).unknown());
+                }
+                self.files
+                    .wal
+                    .sync_all()
+                    .map_err(|error| Error::io("wal-commit-sync", error).unknown())?;
+                self.files.verify().map_err(Error::unknown)
+            },
+        );
+        if let Err(error) = append {
+            return Err(if error.certainty == Failure::Unknown {
+                self.fence(error, pending)
+            } else {
+                error
+            });
         }
         self.wal_bytes += bytes;
-        self.index.apply(ops);
-        if ops.iter().any(|op| matches!(op, Op::Delete(_) | Op::Clear)) {
+        let deletes = mutation.deletes();
+        if matches!(mutation, Mutation::Clear) || !deletes.is_empty() {
             self.files.reset_garbage();
         }
-        self.index.sequence = sequence;
-        self.index.highwater = highwater;
-        self.cleanup_ops(ops);
+        self.cleanup_values(deletes);
         Ok(())
-    }
-    fn read_value(&mut self, row: Stored) -> Result<(), Error> {
-        let length = usize::try_from(row.len)
-            .map_err(|_| Error::protocol("value-length", ProtocolError::Overflow))?;
-        self.value
-            .try_reserve_exact(length.saturating_sub(self.value.len()))
-            .map_err(|_| Error::protocol("value-buffer", ProtocolError::Capacity))?;
-        self.value.resize(length, 0);
-        self.files
-            .read_object(row.meta.uid, row.len, &row.digest, &mut self.value)
     }
     fn duplicate(
         &self,
@@ -736,15 +461,12 @@ impl Store {
         value: &[u8],
         digest: &[u8; 32],
     ) -> Result<Option<Stored>, Error> {
-        if let Some(values) = self.index.keys.get(key) {
-            for uid in values {
-                if let Some(row) = self.index.row(*uid)
-                    && row.len == value.len() as u64
-                    && row.digest == *digest
-                    && self.files.equals_object(*uid, value, &row.digest)?
-                {
-                    return Ok(Some(row));
-                }
+        for row in self.index.key_rows(key) {
+            if row.len == value.len() as u64
+                && row.digest == *digest
+                && self.files.equals_object(row.meta.uid, value, &row.digest)?
+            {
+                return Ok(Some(*row));
             }
         }
         Ok(None)
@@ -757,22 +479,14 @@ impl Lifecycle for Store {
         self.index.usage
     }
     fn maintain(&mut self, policy: MaintenancePolicy) -> Result<Maintenance, Error> {
-        self.ready()?;
-        self.heaps
-            .prepare(&self.index.rows, None, self.limits.max_records)?;
+        self.check_ready()?;
         let mut policy = policy;
         policy.max_evictions = policy.max_evictions.min(self.limits.max_transaction_ops);
         let (mut deleted, maintenance) =
-            self.heaps
-                .plan(&self.index.rows, None, self.index.usage, policy)?;
-        let mut ops = Vec::new();
-        ops.try_reserve_exact(deleted.len())
-            .map_err(|_| Error::protocol("maintenance-operations", ProtocolError::Capacity))?;
+            self.reclamation
+                .plan(&self.index, None, self.limits.max_records, policy)?;
         deleted.sort_unstable();
-        for uid in deleted {
-            ops.push(Op::Delete(uid));
-        }
-        self.commit(&ops, self.index.highwater)?;
+        self.commit(Mutation::delete(&deleted), self.index.highwater, None)?;
         // Reclaim crash leftovers in the same bounded maintenance cadence. A
         // cleanup refusal cannot reverse an already durable logical mutation.
         if let Err(error) = self.collect_garbage() {
@@ -781,8 +495,8 @@ impl Lifecycle for Store {
         Ok(maintenance)
     }
     fn drop_all(&mut self) -> Result<(), Error> {
-        self.ready()?;
-        self.commit(&[Op::Clear], self.index.highwater)?;
+        self.check_ready()?;
+        self.commit(Mutation::Clear, self.index.highwater, None)?;
         // DROP's complete logical clear is already durable. Physical objects are
         // now orphans; cleanup failures remain separate from that known result.
         let mut removed_in_pass = 0_usize;
@@ -810,198 +524,141 @@ impl Lifecycle for Store {
     }
 }
 
-impl Backend for Store {
-    fn put(&mut self, value: Put<'_>, policy: PutPolicy) -> Result<PutReport, Error> {
-        let result = (|| {
-            self.ready()?;
-            if value.value.len() > MAX_VALUE_BYTES || policy.target_bytes > policy.ceiling_bytes {
-                return Err(Error::protocol("put-policy", ProtocolError::InvalidInput));
-            }
-            let digest = hash256(value.value);
-            let old = self.duplicate(value.key, value.value, &digest)?;
-            let inserted = old.is_none();
-            let highwater = if inserted {
-                self.index
-                    .highwater
-                    .checked_add(1)
-                    .ok_or_else(|| Error::protocol("uid-exhausted", ProtocolError::Overflow))?
-            } else {
-                self.index.highwater
-            };
-            let row = if let Some(mut old) = old {
-                old.meta.priority = old.meta.priority.saturating_add(value.priority);
-                old.meta.replication = old.meta.replication.saturating_add(value.replication);
-                old.meta.expiration = old.meta.expiration.max(value.expiration);
-                old
-            } else {
-                Stored {
-                    meta: Meta {
-                        uid: highwater,
-                        key: *value.key,
-                        kind: value.kind,
-                        priority: value.priority,
-                        anonymity: value.anonymity,
-                        replication: value.replication,
-                        expiration: value.expiration,
-                    },
-                    len: value.value.len() as u64,
-                    digest,
-                }
-            };
-            let mut usage = self.index.usage;
-            if inserted {
-                usage.entries += 1;
-                usage.value_bytes = usage
-                    .value_bytes
-                    .checked_add(row.len)
-                    .ok_or_else(|| Error::protocol("usage", ProtocolError::Overflow))?;
-            }
-            self.heaps
-                .prepare(&self.index.rows, Some(row), self.limits.max_records)?;
-            let max = policy
-                .max_evictions
-                .min(self.limits.max_transaction_ops.saturating_sub(1));
-            let (mut deleted, maintenance) = self.heaps.plan(
-                &self.index.rows,
-                Some(row),
-                usage,
-                MaintenancePolicy {
-                    now: policy.now,
-                    ceiling_bytes: policy.ceiling_bytes,
-                    target_bytes: policy.target_bytes,
-                    max_evictions: max,
-                },
-            )?;
-            let mut ops = Vec::new();
-            ops.try_reserve_exact(deleted.len() + 1)
-                .map_err(|_| Error::protocol("put-operations", ProtocolError::Capacity))?;
-            deleted.sort_unstable();
-            ops.push(Op::Upsert(row));
-            for uid in deleted {
-                ops.push(Op::Delete(uid));
-            }
-            // Reserve every index allocation before creating/publishing an object.
-            self.index.reserve(&ops, self.limits)?;
-            if inserted {
-                self.files.reset_garbage();
-                self.files.replace_unreferenced(row.meta.uid)?;
-                self.files.put_object(row.meta.uid, value.value)?;
-            }
-            self.commit(&ops, highwater)?;
-            Ok(PutReport {
-                inserted,
-                maintenance,
-            })
-        })();
-        if result.is_err() {
-            self.index.keys.retain(|_, values| !values.is_empty());
+/// A selected disk record, with the store borrowed until the read settles.
+pub struct Selected<'store> {
+    store: &'store mut Store,
+    row: Stored,
+    value_bytes: usize,
+    decrement: bool,
+}
+
+impl SelectedValue for Selected<'_> {
+    type Error = Error;
+
+    fn metadata(&self) -> Meta {
+        self.row.meta
+    }
+
+    fn value_bytes(&self) -> usize {
+        self.value_bytes
+    }
+
+    fn read(self, output: &mut [u8]) -> Result<(), Error> {
+        let Self {
+            store,
+            row,
+            decrement,
+            ..
+        } = self;
+        // Authentication and exact output sizing precede the score update.
+        store
+            .files
+            .read_object(row.meta.uid, row.len, &row.digest, output)?;
+        if decrement {
+            let mut updated = row;
+            updated.meta.replication -= 1;
+            store.commit(Mutation::upsert(&updated), store.index.highwater, None)?;
         }
-        result
+        Ok(())
+    }
+}
+
+impl Backend for Store {
+    type Selected<'a> = Selected<'a>;
+
+    fn put(&mut self, value: Put<'_>, policy: PutPolicy) -> Result<PutReport, Error> {
+        self.check_ready()?;
+        if value.value.len() > MAX_VALUE_BYTES || policy.target_bytes > policy.ceiling_bytes {
+            return Err(Error::protocol("put-policy", ProtocolError::InvalidInput));
+        }
+        let digest = hash256(value.value);
+        let old = self.duplicate(value.key, value.value, &digest)?;
+        let inserted = old.is_none();
+        let highwater = if inserted {
+            self.index
+                .highwater
+                .checked_add(1)
+                .ok_or_else(|| Error::protocol("uid-exhausted", ProtocolError::Overflow))?
+        } else {
+            self.index.highwater
+        };
+        let row = if let Some(mut old) = old {
+            old.meta.priority = old.meta.priority.saturating_add(value.priority);
+            old.meta.replication = old.meta.replication.saturating_add(value.replication);
+            old.meta.expiration = old.meta.expiration.max(value.expiration);
+            old
+        } else {
+            Stored {
+                meta: Meta {
+                    uid: highwater,
+                    key: *value.key,
+                    kind: value.kind,
+                    priority: value.priority,
+                    anonymity: value.anonymity,
+                    replication: value.replication,
+                    expiration: value.expiration,
+                },
+                len: value.value.len() as u64,
+                digest,
+            }
+        };
+        let max = policy
+            .max_evictions
+            .min(self.limits.max_transaction_ops.saturating_sub(1));
+        let (mut deleted, maintenance) = self.reclamation.plan(
+            &self.index,
+            Some(&row),
+            self.limits.max_records,
+            MaintenancePolicy {
+                now: policy.now,
+                ceiling_bytes: policy.ceiling_bytes,
+                target_bytes: policy.target_bytes,
+                max_evictions: max,
+            },
+        )?;
+        deleted.sort_unstable();
+        self.commit(
+            Mutation::Batch {
+                upsert: Some(&row),
+                deletes: &deleted,
+            },
+            highwater,
+            inserted.then_some(value.value),
+        )?;
+        Ok(PutReport {
+            inserted,
+            maintenance,
+        })
     }
     fn select(
         &mut self,
         selection: Selection<'_>,
         random: u64,
-    ) -> Result<Option<Record<'_>>, Error> {
-        self.ready()?;
-        let row = match selection {
-            Selection::Get {
-                key,
-                kind,
-                next_uid,
-                random: false,
-            } => {
-                let start = self
-                    .index
-                    .rows
-                    .partition_point(|row| row.meta.uid < next_uid);
-                self.index.rows[start..].iter().copied().find(|row| {
-                    key.is_none_or(|key| row.meta.key == *key)
-                        && (kind == 0 || row.meta.kind == kind)
-                })
-            }
-            Selection::Get {
-                key,
-                kind,
-                random: true,
-                ..
-            } => {
-                let matches = |row: &&Stored| {
-                    key.is_none_or(|key| row.meta.key == *key)
-                        && (kind == 0 || row.meta.kind == kind)
-                };
-                let count = self.index.rows.iter().filter(matches).count();
-                if count == 0 {
-                    None
-                } else {
-                    self.index
-                        .rows
-                        .iter()
-                        .filter(matches)
-                        .nth(rank(random, count))
-                        .copied()
-                }
-            }
-            Selection::ZeroAnonymity { kind, next_uid } => {
-                if kind == 0 {
-                    return Err(Error::protocol(
-                        "zero-anonymity-type",
-                        ProtocolError::InvalidInput,
-                    ));
-                }
-                let start = self
-                    .index
-                    .rows
-                    .partition_point(|row| row.meta.uid < next_uid);
-                self.index.rows[start..]
-                    .iter()
-                    .copied()
-                    .find(|row| row.meta.kind == kind && row.meta.anonymity == 0)
-            }
-            Selection::Replication => {
-                let score = self.index.rows.iter().map(|row| row.meta.replication).max();
-                score.and_then(|score| {
-                    let count = self
-                        .index
-                        .rows
-                        .iter()
-                        .filter(|row| row.meta.replication == score)
-                        .count();
-                    self.index
-                        .rows
-                        .iter()
-                        .filter(|row| row.meta.replication == score)
-                        .nth(rank(random, count))
-                        .copied()
-                })
-            }
-        };
-        let Some(row) = row else {
+    ) -> Result<Option<Self::Selected<'_>>, Error> {
+        self.check_ready()?;
+        let Some(row) = self.index.select(selection, random)? else {
             return Ok(None);
         };
-        // Read/authenticate the original body before any replication side effect.
-        self.read_value(row)?;
-        if matches!(selection, Selection::Replication) && row.meta.replication > 0 {
-            let mut updated = row;
-            updated.meta.replication -= 1;
-            self.commit(&[Op::Upsert(updated)], self.index.highwater)?;
-        }
-        Ok(Some(Record {
-            meta: row.meta,
-            value: &self.value,
+        let value_bytes = row.value_bytes()?;
+        Ok(Some(Selected {
+            store: self,
+            row,
+            value_bytes,
+            decrement: matches!(selection, Selection::Replication) && row.meta.replication > 0,
         }))
     }
     fn remove(&mut self, key: &[u8; 64], value: &[u8]) -> Result<bool, Error> {
-        self.ready()?;
+        self.check_ready()?;
         let Some(row) = self.duplicate(key, value, &hash256(value))? else {
             return Ok(false);
         };
-        self.commit(&[Op::Delete(row.meta.uid)], self.index.highwater)?;
+        self.commit(
+            Mutation::delete(&[row.meta.uid]),
+            self.index.highwater,
+            None,
+        )?;
         Ok(true)
     }
-}
-fn rank(random: u64, count: usize) -> usize {
-    ((u128::from(random) * count as u128) >> 64) as usize
 }
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1,6 +1,9 @@
 //! Active v0.29.1 SETU invertible Bloom filter, with explicit source-native order.
 //! All backing cells belong to the caller. Encoding is not a reconciliation ACK.
 use gnunet_types::Error;
+
+pub(crate) mod peel;
+
 /// The reference memcpy-serializes keys and checksums, and hashes native words.
 /// This is an explicit interoperability profile, not a new negotiated wire field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -163,6 +166,10 @@ impl Cell {
         key_xor: 0,
         hash_xor: 0,
     };
+
+    fn is_candidate(self) -> bool {
+        matches!(self.count, -1 | 1)
+    }
 }
 /// One actual peel result; `Stalled` authorizes retry/full fallback, not success.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -315,41 +322,56 @@ impl<'a> Ibf<'a> {
     pub fn peel(&mut self) -> Result<Decode, Error> {
         let mut indices = [0; MAX_HASHES];
         for index in 0..self.cells.len() {
-            let cell = self.cells[index];
-            if cell.count != 1 && cell.count != -1 {
-                continue;
+            if let Some(item) = self.peel_at(index, &mut indices, |_, _, _| {})? {
+                return Ok(item);
             }
-            let key = Key(cell.key_xor);
-            if key.checksum(self.order) != cell.hash_xor {
-                continue;
-            }
-            let count = self.locations(key, &mut indices)?;
-            if !indices[..count].contains(&(index as u32)) {
-                continue;
-            }
-            let inverse = -cell.count;
-            for location in &indices[..count] {
-                self.cells[*location as usize]
-                    .count
-                    .checked_add(inverse)
-                    .ok_or(Error::Overflow)?;
-            }
-            for location in &indices[..count] {
-                let target = &mut self.cells[*location as usize];
-                target.count += inverse;
-                target.key_xor ^= key.0;
-                target.hash_xor ^= cell.hash_xor;
-            }
-            return Ok(Decode::Item {
-                key,
-                side: cell.count as i8,
-            });
         }
         Ok(if self.is_empty() {
             Decode::Empty
         } else {
             Decode::Stalled
         })
+    }
+
+    fn peel_at(
+        &mut self,
+        index: usize,
+        indices: &mut [u32; MAX_HASHES],
+        mut changed: impl FnMut(usize, Cell, Cell),
+    ) -> Result<Option<Decode>, Error> {
+        let cell = self.cells[index];
+        if !cell.is_candidate() {
+            return Ok(None);
+        }
+        let key = Key(cell.key_xor);
+        if key.checksum(self.order) != cell.hash_xor {
+            return Ok(None);
+        }
+        let count = self.locations(key, indices)?;
+        let locations = &indices[..count];
+        if !locations.contains(&(index as u32)) {
+            return Ok(None);
+        }
+        let inverse = -cell.count;
+        for &location in locations {
+            self.cells[location as usize]
+                .count
+                .checked_add(inverse)
+                .ok_or(Error::Overflow)?;
+        }
+        for &location in locations {
+            let location = location as usize;
+            let target = &mut self.cells[location];
+            let previous = *target;
+            target.count += inverse;
+            target.key_xor ^= key.0;
+            target.hash_xor ^= cell.hash_xor;
+            changed(location, previous, *target);
+        }
+        Ok(Some(Decode::Item {
+            key,
+            side: cell.count as i8,
+        }))
     }
     /// Minimal positive counter bit width. Empty filters use1 instead of the
     /// reference's undefined clz(0)/zero-width pack path. Negative filters cannot send.
@@ -465,18 +487,37 @@ impl<'a> Ibf<'a> {
         bits: u8,
         input: &[u8],
     ) -> Result<(), Error> {
+        self.read_slice_impl::<false>(start, count, bits, input)
+    }
+
+    /// Seed a local-minus-remote difference directly from received cells.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn read_negated_slice(
+        &mut self,
+        start: usize,
+        count: usize,
+        bits: u8,
+        input: &[u8],
+    ) -> Result<(), Error> {
+        self.read_slice_impl::<true>(start, count, bits, input)
+    }
+
+    fn read_slice_impl<const NEGATE_COUNTS: bool>(
+        &mut self,
+        start: usize,
+        count: usize,
+        bits: u8,
+        input: &[u8],
+    ) -> Result<(), Error> {
         self.range(start, count)?;
         let len = Self::wire_len(count)?;
         let packed = Self::packed_len(count, bits)?;
         if input.len() != len || packed > len {
             return Err(Error::Malformed);
         }
-        for index in 0..count {
-            if get_bits(&input[count * 12..packed], index * usize::from(bits), bits)
-                > i64::MAX as u64
-            {
-                return Err(Error::Overflow);
-            }
+        let counters = &input[count * 12..packed];
+        if bits == 64 && (0..count).any(|index| counters[index * 8] & 0x80 != 0) {
+            return Err(Error::Overflow);
         }
         for index in 0..count {
             let at = index * 8;
@@ -487,8 +528,9 @@ impl<'a> Ibf<'a> {
             let hash = self
                 .order
                 .read_u32(input[at..at + 4].try_into().map_err(|_| Error::Truncated)?);
+            let count = get_bits(counters, index * usize::from(bits), bits) as i64;
             self.cells[start + index] = Cell {
-                count: get_bits(&input[count * 12..packed], index * usize::from(bits), bits) as i64,
+                count: if NEGATE_COUNTS { -count } else { count },
                 key_xor: key,
                 hash_xor: hash,
             };

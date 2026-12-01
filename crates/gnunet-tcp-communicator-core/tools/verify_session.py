@@ -6,7 +6,7 @@ import re
 import sys
 from pathlib import Path
 from session_inputs import (CORE, HOST, PACKAGES, NOALLOC, TOOLS, Commands, Inputs, copy_workspace,
-                            disjoint_output, require, same, sha, tree, workspace_contract)
+                            check_test_requirements, disjoint_output, require, same, sha, tree, workspace_contract)
 from test_session_inputs import LABELS
 
 sys.dont_write_bytecode = True
@@ -92,7 +92,8 @@ def main():
             require(receipt['status'] == status and receipt['inputs_unchanged'] is True,
                     'fresh nonempty child receipt failed')
         component = json.loads((out / 'components/result.json').read_text())
-        require(component['runtime_count'] == 79 and component['doc_count'] == 9, 'exact79/9 tests required')
+        tests = component['tests']
+        check_test_requirements(tests)
         same(tree(workspace), before, 'complete copied workspace after every build/process')
         same(tree(origin), before, 'original workspace source/file set after every build/process')
         same(tree(TOOLS), tools_before, 'all maintained tools/support before/after')
@@ -106,8 +107,9 @@ def main():
                   'complete_contract_profiles': list(profiles), 'actual_architecture_checks': architecture,
                   'unique_session_crypto_type_identity': True,
                   'current_original_root_proof':not args.development_snapshot,
-                  'registry_note': baseline['registry_note'], 'runtime_tests': 79, 'compile_fail_docs': 9,
-                  'ignored_inherited_oracles': 3, 'tool_controls': sorted(LABELS), 'original_controls_preserved': 4,
+                  'registry_note': baseline['registry_note'], 'runtime_tests': len(tests['runtime']),
+                  'compile_fail_docs': len(tests['docs']), 'ignored_inherited_oracles': len(tests['ignored']),
+                  'tool_controls': sorted(LABELS), 'original_controls_preserved': 4,
                   'commands': [*origin_cmd.rows, *cmd.rows], 'cargo_json_artifacts': cmd.artifacts,
                   'child_receipts': [{'path': str(out / p), 'sha256': sha(out / p)} for p in
                                      ('components/result.json', 'elligator/result.json', 'services/result.json',

@@ -1,0 +1,92 @@
+name: Desktop node packages
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Desktop archive (${{ matrix.host }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, host: x86_64-unknown-linux-gnu, format: tar.gz }
+          - { os: ubuntu-24.04-arm, host: aarch64-unknown-linux-gnu, format: tar.gz }
+          - { os: macos-15-intel, host: x86_64-apple-darwin, format: tar.gz }
+          - { os: macos-15, host: aarch64-apple-darwin, format: tar.gz }
+          - { os: windows-2025, host: x86_64-pc-windows-msvc, format: zip }
+          - { os: windows-11-arm, host: aarch64-pc-windows-msvc, format: zip }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      DESKTOP_TARGET: ${{ matrix.host }}
+      DESKTOP_ARCHIVE: target/ci/desktop/gnunet-node-${{ matrix.host }}.${{ matrix.format }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          host: ${{ matrix.host }}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Build and exercise the desktop archive
+        shell: bash
+        run: python -B tools/ci/desktop-package.py package --target "$DESKTOP_TARGET" --output "$DESKTOP_ARCHIVE"
+      - name: Exercise the shipped service recipe
+        shell: bash
+        run: python -B tools/ci/desktop-package.py qualify-service "$DESKTOP_ARCHIVE"
+      - name: Upload desktop qualification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: desktop-evidence-${{ matrix.host }}
+          path: ${{ env.DESKTOP_ARCHIVE }}.evidence
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.DESKTOP_ARCHIVE }}
+          archive: false
+          if-no-files-found: error
+
+  freebsd:
+    name: Desktop archive (FreeBSD ${{ matrix.release }} x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['14.5', '15.1']
+    env:
+      DESKTOP_ARCHIVE: target/ci/freebsd/desktop/gnunet-node-x86_64-unknown-freebsd-${{ matrix.release }}.tar.gz
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/freebsd-vm
+        with:
+          release: ${{ matrix.release }}
+          workload: package
+      - name: Upload desktop qualification evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: desktop-evidence-x86_64-unknown-freebsd-${{ matrix.release }}
+          path: ${{ env.DESKTOP_ARCHIVE }}.evidence
+          if-no-files-found: ${{ job.status == 'success' && 'error' || 'warn' }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.DESKTOP_ARCHIVE }}
+          archive: false
+          if-no-files-found: error

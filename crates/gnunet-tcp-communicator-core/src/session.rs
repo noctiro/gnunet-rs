@@ -3,21 +3,28 @@
 use crate::{
     initial,
     record::{Direction, Receiver, Record},
+    storage::{RecordStorage, Storage},
     wire,
 };
-use core::{
-    fmt,
-    hash::{Hash, Hasher},
-};
+use core::fmt;
 use gnunet_crypto::{EddsaPrivateKey, EddsaPublicKey, Entropy};
 use gnunet_session_crypto::{
     Prk, elligator,
     exchange::{self, EcdhePublic, EcdheSecret},
 };
 use gnunet_types::{Error, Rejected};
-use gnunet_wire::official::communicator::DEFAULT_PEER_IDLE_TIMEOUT;
+use gnunet_wire::official::{FrameParts, communicator::DEFAULT_PEER_IDLE_TIMEOUT};
 use zeroize::Zeroize;
-/// Source ciphertext buffer size: 2*64KiB plus TCPBox36.
+mod completions;
+pub(crate) mod receive;
+mod replay;
+mod transmit;
+pub use completions::CompletionSlot;
+use completions::Completions;
+use replay::{Operation as ReplayOperation, Replays};
+pub use replay::{REPLAY_CAPACITY, ReplayKind, ReplaySlot};
+use transmit::{Transmit, TransmitStorage};
+/// Maximum writable ciphertext and minimum borrowed transmit storage, in bytes.
 pub const CIPHERTEXT_CAPACITY: usize = 2 * 64 * 1024 + wire::BOX_PREFIX;
 /// Source active connection idle period, five minutes in microseconds.
 pub const IDLE_US: u64 = DEFAULT_PEER_IDLE_TIMEOUT.as_micros() as u64;
@@ -75,39 +82,10 @@ impl Handshake {
     }
 }
 
-/// A replay value uses a distinct official PEERSTORE key.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum ReplayKind {
-    /// Initial purpose31 timestamp.
-    Handshake,
-    /// Challenge-ACK purpose39 timestamp.
-    Acknowledgement,
-    /// Purpose32 rekey timestamp.
-    Rekey,
-}
-impl ReplayKind {
-    fn index(self) -> usize {
-        match self {
-            Self::Handshake => 0,
-            Self::Acknowledgement => 1,
-            Self::Rekey => 2,
-        }
-    }
-    /// Exact source PEERSTORE key string, without an added protocol namespace.
-    #[must_use]
-    pub const fn key(self) -> &'static [u8] {
-        match self {
-            Self::Handshake => b"transport-tcp-communicator-handshake",
-            Self::Acknowledgement => b"transport-tcp-communicator-handshake-ack",
-            Self::Rekey => b"transport-tcp-communicator-rekey",
-        }
-    }
-}
 /// Bounded host/session policy, separate from any wire/config extensions.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
-    /// Caller-selected simultaneous original replay-operation credit, from3 to
-    /// REPLAY_CAPACITY. This is a local resource profile, never a wire limit.
+    /// Simultaneous original replay operations, from 3 to [`REPLAY_CAPACITY`].
     pub max_replay_operations: usize,
     /// Positive maximum unread transport completion count (default 8).
     pub max_backpressure: usize,
@@ -214,61 +192,64 @@ impl<'a> Identity<'a> {
         self.signing.public_key()
     }
 }
-/// Exclusive buffers; physical IO and IPC drivers retain ownership of their own
-/// sockets/queues. These backing buffers are never borrowed from the owner itself.
+/// Exclusive backing for a TCP session. Firmware lends slices; hosts can
+/// allocate the same backing on demand with the `alloc` feature.
 pub struct Buffers<'a> {
-    /// Complete incoming record storage, at least MAX_RECORD65571.
-    pub receive: &'a mut [u8],
-    /// Persistent ciphertext TX, at least source CIPHERTEXT_CAPACITY131108.
-    pub transmit: &'a mut [u8],
-    /// One ordered prepared plaintext BOX, at least MAX_RECORD65571.
-    pub plaintext: &'a mut [u8],
-    /// Caller metadata for bounded transport completion capabilities.
-    pub completions: &'a mut [CompletionSlot],
+    receive: RecordStorage<'a>,
+    transmit: TransmitStorage<'a>,
+    completions: completions::Backing<'a>,
+    replay: replay::Backing<'a>,
 }
-/// Completion metadata is caller storage, not a callback or raw native pointer.
-#[derive(Default)]
-pub struct CompletionSlot {
-    serial: u64,
-    live: bool,
+impl<'a> Buffers<'a> {
+    /// Lend at least [`wire::MAX_RECORD`] receive bytes, [`CIPHERTEXT_CAPACITY`]
+    /// shared transmit bytes, and one slot per allowed transport completion
+    /// and replay operation. The transmit slice may include up to another
+    /// [`wire::MAX_RECORD`] bytes to admit a BOX ahead of the ciphertext window.
+    #[must_use]
+    pub const fn borrowed(
+        receive: &'a mut [u8],
+        transmit: &'a mut [u8],
+        completions: &'a mut [CompletionSlot],
+        replay: &'a mut [ReplaySlot],
+    ) -> Self {
+        Self {
+            receive: Storage::Borrowed(receive),
+            transmit: Storage::Borrowed(transmit),
+            completions: completions::Backing::borrowed(completions),
+            replay: replay::Backing::borrowed(replay),
+        }
+    }
+
+    /// Create bounded backing that allocates records and operation slots on demand.
+    ///
+    /// # Errors
+    /// Returns [`Error::Capacity`] if the completion limit exceeds the backing layout.
+    #[cfg(feature = "alloc")]
+    pub fn allocate(completions: core::num::NonZeroUsize) -> Result<Self, Error> {
+        Ok(Self {
+            receive: Storage::growable(),
+            transmit: Storage::growable(),
+            completions: completions::Backing::owned(completions.get())?,
+            replay: replay::Backing::owned(REPLAY_CAPACITY)?,
+        })
+    }
 }
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Kind {
-    ReplayStart(ReplayKind),
-    ReplayStore(ReplayKind),
-    ReplayNext(ReplayKind),
-    ReplayCancel(ReplayKind, bool),
+    Replay(ReplayOperation),
     QueueAdd,
     QueueDelete,
-    Receive,
+    Receive(completions::SlotId),
     SendContinue,
     Close,
     Write,
 }
 /// Opaque original effect/completion identity, valid only for its originating scope.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct Ticket<'a> {
     owner: crate::registry::Instance<'a>,
     serial: u64,
     kind: Kind,
-    replay_slot: usize,
-}
-impl PartialEq for Ticket<'_> {
-    fn eq(&self, o: &Self) -> bool {
-        self.owner == o.owner
-            && self.serial == o.serial
-            && self.kind == o.kind
-            && self.replay_slot == o.replay_slot
-    }
-}
-impl Eq for Ticket<'_> {}
-impl Hash for Ticket<'_> {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        self.owner.hash(h);
-        self.serial.hash(h);
-        self.kind.hash(h);
-        self.replay_slot.hash(h)
-    }
 }
 impl fmt::Debug for Ticket<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -384,37 +365,6 @@ pub enum Phase {
     /// Every original completion has drained.
     Closed,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReplayState {
-    Idle,
-    StartReady,
-    Waiting,
-    StoreReady,
-    Storing,
-    NextReady,
-    Cancel,
-}
-#[derive(Clone, Copy)]
-struct Replay {
-    kind: ReplayKind,
-    serial: u64,
-    store_serial: u64,
-    state: ReplayState,
-    received: u64,
-    query: bool,
-    store: bool,
-}
-impl Replay {
-    const EMPTY: Self = Self {
-        kind: ReplayKind::Handshake,
-        serial: 0,
-        store_serial: 0,
-        state: ReplayState::Idle,
-        received: 0,
-        query: false,
-        store: false,
-    };
-}
 #[derive(Clone, Copy)]
 enum Pending {
     None,
@@ -429,11 +379,11 @@ struct PreparedInitial {
     challenge: [u8; 32],
     budget: u64,
 }
-/// Explicit no-allocation resource profile: two initial replay operations plus
-/// up to thirty overlapping original rekey operations. Exhaustion is an error,
-/// never permission to reuse a live query or delay switching an admitted cipher.
-pub const REPLAY_CAPACITY: usize = 32;
 
+struct PreparedConnection {
+    target: Option<EddsaPublicKey>,
+    initial: Option<PreparedInitial>,
+}
 /// Exclusively owned bounded session with immutable leased service/native effects.
 /// Closing lanes and original completion callbacks remain usable after ordinary
 /// serial exhaustion; no physical native handle is cloned or invented here.
@@ -446,15 +396,11 @@ pub struct Session<'a> {
     target: Option<EddsaPublicKey>,
     initial: [u8; wire::INITIAL_KX],
     initial_filled: usize,
-    receive_storage: Option<&'a mut [u8]>,
+    receive_storage: Option<RecordStorage<'a>>,
     incoming: Option<Receiver<'a>>,
     outgoing: Option<Direction>,
-    tx: &'a mut [u8],
-    tx_len: usize,
-    plain: &'a mut [u8],
-    plain_len: usize,
-    completions: &'a mut [CompletionSlot],
-    backpressure: usize,
+    tx: Transmit<'a>,
+    completions: Completions<'a>,
     challenge: [u8; 32],
     remote_challenge: [u8; 32],
     timeout: u64,
@@ -468,9 +414,7 @@ pub struct Session<'a> {
     write_limit: usize,
     write_scheduled: bool,
     native_write_remaining: Option<usize>,
-    replay: [Replay; REPLAY_CAPACITY],
-    latest_monotime: [u64; 3],
-    replay_cursor: usize,
+    replay: Replays<'a>,
     replay_first: bool,
     pending: Pending,
     pending_rekey: Option<Prk>,
@@ -520,25 +464,25 @@ impl<'a> Session<'a> {
         scope: &'a mut Scope,
         identity: Identity<'a>,
         handshake: Handshake,
-        buffers: Buffers<'a>,
+        mut buffers: Buffers<'a>,
         policy: Policy,
         time: Time,
         entropy: &mut impl Entropy,
     ) -> Result<Self, Error> {
-        Self::construct(
+        let prepared =
+            Self::prepare_connection(identity, handshake, &mut buffers, policy, time, entropy)?;
+        Ok(Self::construct(
             crate::registry::Instance {
                 scope,
                 slot: 0,
                 generation: 1,
             },
             identity,
-            handshake,
+            prepared,
             buffers,
             policy,
             time,
-            entropy,
-        )
-        .map_err(|rejected| rejected.reason)
+        ))
     }
     /// Consume the unique registry constructor right. Rejection returns both the
     /// original right and every original buffer unchanged, including entropy failure.
@@ -552,64 +496,82 @@ impl<'a> Session<'a> {
     pub fn managed(
         admission: crate::registry::Admission<'a>,
         identity: Identity<'a>,
-        buffers: Buffers<'a>,
+        mut buffers: Buffers<'a>,
         policy: Policy,
         time: Time,
         entropy: &mut impl Entropy,
     ) -> Result<Self, Rejected<(crate::registry::Admission<'a>, Buffers<'a>)>> {
-        Self::construct(
-            admission.instance,
+        let prepared = match Self::prepare_connection(
             identity,
             Handshake::from_target(admission.target),
-            buffers,
+            &mut buffers,
             policy,
             time,
             entropy,
-        )
-        .map_err(|rejected| Rejected {
-            reason: rejected.reason,
-            value: (admission, rejected.value),
-        })
+        ) {
+            Ok(prepared) => prepared,
+            Err(reason) => {
+                return Err(Rejected {
+                    reason,
+                    value: (admission, buffers),
+                });
+            }
+        };
+        Ok(Self::construct(
+            admission.instance,
+            identity,
+            prepared,
+            buffers,
+            policy,
+            time,
+        ))
+    }
+    fn prepare_connection(
+        identity: Identity<'a>,
+        handshake: Handshake,
+        buffers: &mut Buffers<'a>,
+        policy: Policy,
+        time: Time,
+        entropy: &mut impl Entropy,
+    ) -> Result<PreparedConnection, Error> {
+        if buffers.receive.limit() < wire::MAX_RECORD
+            || buffers.transmit.limit() < CIPHERTEXT_CAPACITY
+            || policy.max_backpressure == 0
+            || buffers.completions.limit() < policy.max_backpressure
+            || policy.rekey_max_bytes == 0
+            || !(3..=REPLAY_CAPACITY).contains(&policy.max_replay_operations)
+            || buffers.replay.limit() < policy.max_replay_operations
+        {
+            return Err(Error::Capacity);
+        }
+        match handshake {
+            Handshake::Initiate(peer) => {
+                let initial = Self::prepare_initial(identity, peer, policy, time, entropy)?;
+                buffers.transmit.ensure_len(wire::INITIAL_KX)?;
+                Ok(PreparedConnection {
+                    target: Some(peer),
+                    initial: Some(initial),
+                })
+            }
+            Handshake::Accept { expected } => Ok(PreparedConnection {
+                target: expected,
+                initial: None,
+            }),
+        }
     }
     fn construct(
         instance: crate::registry::Instance<'a>,
         identity: Identity<'a>,
-        handshake: Handshake,
+        PreparedConnection { target, initial }: PreparedConnection,
         buffers: Buffers<'a>,
         policy: Policy,
         time: Time,
-        entropy: &mut impl Entropy,
-    ) -> Result<Self, Rejected<Buffers<'a>>> {
-        if buffers.receive.len() < wire::MAX_RECORD
-            || buffers.transmit.len() < CIPHERTEXT_CAPACITY
-            || buffers.plaintext.len() < wire::MAX_RECORD
-            || policy.max_backpressure == 0
-            || buffers.completions.len() < policy.max_backpressure
-            || policy.rekey_max_bytes == 0
-            || !(3..=REPLAY_CAPACITY).contains(&policy.max_replay_operations)
-        {
-            return Err(Rejected {
-                reason: Error::Capacity,
-                value: buffers,
-            });
-        }
-        let (role, target, prepared) = match handshake {
-            Handshake::Initiate(peer) => {
-                match Self::prepare_initial(identity, peer, policy, time, entropy) {
-                    Ok(prepared) => (Role::Outbound, Some(peer), Some(prepared)),
-                    Err(reason) => {
-                        return Err(Rejected {
-                            reason,
-                            value: buffers,
-                        });
-                    }
-                }
-            }
-            Handshake::Accept { expected } => (Role::Inbound, expected, None),
+    ) -> Self {
+        let role = if initial.is_some() {
+            Role::Outbound
+        } else {
+            Role::Inbound
         };
-        for slot in buffers.completions.iter_mut() {
-            *slot = CompletionSlot::default();
-        }
         let mut s = Self {
             instance,
             identity,
@@ -622,12 +584,11 @@ impl<'a> Session<'a> {
             receive_storage: Some(buffers.receive),
             incoming: None,
             outgoing: None,
-            tx: buffers.transmit,
-            tx_len: 0,
-            plain: buffers.plaintext,
-            plain_len: 0,
-            completions: buffers.completions,
-            backpressure: 0,
+            tx: Transmit::new(
+                buffers.transmit,
+                initial.as_ref().map_or(&[], |initial| &initial.bytes),
+            ),
+            completions: Completions::new(buffers.completions, policy.max_backpressure),
             challenge: [0; 32],
             remote_challenge: [0; 32],
             timeout: after(
@@ -648,9 +609,7 @@ impl<'a> Session<'a> {
             write_limit: 0,
             write_scheduled: false,
             native_write_remaining: None,
-            replay: [Replay::EMPTY; REPLAY_CAPACITY],
-            latest_monotime: [0; 3],
-            replay_cursor: 0,
+            replay: Replays::new(buffers.replay, policy.max_replay_operations),
             replay_first: true,
             pending: Pending::None,
             pending_rekey: None,
@@ -666,16 +625,14 @@ impl<'a> Session<'a> {
             diagnostics: Diagnostics::default(),
             metrics: crate::metrics::Metrics::default(),
         };
-        if let Some(prepared) = prepared {
-            s.tx[..wire::INITIAL_KX].copy_from_slice(&prepared.bytes);
-            s.tx_len = wire::INITIAL_KX;
+        if let Some(prepared) = initial {
             s.write_scheduled = true;
             s.outgoing = Some(prepared.direction);
             s.challenge = prepared.challenge;
             s.rekey_left = prepared.budget;
             s.rekey_deadline = after(time.now, policy.rekey_interval_us);
         }
-        Ok(s)
+        s
     }
     /// Original physical-session generation, without socket or queue authority.
     #[must_use]
@@ -703,9 +660,9 @@ impl<'a> Session<'a> {
         };
         Ok(Buffers {
             receive,
-            transmit: core::mem::take(&mut self.tx),
-            plaintext: core::mem::take(&mut self.plain),
-            completions: core::mem::take(&mut self.completions),
+            transmit: self.tx.take_storage(),
+            completions: self.completions.take_backing(),
+            replay: self.replay.take_backing(),
         })
     }
     /// Current physical/cryptographic/queue phase, with no inferred host success.
@@ -741,12 +698,23 @@ impl<'a> Session<'a> {
     /// Actual outstanding source receive completion count.
     #[must_use]
     pub const fn backpressure(&self) -> usize {
-        self.backpressure
+        self.completions.queued()
     }
-    /// Current persistent ciphertext bytes, excluding no partially consumed prefix.
+    /// Current persistent ciphertext bytes awaiting a native write.
     #[must_use]
     pub const fn pending_transmit(&self) -> usize {
-        self.tx_len
+        self.tx.ciphertext_len()
+    }
+    /// Release large owned record allocations when the host has no ready work.
+    /// Partial input, verified records, staged output and borrowed backing keep
+    /// their storage. This does not change session state or its I/O interests.
+    pub fn trim_idle_record_storage(&mut self) {
+        if let Some(receiver) = &mut self.incoming {
+            receiver.trim_idle_storage();
+        } else if let Some(storage) = &mut self.receive_storage {
+            storage.trim_erased();
+        }
+        self.tx.trim_idle_storage();
     }
     /// Preserve an earlier actual native-admission preamble deadline. This only
     /// narrows a still-initial session; it does not restart a proto timer or
@@ -785,7 +753,7 @@ impl<'a> Session<'a> {
             Phase::AwaitingAck => !self.receive_ready && matches!(self.pending, Pending::None),
             Phase::Established | Phase::Finishing => {
                 !self.receive_ready
-                    && self.backpressure < self.policy.max_backpressure
+                    && self.completions.has_room()
                     && matches!(self.pending, Pending::None)
             }
             _ => false,
@@ -797,18 +765,17 @@ impl<'a> Session<'a> {
         !matches!(self.phase, Phase::Closing | Phase::Detached | Phase::Closed)
             && (self.write_scheduled || self.write_lease.is_some())
     }
-    fn mint(&mut self, kind: Kind) -> Result<Ticket<'a>, Error> {
+    fn next_serial(&mut self) -> Result<u64, Error> {
         let Some(next) = self.serial.checked_add(1) else {
             self.destroy();
             return Err(Error::Capacity);
         };
-        self.serial = next;
-        Ok(Ticket {
-            owner: self.instance,
-            serial: next,
-            kind,
-            replay_slot: usize::MAX,
-        })
+        Ok(next)
+    }
+    fn mint(&mut self, kind: Kind) -> Result<Ticket<'a>, Error> {
+        let serial = self.next_serial()?;
+        self.serial = serial;
+        Ok(self.control(kind, serial))
     }
     fn original(&self, t: Ticket<'_>) -> bool {
         self.instance == t.owner
@@ -818,18 +785,7 @@ impl<'a> Session<'a> {
             owner: self.instance,
             serial,
             kind,
-            replay_slot: usize::MAX,
         }
-    }
-    fn replay_control(&self, kind: Kind, serial: u64, slot: usize) -> Ticket<'a> {
-        let mut t = self.control(kind, serial);
-        t.replay_slot = slot;
-        t
-    }
-    fn replay_mint(&mut self, kind: Kind, slot: usize) -> Result<Ticket<'a>, Error> {
-        let mut t = self.mint(kind)?;
-        t.replay_slot = slot;
-        Ok(t)
     }
     fn fill(entropy: &mut impl Entropy, out: &mut [u8]) -> Result<(), Error> {
         if entropy.fill(out).is_err() {
@@ -876,7 +832,7 @@ impl<'a> Session<'a> {
         })
     }
     fn make_initial(&mut self, time: Time, entropy: &mut impl Entropy) -> Result<(), Error> {
-        if self.tx.len() - self.tx_len < wire::INITIAL_KX {
+        if self.tx.remaining_ciphertext_capacity() < wire::INITIAL_KX {
             return Err(Error::Capacity);
         }
         let prepared = Self::prepare_initial(
@@ -886,8 +842,7 @@ impl<'a> Session<'a> {
             time,
             entropy,
         )?;
-        self.tx[self.tx_len..self.tx_len + wire::INITIAL_KX].copy_from_slice(&prepared.bytes);
-        self.tx_len += wire::INITIAL_KX;
+        self.tx.append(&prepared.bytes)?;
         self.write_scheduled = true;
         self.outgoing = Some(prepared.direction);
         self.challenge = prepared.challenge;
@@ -897,57 +852,18 @@ impl<'a> Session<'a> {
     }
     fn send_ack(&mut self, time: Time) -> Result<(), Error> {
         let target = self.target.ok_or(Error::NotReady)?;
-        if self.tx.len() - self.tx_len < wire::ACK {
+        if self.tx.remaining_ciphertext_capacity() < wire::ACK {
             return Err(Error::Capacity);
         }
-        let mut ack = self.identity.with(|signing, _| {
+        let ack = self.identity.with(|signing, _| {
             wire::acknowledgement(signing, target, time.signed, &self.remote_challenge)
         })?;
-        self.outgoing
-            .as_mut()
-            .ok_or(Error::NotReady)?
-            .handshake_fragment(&mut ack)?;
-        self.tx[self.tx_len..self.tx_len + ack.len()].copy_from_slice(&ack);
-        self.tx_len += ack.len();
+        let outgoing = self.outgoing.as_mut().ok_or(Error::NotReady)?;
+        self.tx.append_with(wire::ACK, |tail| {
+            tail.copy_from_slice(&ack);
+            outgoing.handshake_fragment(tail)
+        })?;
         self.write_scheduled = true;
-        Ok(())
-    }
-    fn replay_start(&mut self, kind: ReplayKind, received: u64) -> Result<(), Error> {
-        if received < self.latest_monotime[kind.index()] {
-            self.destroy();
-            return Err(Error::Replay);
-        }
-        let slot = if kind == ReplayKind::Rekey {
-            let slot = (2..self.policy.max_replay_operations).find(|i| {
-                self.replay[*i].state == ReplayState::Idle
-                    && !self.replay[*i].query
-                    && !self.replay[*i].store
-            });
-            let Some(slot) = slot else {
-                self.diagnostics.admission_failures =
-                    self.diagnostics.admission_failures.saturating_add(1);
-                self.destroy();
-                return Err(Error::Capacity);
-            };
-            slot
-        } else {
-            let i = kind.index();
-            if self.replay[i].state != ReplayState::Idle {
-                return Err(Error::WouldBlock);
-            }
-            i
-        };
-        let ticket = self.replay_mint(Kind::ReplayStart(kind), slot)?;
-        self.latest_monotime[kind.index()] = received;
-        self.replay[slot] = Replay {
-            kind,
-            serial: ticket.serial,
-            store_serial: 0,
-            state: ReplayState::StartReady,
-            received,
-            query: false,
-            store: false,
-        };
         Ok(())
     }
     /// Actual lifetime counters plus current locally registered queue state.
@@ -998,7 +914,7 @@ impl<'a> Session<'a> {
                 self.target = Some(sender);
                 let storage = self.receive_storage.take().ok_or(Error::NotReady)?;
                 self.incoming = Some(
-                    Receiver::with_direction(opened.into_direction(), storage)
+                    Receiver::with_storage(opened.into_direction(), storage)
                         .map_err(|r| r.reason)?,
                 );
                 self.initial.zeroize();
@@ -1069,13 +985,13 @@ impl<'a> Session<'a> {
             return Ok(());
         }
         match self.pending {
-            Pending::InitialResponse if self.replay[0].query => {
+            Pending::InitialResponse if self.replay.handshake_query() => {
                 self.make_initial(time, entropy)?;
                 self.pending = Pending::None;
                 self.phase = Phase::AwaitingAck;
                 self.timeout = after(time.now, IDLE_US);
             }
-            Pending::InitialAck if self.replay[0].query => {
+            Pending::InitialAck if self.replay.handshake_query() => {
                 self.send_ack(time)?;
                 self.pending = Pending::None;
                 self.phase = Phase::AwaitingAck;
@@ -1102,7 +1018,7 @@ impl<'a> Session<'a> {
                     self.finish(time)?;
                     return Err(Error::Malformed);
                 }
-                if self.replay[1].state != ReplayState::Idle {
+                if self.replay.ack_pending() {
                     return Ok(());
                 }
                 if let Err(e) = wire::verify_ack(bytes, self.identity.public(), &self.challenge) {
@@ -1129,7 +1045,7 @@ impl<'a> Session<'a> {
                     self.pending = Pending::None;
                     return Ok(());
                 }
-                if self.completions.iter().all(|s| s.live) {
+                if !self.completions.has_room() {
                     return Ok(());
                 }
                 self.receive_ready = true;
@@ -1164,22 +1080,45 @@ impl<'a> Session<'a> {
         Ok(())
     }
     /// Source MQ admission stages the entire unencrypted BOX and advances its MAC.
-    /// A staged BOX is committed to this ordered MAC stream; it must drain
-    /// before another admission. There is no single-message cancellation.
-    /// Finishing refuses new sends without touching the old MQ wait or ratchet.
+    /// The next send waits for the BOX to enter the ciphertext window and for
+    /// its original [`Effect::SendContinue`] to settle. The BOX cannot be
+    /// canceled on its own once admitted.
+    ///
+    /// # Errors
+    /// Returns [`Error::WouldBlock`] while the previous send awaits continuation
+    /// or the BOX cannot fit beside pending ciphertext in borrowed storage.
+    /// Invalid framing, allocation refusal and a non-established session also
+    /// fail before consuming a MAC step.
     pub fn send(&mut self, message: &[u8]) -> Result<(), Error> {
+        self.check_send_ready()?;
+        self.stage_box(FrameParts::new(message, &[]).map_err(|_| Error::Malformed)?)
+    }
+
+    /// Admit one validated frame without first joining its prefix and suffix.
+    /// Both parts are copied into their final BOX storage during the call.
+    ///
+    /// # Errors
+    /// Returns the same readiness and storage errors as [`Self::send`].
+    pub fn send_parts(&mut self, message: FrameParts<'_>) -> Result<(), Error> {
+        self.check_send_ready()?;
+        self.stage_box(message)
+    }
+
+    fn check_send_ready(&self) -> Result<(), Error> {
         if self.phase != Phase::Established {
             return Err(Error::NotReady);
         }
-        if self.plain_len != 0 || self.mq_waiting {
+        if self.mq_waiting {
             return Err(Error::WouldBlock);
         }
-        let n = self
-            .outgoing
-            .as_mut()
-            .ok_or(Error::NotReady)?
-            .stage_box(message, self.plain)?;
-        self.plain_len = n;
+        Ok(())
+    }
+
+    fn stage_box(&mut self, message: FrameParts<'_>) -> Result<(), Error> {
+        let outgoing = self.outgoing.as_mut().ok_or(Error::NotReady)?;
+        let size = wire::BOX_PREFIX + message.encoded_len();
+        self.tx
+            .stage(size, |tail| outgoing.stage_box(message, tail).map(|_| ()))?;
         self.write_scheduled = true;
         self.mq_waiting = true;
         Ok(())
@@ -1187,14 +1126,13 @@ impl<'a> Session<'a> {
 
     /// Observe physical acceptance through the end of this original BOX.
     /// The firmware owner retains its separate TRANSPORT receipt identity.
-    pub(crate) fn send_observed(&mut self, message: &[u8]) -> Result<(), Error> {
+    pub(crate) fn send_observed(&mut self, message: FrameParts<'_>) -> Result<(), Error> {
         if self.native_write_remaining.is_some() {
             return Err(Error::WouldBlock);
         }
-        self.send(message)?;
-        // The two byte slice extents are each at most isize::MAX. The
-        // prepared BOX precedes rekey and every subsequently admitted BOX.
-        self.native_write_remaining = Some(self.tx_len + self.plain_len);
+        self.send_parts(message)?;
+        // The staged BOX ends the queue, before any later REKEY or BOX.
+        self.native_write_remaining = Some(self.tx.len());
         Ok(())
     }
 
@@ -1218,9 +1156,7 @@ impl<'a> Session<'a> {
         let result = self.pump_write_inner(time, entropy);
         self.write_scheduled =
             !matches!(self.phase, Phase::Closing | Phase::Detached | Phase::Closed)
-                && (self.tx_len > 0
-                    || self.plain_len > 0
-                    || (self.mq_waiting && !self.continue_send));
+                && (!self.tx.is_empty() || (self.mq_waiting && !self.continue_send));
         result
     }
     fn pump_write_inner(&mut self, time: Time, entropy: &mut impl Entropy) -> Result<(), Error> {
@@ -1231,34 +1167,31 @@ impl<'a> Session<'a> {
         // A staged BOX already consumed the next MAC key. Preserve its original
         // plaintext and all earlier ciphertext; generate the single FINISH only
         // after those complete records have actually drained from native TX.
-        if self.phase == Phase::Finishing
-            && self.finish_pending
-            && self.plain_len == 0
-            && self.tx_len == 0
-        {
-            let n = self
-                .outgoing
-                .as_mut()
-                .ok_or(Error::NotReady)?
-                .stage_finish(self.plain)?;
-            self.plain_len = n;
+        if self.phase == Phase::Finishing && self.finish_pending && self.tx.is_empty() {
+            let outgoing = self.outgoing.as_mut().ok_or(Error::NotReady)?;
+            self.tx.append_with(wire::BOX_PREFIX, |tail| {
+                outgoing.seal_finish(tail).map(|_| ())
+            })?;
             self.finish_pending = false;
         }
-        if self.plain_len > 0 && self.tx.len() - self.tx_len >= self.plain_len {
-            let n = self.plain_len;
-            self.outgoing
-                .as_mut()
-                .ok_or(Error::NotReady)?
-                .encrypt_prepared(&self.plain[..n], &mut self.tx[self.tx_len..])?;
-            self.tx_len += n;
+        if self.tx.has_staged() {
+            let outgoing = self.outgoing.as_mut().ok_or(Error::NotReady)?;
+            let n = match self
+                .tx
+                .encrypt_staged(|tail| outgoing.encrypt_prepared(tail))
+            {
+                Ok(n) => n,
+                Err(error) => {
+                    self.destroy();
+                    return Err(error);
+                }
+            };
             self.rekey_left = self.rekey_left.saturating_sub(n as u64);
-            self.plain[..n].zeroize();
-            self.plain_len = 0;
         }
         if self.phase != Phase::Finishing
             && (self.rekey_left == 0 || expired(self.rekey_deadline, time.now))
-            && self.plain_len == 0
-            && self.tx.len() - self.tx_len >= wire::REKEY
+            && !self.tx.has_staged()
+            && self.tx.remaining_ciphertext_capacity() >= wire::REKEY
             && self.outgoing.is_some()
         {
             let budget = Self::random_below(self.policy, entropy)?;
@@ -1275,23 +1208,17 @@ impl<'a> Session<'a> {
                     time.signed,
                 )
             })?;
-            let n = self.outgoing.as_mut().ok_or(Error::NotReady)?.seal_rekey(
-                &plain,
-                &prk,
-                &mut self.tx[self.tx_len..],
-            )?;
-            self.tx_len += n;
+            let outgoing = self.outgoing.as_mut().ok_or(Error::NotReady)?;
+            self.tx.append_with(wire::REKEY, |tail| {
+                outgoing.seal_rekey(&plain, &prk, tail).map(|_| ())
+            })?;
             self.rekey_left = budget;
             self.rekey_deadline = after(time.now, self.policy.rekey_interval_us);
         }
-        if self.plain_len == 0 && self.phase != Phase::Finishing && self.mq_waiting {
+        if !self.tx.has_staged() && self.phase != Phase::Finishing && self.mq_waiting {
             self.continue_send = true;
         }
-        if self.phase == Phase::Finishing
-            && !self.finish_pending
-            && self.tx_len == 0
-            && self.plain_len == 0
-        {
+        if self.phase == Phase::Finishing && !self.finish_pending && self.tx.is_empty() {
             self.destroy();
         }
         Ok(())
@@ -1317,9 +1244,9 @@ impl<'a> Session<'a> {
             return Ok(None);
         }
         self.write_scheduled = false;
-        if self.tx_len == 0 {
+        if self.tx.ciphertext_len() == 0 {
             self.pump_write(time, entropy)?;
-            if self.tx_len == 0 {
+            if self.tx.ciphertext_len() == 0 {
                 return Ok(None);
             }
         }
@@ -1328,7 +1255,7 @@ impl<'a> Session<'a> {
         // is not a syscall result and does not consume any transmitted bytes.
         let ticket = self.mint(Kind::Write)?;
         self.write_lease = Some(ticket);
-        self.write_limit = self.tx_len;
+        self.write_limit = self.tx.ciphertext_len();
         Ok(Some(ticket))
     }
     /// Borrow original persistent ciphertext for one immutable original write lease.
@@ -1336,7 +1263,7 @@ impl<'a> Session<'a> {
         if !self.original(ticket) || self.write_lease != Some(ticket) {
             return Err(Error::Stale);
         }
-        Ok(&self.tx[..self.write_limit])
+        Ok(&self.tx.pending()[..self.write_limit])
     }
     /// Commit only an actual syscall result. Retry/zero retain exact bytes and
     /// positive partial writes refresh idle and preserve all remaining ciphertext.
@@ -1360,9 +1287,7 @@ impl<'a> Session<'a> {
                 if let Some(remaining) = &mut self.native_write_remaining {
                     *remaining = remaining.saturating_sub(n);
                 }
-                self.tx.copy_within(n..self.tx_len, 0);
-                self.tx[self.tx_len - n..self.tx_len].zeroize();
-                self.tx_len -= n;
+                self.tx.consume(n);
                 self.timeout = after(time.now, IDLE_US);
             }
             WriteResult::Retry | WriteResult::Zero => {}
@@ -1415,6 +1340,7 @@ impl<'a> Session<'a> {
             return;
         }
         self.phase = Phase::Closing;
+        self.tx.discard_staged();
         self.finish_pending = false;
         self.write_scheduled = false;
         self.close = true;
@@ -1425,15 +1351,11 @@ impl<'a> Session<'a> {
         self.receive_ready = false;
         self.pending = Pending::None;
         self.pending_rekey = None;
-        for op in &mut self.replay {
-            if op.query || op.store {
-                op.state = ReplayState::Cancel
-            } else if op.state == ReplayState::StartReady {
-                op.state = ReplayState::Idle
-            }
-        }
-        if self.write_lease.is_some() { /* host must still acknowledge original in-flight syscall */
-        }
+        self.replay
+            .close(self.leased.and_then(|ticket| match ticket.kind {
+                Kind::Replay(op) => Some(op),
+                _ => None,
+            }));
     }
     /// Return an unsubmitted replay start/store lease to the fair effect scheduler.
     /// This submits no service operation and acknowledges no result; an original
@@ -1442,8 +1364,13 @@ impl<'a> Session<'a> {
         if !self.original(ticket) || self.leased != Some(ticket) {
             return Err(Error::Stale);
         }
-        if !matches!(ticket.kind, Kind::ReplayStart(_) | Kind::ReplayStore(_)) {
+        let Kind::Replay(op @ (ReplayOperation::Start(_) | ReplayOperation::Store(_))) =
+            ticket.kind
+        else {
             return Err(Error::InvalidInput);
+        };
+        if self.phase == Phase::Closing {
+            self.replay.discard(op);
         }
         self.leased = None;
         Ok(())
@@ -1464,21 +1391,11 @@ impl<'a> Session<'a> {
         if let Some(t) = self.leased {
             return Ok(Some(t));
         }
-        let closing = self.phase == Phase::Closing;
-        if closing {
-            for i in 0..REPLAY_CAPACITY {
-                let op = self.replay[i];
-                let kind = op.kind;
-                if op.store {
-                    let t = self.replay_control(Kind::ReplayCancel(kind, true), op.store_serial, i);
-                    self.leased = Some(t);
-                    return Ok(Some(t));
-                }
-                if op.query {
-                    let t = self.replay_control(Kind::ReplayCancel(kind, false), op.serial, i);
-                    self.leased = Some(t);
-                    return Ok(Some(t));
-                }
+        if self.phase == Phase::Closing {
+            if let Some((op, serial)) = self.replay.next_cancel() {
+                let ticket = self.control(Kind::Replay(op), serial);
+                self.leased = Some(ticket);
+                return Ok(Some(ticket));
             }
             if self.queue_delete {
                 let t = self.control(Kind::QueueDelete, 0);
@@ -1501,36 +1418,12 @@ impl<'a> Session<'a> {
         {
             return Ok(Some(t));
         }
-        for offset in 0..self.policy.max_replay_operations {
-            let i = (self.replay_cursor + offset) % self.policy.max_replay_operations;
-            let op = self.replay[i];
-            let kind = op.kind;
-            let ticket = match op.state {
-                ReplayState::StartReady => {
-                    Some(self.replay_control(Kind::ReplayStart(kind), op.serial, i))
-                }
-                ReplayState::StoreReady => {
-                    let t = self.replay_mint(Kind::ReplayStore(kind), i)?;
-                    self.replay[i].store_serial = t.serial;
-                    Some(t)
-                }
-                ReplayState::NextReady => Some(self.replay_mint(Kind::ReplayNext(kind), i)?),
-                ReplayState::Cancel if op.store => {
-                    Some(self.replay_control(Kind::ReplayCancel(kind, true), op.store_serial, i))
-                }
-                ReplayState::Cancel if op.query => {
-                    Some(self.replay_control(Kind::ReplayCancel(kind, false), op.serial, i))
-                }
-                _ => None,
-            };
-            if let Some(t) = ticket {
-                self.leased = Some(t);
-                self.replay_cursor = (i + 1) % self.policy.max_replay_operations;
-                self.replay_first = false;
-                return Ok(Some(t));
-            }
+        if let Some(ticket) = self.lease_replay()? {
+            self.leased = Some(ticket);
+            self.replay_first = false;
+            return Ok(Some(ticket));
         }
-        if replay_first && self.replay.iter().any(|op| op.state != ReplayState::Idle) {
+        if replay_first && self.replay.has_pending() {
             return Ok(None);
         }
         self.next_ordinary_effect()
@@ -1548,11 +1441,11 @@ impl<'a> Session<'a> {
             self.replay_first = true;
             return Ok(Some(t));
         }
-        if self.receive_ready
-            && let Some(slot) = self.completions.iter().position(|s| !s.live)
-        {
-            let t = self.mint(Kind::Receive)?;
-            self.completions[slot].serial = t.serial;
+        if self.receive_ready && self.completions.has_room() {
+            let serial = self.next_serial()?;
+            let slot = self.completions.reserve()?;
+            self.serial = serial;
+            let t = self.control(Kind::Receive(slot), serial);
             self.leased = Some(t);
             self.replay_first = true;
             return Ok(Some(t));
@@ -1576,46 +1469,12 @@ impl<'a> Session<'a> {
         }
         let peer = self.target;
         Ok(match ticket.kind {
-            Kind::ReplayStart(kind) => Effect::ReplayStart {
-                kind,
-                peer: peer.ok_or(Error::NotReady)?,
-                received: self.replay[ticket.replay_slot].received,
-            },
-            Kind::ReplayStore(kind) => Effect::ReplayStore {
-                kind,
-                peer: peer.ok_or(Error::NotReady)?,
-                value: self.latest_monotime[kind.index()].to_be_bytes(),
-            },
-            Kind::ReplayNext(kind) => Effect::ReplayNext(
-                kind,
-                self.replay_control(
-                    Kind::ReplayStart(kind),
-                    self.replay[ticket.replay_slot].serial,
-                    ticket.replay_slot,
-                ),
-            ),
-            Kind::ReplayCancel(kind, store) => Effect::ReplayCancel(
-                kind,
-                store,
-                self.replay_control(
-                    if store {
-                        Kind::ReplayStore(kind)
-                    } else {
-                        Kind::ReplayStart(kind)
-                    },
-                    if store {
-                        self.replay[ticket.replay_slot].store_serial
-                    } else {
-                        self.replay[ticket.replay_slot].serial
-                    },
-                    ticket.replay_slot,
-                ),
-            ),
+            Kind::Replay(op) => return self.replay_effect(op, ticket.serial),
             Kind::QueueAdd => Effect::QueueAdd(peer.ok_or(Error::NotReady)?, self.role),
             Kind::QueueDelete => Effect::QueueDelete,
             Kind::SendContinue => Effect::SendContinue,
             Kind::Close => Effect::Close,
-            Kind::Receive => {
+            Kind::Receive(_) => {
                 let Record::Box(message) = self
                     .incoming
                     .as_ref()
@@ -1627,7 +1486,7 @@ impl<'a> Session<'a> {
                 Effect::Receive {
                     peer: peer.ok_or(Error::NotReady)?,
                     message,
-                    completion: self.control(Kind::Receive, ticket.serial),
+                    completion: self.control(ticket.kind, ticket.serial),
                 }
             }
             Kind::Write => return Err(Error::InvalidInput),
@@ -1646,7 +1505,7 @@ impl<'a> Session<'a> {
             return Err(Error::Stale);
         }
         if !match ticket.kind {
-            Kind::Receive => matches!(
+            Kind::Receive(_) => matches!(
                 result,
                 ResultKind::Queued
                     | ResultKind::Consumed
@@ -1658,110 +1517,13 @@ impl<'a> Session<'a> {
         } {
             return Err(Error::InvalidInput);
         }
-        self.leased = None;
-        if result == ResultKind::Failed {
-            self.diagnostics.admission_failures =
-                self.diagnostics.admission_failures.saturating_add(1);
-        }
+        self.record_effect_result(result);
         // Original pre-close callback leases still retire, but their result
         // cannot reopen a graceful close or start a fresh ACK/rekey direction.
         let closing = matches!(self.phase, Phase::Finishing | Phase::Closing);
         match ticket.kind {
-            Kind::ReplayStart(kind) => {
-                let op = &mut self.replay[ticket.replay_slot];
-                if op.serial != ticket.serial {
-                    return Err(Error::Stale);
-                }
-                if result == ResultKind::Success {
-                    op.query = true;
-                    op.state = if closing {
-                        ReplayState::Cancel
-                    } else {
-                        ReplayState::Waiting
-                    };
-                    if !closing {
-                        match kind {
-                            ReplayKind::Handshake => self.progress(time, entropy)?,
-                            ReplayKind::Acknowledgement => {
-                                if self.role == Role::Inbound {
-                                    self.send_ack(time)?;
-                                }
-                                self.initial_verified = true;
-                                self.queue_add = true;
-                                self.phase = Phase::Registering;
-                            }
-                            ReplayKind::Rekey => {
-                                let prk = self.pending_rekey.take().ok_or(Error::NotReady)?;
-                                self.incoming.as_mut().ok_or(Error::NotReady)?.rekey(&prk)?;
-                                self.metrics.rekey_applied();
-                                self.unverified_size =
-                                    self.unverified_size.saturating_add(wire::REKEY);
-                                self.pending = Pending::None;
-                            }
-                        }
-                    }
-                } else {
-                    op.state = ReplayState::Idle;
-                    if !closing {
-                        self.finish(time)?;
-                    }
-                }
-            }
-            Kind::ReplayStore(_kind) => {
-                if result == ResultKind::Failed {
-                    self.diagnostics.replay_store_failures =
-                        self.diagnostics.replay_store_failures.saturating_add(1);
-                }
-                let op = &mut self.replay[ticket.replay_slot];
-                if op.store_serial != ticket.serial {
-                    return Err(Error::Stale);
-                }
-                if result == ResultKind::Success {
-                    op.store = true;
-                    op.state = if closing {
-                        ReplayState::Cancel
-                    } else {
-                        ReplayState::Storing
-                    };
-                } else {
-                    op.store = false;
-                    op.state = if closing {
-                        if op.query {
-                            ReplayState::Cancel
-                        } else {
-                            ReplayState::Idle
-                        }
-                    } else {
-                        ReplayState::Idle
-                    };
-                }
-            }
-            Kind::ReplayNext(_kind) => {
-                let op = &mut self.replay[ticket.replay_slot];
-                if !op.query {
-                    return Err(Error::Stale);
-                }
-                op.state = if closing {
-                    ReplayState::Cancel
-                } else {
-                    ReplayState::Waiting
-                };
-                if result != ResultKind::Success && !closing {
-                    self.finish(time)?;
-                }
-            }
-            Kind::ReplayCancel(_kind, store) => {
-                let op = &mut self.replay[ticket.replay_slot];
-                if store {
-                    op.store = false;
-                } else {
-                    op.query = false;
-                }
-                op.state = if op.query || op.store {
-                    ReplayState::Cancel
-                } else {
-                    ReplayState::Idle
-                };
+            Kind::Replay(op) => {
+                self.acknowledge_replay(op, ticket.serial, result, time, entropy)?
             }
             Kind::QueueAdd => {
                 self.queue_add = false;
@@ -1780,32 +1542,8 @@ impl<'a> Session<'a> {
                 self.queue_delete = false;
                 self.advertised = false;
             }
-            Kind::Receive => {
-                let slot = self
-                    .completions
-                    .iter_mut()
-                    .find(|s| s.serial == ticket.serial)
-                    .ok_or(Error::Stale)?;
-                if result == ResultKind::Queued {
-                    slot.live = true;
-                    self.backpressure = self.backpressure.checked_add(1).ok_or(Error::Overflow)?;
-                } else {
-                    slot.live = false;
-                }
-                if let Some(receiver) = self.incoming.as_mut() {
-                    let n = match receiver.verified_record()? {
-                        Record::Box(b) => {
-                            if result == ResultKind::Unavailable {
-                                self.metrics.core_unavailable(b.len());
-                            }
-                            b.len() + wire::BOX_PREFIX
-                        }
-                        _ => return Err(Error::Conflict),
-                    };
-                    receiver.release()?;
-                    self.unverified_size = self.unverified_size.saturating_add(n);
-                }
-                self.receive_ready = false;
+            Kind::Receive(slot) => {
+                self.finish_receive(slot, ticket.serial, result)?;
             }
             Kind::SendContinue => {
                 self.continue_send = false;
@@ -1825,11 +1563,9 @@ impl<'a> Session<'a> {
                 self.outgoing = None;
                 self.pending_rekey = None;
                 self.initial.zeroize();
-                self.plain[..self.plain_len].zeroize();
-                self.tx[..self.tx_len].zeroize();
-                self.plain_len = 0;
-                self.tx_len = 0;
-                self.phase = if self.backpressure == 0 {
+                self.tx.clear();
+                self.trim_idle_record_storage();
+                self.phase = if self.completions.queued() == 0 {
                     Phase::Closed
                 } else {
                     Phase::Detached
@@ -1839,176 +1575,13 @@ impl<'a> Session<'a> {
         }
         Ok(())
     }
-    fn replay_compare(
-        &mut self,
-        operation: Ticket<'_>,
-        stored: u64,
-        time: Time,
-    ) -> Result<bool, Error> {
-        let Kind::ReplayStart(kind) = operation.kind else {
-            return Err(Error::InvalidInput);
-        };
-        if stored > self.latest_monotime[kind.index()] {
-            self.finish(time)?;
-            self.replay[operation.replay_slot].state = ReplayState::Cancel;
-            Ok(true)
-        } else {
-            Ok(false)
+
+    fn record_effect_result(&mut self, result: ResultKind) {
+        self.leased = None;
+        if result == ResultKind::Failed {
+            self.diagnostics.admission_failures =
+                self.diagnostics.admission_failures.saturating_add(1);
         }
-    }
-    /// Compare a real same-source local durable floor after the original PS
-    /// Start was actually admitted. This creates no iterator NEXT/STOP/END,
-    /// record callback, credit or successful STORE. Only a real END can make
-    /// StoreReady. The comparison/closing rule is shared with replay_record.
-    pub fn replay_floor(
-        &mut self,
-        operation: Ticket<'_>,
-        stored: u64,
-        time: Time,
-    ) -> Result<(), Error> {
-        if !self.original(operation) {
-            return Err(Error::Stale);
-        }
-        if !matches!(operation.kind, Kind::ReplayStart(_)) {
-            return Err(Error::InvalidInput);
-        }
-        let op = &self.replay[operation.replay_slot];
-        if op.serial != operation.serial || !op.query {
-            return Err(Error::Stale);
-        }
-        if self.phase == Phase::Closing {
-            return Ok(());
-        }
-        if op.state != ReplayState::Waiting {
-            return Err(Error::WouldBlock);
-        }
-        self.replay_compare(operation, stored, time)?;
-        Ok(())
-    }
-    /// Deliver one actual record/end callback to its originating live iterator.
-    /// A terminal callback invalidates that iterator; no NEXT/STOP is sent on it.
-    pub fn replay_record(
-        &mut self,
-        operation: Ticket<'_>,
-        value: Option<&[u8]>,
-        time: Time,
-    ) -> Result<(), Error> {
-        if !self.original(operation) {
-            return Err(Error::Stale);
-        }
-        let Kind::ReplayStart(kind) = operation.kind else {
-            return Err(Error::InvalidInput);
-        };
-        let op = &mut self.replay[operation.replay_slot];
-        if op.serial != operation.serial || !op.query {
-            return Err(Error::Stale);
-        }
-        if self.phase == Phase::Closing {
-            if value.is_none() {
-                if self.leased.is_some_and(
-                    |t| t.replay_slot==operation.replay_slot && matches!(t.kind,Kind::ReplayNext(k)|Kind::ReplayCancel(k,false)if k==kind),
-                ) {
-                    self.leased = None;
-                }
-                op.query = false;
-                if !op.store {
-                    op.state = ReplayState::Idle
-                }
-            }
-            return Ok(());
-        }
-        if value.is_none() {
-            op.query = false;
-            // Only a real terminal callback ends the scan. Writing while a live
-            // SQLite iterator is advancing can feed its own newly inserted row.
-            op.state = if matches!(
-                self.phase,
-                Phase::Finishing | Phase::Detached | Phase::Closed
-            ) || op.state == ReplayState::Cancel
-            {
-                ReplayState::Idle
-            } else {
-                ReplayState::StoreReady
-            };
-            if self.leased.is_some_and(|t| {
-                t.replay_slot == operation.replay_slot
-                    && matches!(t.kind, Kind::ReplayNext(k)|Kind::ReplayCancel(k,false) if k==kind)
-            }) {
-                self.leased = None;
-            }
-            return Ok(());
-        }
-        if op.state != ReplayState::Waiting {
-            return Err(Error::WouldBlock);
-        }
-        match value {
-            None => return Err(Error::Conflict),
-            Some(bytes) => {
-                if bytes.len() != 8 {
-                    op.state = ReplayState::NextReady;
-                    return Ok(());
-                }
-                let stored = u64::from_be_bytes(bytes.try_into().map_err(|_| Error::Malformed)?);
-                if !self.replay_compare(operation, stored, time)? {
-                    self.replay[operation.replay_slot].state = ReplayState::NextReady;
-                }
-            }
-        }
-        Ok(())
-    }
-    /// Retire a failed original scan without manufacturing a successful END.
-    /// A backend failure closes the peer; no unverified replacement is submitted.
-    pub fn replay_failed(&mut self, operation: Ticket<'_>, time: Time) -> Result<(), Error> {
-        if !self.original(operation) {
-            return Err(Error::Stale);
-        }
-        let Kind::ReplayStart(kind) = operation.kind else {
-            return Err(Error::InvalidInput);
-        };
-        let op = &mut self.replay[operation.replay_slot];
-        if op.serial != operation.serial || !op.query {
-            return Err(Error::Stale);
-        }
-        op.query = false;
-        op.state = ReplayState::Idle;
-        if self.leased.is_some_and(|t| {
-            t.replay_slot == operation.replay_slot
-                && matches!(t.kind,Kind::ReplayNext(k)|Kind::ReplayCancel(k,false) if k==kind)
-        }) {
-            self.leased = None;
-        }
-        self.finish(time)?;
-        Ok(())
-    }
-    /// Actual PEERSTORE store continuation. Failure is not persistence success;
-    /// a failed commit closes the peer without pretending replay history persisted.
-    pub fn replay_stored(&mut self, operation: Ticket<'_>, success: bool) -> Result<(), Error> {
-        if !self.original(operation) {
-            return Err(Error::Stale);
-        }
-        let Kind::ReplayStore(kind) = operation.kind else {
-            return Err(Error::InvalidInput);
-        };
-        let op = &mut self.replay[operation.replay_slot];
-        if op.store_serial != operation.serial || !op.store {
-            return Err(Error::Stale);
-        }
-        op.store = false;
-        if self.leased.is_some_and(|t| {
-            t.replay_slot == operation.replay_slot
-                && matches!(t.kind,Kind::ReplayCancel(k,true)if k==kind)
-        }) {
-            self.leased = None;
-        }
-        if !success {
-            self.diagnostics.replay_store_failures =
-                self.diagnostics.replay_store_failures.saturating_add(1);
-        }
-        op.state = ReplayState::Idle;
-        if !success {
-            self.destroy();
-        }
-        Ok(())
     }
     /// Deliver exactly one actual transport message completion, including failure.
     /// Original credits can drain after physical close and cannot target a new scope.
@@ -2018,24 +1591,18 @@ impl<'a> Session<'a> {
         success: bool,
         now: u64,
     ) -> Result<(), Error> {
-        if !self.original(completion) || completion.kind != Kind::Receive {
+        if !self.original(completion) {
             return Err(Error::Stale);
         }
-        let slot = self
-            .completions
-            .iter_mut()
-            .find(|s| s.serial == completion.serial && s.live)
-            .ok_or(Error::Stale)?;
-        if self.backpressure == 0 {
-            return Err(Error::Conflict);
-        }
-        slot.live = false;
+        let Kind::Receive(slot) = completion.kind else {
+            return Err(Error::Stale);
+        };
+        self.completions.complete(slot, completion.serial)?;
         if !success {
             self.metrics.receive_failed();
             self.diagnostics.receive_failures = self.diagnostics.receive_failures.saturating_add(1);
         }
-        self.backpressure -= 1;
-        if self.phase == Phase::Detached && self.backpressure == 0 {
+        if self.phase == Phase::Detached && self.completions.queued() == 0 {
             self.phase = Phase::Closed;
         } else if !matches!(self.phase, Phase::Closing | Phase::Detached | Phase::Closed) {
             self.timeout = after(now, IDLE_US);
@@ -2046,8 +1613,6 @@ impl<'a> Session<'a> {
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         self.initial.zeroize();
-        self.plain[..self.plain_len].zeroize();
-        self.tx[..self.tx_len].zeroize(); /* Host still owns original native/service resources and must physically drop them. */
     }
 }
 

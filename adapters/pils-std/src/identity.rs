@@ -4,11 +4,12 @@ mod namespace;
 use gnunet_native::{
     DirectorySync,
     filesystem::{
-        EntryInfo, FileInfo, PrivateFileSnapshot, file_info, private_single_file_identity,
+        EntryInfo, FileInfo, PrivateFileSnapshot, WriterNamespace, file_info,
+        private_single_file_identity,
     },
 };
 use gnunet_pils::MasterKey;
-use namespace::Namespace;
+use namespace::{Authority, Namespace};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
@@ -42,7 +43,7 @@ struct RawKey {
     bytes: Zeroizing<[u8; 32]>,
     snapshot: PrivateFileSnapshot,
 }
-fn read_key(namespace: &Namespace, mut file: File) -> io::Result<RawKey> {
+fn read_key(namespace: &Namespace<impl Authority>, mut file: File) -> io::Result<RawKey> {
     let before = exact(&file)?;
     namespace.verify_key_name(before.identity)?;
     file.seek(SeekFrom::Start(0))?;
@@ -71,7 +72,7 @@ fn read_key(namespace: &Namespace, mut file: File) -> io::Result<RawKey> {
 pub struct KeyLease {
     key: File,
     snapshot: PrivateFileSnapshot,
-    namespace: Namespace,
+    namespace: Namespace<WriterNamespace>,
     directory_sync: DirectorySync,
 }
 impl KeyLease {
@@ -119,7 +120,7 @@ pub fn load_or_create(path: &Path) -> io::Result<(MasterKey, KeyLease)> {
     }
     adopt(namespace, reread, directory_sync)
 }
-fn create(namespace: Namespace) -> io::Result<(MasterKey, KeyLease)> {
+fn create(namespace: Namespace<WriterNamespace>) -> io::Result<(MasterKey, KeyLease)> {
     let mut seed = Zeroizing::new([0; 32]);
     getrandom::fill(seed.as_mut()).map_err(io::Error::other)?;
     let (file, directory_sync) = namespace.publish(&seed)?;
@@ -132,7 +133,7 @@ fn create(namespace: Namespace) -> io::Result<(MasterKey, KeyLease)> {
     adopt(namespace, raw, directory_sync)
 }
 fn adopt(
-    namespace: Namespace,
+    namespace: Namespace<WriterNamespace>,
     raw: RawKey,
     directory_sync: DirectorySync,
 ) -> io::Result<(MasterKey, KeyLease)> {

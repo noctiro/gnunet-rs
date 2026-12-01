@@ -1,14 +1,21 @@
 # CADET tunnel crypto and control
 
-The module is no_std/noalloc and uses only existing `gnunet-crypto` and `gnunet-session-crypto` primitives: exact Ed25519-seed to X25519 identity conversion, SHA512(X25519) legacy DH, GNUnet HKDF, HMAC-SHA512 and detached XChaCha20-Poly1305. No C FFI, private fallback, protocol framing or new wire identifier is introduced.
+The `no_std` tunnel core uses `gnunet-crypto` and `gnunet-session-crypto`
+for identity conversion, SHA512(X25519), GNUnet HKDF, HMAC-SHA512 and detached
+XChaCha20-Poly1305. Callers can supply fixed storage or opt into owned storage
+with the `alloc` feature.
 
 - Role is the bytewise identity order: lower Alice, higher Betty, self invalid. The local identity owner must derive exactly the Context's local public peer. Incoming peer/ephemeral/ratchet contributions are checked by the existing contributory DH primitives.
 - Initial material is the three64-byte DH hashes in A–B0, A0–B, A0–B0 order. Exact `CADET Axolotl salt\0` derives five32-byte keys with the pinned Alice/Betty directional mapping. Original public KX fields and initial SHA512(RK32) proof are retained. Alice's first seal must advance a fresh local DH ratchet.
 - `Context::initial_key_exchange` emits initial Alice KX fields; `Session::initial_auth` emits original KX_AUTH fields/proof. `verify_initial_auth` compares the supplied original candidate's public fields and proof, in constant time for the proof, before marking it confirmed. Wrong proofs/other candidates do not advance state, and repeated confirmation returns Replay without resetting a chain/cache. A valid whole encrypted packet can also confirm the peer, as required for Betty's initial receive path.
 - Send DH ratchets and current/next receive header keys implement the root/NHK/chain schedule. Each message derives MK with byte `0`, advances CK with byte `1`, and derives its24-byte message nonce through the exact empty-context GNUnet HKDF. All C string contexts passed by sizeof include their trailing NUL. The public local ratchet key is cached, avoiding the C transmitter's repeated point multiplication on every message.
 - Body ciphertext is tagged with empty AAD. Header plaintext is exactly NsBE32, PNsBE32, DHRs32; header AAD is the complete body ciphertext plus trailing body tag. Output uses the existing `official::cadet_peer` envelope and wire MAC offsets. CID/outer header/reserved are outside this AAD, exactly as the official transmitter does.
-- Receive first authenticates the header, then derives bounded candidate chain/ratchet/skipped keys, then authenticates the body's separate tag and exact complete plaintext frame. Only after all those checks does an infallible transfer commit staged keys, root/chains, Nr and peer ratchet. Bad tags, bad frame structure, bad source, counter overflow, gap refusal and capacity refusal do not advance the live cipher state.
-- Old ratchet packets can consume an original saved HK/MK once. Replays/duplicates never advance counters or release plaintext again. A failed saved-key packet never removes its key. No implicit cache eviction, clock or allocator exists; a full cache refuses atomically. `forget_skipped` is an explicit owner policy operation and never rewinds a chain. Lost/forgotten ciphertexts may then remain undecryptable, as a bounded skipped-key policy necessarily permits.
+- Receive first authenticates the header, then derives bounded candidate chain/ratchet/skipped keys, then authenticates the body's separate tag and exact complete plaintext frame. Only after all those checks does it commit the staged keys, root/chains, Nr and peer ratchet. Bad tags, bad frame structure, bad source, counter overflow, gap refusal and capacity refusal do not advance the live cipher state.
+- A delayed packet's header is checked at most once per candidate receive
+  chain. The chosen message key is consumed only after body authentication and
+  frame validation. The cached header key is erased when its last message is
+  consumed.
+  `forget_skipped` erases retained keys without rewinding the chain.
 
 The source's signature-purpose38 connection monotime and its path/route ownership checks belong to the separate connection owner, not to this symmetric crypto core.
 
@@ -21,10 +28,12 @@ let mut contexts = tunnel::context::Registry::new(&domain, &mut rows)?;
 let context = contexts.allocate(actual_local_peer, actual_remote_peer)?;
 let local = tunnel::LocalKeys::generate(&mut actual_entropy)?;
 let public = local.exchange(); // retain with the original KX control operation
+let mut skipped_messages = [const { tunnel::SkippedSlot::new() }; MAX_SKIPPED_MESSAGES];
+let mut skipped_chains = [const { tunnel::SkippedChainSlot::new() }; MAX_SKIPPED_CHAINS];
 // Actual role/phase and remote control-frame reception happen in the controller.
 let mut session = tunnel::Session::new(
     context, &actual_identity, local, actual_remote_exchange,
-    tunnel::Storage { skipped: &mut committed_slots, staging: &mut staging_slots },
+    tunnel::Storage::borrowed(&mut skipped_messages, &mut skipped_chains)?,
     tunnel::Limits { plaintext_bytes: actual_cap, maximum_gap: actual_gap },
 )?;
 ```
@@ -46,10 +55,15 @@ Slot rows; its owned Binding is held by the native Port. Physical stop then
 Binding close/drop revoke admission, and a new MQ can receive a fresh unique
 local bind ID even when its diagnostic epoch number repeats. No mutable borrow
 of an old Instance, Box leak or per-peer PILS MQ is needed.
-The native Node composes these owners for directly connected CORE neighbors;
-discovery and full mixed-node interoperability remain work.
-
-`SkippedSlot::new()` supplies opaque fixed storage. `Storage` separately borrows committed/staging slices; staging must be at least as long as committed. This uses explicit bounded temporary key storage rather than speculative mutation or hidden allocation. Keys, candidates, seed guards, message/header keys, nonces and intermediate KDF material use zeroizing owners. The sole private Keys Clone makes a transactional erased copy of symmetric fields; no private scalar is cloned. Identity/LocalKeys/Session/SkippedSlot/Opened/Sealed expose no Debug that could print private material or plaintext.
+`Storage::borrowed` takes empty slices of `SkippedSlot` and `SkippedChainSlot`.
+The first bounds the total missed messages; the second bounds the distinct
+receive chains with missed messages. When either fills, a new gap is refused
+without evicting keys.
+`Storage::lazy(limit)` starts with empty owned buffers and grows them only
+when an authenticated header exposes a receive gap. The session reuses that
+capacity and frees it on retirement. Both forms stage keys directly in the
+unused message slots before opening the body. The receive transaction erases
+those keys on failure and makes them available only after authentication.
 
 `Context` is an owned non-Copy lease. Controller/standalone Session constructors consume it. The fixed registry uses a stable explicit node-domain brand and a checked unique allocation ID, never a dynamic Context address or global ID. `scope = session.scope()` carries original public facts and only stable domain/registry references; old scopes and ledger generations do not pin per-peer objects. Closing/dropping the lease revokes admission, and its row may be reused only with a fresh ID. Old scope metadata never changes to replacement-peer facts. `seal(scope,cid,one_plaintext_frame,out,entropy)` and `open(scope,one_wire_frame,out)` reject foreign/revoked scopes before crypto/output changes. Original crypto counters/ciphertexts remain non-replayable; a fresh local lease is not permission to reuse a raw CTN under old tunnel keys. The scope **does not prove CORE authorization**: the bridge must first check the Neighbor/route epoch and expected end-to-end peer through the connection owner, then select that current live session. Raw CID alone is never an authenticated peer selector. Several authorized connections to the same end peer may share a session, since CID is not inside the official header AAD.
 
@@ -62,9 +76,9 @@ Open returns `Opened` only after both tags and whole-frame structure pass. Its b
 ## Caller-driven controller
 
 `controller::Controller` owns initial KX, FORCE_REPLY, final original authentication,
-bounded retries and full fresh negotiation beside a working session. It borrows
-two caller-owned skipped-key stores for at most one confirmed session and one
-candidate. An unauthenticated candidate cannot replace working keys. Complete
+bounded retries and fresh negotiation beside a working session. It holds two
+independent stores for the confirmed session and its candidate.
+An unauthenticated candidate cannot replace working keys. Complete
 authentication promotes the implementation; retirement erases its storage. The cached
 initial proof remains separate from current ratchet root keys.
 
@@ -74,8 +88,10 @@ peer reset; raw CID, wall time and repeated proofs provide no reset authority.
 `prepare` returns a linear immutable control output. `submit` binds its exact
 bytes and route to the book's original physical attempt. Only completed
 write receipts start retry timing; admission, partial writes and unknown outcomes
-remain distinct. `seal_channel` consumes one original channel Prepared, and the
-returned ciphertext must stay immutable through that physical attempt.
+remain distinct. `queue_channel` reserves the connection book's final frame
+before sealing an original channel `Prepared` directly into it. Refusal returns
+the same preparation without advancing the send key. On admission, the book
+retains the original immutable ciphertext through the physical attempt.
 
 Every candidate also has an absolute finite negotiation lifetime, independent
 of route availability, queue refusals and write outcomes. `next_deadline()`
@@ -107,10 +123,8 @@ The controller has no socket, task, clock, discovery or implicit success path.
 The native Node joins CORE/connection/PILS drivers with these owners
 and the reliable channel/application service. Explicit persisted monotime ranges
 and private physical-write receipts retain original reset/send ownership.
-Connected-neighbor file exchange has run between two Rust foregrounds
-with unchanged C PILS and controlled CORE IPC. Actual native management now
-captures bounded peer/tunnel/path snapshots from those owners. Discovery,
-complete CADET acceptance and C encrypted peer interoperability remain unfinished.
+See [implementation status](../../IMPLEMENTATION_STATUS.md) for open
+interoperability work.
 
 `request_ratchet` only requests a send ratchet once an authenticated remote step allows it; Alice's first step is automatically pending. External canonical clock/message-count policy must implement the official configured ratchet time/count. The default core gap ceiling is the source's256 derivations per chain; concrete slots remain the tighter memory bound. Automatic C-style oldest-key eviction/time expiration is not supplied. Counters refuse overflow rather than wrap/reuse; the controller must rekey before exhausting a32-bit chain.
 

@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 mod io;
 mod machine;
+mod sessions;
 mod system;
 pub use machine::MachineDiagnostic;
 pub use machine::MachineInputs;
@@ -17,11 +18,15 @@ pub use system::{SYSTEM_DNS_WORKER_ARGUMENT, serve_system_dns_worker};
 pub mod startup;
 pub mod storage;
 use gnunet_client::resolver::{FamilyProfile, Request};
-use gnunet_dns::{AbsoluteTime, Arena, Idna, Packet, Query, RData, Record};
-use gnunet_dnsstub_host::{DnsStub, Event as UdpEvent, Flow, HostError as StubError, RequestId};
+use gnunet_dns::{
+    AbsoluteTime, Idna, MAX_NATIVE_NAME_BYTES, MAX_WIRE_NAME_LENGTH, Packet, PacketScratch, RData,
+};
+use gnunet_dnsstub_host::{
+    Datagram, DnsStub, Event as UdpEvent, Flow, HostError as StubError, RequestId,
+};
 use gnunet_resolver_service_core::{
     files::{ResolverField, ResolverFile},
-    owner::{ClientId, Effect, EffectTicket, Evaluation, LookupId, Resolver, Scratch},
+    owner::{ClientId, Effect, EffectTicket, Evaluation, LookupId, QUERY_BYTES, Resolver, Scratch},
     storage::TextScratch,
 };
 pub use gnunet_service_runtime::accepted::{AcceptError, SocketEvent};
@@ -34,24 +39,26 @@ use gnunet_service_runtime::{
 };
 use gnunet_types::{Error, MonoInstant};
 use gnunet_wire::official::{Frame, message_type};
-use io::{Session, Step, Stream, bytes};
+use io::Stream;
+use sessions::{Event as SessionEvent, Sessions};
 use std::{
     fmt,
     future::{Future, poll_fn},
     io as stdio,
     net::SocketAddr,
+    pin::{Pin, pin},
     sync::Arc,
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::time::Instant;
+use tokio::time::{Instant, Sleep};
 /// Real boundary failure. A caller can resume after a canceled drive future.
 #[derive(Debug)]
 pub enum HostError {
     /// The bounded core or parser rejected the operation.
     Core(Error),
-    /// Receive-time UTC was unavailable. The untimeable datagram is discarded;
-    /// its lookup/token/deadline remain live for a later response or shutdown.
+    /// The UTC source was unavailable. A complete IPC request remains ready for
+    /// dispatch. An undated datagram is discarded while its lookup stays live.
     Clock(Error),
     /// Actual stream or listener I/O failure.
     Io(stdio::Error),
@@ -62,7 +69,7 @@ impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Core(e) => write!(f, "Resolver core: {e}"),
-            Self::Clock(e) => write!(f, "Resolver receive UTC: {e}"),
+            Self::Clock(e) => write!(f, "Resolver UTC: {e}"),
             Self::Io(e) => write!(f, "Resolver I/O: {e}"),
             Self::Stub(e) => write!(f, "{e}"),
         }
@@ -104,7 +111,7 @@ pub struct Limits {
     pub io_slice_bytes: usize,
     /// Maximum received DNS packet, within 12..=65535.
     pub maximum_dns_bytes: usize,
-    /// Explicit expanded DNS name/payload arena bytes for one pending datagram.
+    /// Maximum decoded field bytes for one datagram, including borrowed data.
     pub dns_arena_bytes: usize,
     /// Maximum parsed DNS query metadata slots admitted per datagram.
     pub maximum_dns_queries: usize,
@@ -249,11 +256,9 @@ struct Association {
     request: RequestId,
     lookup: LookupId,
 }
-#[derive(Clone, Copy)]
 enum Pulse {
     Datagram {
-        request: RequestId,
-        len: usize,
+        datagram: Datagram<'static>,
         utc: Result<AbsoluteTime, Error>,
     },
     Sent(bool),
@@ -261,16 +266,34 @@ enum Pulse {
     ReadFailed,
     Discarded,
 }
-struct Receive {
-    bytes: Vec<u8>,
-    pulse: Option<Pulse>,
+struct NameWorkspace {
+    work: [u8; MAX_NATIVE_NAME_BYTES],
+    wire: [u8; MAX_WIRE_NAME_LENGTH],
 }
+
+impl NameWorkspace {
+    const fn new() -> Self {
+        Self {
+            work: [0; MAX_NATIVE_NAME_BYTES],
+            wire: [0; MAX_WIRE_NAME_LENGTH],
+        }
+    }
+
+    fn buffers(&mut self) -> TextScratch<'_> {
+        TextScratch {
+            work: &mut self.work,
+            wire_name: &mut self.wire,
+        }
+    }
+}
+
 struct Datagrams<const R: usize, const N: usize, const S: usize> {
     stub: DnsStub<R, N, S>,
     association: Vec<Option<Association>>,
     resume_lookups: bool,
-    receive: Receive,
-    parse_arena: Vec<u8>,
+    pending: Option<Pulse>,
+    parse: PacketScratch,
+    names: NameWorkspace,
 }
 
 impl<const R: usize, const N: usize, const S: usize> Datagrams<R, N, S> {
@@ -288,57 +311,61 @@ impl<const R: usize, const N: usize, const S: usize> Datagrams<R, N, S> {
             )?,
             association,
             resume_lookups: false,
-            receive: Receive {
-                bytes: bytes(limits.maximum_dns_bytes, true)?,
-                pulse: None,
-            },
-            parse_arena: bytes(limits.dns_arena_bytes, true)?,
+            pending: None,
+            parse: PacketScratch::new(
+                gnunet_dns::Limits {
+                    maximum_packet_bytes: limits.maximum_dns_bytes,
+                    maximum_queries: limits.maximum_dns_queries,
+                    maximum_records: limits.maximum_dns_records,
+                    ..gnunet_dns::Limits::DNS
+                },
+                limits.dns_arena_bytes,
+            )?,
+            names: NameWorkspace::new(),
         })
     }
 
     fn remove_association(&mut self, id: RequestId) {
-        for a in &mut self.association {
-            if a.is_some_and(|a| a.request == id) {
-                *a = None;
-            }
+        if let Some(slot) = self.association.get_mut(id.resource_id().index as usize)
+            && slot.is_some_and(|a| a.request == id)
+        {
+            *slot = None;
         }
     }
 }
 
 enum Upstream<const R: usize, const N: usize, const S: usize> {
     Datagram(Box<Datagrams<R, N, S>>),
-    System(system::Queries),
+    System {
+        provider: SystemDns,
+        queries: Box<system::Queries>,
+    },
 }
 
 impl<const R: usize, const N: usize, const S: usize> Upstream<R, N, S> {
     fn datagrams(&mut self) -> Result<&mut Datagrams<R, N, S>, Error> {
         match self {
             Self::Datagram(dns) => Ok(dns),
-            Self::System(_) => Err(Error::Conflict),
+            Self::System { .. } => Err(Error::Conflict),
         }
     }
 
     async fn drive(
         &mut self,
-        wake: Option<Instant>,
         utc: fn() -> Result<AbsoluteTime, Error>,
         source_clock: Option<&dyn RuntimeClock>,
         blocked: bool,
     ) -> Result<(), HostError> {
         match self {
-            Self::Datagram(dns) if dns.receive.pulse.is_none() => {
-                let receive = &mut dns.receive;
+            Self::Datagram(dns) if dns.pending.is_none() => {
+                let pending = &mut dns.pending;
                 dns.stub
-                    .drive(wake, |event, _| {
-                        receive.pulse = Some(match event {
-                            UdpEvent::Datagram(d) => {
-                                receive.bytes[..d.bytes.len()].copy_from_slice(d.bytes);
-                                Pulse::Datagram {
-                                    request: d.request,
-                                    len: d.bytes.len(),
-                                    utc: selected_utc(source_clock, utc),
-                                }
-                            }
+                    .drive(None, |event, _| {
+                        *pending = Some(match event {
+                            UdpEvent::Datagram(datagram) => Pulse::Datagram {
+                                utc: selected_utc(source_clock, utc),
+                                datagram: datagram.into_retained(),
+                            },
                             UdpEvent::Sent { result, .. } => Pulse::Sent(result.is_ok()),
                             UdpEvent::SocketOpened { .. } => Pulse::Opened,
                             UdpEvent::ReceiveFailed { .. } | UdpEvent::ReceiveRejected { .. } => {
@@ -350,7 +377,14 @@ impl<const R: usize, const N: usize, const S: usize> Upstream<R, N, S> {
                     })
                     .await?;
             }
-            Self::System(dns) => poll_fn(|cx| dns.poll(cx, !blocked)).await,
+            Self::System { queries, .. } => {
+                let delivery = if blocked {
+                    system::Delivery::Blocked
+                } else {
+                    system::Delivery::Available
+                };
+                poll_fn(|cx| queries.poll(cx, delivery)).await;
+            }
             _ => std::future::pending::<()>().await,
         }
         Ok(())
@@ -365,14 +399,21 @@ enum Settlement {
 enum NetEvent {
     Accept(AcceptedConnection),
     AcceptFailure(AcceptError),
-    Session(usize, Result<Step, HostError>),
+    Session(SessionEvent),
     Upstream,
     Wake,
 }
 /// One host owns actual streams and the selected DNS backend.
 /// All cursors, queues, token associations and pending datagrams live in this
 /// object, so dropping a drive future does not revoke or replay submitted work.
-pub struct Host<'a, 'i, I: Idna, const R: usize = 128, const N: usize = 271, const S: usize = 128> {
+pub struct Host<
+    'a,
+    'i,
+    I: Idna,
+    const R: usize = 128,
+    const N: usize = QUERY_BYTES,
+    const S: usize = 128,
+> {
     core: Resolver<'a>,
     stage: Scratch<'a>,
     idna: &'i I,
@@ -383,13 +424,9 @@ pub struct Host<'a, 'i, I: Idna, const R: usize = 128, const N: usize = 271, con
     profile: FamilyProfile,
     limits: Limits,
     options: ServiceOptions,
-    sessions: Vec<Option<Session>>,
-    cursor: usize,
+    sessions: Sessions,
+    listener_round: ListenerRound,
     upstream: Upstream<R, N, S>,
-    output: Vec<u8>,
-    native: Vec<u8>,
-    work: Vec<u8>,
-    wire_name: Vec<u8>,
     report: Report,
     accepting: bool,
     accept_state: AcceptState,
@@ -473,7 +510,10 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             .into());
         }
         Self::new_with_upstream(core, stage, idna, ports, profile, limits, options, || {
-            Ok(Upstream::System(system::Queries::new(R, system)?))
+            Ok(Upstream::System {
+                provider: system,
+                queries: Box::new(system::Queries::new(R)?),
+            })
         })
     }
 
@@ -499,13 +539,8 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         {
             return Err(Error::InvalidInput.into());
         }
+        let sessions = Sessions::new(limits)?;
         let upstream = upstream()?;
-        let mut sessions = Vec::new();
-        sessions
-            .try_reserve_exact(limits.max_connections)
-            .map_err(|_| Error::Capacity)?;
-        sessions.resize_with(limits.max_connections, || None);
-        let datagram = matches!(upstream, Upstream::Datagram(_));
         Ok(Self {
             core,
             stage,
@@ -518,12 +553,8 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             limits,
             options,
             sessions,
-            cursor: 0,
+            listener_round: ListenerRound::default(),
             upstream,
-            output: bytes(limits.max_frame_bytes, true)?,
-            native: bytes(if datagram { 65535 } else { 0 }, true)?,
-            work: bytes(if datagram { 65535 } else { 0 }, true)?,
-            wire_name: bytes(if datagram { 255 } else { 0 }, true)?,
             report: Report::default(),
             accepting: true,
             accept_state: AcceptState::default(),
@@ -557,27 +588,21 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         self.unix_access = policy;
         Ok(())
     }
-    fn utc(&self) -> Result<AbsoluteTime, Error> {
-        selected_utc(
-            self.runtime_clock.as_ref().map(|port| port.source.as_ref()),
-            self.ports.utc,
-        )
-    }
     fn stop_io(&mut self) {
         self.accepting = false;
         match &mut self.upstream {
             Upstream::Datagram(dns) => {
                 let _stopped = dns.stub.stop();
                 dns.association.fill(None);
-                dns.receive.pulse = None;
+                dns.pending = None;
             }
-            Upstream::System(dns) => dns.stop(),
+            Upstream::System { queries, .. } => queries.stop(),
         }
-        for session in &mut self.sessions {
-            if session.take().is_some() {
-                inc(&mut self.report.closed);
-            }
-        }
+        self.report.closed = self
+            .report
+            .closed
+            .saturating_add(self.sessions.len() as u64);
+        self.sessions.clear();
         if let Some(port) = &mut self.runtime_clock {
             port.listener = None;
         }
@@ -634,7 +659,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         // old UDP sockets, then permits fresh request/socket generations.
         dns.stub.replace_servers(endpoints)?;
         dns.association.fill(None);
-        dns.receive.pulse = None;
+        dns.pending = None;
         dns.resume_lookups = has_servers;
         self.source_started = true;
         Ok(())
@@ -677,22 +702,22 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
     }
     /// Whether an already consumed raw datagram remains owned for safe retry.
     pub fn has_pending_dns_datagram(&self) -> bool {
-        matches!(&self.upstream, Upstream::Datagram(dns) if matches!(dns.receive.pulse, Some(Pulse::Datagram { .. })))
+        matches!(&self.upstream, Upstream::Datagram(dns) if matches!(dns.pending, Some(Pulse::Datagram { .. })))
     }
     /// Number of actually admitted live DNSSTUB request tokens.
     pub fn pending_stub_requests(&self) -> usize {
         match &self.upstream {
             Upstream::Datagram(dns) => dns.stub.pending_requests(),
-            Upstream::System(_) => 0,
+            Upstream::System { .. } => 0,
         }
     }
     /// Number of currently owned actual client streams.
     pub fn connections(&self) -> usize {
-        self.sessions.iter().filter(|s| s.is_some()).count()
+        self.sessions.len()
     }
     /// Sum of persistent unsent stream bytes, including partial frames.
     pub fn pending_tx_bytes(&self) -> usize {
-        self.sessions.iter().flatten().map(Session::pending).sum()
+        self.sessions.pending_bytes()
     }
     /// Actual retained local UDP endpoint for a slot/family, including canceled slots.
     pub fn cached_udp_socket(
@@ -702,7 +727,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
     ) -> Option<SocketAddr> {
         match &self.upstream {
             Upstream::Datagram(dns) => dns.stub.cached_socket(slot, family).map(|(_, a)| a),
-            Upstream::System(_) => None,
+            Upstream::System { .. } => None,
         }
     }
     /// Whether final Stop has closed all client streams and UDP socket owners.
@@ -716,35 +741,28 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         let immediate = matches!(mode, ShutdownMode::Immediate);
         let result = (|| -> Result<(), HostError> {
             match mode {
-                ShutdownMode::Immediate => self.core.shutdown(&mut self.stage)?,
-                ShutdownMode::Soft => self.core.begin_soft_shutdown(&mut self.stage)?,
+                ShutdownMode::Immediate => self.core.shutdown(),
+                ShutdownMode::Soft => self.core.begin_soft_shutdown()?,
             }
             self.settle()?;
             Ok(())
         })();
-        // A failed core cleanup or clock authority cannot leave real original
-        // streams/datagrams awaiting a later successful sample or callback.
+        // Immediate shutdown closes real streams and datagrams even if settlement fails.
         if immediate {
             self.stop_io();
         }
         result
     }
-    fn close_physical(&mut self, id: ClientId) -> Result<(), Error> {
-        if let Some(i) = self
-            .sessions
-            .iter()
-            .position(|s| s.as_ref().is_some_and(|s| s.client == id))
-        {
-            drop(self.sessions[i].take());
+    fn close_physical(&mut self, id: ClientId) {
+        if self.sessions.remove(id) {
             self.accept_state.client_closed();
             inc(&mut self.report.closed);
         }
-        Ok(())
     }
     fn disconnect(&mut self, id: ClientId) -> Result<(), HostError> {
-        self.close_physical(id)?;
+        self.close_physical(id);
         if self.core.owns_client(id) {
-            self.core.disconnect(&mut self.stage, id)?;
+            self.core.disconnect(id)?;
         }
         Ok(())
     }
@@ -755,16 +773,11 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                     && dns.resume_lookups
                 {
                     let mut random = self.ports.random_below;
-                    let mut text = TextScratch {
-                        native: &mut self.native,
-                        work: &mut self.work,
-                        wire_name: &mut self.wire_name,
-                    };
                     if self.core.resume_upstream_lookup(
                         self.ports.mono()?,
                         self.idna,
                         &mut random,
-                        &mut text,
+                        &mut dns.names.buffers(),
                     )? {
                         continue;
                     }
@@ -775,34 +788,17 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             match self.core.effect(ticket)? {
                 Effect::Output(o) => {
                     let client = o.client;
-                    let Some(i) = self
-                        .sessions
-                        .iter()
-                        .position(|s| s.as_ref().is_some_and(|s| s.client == client))
-                    else {
-                        return Err(Error::StaleGeneration.into());
-                    };
-                    let n = match o.encode(&mut self.output) {
-                        Ok(n) => n,
+                    match self.sessions.queue(&o, self.limits) {
+                        Ok(()) => {
+                            inc(&mut self.report.queued_frames);
+                            self.core.release_effect(ticket)?;
+                        }
+                        Err(Error::WouldBlock) => return Ok(Settlement::TxBlocked),
                         Err(Error::Capacity | Error::TooLarge) => {
                             self.disconnect(client)?;
-                            continue;
                         }
                         Err(e) => return Err(e.into()),
-                    };
-                    if n > self.limits.max_pending_bytes {
-                        self.disconnect(client)?;
-                        continue;
                     }
-                    if !self.sessions[i]
-                        .as_mut()
-                        .ok_or(Error::StaleGeneration)?
-                        .queue(&self.output[..n], self.limits.max_pending_bytes)
-                    {
-                        return Ok(Settlement::TxBlocked);
-                    }
-                    inc(&mut self.report.queued_frames);
-                    self.core.release_effect(ticket)?;
                 }
                 Effect::StartQuery(q) => {
                     // Release an expired start before normal timeout/output
@@ -811,7 +807,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                     let now = self.ports.mono()?;
                     if q.deadline <= now {
                         let lookup = q.lookup;
-                        self.core.query_unavailable(&mut self.stage, lookup)?;
+                        self.core.query_unavailable(lookup)?;
                         self.core.release_effect(ticket)?;
                         continue;
                     }
@@ -822,14 +818,17 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                         Ok(a) => {
                             if let Some(old) = a.evicted {
                                 dns.remove_association(old);
-                                self.core.stub_evicted(old);
                                 inc(&mut self.report.stub_evictions);
                             }
-                            if let Err(e) = self.core.query_admitted(&mut self.stage, lookup, a) {
+                            if let Err(e) = self.core.query_admitted(lookup, a) {
+                                // DNSSTUB already retired the old request even if adoption fails.
+                                if let Some(old) = a.evicted {
+                                    self.core.stub_evicted(old);
+                                }
                                 if dns.stub.owns_request(a.request) {
                                     dns.stub.resolve_cancel(a.request)?;
                                 }
-                                self.core.query_unavailable(&mut self.stage, lookup)?;
+                                self.core.query_unavailable(lookup)?;
                                 self.core.release_effect(ticket)?;
                                 return Err(e.into());
                             }
@@ -842,7 +841,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                             });
                         }
                         Err(e) => {
-                            self.core.query_unavailable(&mut self.stage, lookup)?;
+                            self.core.query_unavailable(lookup)?;
                             inc(&mut self.report.unavailable_queries);
                             self.core.release_effect(ticket)?;
                             match e {
@@ -863,7 +862,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                 }
                 Effect::CancelNativeDns(_) => return Err(Error::Conflict.into()),
                 Effect::StartSystemQuery(query) => {
-                    let Upstream::System(dns) = &mut self.upstream else {
+                    let Upstream::System { provider, queries } = &mut self.upstream else {
                         return Err(Error::Conflict.into());
                     };
                     let lookup = query.lookup;
@@ -871,7 +870,7 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                         self.core.system_unavailable(&mut self.stage, lookup)?;
                         continue;
                     }
-                    if let Err(error) = dns.start(query, self.idna) {
+                    if let Err(error) = queries.start(query, self.idna, provider) {
                         if !matches!(
                             error.kind(),
                             stdio::ErrorKind::WouldBlock | stdio::ErrorKind::InvalidInput
@@ -882,21 +881,21 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                         self.core.system_unavailable(&mut self.stage, lookup)?;
                         continue;
                     }
-                    if let Err(error) = self.core.system_admitted(&mut self.stage, lookup) {
-                        dns.cancel(lookup);
+                    if let Err(error) = self.core.system_admitted(lookup) {
+                        queries.cancel(lookup);
                         return Err(error.into());
                     }
                     self.core.release_effect(ticket)?;
                 }
                 Effect::CancelSystemQuery(lookup) => {
-                    let Upstream::System(dns) = &mut self.upstream else {
+                    let Upstream::System { queries, .. } = &mut self.upstream else {
                         return Err(Error::Conflict.into());
                     };
-                    dns.cancel(lookup);
+                    queries.cancel(lookup);
                     self.core.release_effect(ticket)?;
                 }
                 Effect::DropClient { client, .. } => {
-                    self.close_physical(client)?;
+                    self.close_physical(client);
                     self.core.release_effect(ticket)?;
                 }
                 Effect::Stop => {
@@ -945,43 +944,30 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             inc(&mut self.report.rejected);
             return Ok(false);
         }
-        let Some(i) = self.sessions.iter().position(Option::is_none) else {
-            inc(&mut self.report.rejected);
-            return Ok(false);
-        };
-        let client = match self.core.connect() {
-            Ok(c) => c,
-            Err(Error::Capacity | Error::Closed) => {
-                inc(&mut self.report.rejected);
-                return Ok(false);
-            }
-            Err(e) => return Err(e.into()),
-        };
-        match Session::new(stream, client, self.limits) {
-            Ok(s) => {
-                self.sessions[i] = Some(s);
+        match self.sessions.admit(&mut self.core, stream, self.limits) {
+            Ok(()) => {
                 inc(&mut self.report.admitted);
                 Ok(true)
             }
-            Err(e) => {
-                self.core.disconnect(&mut self.stage, client)?;
+            Err(Error::Capacity | Error::Closed) => {
                 inc(&mut self.report.rejected);
-                Err(e.into())
+                Ok(false)
+            }
+            Err(error) => {
+                inc(&mut self.report.rejected);
+                Err(error.into())
             }
         }
     }
-    fn dispatch(&mut self, index: usize) -> Result<(), HostError> {
-        let session = self.sessions[index]
-            .as_ref()
-            .ok_or(Error::StaleGeneration)?;
-        let client = session.client;
-        let frame = Frame::decode(&session.rx[..session.expected])?;
+    fn dispatch(&mut self, client: ClientId) -> Result<(), HostError> {
+        let session = self.sessions.get(client).ok_or(Error::StaleGeneration)?;
+        let frame = Frame::decode(session.frame().ok_or(Error::NotReady)?)?;
         if frame.header().message_type() != message_type::RESOLVER_REQUEST {
             if self.options.tolerant {
-                self.sessions[index]
-                    .as_mut()
+                self.sessions
+                    .get_mut(client)
                     .ok_or(Error::StaleGeneration)?
-                    .reset();
+                    .release_frame();
                 return Ok(());
             }
             self.disconnect(client)?;
@@ -995,31 +981,32 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
             }
         };
         let mono = self.ports.mono()?;
-        let result = match &self.upstream {
-            Upstream::Datagram(_) => {
+        let result = match &mut self.upstream {
+            Upstream::Datagram(dns) => {
                 let mut random = self.ports.random_below;
                 let mut p = Evaluation {
                     mono,
-                    utc: self.utc().map_err(HostError::Clock)?,
+                    utc: selected_utc(
+                        self.runtime_clock.as_ref().map(|port| port.source.as_ref()),
+                        self.ports.utc,
+                    )
+                    .map_err(HostError::Clock)?,
                     idna: self.idna,
                     random: &mut random,
-                    text: TextScratch {
-                        native: &mut self.native,
-                        work: &mut self.work,
-                        wire_name: &mut self.wire_name,
-                    },
+                    text: dns.names.buffers(),
                 };
                 self.core.request(&mut self.stage, client, request, &mut p)
             }
-            Upstream::System(_) => self
-                .core
-                .request_system(&mut self.stage, client, request, mono),
+            Upstream::System { .. } => {
+                self.core
+                    .request_system(&mut self.stage, client, request, mono)
+            }
         };
         match result {
             Ok(_) => {
                 inc(&mut self.report.requests);
-                if let Some(s) = self.sessions[index].as_mut() {
-                    s.reset();
+                if let Some(s) = self.sessions.get_mut(client) {
+                    s.release_frame();
                 }
                 Ok(())
             }
@@ -1031,39 +1018,41 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         }
     }
     fn pulse(&mut self) -> Result<(), HostError> {
-        if let Upstream::System(dns) = &mut self.upstream {
-            if let Some(result) = &dns.completed {
+        if let Upstream::System { queries, .. } = &mut self.upstream {
+            if let Some(result) = queries.completed() {
                 self.core
                     .system_result(&mut self.stage, result.lookup(), result.answers())?;
                 if result.failed() {
                     inc(&mut self.report.system_failures);
                 }
                 inc(&mut self.report.system_results);
-                dns.completed = None;
+                queries.release_completed();
             }
             return Ok(());
         }
         let result = self.process_datagram();
         if result.is_ok() || matches!(result, Err(HostError::Clock(_))) {
-            self.upstream.datagrams()?.receive.pulse = None;
+            self.upstream.datagrams()?.pending = None;
         }
         result
     }
     fn process_datagram(&mut self) -> Result<(), HostError> {
         let dns = self.upstream.datagrams()?;
-        let Some(pulse) = dns.receive.pulse else {
+        let Some(pulse) = &dns.pending else {
             return Ok(());
         };
         match pulse {
             Pulse::Sent(ok) => {
                 inc(&mut self.report.udp_sends);
-                if !ok {
+                if !*ok {
                     inc(&mut self.report.udp_send_failures);
                 }
             }
             Pulse::ReadFailed => inc(&mut self.report.udp_receive_failures),
             Pulse::Opened | Pulse::Discarded => {}
-            Pulse::Datagram { request, len, utc } => {
+            Pulse::Datagram { datagram, utc } => {
+                let datagram = datagram.as_unverified();
+                let request = datagram.request;
                 let Some(a) = dns
                     .association
                     .get(request.resource_id().index as usize)
@@ -1082,96 +1071,61 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                     self.ports.utc,
                 )
                 .map_err(HostError::Clock)?;
-                let b = &dns.receive.bytes[..len];
-                let header = match gnunet_dns::Header::decode(b) {
-                    Ok(h) => h,
-                    Err(_) => {
-                        self.core.malformed_dns(a.lookup, request)?;
-                        inc(&mut self.report.malformed_dns);
-                        return Ok(());
-                    }
-                };
-                let q = header.counts.queries as usize;
-                let count = usize::from(header.counts.answers)
-                    + usize::from(header.counts.authority)
-                    + usize::from(header.counts.additional);
-                let minimum = 12usize
-                    .checked_add(q.checked_mul(5).ok_or(Error::Overflow)?)
-                    .and_then(|n| n.checked_add(count.checked_mul(11)?))
-                    .ok_or(Error::Overflow)?;
-                if minimum > b.len() {
-                    self.core.malformed_dns(a.lookup, request)?;
-                    inc(&mut self.report.malformed_dns);
-                    return Ok(());
-                }
-                if q > self.limits.maximum_dns_queries || count > self.limits.maximum_dns_records {
-                    return Err(Error::Capacity.into());
-                }
-                let mut queries = Vec::new();
-                queries.try_reserve_exact(q).map_err(|_| Error::Capacity)?;
-                queries.resize_with(q, || Query::EMPTY);
-                let mut records = Vec::new();
-                records
-                    .try_reserve_exact(count)
-                    .map_err(|_| Error::Capacity)?;
-                records.resize_with(count, || Record::EMPTY);
-                let mut arena = Arena::new(&mut dns.parse_arena);
-                let parsed = Packet::parse(
-                    b,
+                let parsed = dns.parse.with_packet(
+                    datagram.bytes,
                     parsed_utc,
-                    &mut arena,
-                    &mut queries,
-                    &mut records,
-                    gnunet_dns::Limits::DNS,
+                    |packet| -> Result<(), HostError> {
+                        if let Err(error) = validate_native(packet, self.idna, &mut dns.names.work)
+                        {
+                            return match error {
+                                Error::Malformed | Error::InvalidInput | Error::Truncated => {
+                                    self.core.malformed_dns(a.lookup, request)?;
+                                    inc(&mut self.report.malformed_dns);
+                                    Ok(())
+                                }
+                                error => Err(error.into()),
+                            };
+                        }
+                        let mut random = self.ports.random_below;
+                        let mut evaluation = Evaluation {
+                            mono: self.ports.mono()?,
+                            utc,
+                            idna: self.idna,
+                            random: &mut random,
+                            text: dns.names.buffers(),
+                        };
+                        match self.core.dns_result(
+                            &mut self.stage,
+                            a.lookup,
+                            request,
+                            packet,
+                            &mut evaluation,
+                        ) {
+                            Ok(_) => inc(&mut self.report.dns_results),
+                            Err(Error::StaleGeneration | Error::Stale) => {
+                                inc(&mut self.report.stale_dns);
+                            }
+                            Err(error) => return Err(error.into()),
+                        }
+                        Ok(())
+                    },
                 );
-                let packet = match parsed {
-                    Ok(p) => p,
+                match parsed {
+                    Ok(result) => result?,
                     Err(Error::Capacity | Error::TooLarge | Error::Overflow) => {
                         return Err(Error::Capacity.into());
                     }
                     Err(_) => {
                         self.core.malformed_dns(a.lookup, request)?;
                         inc(&mut self.report.malformed_dns);
-                        return Ok(());
                     }
-                };
-                if let Err(e) = validate_native(packet, self.idna, &mut self.work, &mut self.native)
-                {
-                    match e {
-                        Error::Malformed | Error::InvalidInput | Error::Truncated => {
-                            self.core.malformed_dns(a.lookup, request)?;
-                            inc(&mut self.report.malformed_dns);
-                            return Ok(());
-                        }
-                        e => return Err(e.into()),
-                    }
-                }
-                let mut random = self.ports.random_below;
-                let mut p = Evaluation {
-                    mono: self.ports.mono()?,
-                    utc,
-                    idna: self.idna,
-                    random: &mut random,
-                    text: TextScratch {
-                        native: &mut self.native,
-                        work: &mut self.work,
-                        wire_name: &mut self.wire_name,
-                    },
-                };
-                match self
-                    .core
-                    .dns_result(&mut self.stage, a.lookup, request, packet, &mut p)
-                {
-                    Ok(_) => inc(&mut self.report.dns_results),
-                    Err(Error::StaleGeneration | Error::Stale) => inc(&mut self.report.stale_dns),
-                    Err(e) => return Err(e.into()),
                 }
             }
         }
         Ok(())
     }
     /// Drive actual OS I/O until a wait deadline or stop. Cancellation retains
-    /// current_effect, RX/TX cursors, copied DNS pulse, token maps and deadlines.
+    /// current_effect, RX/TX cursors, the pending DNS datagram, token maps and deadlines.
     pub async fn drive(
         &mut self,
         listeners: &[Listener<'_>],
@@ -1179,11 +1133,12 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
         mut observe: impl FnMut(SocketEvent),
     ) -> Result<Progress, HostError> {
         self.source_started = true;
+        let mut alarm = pin!(None::<Sleep>);
         loop {
             // Native queries can retire while an IPC writer holds a core
             // output lease. The core emits its END once that queue can advance.
-            if let Upstream::System(dns) = &mut self.upstream {
-                dns.expire(self.ports.mono()?);
+            if let Upstream::System { queries, .. } = &mut self.upstream {
+                queries.expire(self.ports.mono()?);
             }
             let settlement = self.settle()?;
             if settlement == Settlement::BudgetRemaining {
@@ -1230,34 +1185,34 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                 let at = self.ports.at(due)?;
                 wake = Some(wake.map_or(at, |w| w.min(at)));
             }
-            if let Upstream::System(dns) = &self.upstream
-                && let Some(due) = dns.next_deadline()
+            if let Upstream::System { queries, .. } = &self.upstream
+                && let Some(due) = queries.next_deadline()
             {
                 let at = self.ports.at(due)?;
                 wake = Some(wake.map_or(at, |w| w.min(at)));
             }
-            for s in self.sessions.iter().flatten() {
-                if let Some(at) = s.idle {
-                    wake = Some(wake.map_or(at, |w| w.min(at)))
+            if let Some((at, client)) = self.sessions.next_idle() {
+                if Instant::now() >= at {
+                    self.disconnect(client)?;
+                    continue;
                 }
+                wake = Some(wake.map_or(at, |w| w.min(at)));
             }
-            let accept = self.accepting && self.accept_state.ready();
-            let limits = self.limits;
+            let listeners = if self.accepting && self.accept_state.ready() {
+                listeners
+            } else {
+                &[]
+            };
+            let io_bytes = self.limits.io_slice_bytes;
             let first = self.io_first;
             self.io_first = !first;
             let utc = self.ports.utc;
             let source_clock = self.runtime_clock.as_ref().map(|port| port.source.clone());
             let runtime_clock = &mut self.runtime_clock;
             let event = {
-                let mut upstream = std::pin::pin!(self.upstream.drive(
-                    wake,
-                    utc,
-                    source_clock.as_deref(),
-                    blocked
-                ));
+                let mut upstream = pin!(self.upstream.drive(utc, source_clock.as_deref(), blocked));
                 let sessions = &mut self.sessions;
-                let cursor = &mut self.cursor;
-                let mut timer = wake.map(|at| Box::pin(tokio::time::sleep_until(at)));
+                let listener_round = &mut self.listener_round;
                 poll_fn(|cx| {
                     // The original independently owned listener is registered
                     // before sampling time inside any DNS callback. Pending
@@ -1276,11 +1231,16 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                             Poll::Pending => {}
                         }
                     }
+                    // One native wait covers caller, core, system and idle
+                    // deadlines. The stub polls only its own retry schedule.
+                    if wake.is_some_and(|at| Instant::now() >= at) {
+                        return Poll::Ready(Ok(NetEvent::Wake));
+                    }
                     if first
                         && let Poll::Ready(e) =
-                            poll_network(cx, listeners, sessions, cursor, limits, accept, true)
+                            listener_round.poll(cx, listeners, sessions, io_bytes)
                     {
-                        return Poll::Ready(e);
+                        return Poll::Ready(Ok(e));
                     }
                     match upstream.as_mut().poll(cx) {
                         Poll::Ready(result) => {
@@ -1290,14 +1250,11 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                     }
                     if !first
                         && let Poll::Ready(e) =
-                            poll_network(cx, listeners, sessions, cursor, limits, accept, true)
+                            listener_round.poll(cx, listeners, sessions, io_bytes)
                     {
-                        return Poll::Ready(e);
+                        return Poll::Ready(Ok(e));
                     }
-                    if timer
-                        .as_mut()
-                        .is_some_and(|t| t.as_mut().poll(cx).is_ready())
-                    {
+                    if poll_alarm(alarm.as_mut(), wake, cx) {
                         return Poll::Ready(Ok(NetEvent::Wake));
                     }
                     Poll::Pending
@@ -1315,15 +1272,10 @@ impl<'a, 'i, I: Idna, const R: usize, const N: usize, const S: usize> Host<'a, '
                     }
                     observe(self.accept_state.failed(failure));
                 }
-                NetEvent::Session(i, Ok(Step::Frame)) => self.dispatch(i)?,
-                NetEvent::Session(i, Ok(Step::Eof) | Err(_)) => {
-                    let id = self.sessions[i]
-                        .as_ref()
-                        .ok_or(Error::StaleGeneration)?
-                        .client;
-                    self.disconnect(id)?;
+                NetEvent::Session(SessionEvent::Frame(client)) => self.dispatch(client)?,
+                NetEvent::Session(SessionEvent::Closed(client)) => self.disconnect(client)?,
+                NetEvent::Session(SessionEvent::Activity) | NetEvent::Upstream | NetEvent::Wake => {
                 }
-                NetEvent::Session(_, Ok(Step::Activity)) | NetEvent::Upstream | NetEvent::Wake => {}
             }
         }
     }
@@ -1333,51 +1285,81 @@ impl<I: Idna, const R: usize, const N: usize, const S: usize> Drop for Host<'_, 
         self.stop_io();
     }
 }
-fn poll_network(
+
+fn poll_alarm(
+    mut alarm: Pin<&mut Option<Sleep>>,
+    at: Option<Instant>,
     cx: &mut Context<'_>,
-    listeners: &[Listener<'_>],
-    sessions: &mut [Option<Session>],
-    cursor: &mut usize,
-    limits: Limits,
-    accept: bool,
-    dispatch: bool,
-) -> Poll<Result<NetEvent, HostError>> {
-    // Rotate through every client and listener. A permanently readable client
-    // cannot starve accept, and a hot Unix listener cannot starve TCP listeners.
-    let count = sessions.len() + if accept { listeners.len() } else { 0 };
-    for offset in 0..count {
-        let i = (*cursor + offset) % count;
-        if i < sessions.len() {
-            if let Some(session) = sessions[i].as_mut()
-                && let Poll::Ready(step) = session.poll(cx, limits, dispatch)
-            {
-                *cursor = (i + 1) % count;
-                return Poll::Ready(Ok(NetEvent::Session(i, step)));
-            }
-        } else {
-            match listeners[i - sessions.len()].poll_canonical_connection(cx) {
-                Poll::Ready(Ok(connection)) => {
-                    *cursor = (i + 1) % count;
-                    return Poll::Ready(Ok(NetEvent::Accept(connection)));
-                }
-                Poll::Ready(Err(error)) => {
-                    *cursor = (i + 1) % count;
-                    return Poll::Ready(Ok(NetEvent::AcceptFailure(error)));
-                }
-                Poll::Pending => {}
-            }
+) -> bool {
+    let Some(at) = at else {
+        if alarm.as_ref().get_ref().is_some() {
+            alarm.set(None);
         }
+        return false;
+    };
+    if let Some(sleep) = alarm.as_mut().as_pin_mut() {
+        if sleep.deadline() != at {
+            sleep.reset(at);
+        }
+    } else {
+        alarm.set(Some(tokio::time::sleep_until(at)));
     }
-    Poll::Pending
+    alarm
+        .as_pin_mut()
+        .is_some_and(|sleep| sleep.poll(cx).is_ready())
 }
 
-fn validate_native(
-    packet: Packet<'_, '_>,
-    idna: &impl Idna,
-    work: &mut [u8],
-    native: &mut [u8],
-) -> Result<(), Error> {
-    let mut name = |n: gnunet_dns::Name<'_>| n.write_native_text(idna, work, native).map(|_| ());
+#[derive(Default)]
+struct ListenerRound {
+    next: usize,
+    accept_first: bool,
+}
+
+impl ListenerRound {
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+        listeners: &[Listener<'_>],
+        sessions: &mut Sessions,
+        io_bytes: usize,
+    ) -> Poll<NetEvent> {
+        // Alternate listener and client turns when both have work. Within
+        // each group rotate listeners and dequeue ready clients in FIFO order.
+        if self.accept_first
+            && let Poll::Ready(event) = self.poll_accept(cx, listeners)
+        {
+            self.accept_first = false;
+            return Poll::Ready(event);
+        }
+        if let Poll::Ready(event) = sessions.poll(cx, io_bytes) {
+            self.accept_first = true;
+            return Poll::Ready(NetEvent::Session(event));
+        }
+        if !self.accept_first
+            && let Poll::Ready(event) = self.poll_accept(cx, listeners)
+        {
+            return Poll::Ready(event);
+        }
+        Poll::Pending
+    }
+
+    fn poll_accept(&mut self, cx: &mut Context<'_>, listeners: &[Listener<'_>]) -> Poll<NetEvent> {
+        let start = self.next.checked_rem(listeners.len()).unwrap_or(0);
+        for i in (start..listeners.len()).chain(0..start) {
+            if let Poll::Ready(result) = listeners[i].poll_canonical_connection(cx) {
+                self.next = i + 1;
+                return Poll::Ready(match result {
+                    Ok(connection) => NetEvent::Accept(connection),
+                    Err(error) => NetEvent::AcceptFailure(error),
+                });
+            }
+        }
+        Poll::Pending
+    }
+}
+
+fn validate_native(packet: Packet<'_, '_>, idna: &impl Idna, work: &mut [u8]) -> Result<(), Error> {
+    let mut name = |n: gnunet_dns::Name<'_>| n.native_text_in(idna, work).map(|_| ());
     for q in packet.queries {
         name(q.name)?;
     }
@@ -1418,19 +1400,8 @@ mod accepted_stream_tests {
                 let listener =
                     tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
                 let _peer = tokio::net::TcpStream::connect(listener.local_addr()?).await?;
-                let mut cursor = 0;
-                let event = std::future::poll_fn(|cx| {
-                    poll_network(
-                        cx,
-                        &[Listener::Tcp(&listener)],
-                        &mut [],
-                        &mut cursor,
-                        Limits::default(),
-                        true,
-                        true,
-                    )
-                })
-                .await?;
+                let mut round = ListenerRound::default();
+                let event = poll_fn(|cx| round.poll_accept(cx, &[Listener::Tcp(&listener)])).await;
                 let NetEvent::Accept(accepted) = event else {
                     return Err("expected owned TCP accept".into());
                 };

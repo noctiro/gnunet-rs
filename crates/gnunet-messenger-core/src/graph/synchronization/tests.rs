@@ -34,7 +34,7 @@ fn stage<'id>(
     let candidate = core.rooms.get_mut(room.slot)?.insert_node(candidate)?;
     let row = core.rooms.get_mut(room.slot)?;
     row.phase = RoomPhase::Open;
-    row.queues.frontier.push([1; 64])?;
+    row.history.insert_tip(first)?;
     row.last_message = [1; 64];
     let operation = core.synchronize(source, 10_000)?;
     let Work::Wire { binding, frame, .. } = core.take_work(room)?.ok_or(Fault::NotReady)? else {
@@ -65,8 +65,16 @@ fn replace<'id>(
 ) -> Result<Slot, Error> {
     let brand = core.instance;
     let row = core.rooms.get_mut(room.slot)?;
-    row.index.retain(|slot| slot != original);
-    row.nodes.remove(original)?;
+    let original_hash = row.history.get(original)?.hash;
+    if let Some(tip) = row
+        .history
+        .frontier()
+        .iter()
+        .position(|h| *h == original_hash)
+    {
+        row.history.remove_tip(tip)?;
+    }
+    row.history.remove(original)?;
     let mut replacement = node(brand, hash, 0, 1, 1, 3)?;
     replacement.epoch = [0; 64];
     replacement.complete = true;
@@ -82,8 +90,7 @@ fn reused_frontier_slot_is_not_covered_or_erased_by_an_old_proof() -> Result<(),
     assert_eq!(replacement.index, first.index);
     assert_ne!(replacement.generation, first.generation);
     let row = core.rooms.get_mut(room.slot)?;
-    row.queues.frontier.clear();
-    row.queues.frontier.push([3; 64])?;
+    row.history.insert_tip(replacement)?;
     row.last_message = [3; 64];
     for _ in 0..4 {
         core.advance_frontier_validation(room.slot, &mut validation)?;
@@ -92,7 +99,7 @@ fn reused_frontier_slot_is_not_covered_or_erased_by_an_old_proof() -> Result<(),
         }
     }
     let row = core.rooms.get(room.slot)?;
-    assert!(row.queues.frontier.contains(&[3; 64]));
+    assert!(row.history.frontier().contains(&[3; 64]));
     assert_eq!(row.last_message, [3; 64]);
     assert_eq!(core.operation_phase(operation)?, OperationPhase::Complete);
     assert!(core.frontier_sync_required(room)?);
@@ -116,8 +123,8 @@ fn retired_candidate_generation_cannot_complete_a_sync_proof() -> Result<(), Err
         !core
             .rooms
             .get(room.slot)?
-            .queues
-            .frontier
+            .history
+            .frontier()
             .contains(&[2; 64])
     );
     Ok(())

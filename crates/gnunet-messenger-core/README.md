@@ -68,7 +68,9 @@ bytes. A full history pool leaves the work pool's slots available.
 Build `ServiceRoomStorage::new` from these disjoint buffers, partitioned by room
 slot index:
 
-- `RoomHistoryStorage` holds the message table, hash index and ready queue.
+- `RoomHistoryStorage` holds the message table, hash index, work queue and
+  maintenance cells. Use `HistoryMaintenanceCell::cells_per_room` to size the
+  maintenance buffer for each room.
   Each slice has `Limits::rooms * Limits::messages_per_room` cells.
 - `RoomTableStorage` holds sources, sessions, epochs, subscriptions, operations
   and missing-message rows. Each slice has `Limits::rooms` times its associated
@@ -97,6 +99,35 @@ slot and bytes. Core charges the three metadata tables to `Limits::total_bytes`
 at construction and adds name bytes only as it retains them.
 
 With `alloc`, `Core::new` can adopt owned input without copying.
+`Limits::messages_per_room` bounds the range of history slots. Owned
+message records, the hash index, the ready queue and the frontier grow together
+as frames arrive, under `Limits::total_bytes`. Already admitted records can be
+requeued or become frontier tips without allocating. Existing slot indices and
+generations survive growth. Caller-owned history keeps its configured partition
+size. Owned sources, sessions, epochs, subscriptions, operations and
+missing-message tables start empty. Each grows on admission within its own
+entry limit and the core's byte budget. Growth and archive recovery preserve
+the slot index and generation of retained entries. Vacated cells can be reused;
+retiring the room releases its backing storage. Caller-owned table and epoch
+member cells keep their fixed partitions and are charged at room creation.
+The owned contact table is shared across rooms and starts empty. A JOIN that
+creates a contact stages its slot, member session and epoch under the same byte
+budget. Unreferenced contacts release their names and leave generational slots
+available for reuse. Caller-owned contact cells are charged at core creation.
+Client recipient keys also start empty and grow within `sessions_per_room`
+and the byte budget. `stage_recipient_key` validates the current local member
+before reserving storage. Refusal returns the input key; an accepted admission
+can return it with `into_key` before commit. Growth preserves earlier keys for
+historical decryption and erases the superseded backing.
+Client history keeps a byte-charged bitmap of pending and scheduled ciphertext.
+`advance_decryption` uses caller-provided scratch for one scheduled attempt.
+An attempt without a matching key stays pending until relevant key or epoch
+state changes. A capacity refusal leaves the attempt scheduled for retry.
+Service history allocates no decryption bitmap.
+An owned session completion walk reserves its marks on first use under the
+same byte limit, using only backed resident slots and detached rows.
+The owned SERVICE epoch hint index grows as authenticated messages add
+distinct hints; it preserves the first value for each exact hash.
 `Core::with_frame_pool` borrows the signed frame pool and its workspace, while
 `Core::with_fixed_history` also borrows the per-room message table, index and
 ready queue. Both use bounded allocations for the remaining room state. See
@@ -108,7 +139,7 @@ Clients reserve group and nonce space at epoch admission so late key completion
 can process pending confirmations. Hosted rooms retain authenticated originals
 without interpreting their key controls.
 
-`Core` retains fixed-capacity, generational rooms, original sources, member
+`Core` retains bounded, generational rooms, original sources, member
 sessions, contacts, message/tombstone slots, epochs, groups, subscriptions,
 original provider/native jobs and logical missing rows. It accounts actual
 retained capacities (including in-flight transferred original work), fixed
@@ -119,10 +150,22 @@ invented. `forget_room` requires all room leases retired through their original
 physical stop or completed CLOSE and terminal work, erases owned sensitive state
 and recovers its exact charge. A logical room close need not stop a shared MQ.
 
-Client mode requires at least three operation slots per room. Ordinary work
-leaves separate capacity for one required dependency GET and one SYNC, so a
-held control or user operation cannot consume the work needed to resolve it.
-Optional history GETs remain ordinary work. Service-mode admission is unchanged.
+Ready and deferred message work share one bounded slot buffer per room.
+Membership changes retry messages awaiting a sender. Publications retry parked
+messages whose signed parents, body references or carried epoch match. Retries
+enter the queue in hash order without revisiting settled history. A bounded pass
+lets other ready messages proceed when one needs capacity; member effects keep
+precedence over later effects for the same contact. Service frame admission
+reserves space for the epoch index before retaining a verified original.
+
+The room caches its earliest resident deletion deadline. Subscription expiry
+rechecks active transient messages; new inputs only add their own retention
+candidates. Pending work stays under the same per-turn erasure budget.
+
+Client mode requires at least three configured operation slots: one each for a
+required dependency GET and a SYNC, with the rest available to ordinary work,
+including optional history GETs. These quotas are separate from the byte budget
+and event capacity.
 
 Source/member/message/epoch/provider results bind an immutable `Binding` to the
 original core, room, physical source generation, operation, member, original
@@ -164,7 +207,10 @@ advance retained state. KEY/ID preserve contact identity and a one-way session
 lineage; history ownership propagates to successors, never to an unrelated
 session merely sharing a key. Closed sessions retain delayed history until the
 iterative ancestry completion. A fresh completed-session rejoin gets a
-new lineage. History uses verified admission sequence bounds instead of copying
+new lineage with its own read bounds. A message's `ContactId` remains valid for
+attribution after a [durable cut](ARCHIVE.md#retained-facts-and-recovery). Use
+`resolve_contact` to access metadata only while its working row exists.
+History uses verified admission sequence bounds instead of copying
 every message map into every session. History walks use one mark per configured
 message slot, supplied as caller memory or allocated once by the workspace.
 Deleted messages preserve author, hash, parents and epoch while erasing

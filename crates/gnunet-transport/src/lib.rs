@@ -24,6 +24,7 @@ mod engine;
 mod flow_timing;
 #[cfg(feature = "alloc")]
 mod fragment;
+mod fragment_coverage;
 #[cfg(feature = "alloc")]
 pub mod monotime;
 #[cfg(feature = "alloc")]
@@ -34,6 +35,10 @@ pub mod own;
 pub mod own_hello;
 pub mod own_wire;
 pub mod p2p;
+#[cfg(feature = "alloc")]
+mod receive_body;
+#[cfg(feature = "alloc")]
+mod slots;
 /// Independent local scheduling and GNUnet absolute-time coordinates.
 pub mod time;
 pub use time::Times;
@@ -51,3 +56,5 @@ pub use engine::{
     WorkDeferral, WorkStatus,
 };
 pub use gnunet_client::transport::PeerId;
+#[cfg(feature = "alloc")]
+pub use outbound::CORE_SEND_HEADROOM;

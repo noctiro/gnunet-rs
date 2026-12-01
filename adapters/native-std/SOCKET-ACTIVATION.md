@@ -1,6 +1,6 @@
 # Windows socket activation
 
-`socket_activation` transfers original unregistered stream listeners through
+`socket_activation` transfers original stream listeners through
 documented Winsock provider duplication. It neither rebinds endpoints nor changes
 GNUnet service frames or network messages. The bounded section carries
 process-local SDK records.

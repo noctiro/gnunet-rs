@@ -2,7 +2,7 @@
 use super::{Client, ControlState, Mode, Origin, StreamMeta, StreamStart};
 use crate::{
     Control, ControlKind, EndpointSource, Epoch, Error, Instance, Kind, Limits, LocalReason,
-    Operation, Progress, SecretKey, ipc,
+    Operation, Progress, SecretKey, Submission, ipc,
 };
 use gnunet_service_runtime::framing::{Class, OwnedFrame};
 use gnunet_types::Error as Fault;
@@ -95,16 +95,13 @@ impl<'id> Client<'id> {
                 return Err(Fault::Capacity.into());
             }
         }
-        let row = self.index(operation)?;
-        let original = self.slots[row].as_ref().ok_or(Fault::StaleGeneration)?;
-        if original.outcome.is_some() || original.reason.is_some() {
-            return Err(Fault::NotReady.into());
-        }
-        if matches!(kind, ControlKind::Next { .. }) && !original.written {
+        let slot = self.operations.slot(operation)?;
+        let original = self.operations.get(slot)?;
+        if !original.can_control(kind) {
             return Err(Fault::NotReady.into());
         }
         let rid = original.rid;
-        let deadline = original.deadline;
+        let deadline = original.deadline();
         let until = deadline.map_or(until, |deadline| until.min(deadline.expires));
         let now = self.admission_now()?;
         if until <= now || until == u64::MAX {
@@ -136,11 +133,11 @@ impl<'id> Client<'id> {
         frame.try_reserve_exact(len).map_err(|_| Fault::Capacity)?;
         frame.resize(len, 0);
         request.encode(&mut frame)?;
-        let id = self.scope.control()?;
+        let id = self.operations.scope().control()?;
         self.control = Some(ControlState {
             id,
             kind,
-            source: Some(OwnedFrame::new(std::mem::take(&mut *frame))),
+            source: Some(OwnedFrame::from_zeroizing(frame)),
             len,
             sent: 0,
             queued: false,
@@ -165,9 +162,9 @@ impl<'id> Client<'id> {
             return Err(Fault::WouldBlock.into());
         }
         let operation = self.stream.as_ref().ok_or(Fault::NotReady)?.operation;
-        let row = self.index(operation)?;
-        if self.slots[row].as_ref().is_some_and(|s| s.sent == 0) {
-            self.retire_request(row, LocalReason::Cancelled)?;
+        let slot = self.operations.slot(operation)?;
+        if self.operations.get(slot)?.submission() == Submission::Unsent {
+            self.retire_request(slot, LocalReason::Cancelled)?;
             let _loss = self.close();
             return Ok(None);
         }
@@ -184,11 +181,8 @@ impl<'id> Client<'id> {
             return Ok(None);
         }
         let operation = self.stream.as_ref().ok_or(Fault::Conflict)?.operation;
-        let row = self.index(operation)?;
-        if !self.slots[row]
-            .as_ref()
-            .is_some_and(|s| s.written && s.outcome.is_none())
-        {
+        let slot = self.operations.slot(operation)?;
+        if !self.operations.get(slot)?.awaiting_reply() {
             return Ok(None);
         }
         let framed = self.channel.framing_mut().ok_or(Fault::NotReady)?;

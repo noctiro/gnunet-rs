@@ -211,6 +211,60 @@ fn heap_announcements_match_inline_wire_and_capacity_semantics() -> Result<(), E
     assert_eq!(heap.identity().public_key(), peer);
     Ok(())
 }
+
+#[cfg(feature = "shared-frame")]
+#[test]
+fn shared_announcement_keeps_the_original_revision_after_rotation() -> Result<(), Error> {
+    use gnunet_pils::SharedService;
+
+    const ANNOUNCEMENT_LIMIT: usize = 204;
+    let profile = Profile::ReferenceDeterministic;
+    let mut inline = service::<ANNOUNCEMENT_LIMIT>(profile)?;
+    let mut shared = SharedService::<ANNOUNCEMENT_LIMIT>::new_shared(
+        MasterKey::from_seed(core::array::from_fn(|i| i as u8)),
+        profile,
+        100,
+        limits(),
+    )?;
+    let previous = shared.shared_announcement().clone();
+    let another_subscriber = shared.shared_announcement().clone();
+    assert!(core::ptr::eq(previous.bytes(), another_subscriber.bytes()));
+    let initial = inline.announcement().to_vec();
+    assert_eq!(previous.bytes(), initial);
+
+    let mut frame = [0; 2400];
+    let mut scratch = [0; 2048];
+    let len = feed(&[b"tcp://127.0.0.1:1234"], &mut frame)?;
+    let action = inline.receive(&frame[..len], &mut scratch, 200, &mut [])?;
+    assert_eq!(
+        action,
+        Action::Broadcast {
+            identity_changed: true
+        }
+    );
+    assert_eq!(
+        shared.receive(&frame[..len], &mut scratch, 200, &mut [])?,
+        action
+    );
+    let current = shared.shared_announcement().clone();
+    assert_eq!(current.bytes(), inline.announcement());
+    assert_eq!(previous.bytes(), initial);
+    assert_ne!(previous.bytes(), current.bytes());
+
+    let peer = shared.identity().public_key();
+    let len = feed(
+        &[b"tcp://127.0.0.1:4321", b"tcp://127.0.0.1:3456"],
+        &mut frame,
+    )?;
+    assert_eq!(
+        shared.receive(&frame[..len], &mut scratch, 300, &mut []),
+        Err(Error::Capacity),
+    );
+    assert_eq!(shared.identity().public_key(), peer);
+    assert!(core::ptr::eq(shared.announcement(), current.bytes()));
+    Ok(())
+}
+
 #[test]
 fn explicit_source_choices_cannot_override_a_conflicting_or_unknown_node_profile()
 -> Result<(), Error> {

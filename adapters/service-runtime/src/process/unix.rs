@@ -4,6 +4,7 @@
 use super::{
     LaunchError,
     identity::{OriginalChild, RegistryIdentity},
+    registry::ChildRows,
 };
 use crate::native_spawn;
 use gnunet_config::{Configuration, Environment};
@@ -12,7 +13,7 @@ use nix::{
     unistd::{AccessFlags, Pid, access},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     ffi::{CString, OsStr, OsString},
     io,
     os::{
@@ -280,34 +281,20 @@ pub struct SignalReport {
 /// External/concurrent wait of these PIDs violates its exclusive wait contract.
 #[must_use = "retain and explicitly drain/reap original children after the host is dropped"]
 pub struct ChildRegistry {
-    children: Vec<ChildRecord>,
-    completed: VecDeque<Reaped>,
-    resource_usage: Option<VecDeque<Option<ResourceUsage>>>,
+    rows: ChildRows<ChildRecord, Reaped, ResourceUsage>,
     child_signal: Option<Signal>,
-    maximum: usize,
     identity: Arc<RegistryIdentity>,
     generation: u64,
 }
 impl ChildRegistry {
-    /// Allocate bounded metadata; no signal handler/runtime/child exists yet.
+    /// Set the metadata limit. Live and exit rows grow before native admission.
     pub fn new(maximum: usize) -> Result<Self, LaunchError> {
         if maximum == 0 {
             return Err(LaunchError::InvalidInput);
         }
-        let mut children = Vec::new();
-        children
-            .try_reserve_exact(maximum)
-            .map_err(|_| LaunchError::Capacity)?;
-        let mut completed = VecDeque::new();
-        completed
-            .try_reserve_exact(maximum)
-            .map_err(|_| LaunchError::Capacity)?;
         Ok(Self {
-            children,
-            completed,
-            resource_usage: None,
+            rows: ChildRows::new(maximum).map_err(|_| LaunchError::Capacity)?,
             child_signal: None,
-            maximum,
             identity: Arc::new(RegistryIdentity { _nonzero: 1 }),
             generation: 0,
         })
@@ -317,46 +304,32 @@ impl ChildRegistry {
         self.take_completed_with_usage().map(|(event, _)| event)
     }
     /// Enable consuming wait4 resource observations before admitting children.
-    /// All queue capacity is reserved here; reaping requires no new allocation.
+    /// Each admission reserves room for the observation before process creation.
     /// Repeated calls after successful enabling do not reset queued observations.
     pub fn enable_resource_usage(&mut self) -> Result<(), LaunchError> {
-        if self.resource_usage.is_some() {
-            return Ok(());
-        }
-        if !self.children.is_empty() || !self.completed.is_empty() {
-            return Err(LaunchError::InvalidInput);
-        }
-        let mut usage = VecDeque::new();
-        usage
-            .try_reserve_exact(self.maximum)
-            .map_err(|_| LaunchError::Capacity)?;
-        self.resource_usage = Some(usage);
-        Ok(())
+        self.rows.enable_usage().map_err(|error| match error {
+            gnunet_types::Error::Conflict => LaunchError::InvalidInput,
+            _ => LaunchError::Capacity,
+        })
     }
     /// Consume the original wait event and its paired resource observation.
     /// `None` means collection was disabled, or an invalid kernel counter already
     /// caused `reap_completed` to report an error while retaining this real exit.
-    /// Taking either event form releases both queues' original metadata credit.
+    /// Taking either event form releases the original metadata credit.
     pub fn take_completed_with_usage(&mut self) -> Option<(Reaped, Option<ResourceUsage>)> {
-        let event = self.completed.pop_front()?;
-        let usage = self
-            .resource_usage
-            .as_mut()
-            .and_then(VecDeque::pop_front)
-            .flatten();
-        Some((event, usage))
+        self.rows.take_front()
     }
     /// Diagnostics for still-original, unreaped PIDs; no implicit signal request.
     pub fn child_pids(&self) -> impl Iterator<Item = u32> + '_ {
-        self.children.iter().map(|record| record.child.pid)
+        self.children().map(OriginalChild::pid)
     }
     /// Lookup capabilities for original currently owned children.
     pub fn children(&self) -> impl Iterator<Item = &OriginalChild> + '_ {
-        self.children.iter().map(|record| &record.child)
+        self.rows.active().iter().map(|record| &record.child)
     }
     /// Whether this registry still owns exactly this original wait/signal authority.
     pub fn owns(&self, child: &OriginalChild) -> bool {
-        self.children.iter().any(|record| record.child == *child)
+        self.children().any(|original| original == child)
     }
     /// Prepare SIGCHLD in the caller's reactor before actual admission.
     pub fn prepare(&mut self) -> Result<(), LaunchError> {
@@ -370,16 +343,15 @@ impl ChildRegistry {
     }
     /// Actual original PIDs still awaiting consuming waitpid.
     pub fn pending_children(&self) -> usize {
-        self.children.len()
+        self.rows.active().len()
     }
     /// Recoverable active/completed-event credit check, independent of the
     /// permanent generation limit. Client drivers may defer only for this credit.
     pub fn credit_available(&self, maximum_children: usize) -> bool {
-        self.children.len() < maximum_children
-            && self.children.len() + self.completed.len() < self.maximum
+        self.pending_children() < maximum_children && self.rows.has_credit()
     }
-    /// Full admission preflight. Generation exhaustion returns a real resource
-    /// error when spawn is attempted; cleanup/signal/wait never mint generations.
+    /// Preflight the logical quota and the generation counter. Native spawn
+    /// also reserves backing before creation. Signal and wait need no new generation.
     pub fn capacity_available(&self, maximum_children: usize) -> bool {
         self.credit_available(maximum_children) && self.generation < u64::MAX
     }
@@ -388,7 +360,7 @@ impl ChildRegistry {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<(), LaunchError>> {
-        if self.children.is_empty() {
+        if self.rows.active().is_empty() {
             return std::task::Poll::Pending;
         }
         let Some(signal) = &mut self.child_signal else {
@@ -417,9 +389,10 @@ impl ChildRegistry {
     pub fn reap_completed(&mut self) -> Result<usize, LaunchError> {
         let mut count = 0;
         let mut i = 0;
-        while i < self.children.len() {
-            let pid = self.children[i].pid;
-            let waited = if self.resource_usage.is_some() {
+        let collect_usage = self.rows.collects_usage();
+        while i < self.rows.active().len() {
+            let pid = self.rows.active()[i].pid;
+            let waited = if collect_usage {
                 native_spawn::wait_original_usage(pid)
                     .map(|observation| observation.map(|value| (value.status, value.resources)))
             } else {
@@ -441,35 +414,43 @@ impl ChildRegistry {
                 Ok(_) => (None, None),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => (None, None),
                 Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
-                    drop(self.children.swap_remove(i));
+                    drop(self.rows.remove_active(i));
                     return Err(error.into());
                 }
                 Err(error) => return Err(error.into()),
             };
             if let Some(exit) = exit {
-                let record = self.children.swap_remove(i);
-                let event = Reaped {
-                    pid: record.child.pid,
-                    child: record.child.clone(),
-                    exit,
-                };
-                drop(record);
-                self.completed.push_back(event);
-                if let Some(usage) = &mut self.resource_usage {
-                    let converted = resources
-                        .as_ref()
-                        .ok_or_else(|| io::Error::other("terminal wait4 omitted resource usage"))
-                        .and_then(ResourceUsage::from_native);
-                    match converted {
-                        Ok(resource) => usage.push_back(Some(resource)),
-                        Err(error) => {
-                            // The consuming wait is already real. Keep the
-                            // original exit and aligned metadata before reporting
-                            // its independent resource validation failure.
-                            usage.push_back(None);
-                            return Err(error.into());
+                let mut usage_error = None;
+                self.rows.complete(i, |ChildRecord { child, control, .. }| {
+                    drop(control);
+                    let event = Reaped {
+                        pid: child.pid,
+                        child,
+                        exit,
+                    };
+                    let usage = if collect_usage {
+                        let converted = resources
+                            .as_ref()
+                            .ok_or_else(|| {
+                                io::Error::other("terminal wait4 omitted resource usage")
+                            })
+                            .and_then(ResourceUsage::from_native);
+                        match converted {
+                            Ok(resource) => Some(resource),
+                            Err(error) => {
+                                usage_error = Some(error);
+                                None
+                            }
                         }
-                    }
+                    } else {
+                        None
+                    };
+                    (event, usage)
+                });
+                if let Some(error) = usage_error {
+                    // The consuming wait is already real; preserve its receipt
+                    // even if validation of the independent counters failed.
+                    return Err(error.into());
                 }
                 count += 1;
             } else {
@@ -481,9 +462,9 @@ impl ChildRegistry {
     /// Wait for actual completion; canceling this future retains every child and
     /// control writer. This function sends no signal and never infers readiness.
     pub async fn drain_children(&mut self) -> Result<(), LaunchError> {
-        while !self.children.is_empty() {
+        while !self.rows.active().is_empty() {
             self.reap_completed()?;
-            if self.children.is_empty() {
+            if self.rows.active().is_empty() {
                 break;
             }
             let Some(signal) = &mut self.child_signal else {
@@ -539,7 +520,8 @@ impl ChildRegistry {
     /// Native signal validation and errno are preserved, including signal zero.
     pub fn signal_native(&mut self, child: &OriginalChild, signal: i32) -> Result<(), LaunchError> {
         let record = self
-            .children
+            .rows
+            .active()
             .iter()
             .find(|record| record.child == *child)
             .ok_or(LaunchError::Stale)?;
@@ -553,7 +535,8 @@ impl ChildRegistry {
         mut write: impl FnMut(&OwnedFd, &[u8]) -> io::Result<usize>,
     ) -> Result<SignalAttempt, LaunchError> {
         let record = self
-            .children
+            .rows
+            .active()
             .iter()
             .find(|record| record.child == *child)
             .ok_or(LaunchError::Stale)?;
@@ -571,7 +554,8 @@ impl ChildRegistry {
     /// managed services retain it for later pipe-first signal attempts.
     pub fn close_control(&mut self, token: &ControlWriterToken) -> Result<(), LaunchError> {
         let record = self
-            .children
+            .rows
+            .active_mut()
             .iter_mut()
             .find(|record| record.child == token.child && record.control.is_some())
             .ok_or(LaunchError::Stale)?;
@@ -586,7 +570,8 @@ impl ChildRegistry {
         signal: i32,
     ) -> Result<SignalReport, LaunchError> {
         if !self
-            .children
+            .rows
+            .active()
             .iter()
             .any(|record| record.child == token.child && record.control.is_some())
         {
@@ -602,7 +587,8 @@ impl ChildRegistry {
         signal: i32,
     ) -> Result<SignalAttempt, LaunchError> {
         if !self
-            .children
+            .rows
+            .active()
             .iter()
             .any(|record| record.child == token.child && record.control.is_some())
         {
@@ -1024,11 +1010,11 @@ pub fn spawn(
         }
     }
     let env = environment.strings(limits.launch.max_environment_bytes)?;
+    let admission = registry.rows.reserve().map_err(|_| LaunchError::Capacity)?;
     match native_spawn::spawn(&program, &argv, &env, &mappings) {
         Err(error) => Ok(SpawnResult::Refused { error: Some(error) }),
         Ok(pid) => {
-            // The exclusive registry capacity/generation was checked before all
-            // native work; no fallible allocation or token counter follows spawn.
+            // Both rows and the next generation were secured before native spawn.
             registry.generation += 1;
             let child = OriginalChild {
                 identity: Arc::clone(&registry.identity),
@@ -1039,7 +1025,7 @@ pub fn spawn(
             let token = control.as_ref().map(|_| ControlWriterToken {
                 child: child.clone(),
             });
-            registry.children.push(ChildRecord {
+            admission.insert(ChildRecord {
                 pid,
                 child: child.clone(),
                 control,
@@ -1116,11 +1102,11 @@ mod boundaries {
     struct Registry(ChildRegistry);
     impl Drop for Registry {
         fn drop(&mut self) {
-            for record in &self.0.children {
+            for record in self.0.rows.active() {
                 drop(native_spawn::signal_original(record.pid, libc::SIGKILL));
             }
             let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            while !self.0.children.is_empty() && std::time::Instant::now() < until {
+            while self.0.pending_children() != 0 && std::time::Instant::now() < until {
                 drop(self.0.reap_completed());
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -1169,6 +1155,59 @@ mod boundaries {
                 })
                 .into()),
         }
+    }
+    #[test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "Check original exit identities, combined capacity and actual wait4 observations"
+    )]
+    fn resource_receipts_keep_credit_until_taken() -> Test {
+        runtime()?.block_on(async {
+            let mut registry = Registry(ChildRegistry::new(2)?);
+            registry.0.enable_resource_usage()?;
+            let mut originals = Vec::new();
+            for name in ["true", "false"] {
+                let child = actual_command(
+                    &mut registry.0,
+                    NativeCommand {
+                        filename: Path::new("/usr/bin").join(name).into_os_string(),
+                        argv: vec![OsString::from(name)],
+                        environment: EnvironmentSnapshot::system()?,
+                        environment_changes: Vec::new(),
+                        cwd: None,
+                        stdio: 0,
+                        stdio_snapshot: None,
+                        listeners: Vec::new(),
+                        mappings: Vec::new(),
+                    },
+                )?;
+                originals.push(child.child);
+                assert_eq!(
+                    registry.0.credit_available(2),
+                    originals.len() == 1,
+                    "active children and earlier exit receipts share capacity"
+                );
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    registry.0.drain_children(),
+                )
+                .await??;
+            }
+            assert_eq!(registry.0.pending_children(), 0);
+            assert!(!registry.0.credit_available(2));
+            for (code, original) in [0, 1].into_iter().zip(originals) {
+                let (event, usage) = registry
+                    .0
+                    .take_completed_with_usage()
+                    .ok_or("missing original wait4 receipt")?;
+                assert_eq!(event.child, original);
+                assert_eq!(event.exit, ChildExit::Exited(code));
+                assert!(usage.is_some());
+                assert!(registry.0.credit_available(2));
+            }
+            assert!(registry.0.take_completed_with_usage().is_none());
+            Ok(())
+        })
     }
     #[test]
     #[expect(

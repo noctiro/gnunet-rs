@@ -4,8 +4,8 @@ This crate implements the active v0.29.1 local NAMESTORE client boundary using
 shared CLIENT endpoint selection, the caller's canonical RuntimeClock/Resolver,
 and retained Framed read/write cursors. It creates no Resolver, background
 task, thread, daemon, zone key, signing/encryption context or GNS host. All I/O is
-explicitly driven by `poll` / `drive`. Construction reserves bounded metadata and
-the original source clock listener without opening a socket.
+explicitly driven by `poll` / `drive`. Construction subscribes to the source
+clock without opening a socket or allocating operation rows.
 
 ## General operations
 
@@ -15,13 +15,15 @@ the original source clock listener without opening a socket.
   Empty records remove a label. `single_tx=true` requests atomicity of only that
   frame. False preserves the provider's sequential-store semantics and possible
   partial updates. An empty batch is sent to the service for its result.
+- `store_sets` submits all borrowed `ipc::StoreSet` values in one frame and
+  refuses the entire batch if it does not fit. `store_records` replaces one
+  label directly from typed records, including canonical record padding. An
+  empty record slice removes that label.
 - `store_batch` takes borrowed `ipc::StoreSet` values and admits the largest
-  complete-set prefix fitting the one frame and current byte budget. Its `Stored`
-  returns the original operation and exact `sets_sent`. The caller explicitly
-  handles a remainder; the client neither silently splits a transaction nor
-  invents cross-frame atomicity. One bounded zeroizing scratch holds the selected
-  batch before encoding its final immutable frame. Call `store` with caller
-  prepared storage to avoid that convenience scratch/copy.
+  prefix of whole sets that fits the frame and current budget. The caller
+  explicitly handles any remainder as a separate request. Both batch methods
+  return `Stored` with the original operation, the number of sets sent in that
+  frame, and its complete wire length.
 - `lookup` sends the original private zone, label and raw16-bit record filter.
   The actual `found`1/0/-1 and records stay in the returned checked response.
   A miss is separate from source loss, timeout or backend failure.
@@ -75,8 +77,10 @@ not require a synthetic negative record or END for live monitoring.
 
 Zone inputs are borrowed `gnunet_identity::SecretKey` owners: zeroizing, no
 ordinary Clone/Hash/Serialize and redacted Debug. An explicit fixed-size secret
-copy is retained only while the original request/stream needs to check its zone. All queued sources, partial read/write frames, batch scratch and returned replies
-use zeroizing storage. `Reply` owns the one exact response copy; `view`
+copy is retained only while the original request/stream needs to check its zone.
+STORE writes directly into the final immutable frame after checking its size.
+Queued frames, partial reads and writes, and returned replies use zeroizing
+storage. `Reply` owns the exact checked response; `view`
 explicitly borrows the checked wire response with opaque SecretKeyView and Records
 wrappers. Reply Debug exposes only byte length and `[REDACTED]`, not keys, labels,
 record values or editor hints. Returned replies are caller-owned and wipe when
@@ -85,11 +89,14 @@ dropped. No private material is put in JSON, logs, a RID or a key hash by defaul
 Default limits are32 general operation/completion rows,256KiB total outbound
 pending/physical bytes,65535-byte complete frames, one physical output frame,
 512 sets per STORE frame,4096 records per individual set,255-byte labels,
-4096-byte hints,256 outstanding stream records and5s partial-drain grace. Dedicated streams allocate one operation row plus one optional small NEXT/STOP
-control. Large payload buffers are allocated on admission, not per peer or
-per operation slot. Returned response copies are fallible and bounded by one RX
-frame. All capacity refusals are explicit; permanent bad input stops its source
-rather than parking a head frame or fabricating an empty result.
+4096-byte hints,256 outstanding stream records and5s partial-drain grace.
+Operation storage grows on admission up to the configured limit. Overlapping
+operations use a RID index, original allocation order for sends and ready
+completions, and independent logical and native deadline indexes. A dedicated
+stream uses one operation row plus one optional NEXT/STOP control. A large
+checked reply takes ownership of the receive buffer; a small reply copies from
+reusable receive storage. Capacity refusals are explicit; invalid input stops
+its source.
 
 A stable caller-owned Instance supplies checked unique local allocation IDs for
 owners, epochs, requests and controls. None enter wire. Official general RIDs are
@@ -99,7 +106,10 @@ Written, ControlWritten and service Completed events are separate observations.
 
 Each request/stream has an original finite absolute deadline in the canonical
 clock and an original native-time bound. Canceling a drive future preserves
-original cursors and accounting. The optional Tokio wait is observation-only. Wholly unwritten originals may be removed; partial originals keep their exact
+original cursors and accounting. The optional Tokio wait is observation-only.
+`poll_native_guard` enforces the native bounds before an enclosing clock wait
+without reading the socket or sampling the canonical clock. Wholly unwritten
+originals may be removed; partial originals keep their exact
 suffix under `min(native-now, original-hard)+grace`. A late poll or repeated
 cancel never renews that bound. Fully written locally canceled/timed-out requests
 retire locally and their never-reused late RID replies are ignored. Source loss
@@ -126,21 +136,3 @@ padding/truncation workarounds and retains the raw response value; these
 upstream defects do not become invented Rust protocol success or compatibility
 messages. Current/replacement hints are explicit valid C strings, including an
 empty replacement. No null pointer/unterminated replacement UB is copied.
-
-## Checks
-
-The one controlled Unix model
-source uses an explicitly published synthetic mock encoding and empty records;
-it performs no generation, derivation, signing, hashing, encryption or decryption. It covers all active general commands, keyless misses, optional previous
-hint, partial cancellation/late RID, unknown mutating-write loss/no replay,
-whole-write NEXT credit, STOP distinct from natural END, and monitor SYNC/live
-credit/source close. It is not C-process/key/crypto or full-GNUnet evidence. The original stopped GNS host/recovery, DHT and UDP communicator branches are not
-used, inspected or restored by this client boundary.
-
-`Client::poll_native_guard` checks/arms original native operation/control/drain
-bounds before an enclosing canonical-clock wait. It performs no socket IO,
-logical sampling, decoding or cryptographic work. It can return prior admission
-loss, an already settled completion or a native expiry result; local Unsent and
-Unknown outcomes remain distinct from service results. Ordinary poll shares the
-same logic, and its pinned native timer is reused when only the wake target
-changes. Dedicated ZoneIterator/Monitor expose the same guard as a Result<Option<Progress>> and use the normal terminal settlement: physical source close and close-report retention precede terminal delivery. No cursor is reconnected or replayed.

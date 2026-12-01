@@ -1185,9 +1185,21 @@ fn canceled_drive_retains_real_partial_list_tx_and_blocked_peer_does_not_block_o
         children.0.prepare()?;
         let registry = registry(&c, &env);
         let mut managed = ManagedListeners::new(0);
-        owners!(
-            registry, managed, scope, slots, clients, ls, bytes, frames, owner
-        );
+        let specs = registry.specs();
+        let mut scope = OwnerScope::new();
+        let mut slots = [ServiceSlot::new()];
+        let mut clients = core::array::from_fn::<_, 8, _>(|_| ClientSlot::new());
+        let mut frames = core::array::from_fn::<_, 32, _>(|_| FrameSlot::owned(65535));
+        let mut owner = Owner::new(
+            &mut scope,
+            &specs,
+            &mut slots,
+            &mut clients,
+            &mut [],
+            &mut frames,
+            ArmAbi::U64Align8,
+        )
+        .expect("bounded formal owner");
         let control = BoundListeners::bind(&c, b"arm", Activation::default()).await?;
         let mut state = State::new(
             control,

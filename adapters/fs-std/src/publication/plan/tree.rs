@@ -1,11 +1,13 @@
 //! Bounded postorder object plans and authenticated complete parent membership.
 mod inline;
+mod metadata_source;
 mod prepare;
 #[cfg(test)]
 mod tests;
 use super::{Error, Limits, Put, file, indexed};
 use crate::{Buffers, Control, Progress, ReadFile, Repository};
 use gnunet_fs::{Content, Uri, content::Layout, directory as dir, metadata};
+pub(in crate::publication) use metadata_source::{MetadataSite, MetadataStorage};
 pub(crate) use prepare::measure_tree_observed;
 pub(in crate::publication) use prepare::{Locations, prepare_tree_observed};
 pub use prepare::{prepare_tree, prepare_tree_with_metadata};

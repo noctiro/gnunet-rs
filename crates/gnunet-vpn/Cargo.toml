@@ -5,8 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+alloc = ["dep:gnunet-resources", "gnunet-resources/alloc"]
+
 [dependencies]
 gnunet-crypto.workspace = true
+gnunet-resources = { workspace = true, optional = true }
 gnunet-types.workspace = true
 gnunet-wire.workspace = true
 

@@ -3,18 +3,28 @@
 //! no network, OS route, thread, private protocol or default success is created.
 #![no_std]
 #![forbid(unsafe_code)]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
 /// Official REGEX exit-search byte string construction.
 pub mod discovery;
 mod engine;
+mod indexed;
 /// Shared IP parsing, checksum, NAT rewrite and ICMP quote primitives for EXIT.
 pub mod packet;
+mod packet_pool;
 mod peer_af;
+mod request_storage;
 mod types;
-pub use engine::Engine;
+pub use engine::{ClientLoss, Engine};
 pub use gnunet_wire::official::vpn::{
     Address, AfProfile, Family, Helper, PeerMessage, Request as WireRequest, Response,
 };
+pub use indexed::IndexedStorage;
+pub use packet_pool::PacketSlot;
 pub use peer_af::{PeerProfiles, parse_peer_identity};
+pub use request_storage::{RequestSlot, RequestStorage};
 pub use types::*;
 /// Actual service-name descriptor hash, without a terminating NUL or private tag.
 #[must_use]

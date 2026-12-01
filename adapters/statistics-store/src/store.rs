@@ -2,7 +2,7 @@ use crate::{
     CommitBackend, DirectorySync, NativeCommit, Stage, StoreError, commit::Candidate, namespace,
 };
 use gnunet_native::filesystem::{Directory, EntryInfo, FileIdentity};
-use gnunet_statistics::Statistics;
+use gnunet_statistics::{Set, Statistics};
 use gnunet_types::Error;
 use gnunet_wire::official::MessageHeader;
 use std::{
@@ -263,9 +263,14 @@ impl Store {
                 },
             ));
         }
+        // A frame cannot exceed the remaining file even when the configured
+        // limit is much larger than this snapshot.
+        let capacity = usize::try_from(expected)
+            .unwrap_or(usize::MAX)
+            .min(self.limits.max_frame_bytes);
         let mut frame = Vec::new();
         frame
-            .try_reserve_exact(self.limits.max_frame_bytes)
+            .try_reserve_exact(capacity)
             .map_err(|_| StoreError::protocol(Stage::Preflight, None, Error::Capacity))?;
         let external = core.external_retained_bytes();
         let retained = external
@@ -273,7 +278,7 @@ impl Store {
             .ok_or_else(|| StoreError::protocol(Stage::Preflight, None, Error::Overflow))?;
         core.set_external_retained_bytes(retained)
             .map_err(|error| StoreError::protocol(Stage::Preflight, None, error))?;
-        frame.resize(self.limits.max_frame_bytes, 0);
+        frame.resize(capacity, 0);
         let mut offset = 0;
         let mut records = 0;
         while offset < expected {
@@ -400,8 +405,7 @@ impl Store {
         let snapshot = core
             .persistent_snapshot()
             .map_err(|error| StoreError::protocol(Stage::Preflight, None, error))?;
-        let capacity = scratch.len().min(self.limits.max_frame_bytes);
-        let scratch = &mut scratch[..capacity];
+        let frame_limit = scratch.len().min(self.limits.max_frame_bytes);
         let mut records = 0usize;
         let mut bytes = 0u64;
         for update in snapshot.iter() {
@@ -413,8 +417,15 @@ impl Store {
                 ));
             }
             let size = update
-                .encode(scratch)
+                .encoded_len()
                 .map_err(|error| StoreError::protocol(Stage::Preflight, None, error))?;
+            if size > frame_limit {
+                return Err(StoreError::protocol(
+                    Stage::Preflight,
+                    None,
+                    Error::Capacity,
+                ));
+            }
             bytes =
                 bytes
                     .checked_add(u64::try_from(size).map_err(|_| {
@@ -435,19 +446,7 @@ impl Store {
         }
         let (directory, prepared) = namespace::prepare(&self.parent, commit)?;
         let mut candidate = Candidate::create(&directory, &self.name)?;
-        let written = (|| {
-            for update in snapshot.iter() {
-                let size = update
-                    .encode(scratch)
-                    .map_err(|error| StoreError::protocol(Stage::Write, None, error))?;
-                candidate
-                    .writer()
-                    .write_all(&scratch[..size])
-                    .map_err(|error| StoreError::io(Stage::Write, None, error))?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = written {
+        if let Err(error) = write_frames(candidate.writer(), scratch, snapshot.iter()) {
             return Err(candidate.failed(error));
         }
         let directory_sync = candidate.publish(bytes, &self.name, &self.parent, commit)?;
@@ -519,6 +518,28 @@ impl Store {
             directory_sync: Some(directory_sync),
         })
     }
+}
+
+fn write_frames<'a>(
+    writer: &mut impl Write,
+    scratch: &mut [u8],
+    frames: impl Iterator<Item = Set<'a>>,
+) -> Result<(), StoreError> {
+    let io_failure = |error| StoreError::io(Stage::Write, None, error);
+    let mut used = 0;
+    for frame in frames {
+        let result = match frame.encode(&mut scratch[used..]) {
+            Err(Error::Capacity) if used != 0 => {
+                // SET encoding leaves the buffer untouched on a short slice.
+                writer.write_all(&scratch[..used]).map_err(io_failure)?;
+                used = 0;
+                frame.encode(scratch)
+            }
+            result => result,
+        };
+        used += result.map_err(|error| StoreError::protocol(Stage::Write, None, error))?;
+    }
+    writer.write_all(&scratch[..used]).map_err(io_failure)
 }
 
 fn parent_of(path: &Path) -> &Path {

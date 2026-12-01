@@ -531,21 +531,23 @@ async fn serve_listening<'a, Ready: Future<Output = io::Result<()>>>(
         let unix = unix_access(config)?;
         let options = service_options(config, b"resolver", ShutdownMode::Immediate)?;
         let dns = prepare_dns()?;
-        let geometry = if matches!(dns, EmbeddedDns::System(_)) {
-            // Bounded native names and output frames share the pool. Native
-            // policy has no host table or dynamic DNS record cache here.
-            Geometry {
-                hosts: 0,
-                buckets: 0,
-                records: 0,
-                byte_pool: 256 * 1024,
-                ..Geometry::default()
+        let (mut backing, mut staging) = match &dns {
+            EmbeddedDns::System(_) => {
+                // Native policy has no host table or dynamic DNS record cache here.
+                let geometry = Geometry {
+                    hosts: 0,
+                    buckets: 0,
+                    records: 0,
+                    byte_pool: 256 * 1024,
+                    ..Geometry::default()
+                };
+                (Store::new_system(geometry)?, Store::new_system(geometry)?)
             }
-        } else {
-            Geometry::default()
+            EmbeddedDns::Datagram { .. } => {
+                let geometry = Geometry::default();
+                (Store::new(geometry)?, Store::new(geometry)?)
+            }
         };
-        let mut backing = Store::new(geometry)?;
-        let mut staging = Store::new(geometry)?;
         let core = Resolver::new(
             backing.buffers(),
             CoreLimits {
@@ -571,7 +573,7 @@ async fn serve_listening<'a, Ready: Future<Output = io::Result<()>>>(
                 endpoints,
                 updates,
             } => (
-                Host::<_, 128, 271, 128>::new_with_socket_policy(
+                Host::<_>::new_with_socket_policy(
                     core,
                     stage,
                     &idna,

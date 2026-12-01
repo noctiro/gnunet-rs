@@ -1,29 +1,25 @@
 //! Actual official NAT/NAT-auto/test SERVICE framing and original-source IO.
 //! There is no invented ACK/RID/CANCEL; only real notifications/config results.
-use crate::{
-    deadline::Bounds,
-    manager::{Failure, Manager},
-    settings::Settings,
-};
+use crate::{auto::Proposer, deadline::Bounds, manager::Failure, settings::Settings};
 use gnunet_client_host::resolution::SharedResolution;
-use gnunet_config::Configuration;
-use gnunet_nat::state::{self, EventKind, Source};
+use gnunet_config::{Configuration, ProjectData};
+use gnunet_nat::state::{self, EventKind, Source, SourceIds};
+use gnunet_resources::{PackedSlot, PackedSlots};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
-    clock::{ClockSubscription, RuntimeClock},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, OwnedFrame, ReadStep},
+    framing::{Accounting, Budget, Class, Framed, Limits as FrameLimits, ReadStep, SendQueue},
     network::SocketPolicy,
     network_change::NetworkChanges,
     service::{Listener, PeerAddress, ServiceOptions, ShutdownMode},
 };
 use gnunet_types::Error as Fault;
 use gnunet_wire::official::{
+    MAX_MESSAGE_SIZE,
     nat::{self, Profile},
     nat_auto,
 };
 use std::{
-    collections::VecDeque,
     future::{Future, poll_fn},
     pin::Pin,
     sync::Arc,
@@ -31,6 +27,13 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
+
+mod managed;
+use managed::{Managed, Protocol};
+
+#[cfg(test)]
+mod tests;
+
 /// Match the local SDK socket ABI to an official NAT IPC profile.
 pub fn native_profile() -> Result<Profile, Fault> {
     gnunet_service_runtime::network::native_sockaddr_profile()
@@ -55,16 +58,31 @@ impl Mode {
         }
     }
 }
-/// Process-shared canonical ports and listener credential policy.
+/// Access policy applied to every accepted stream.
 pub struct Ports {
     /// Actual SERVICE policy.
     pub options: ServiceOptions,
     /// Actual kernel Unix-credential policy.
     pub unix: UnixAccess,
-    /// Same process clock used by Resolver/Manager.
-    pub clock: Arc<dyn RuntimeClock>,
-    /// Actual process-shared official Resolver.
+}
+
+/// Runtime capabilities for NAT discovery and active NAT tests.
+pub struct ProviderPorts {
+    /// Shared Resolver and its canonical runtime clock.
     pub resolver: SharedResolution,
+    /// Native interface change hints.
+    pub changes: NetworkChanges,
+    /// Egress policy for native discovery and test sockets.
+    pub socket_policy: SocketPolicy,
+}
+
+/// Modes that own native network work beyond their IPC connections.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderMode {
+    /// Address registration and discovery.
+    Nat,
+    /// One-shot challenge sender.
+    Test,
 }
 /// Finite source/frame/queue/cursor lifetimes.
 #[derive(Clone, Copy, Debug)]
@@ -79,27 +97,27 @@ pub struct Limits {
     pub output_bytes: usize,
     /// Native IO slice bytes.
     pub io_slice_bytes: usize,
-    /// Original first-complete-frame native deadline.
+    /// Time to the first complete request, renewed after each NAT-AUTO reply.
     pub first_input: Duration,
     /// Original first-byte to complete/consume deadline.
     pub input_lifetime: Duration,
     /// Each original output's maximum native residence.
     pub output_lifetime: Duration,
-    /// Original finite public test/auto connection lifetime.
+    /// Original finite lifetime for admitting the public NAT test request.
     pub transient_lifetime: Duration,
 }
 impl Default for Limits {
     fn default() -> Self {
         Self {
             clients: 128,
-            frame_bytes: 65535,
+            frame_bytes: MAX_MESSAGE_SIZE,
             output_frames: 64,
-            output_bytes: 64 * 65535,
-            io_slice_bytes: 65535,
+            output_bytes: 64 * MAX_MESSAGE_SIZE,
+            io_slice_bytes: MAX_MESSAGE_SIZE,
             first_input: Duration::from_secs(30),
             input_lifetime: Duration::from_secs(30),
             output_lifetime: Duration::from_secs(30),
-            transient_lifetime: Duration::from_secs(30),
+            transient_lifetime: Duration::from_secs(1),
         }
     }
 }
@@ -221,147 +239,198 @@ pub struct Report {
     /// Actual cleanup outcomes still unestablished.
     pub unresolved: usize,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+
+impl Report {
+    fn discovery(&mut self, event: crate::manager::Event, observe: &mut impl FnMut(Event)) {
+        if matches!(
+            event,
+            crate::manager::Event::Failed { .. } | crate::manager::Event::MappingUnknown { .. }
+        ) {
+            self.failures = self.failures.saturating_add(1);
+        }
+        observe(Event::Discovery(event));
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Origin {
     source: Source,
     write: u64,
     until: Instant,
     advertised: Option<state::Advertised>,
 }
+
+#[derive(Clone, Copy)]
+enum Session {
+    Nat(Profile),
+    Auto,
+    WaitingForTest(Bounds),
+    TestAdmitted,
+}
+
+impl Session {
+    fn test_bounds(self) -> Option<Bounds> {
+        match self {
+            Self::WaitingForTest(bounds) => Some(bounds),
+            _ => None,
+        }
+    }
+}
+
 struct Peer {
     source: Source,
     io: Framed<Origin>,
-    next: u64,
-    first: bool,
-    first_until: Instant,
+    next_write: u64,
+    request_until: Option<Instant>,
     input_until: Option<Instant>,
-    session: Option<Bounds>,
-    outputs: VecDeque<Origin>,
-    reply: Option<OwnedFrame>,
-    auto_done: bool,
+    session: Session,
     read_first: bool,
 }
-/// A caller-driven actual native service. No executor, process or socket opens
-/// in the constructor; the caller supplies actual BoundListeners/Resolver driver.
+impl Peer {
+    fn native_due(&self) -> Option<Instant> {
+        self.request_until
+            .into_iter()
+            .chain(self.input_until)
+            .chain(self.io.front_origin().map(|out| out.until))
+            .chain(self.session.test_bounds().map(|bounds| bounds.hard()))
+            .min()
+    }
+
+    fn accepts_input(&self) -> bool {
+        match self.session {
+            Session::Nat(_) | Session::WaitingForTest(_) => true,
+            Session::Auto => self.io.queued_frames() == 0,
+            Session::TestAdmitted => false,
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        lifetime: Duration,
+        advertised: Option<state::Advertised>,
+        enqueue: impl FnOnce(SendQueue<'_, Origin>, Origin) -> Result<(), Fault>,
+    ) -> Result<Event, Fault> {
+        let write = self.next_write;
+        let next = write.checked_add(1).ok_or(Fault::Overflow)?;
+        let origin = Origin {
+            source: self.source,
+            write,
+            until: Instant::now()
+                .checked_add(lifetime)
+                .ok_or(Fault::Overflow)?,
+            advertised,
+        };
+        enqueue(self.io.send_queue(), origin)?;
+        self.next_write = next;
+        Ok(Event::Queued {
+            source: self.source,
+            write,
+        })
+    }
+}
+
+enum Application {
+    Auto {
+        proposer: Box<Proposer>,
+        sources: SourceIds,
+    },
+    Managed(Box<Managed>),
+}
+
+/// Caller-driven NAT IPC, with providers attached only for active network work.
 pub struct Server {
-    manager: Manager,
-    template: Configuration,
-    mode: Mode,
-    profile: Profile,
+    application: Application,
     limits: Limits,
     ports: Ports,
-    peers: Vec<Option<Peer>>,
+    peers: PackedSlots<Peer>,
     accept: AcceptState,
-    subscription: Box<dyn ClockSubscription>,
-    revision: u64,
     timer: Pin<Box<Sleep>>,
     cursor: usize,
     listener_cursor: usize,
-    manager_first: bool,
-    blocked: Option<state::Event>,
     shutdown: Option<ShutdownMode>,
-    manager_stopped: bool,
     report: Report,
     yield_due: bool,
 }
-fn bytes(n: usize) -> Result<Vec<u8>, Fault> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(n).map_err(|_| Fault::Capacity)?;
-    out.resize(n, 0);
-    Ok(out)
-}
 impl Server {
-    /// Set up actual bounded owners with the original shared time/Resolver.
-    pub fn new(
-        config: Configuration,
-        settings: Settings,
-        core: state::Limits,
+    /// Set up the configuration proposal service without discovery providers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration, resource or connection limit error.
+    pub fn new_auto(
+        project: Arc<ProjectData>,
         limits: Limits,
         ports: Ports,
-        mode: Mode,
-        network_changes: NetworkChanges,
     ) -> Result<Self, Failure> {
-        Self::new_with_socket_policy(
-            config,
-            settings,
-            core,
-            limits,
-            ports,
-            mode,
-            network_changes,
-            SocketPolicy::default(),
-        )
+        limits.validate()?;
+        let application = Application::Auto {
+            proposer: Box::new(Proposer::new(project)?),
+            sources: SourceIds::new()?,
+        };
+        Self::with_application(application, limits, ports)
     }
 
-    /// Construct the original service under the application's native egress policy.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Original IPC, network notifications and application egress are independent capability ports"
-    )]
-    pub fn new_with_socket_policy(
+    /// Set up NAT discovery or active testing with its shared runtime owners.
+    ///
+    /// # Errors
+    ///
+    /// Returns invalid bounds or errors initializing native capabilities.
+    pub fn new_managed(
         config: Configuration,
         mut settings: Settings,
         core: state::Limits,
         limits: Limits,
         ports: Ports,
-        mode: Mode,
-        network_changes: NetworkChanges,
-        socket_policy: SocketPolicy,
+        providers: ProviderPorts,
+        mode: ProviderMode,
     ) -> Result<Self, Failure> {
         limits.validate()?;
-        if core.sources < limits.clients || !Arc::ptr_eq(&ports.resolver.clock(), &ports.clock) {
+        if core.sources < limits.clients {
             return Err(Fault::InvalidInput.into());
         }
-        if mode != Mode::Nat {
-            settings.enable_ipscan = false;
-            settings.enable_upnp = false;
-            settings.active_stun = None;
-        }
-        let subscription = ports.clock.subscribe()?;
-        let revision = ports.clock.sample()?.revision;
-        let profile = native_profile()?;
-        let template = config.duplicate()?;
-        let manager = Manager::new_with_socket_policy(
-            config,
-            settings,
-            core,
-            ports.resolver.clone(),
-            ports.clock.clone(),
-            network_changes,
-            socket_policy,
-        )?;
-        let mut peers = Vec::new();
-        peers
-            .try_reserve_exact(limits.clients)
-            .map_err(|_| Fault::Capacity)?;
-        peers.resize_with(limits.clients, || None);
+        let protocol = match mode {
+            ProviderMode::Nat => Protocol::Nat(native_profile()?),
+            ProviderMode::Test => {
+                settings.enable_ipscan = false;
+                settings.enable_upnp = false;
+                settings.active_stun = None;
+                Protocol::Test
+            }
+        };
+        let managed = Managed::new(protocol, config, settings, core, providers)?;
+        Self::with_application(Application::Managed(Box::new(managed)), limits, ports)
+    }
+
+    fn with_application(
+        application: Application,
+        limits: Limits,
+        ports: Ports,
+    ) -> Result<Self, Failure> {
         Ok(Self {
-            manager,
-            template,
-            mode,
-            profile,
+            application,
             limits,
             ports,
-            peers,
+            peers: PackedSlots::new(limits.clients)?,
             accept: AcceptState::default(),
-            subscription,
-            revision,
             timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
             cursor: 0,
             listener_cursor: 0,
-            manager_first: false,
-            blocked: None,
             shutdown: None,
-            manager_stopped: false,
             report: Report::default(),
             yield_due: false,
         })
     }
     /// Actual metadata/cleanup state; no router state is inferred from counters.
     pub fn report(&self) -> Report {
+        let (pending, unresolved) = match &self.application {
+            Application::Auto { .. } => (0, 0),
+            Application::Managed(managed) => {
+                (managed.manager.pending(), managed.manager.unresolved())
+            }
+        };
         Report {
-            pending: self.manager.pending() + self.peers.iter().flatten().count(),
-            unresolved: self.manager.unresolved(),
+            pending: pending + self.peers.len(),
+            unresolved,
             ..self.report
         }
     }
@@ -394,72 +463,64 @@ impl Server {
             observe(Event::Rejected(peer));
             return Ok(None);
         }
-        let Some(index) = self
-            .peers
-            .iter()
-            .position(Option::is_none)
-            .filter(|_| self.shutdown.is_none())
-        else {
-            drop(connection);
-            observe(Event::AdmissionFailed {
-                peer,
-                error: Fault::Capacity.into(),
-            });
-            return Ok(None);
+        let entry = if self.shutdown.is_none() {
+            self.peers.reserve_entry()
+        } else {
+            Err(Fault::Capacity)
         };
-        let first_until = Instant::now()
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                drop(connection);
+                observe(Event::AdmissionFailed {
+                    peer,
+                    error: error.into(),
+                });
+                return Ok(None);
+            }
+        };
+        let request_until = Instant::now()
             .checked_add(self.limits.first_input)
             .ok_or(Fault::Overflow)?;
-        let session = if self.mode == Mode::Nat {
-            None
-        } else {
-            Some(Bounds::after(
-                &*self.ports.clock,
-                self.limits.transient_lifetime,
-            )?)
-        };
         let io = Framed::new(connection, self.limits.framing())?;
-        let source = self.manager.source_attached()?;
-        self.peers[index] = Some(Peer {
+        let (source, session) = match &mut self.application {
+            Application::Auto { sources, .. } => (sources.issue()?, Session::Auto),
+            Application::Managed(managed) => managed.admit(self.limits.transient_lifetime)?,
+        };
+        entry.insert(Peer {
             source,
             io,
-            next: 1,
-            first: true,
-            first_until,
+            next_write: 1,
+            request_until: Some(request_until),
             input_until: None,
             session,
-            outputs: VecDeque::new(),
-            reply: None,
-            auto_done: false,
             read_first: false,
         });
         self.report.accepted = self.report.accepted.saturating_add(1);
         observe(Event::Accepted(source));
         Ok(Some(source))
     }
-    fn close_index(&mut self, i: usize, cause: CloseCause, observe: &mut impl FnMut(Event)) {
-        if let Some(mut peer) = self.peers[i].take() {
+    fn close_slot(&mut self, slot: PackedSlot, cause: CloseCause, observe: &mut impl FnMut(Event)) {
+        if let Some(mut peer) = self.peers.remove_retaining_initial_capacity(slot) {
             peer.io.retire();
+            self.peers.reclaim_sparse_capacity();
             self.accept.client_closed();
-            if self.blocked.is_some_and(|e| e.source == peer.source) {
-                self.blocked = None;
-            }
-            if let Err(error) = self.manager.source_stopped(peer.source, &mut |e| {
-                if matches!(
-                    &e,
-                    crate::manager::Event::Failed { .. }
-                        | crate::manager::Event::MappingUnknown { .. }
-                ) {
-                    self.report.failures = self.report.failures.saturating_add(1);
+            if let Application::Managed(managed) = &mut self.application {
+                if managed.blocked.is_some_and(|e| e.source == peer.source) {
+                    managed.blocked = None;
                 }
-                observe(Event::Discovery(e))
-            }) {
-                self.report.failures = self.report.failures.saturating_add(1);
-                observe(Event::Discovery(crate::manager::Event::Failed {
-                    job: 0,
-                    source: Some(peer.source),
-                    error,
-                }));
+                if let Err(error) = managed.manager.source_stopped(peer.source, &mut |event| {
+                    self.report.discovery(event, observe);
+                }) {
+                    self.report.discovery(
+                        crate::manager::Event::Failed {
+                            job: 0,
+                            source: Some(peer.source),
+                            error,
+                        },
+                        observe,
+                    );
+                }
             }
             self.report.closed = self.report.closed.saturating_add(1);
             observe(Event::Closed {
@@ -468,18 +529,27 @@ impl Server {
             });
         }
     }
+    fn peer_slot(peers: &PackedSlots<Peer>, source: Source) -> Option<PackedSlot> {
+        peers
+            .iter()
+            .find_map(|(slot, peer)| (peer.source == source).then_some(slot))
+    }
+    fn close_all(&mut self, observe: &mut impl FnMut(Event)) {
+        let mut next = 0;
+        while let Some(slot) = self.peers.first_slot_from(next) {
+            next = slot.after();
+            self.close_slot(slot, CloseCause::Shutdown, observe);
+        }
+        self.peers.clear();
+    }
     /// Physically stop only this original source; there is no wire cancel.
     pub fn close(
         &mut self,
         source: Source,
         observe: &mut impl FnMut(Event),
     ) -> Result<(), Failure> {
-        let i = self
-            .peers
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.source == source))
-            .ok_or(Fault::StaleGeneration)?;
-        self.close_index(i, CloseCause::Shutdown, observe);
+        let slot = Self::peer_slot(&self.peers, source).ok_or(Fault::StaleGeneration)?;
+        self.close_slot(slot, CloseCause::Shutdown, observe);
         Ok(())
     }
     /// Request a finite caller-controlled drain; repeated calls do not move its bound.
@@ -492,19 +562,13 @@ impl Server {
     /// mutation uncertainty remains in actual report/events, not a delete ACK.
     pub fn abort(&mut self, observe: &mut impl FnMut(Event)) {
         self.shutdown = Some(ShutdownMode::Immediate);
-        for i in 0..self.peers.len() {
-            self.close_index(i, CloseCause::Shutdown, observe);
+        self.close_all(observe);
+        if let Application::Managed(managed) = &mut self.application {
+            managed
+                .manager
+                .abort(&mut |event| self.report.discovery(event, observe));
+            managed.stopped = true;
         }
-        self.manager.abort(&mut |e| {
-            if matches!(
-                &e,
-                crate::manager::Event::Failed { .. } | crate::manager::Event::MappingUnknown { .. }
-            ) {
-                self.report.failures = self.report.failures.saturating_add(1);
-            }
-            observe(Event::Discovery(e))
-        });
-        self.manager_stopped = true;
     }
     /// Drain original helper wait results after [`Self::abort`], without a
     /// canonical clock, Resolver or new network work. Each child keeps its
@@ -514,20 +578,19 @@ impl Server {
         cx: &mut Context<'_>,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Report, Failure>> {
-        if self.shutdown != Some(ShutdownMode::Immediate) || !self.manager_stopped {
+        if self.shutdown != Some(ShutdownMode::Immediate) || !self.peers.is_empty() {
             return Poll::Ready(Err(Fault::NotReady.into()));
         }
         let mut advanced = false;
-        self.manager.poll_native(cx, &mut |event| {
-            advanced = true;
-            if matches!(
-                &event,
-                crate::manager::Event::Failed { .. } | crate::manager::Event::MappingUnknown { .. }
-            ) {
-                self.report.failures = self.report.failures.saturating_add(1);
+        if let Application::Managed(managed) = &mut self.application {
+            if !managed.stopped {
+                return Poll::Ready(Err(Fault::NotReady.into()));
             }
-            observe(Event::Discovery(event));
-        })?;
+            managed.manager.poll_native(cx, &mut |event| {
+                advanced = true;
+                self.report.discovery(event, observe);
+            })?;
+        }
         let report = self.report();
         if report.pending == 0 {
             Poll::Ready(Ok(report))
@@ -538,64 +601,37 @@ impl Server {
             Poll::Pending
         }
     }
-    fn enqueue(
-        &mut self,
-        index: usize,
-        frame: OwnedFrame,
-        advertised: Option<state::Advertised>,
+    fn notification(
+        managed: &mut Managed,
+        profile: Profile,
+        peers: &mut PackedSlots<Peer>,
+        output_lifetime: Duration,
         observe: &mut impl FnMut(Event),
-    ) -> Result<(), Failure> {
-        let p = self.peers[index].as_mut().ok_or(Fault::Stale)?;
-        let origin = Origin {
-            source: p.source,
-            write: p.next,
-            advertised,
-            until: Instant::now()
-                .checked_add(self.limits.output_lifetime)
-                .ok_or(Fault::Overflow)?,
-        };
-        let next = p.next.checked_add(1).ok_or(Fault::Overflow)?;
-        p.outputs.try_reserve(1).map_err(|_| Fault::Capacity)?;
-        p.io.reserve(frame.len(), Class::Ordinary)?;
-        p.io.enqueue_owned(frame, origin, Class::Ordinary)
-            .map_err(|e| e.reason)?;
-        p.outputs.push_back(origin);
-        p.next = next;
-        observe(Event::Queued {
-            source: p.source,
-            write: origin.write,
-        });
-        Ok(())
-    }
-    fn notification(&mut self, observe: &mut impl FnMut(Event)) -> Result<bool, Failure> {
-        let event = match self
+    ) -> Result<bool, Failure> {
+        let event = match managed
             .blocked
             .take()
-            .or_else(|| self.manager.take_notification())
+            .or_else(|| managed.manager.take_notification())
         {
             Some(e) => e,
             None => return Ok(false),
         };
         if let EventKind::AddressChange { added: true, value } = event.kind
-            && !self.manager.advertised(event.source, value)
+            && !managed.manager.advertised(event.source, value)
         {
             return Ok(true);
         }
-        let Some(index) = self
-            .peers
-            .iter()
-            .position(|p| p.as_ref().is_some_and(|p| p.source == event.source))
-        else {
+        let Some(slot) = Self::peer_slot(peers, event.source) else {
             return Ok(true);
         };
         let mut address = [0u8; 28];
         let n = match event.kind {
             EventKind::AddressChange { value, .. } => {
-                value.address.wire().encode(self.profile, &mut address)?
+                value.address.wire().encode(profile, &mut address)?
             }
-            EventKind::Reverse { remote } => remote.wire().encode(self.profile, &mut address)?,
+            EventKind::Reverse { remote } => remote.wire().encode(profile, &mut address)?,
         };
-        let raw = nat::RawAddress::decode(&address[..n], self.profile)?;
+        let raw = nat::RawAddress::decode(&address[..n], profile)?;
         let response = match event.kind {
             EventKind::AddressChange { added, value } => nat::Response::AddressChange {
                 add_remove: i32::from(added),
@@ -604,36 +640,37 @@ impl Server {
             },
             EventKind::Reverse { .. } => nat::Response::Reverse { remote: raw },
         };
-        let n = response.encoded_len(self.profile)?;
-        if !self.peers[index]
-            .as_ref()
-            .ok_or(Fault::Stale)?
-            .io
-            .capacity(n, Class::Ordinary)
-        {
-            self.blocked = Some(event);
+        let n = response.encoded_len(profile)?;
+        let p = peers.get_mut(slot).ok_or(Fault::Stale)?;
+        if !p.io.capacity(n, Class::Ordinary) {
+            managed.blocked = Some(event);
             return Ok(false);
         }
-        let mut out = bytes(n)?;
-        response.encode(self.profile, &mut out)?;
-        self.enqueue(
-            index,
-            OwnedFrame::new(out),
+        observe(p.enqueue(
+            output_lifetime,
             match event.kind {
                 EventKind::AddressChange { added: true, value } => Some(value),
                 _ => None,
             },
-            observe,
-        )?;
+            |mut queue, origin| {
+                queue.enqueue_encoded(n, origin, Class::Ordinary, |out| {
+                    response.encode(profile, out)
+                })
+            },
+        )?);
         Ok(true)
     }
-    fn process(&mut self, index: usize, observe: &mut impl FnMut(Event)) -> Result<bool, Failure> {
-        let p = self.peers[index].as_mut().ok_or(Fault::Stale)?;
+    fn process(
+        &mut self,
+        slot: PackedSlot,
+        observe: &mut impl FnMut(Event),
+    ) -> Result<bool, Failure> {
+        let p = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
         let source = p.source;
         let input = p.io.frame().ok_or(Fault::NotReady)?;
-        match self.mode {
-            Mode::Nat => {
-                let request = match nat::Request::decode(input, self.profile) {
+        match (&mut self.application, p.session) {
+            (Application::Managed(managed), Session::Nat(profile)) => {
+                let request = match nat::Request::decode(input, profile) {
                     Ok(r) => r,
                     Err(Fault::Unsupported) if self.ports.options.tolerant => {
                         p.io.release_frame();
@@ -643,15 +680,8 @@ impl Server {
                     Err(e) => return Err(e.into()),
                 };
                 let registering = matches!(request, nat::Request::Register { .. });
-                match self.manager.request(source, request, &mut |e| {
-                    if matches!(
-                        &e,
-                        crate::manager::Event::Failed { .. }
-                            | crate::manager::Event::MappingUnknown { .. }
-                    ) {
-                        self.report.failures = self.report.failures.saturating_add(1);
-                    }
-                    observe(Event::Discovery(e))
+                match managed.manager.request(source, request, &mut |event| {
+                    self.report.discovery(event, observe);
                 }) {
                     Err(error)
                         if error.downcast_ref::<Fault>() == Some(&Fault::WouldBlock)
@@ -662,41 +692,30 @@ impl Server {
                     result => result?,
                 }
             }
-            Mode::Auto => {
-                if p.auto_done {
-                    return Err(Fault::Conflict.into());
-                }
-                if p.reply.is_none() {
-                    let request = nat_auto::Request::decode(input)?;
-                    let proposal = crate::auto::propose(&self.template, request.configuration)?;
-                    let response = nat_auto::Response {
-                        status: proposal.status,
-                        nat_type: proposal.nat_type,
-                        configuration_diff: &proposal.configuration_diff,
-                    };
-                    let mut out = bytes(response.encoded_len()?)?;
-                    response.encode(&mut out)?;
-                    p.reply = Some(OwnedFrame::new(out));
-                }
-                let needed = p.reply.as_ref().ok_or(Fault::Stale)?.len();
-                if !p.io.capacity(needed, Class::Ordinary) {
-                    return Ok(false);
-                }
-                let frame = p.reply.take().ok_or(Fault::Stale)?;
-                self.enqueue(index, frame, None, observe)?;
-                self.peers[index].as_mut().ok_or(Fault::Stale)?.auto_done = true;
+            (Application::Auto { proposer, .. }, Session::Auto) => {
+                let request = nat_auto::Request::decode(input)?;
+                let proposal = proposer.propose(request.configuration)?;
+                let response = proposal.as_response();
+                let len = response.encoded_len()?;
+                observe(
+                    p.enqueue(self.limits.output_lifetime, None, |mut queue, origin| {
+                        queue.enqueue_encoded(len, origin, Class::Ordinary, |out| {
+                            response.encode(out)
+                        })
+                    })?,
+                );
             }
-            Mode::Test => {
+            (Application::Managed(managed), Session::WaitingForTest(_)) => {
                 let request = nat::TestRequest::decode(input)?;
-                self.manager.test(source, request)?;
-                self.peers[index].as_mut().ok_or(Fault::Stale)?.auto_done = true;
+                managed.manager.test(source, request)?;
+                p.session = Session::TestAdmitted;
             }
+            _ => return Err(Fault::Stale.into()),
         }
-        let p = self.peers[index].as_mut().ok_or(Fault::Stale)?;
         if !p.io.release_frame() {
             return Err(Fault::Stale.into());
         }
-        p.first = false;
+        p.request_until = None;
         p.input_until = None;
         Ok(true)
     }
@@ -705,149 +724,98 @@ impl Server {
         cx: &mut Context<'_>,
         until: Option<Instant>,
         observe: &mut impl FnMut(Event),
-    ) -> Result<(), Failure> {
+    ) -> Result<bool, Failure> {
         let now = Instant::now();
-        for i in 0..self.peers.len() {
-            if let Some(p) = &self.peers[i]
-                && (p.first && now >= p.first_until
-                    || p.input_until.is_some_and(|t| now >= t)
-                    || p.outputs.front().is_some_and(|o| now >= o.until)
-                    || p.session.is_some_and(|b| now >= b.hard()))
-            {
-                self.close_index(i, CloseCause::Deadline, observe);
+        let mut due = until.filter(|&time| time > now);
+        let mut advanced = false;
+        let mut next = 0;
+        while let Some(slot) = self.peers.first_slot_from(next) {
+            if let Some(peer_due) = self.peers.get(slot).and_then(Peer::native_due) {
+                if peer_due <= now {
+                    self.close_slot(slot, CloseCause::Deadline, observe);
+                    advanced = true;
+                } else {
+                    due = Some(due.map_or(peer_due, |due| due.min(peer_due)));
+                }
             }
+            next = slot.after();
         }
-        self.manager.poll_native(cx, &mut |e| {
-            if matches!(
-                &e,
-                crate::manager::Event::Failed { .. } | crate::manager::Event::MappingUnknown { .. }
-            ) {
-                self.report.failures = self.report.failures.saturating_add(1);
-            }
-            observe(Event::Discovery(e))
-        })?;
-        let due = self
-            .peers
-            .iter()
-            .flatten()
-            .flat_map(|p| {
-                p.first
-                    .then_some(p.first_until)
-                    .into_iter()
-                    .chain(p.input_until)
-                    .chain(p.outputs.front().map(|o| o.until))
-                    .chain(p.session.map(|b| b.hard()))
-            })
-            .chain(until)
-            .filter(|t| *t > now)
-            .min();
+        if let Application::Managed(managed) = &mut self.application {
+            managed.manager.poll_native(cx, &mut |event| {
+                advanced = true;
+                self.report.discovery(event, observe);
+            })?;
+        }
         if let Some(due) = due {
             self.timer.as_mut().reset(due);
             let _wake = self.timer.as_mut().poll(cx);
         }
-        Ok(())
-    }
-    fn clock(&mut self, cx: &mut Context<'_>) -> Poll<Result<u64, Failure>> {
-        match self.subscription.poll_changed(cx, self.revision) {
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
-            Poll::Ready(Ok(s)) => self.revision = s.revision,
-            Poll::Pending => {}
-        }
-        let sample = self.ports.clock.sample()?;
-        match self.subscription.poll_changed(cx, sample.revision) {
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e.into())),
-            Poll::Ready(Ok(_)) => {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-            Poll::Pending => {
-                self.revision = sample.revision;
-                Poll::Ready(Ok(sample.now.as_micros()))
-            }
-        }
+        Ok(advanced)
     }
     fn stale_output(
         &mut self,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event),
     ) -> Result<bool, Failure> {
-        let p = self.peers[index].as_ref().ok_or(Fault::Stale)?;
-        let mut stale = Vec::new();
-        stale
-            .try_reserve_exact(p.outputs.len())
-            .map_err(|_| Fault::Capacity)?;
-        for origin in &p.outputs {
-            if origin
-                .advertised
-                .is_some_and(|v| !self.manager.advertised(origin.source, v))
-            {
-                stale.push(*origin);
-            }
-        }
-        if stale.is_empty() {
+        let Application::Managed(managed) = &self.application else {
             return Ok(false);
+        };
+        let p = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
+        let outdated = |origin: Origin| {
+            origin
+                .advertised
+                .is_some_and(|value| !managed.manager.advertised(origin.source, value))
+        };
+        if p.io.written_prefix_bytes() != 0 && p.io.front_origin().is_some_and(outdated) {
+            // Canceling only the remaining bytes would leave a broken frame on this stream.
+            self.close_slot(slot, CloseCause::Deadline, observe);
+            return Ok(true);
         }
-        let p = self.peers[index].as_mut().ok_or(Fault::Stale)?;
-        let (outputs, io) = (&mut p.outputs, &mut p.io);
-        io.remove_unwritten(
-            |origin, _| stale.contains(&origin),
-            |origin, _| outputs.retain(|o| *o != origin),
-        );
-        if p.outputs.iter().any(|o| stale.contains(o)) {
-            self.close_index(index, CloseCause::Deadline, observe);
-        }
-        Ok(true)
+        Ok(p.io
+            .send_queue()
+            .remove_unwritten_by_origin(outdated, |_, _| {})
+            != 0)
     }
     fn peer(
         &mut self,
         cx: &mut Context<'_>,
-        index: usize,
+        slot: PackedSlot,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Failure>> {
-        let p = self.peers[index].as_ref().ok_or(Fault::Stale)?;
-        if (self.shutdown.is_some() || p.auto_done)
+        let p = self.peers.get(slot).ok_or(Fault::Stale)?;
+        if (self.shutdown.is_some() || matches!(p.session, Session::TestAdmitted))
             && p.io.frame().is_none()
             && p.io.queued_frames() == 0
         {
-            self.close_index(index, CloseCause::Shutdown, observe);
+            self.close_slot(slot, CloseCause::Shutdown, observe);
             return Poll::Ready(Ok(Progress::Activity));
         }
         let read_first = p.read_first;
         for n in 0..2 {
             let reading = (n == 0) == read_first;
+            let p = self.peers.get_mut(slot).ok_or(Fault::Stale)?;
             if reading {
-                if self.peers[index]
-                    .as_ref()
-                    .is_some_and(|p| p.io.frame().is_some())
-                {
-                    match self.process(index, observe) {
+                if p.io.frame().is_some() {
+                    match self.process(slot, observe) {
                         Ok(true) => return Poll::Ready(Ok(Progress::Activity)),
                         Ok(false) => {}
                         Err(error) => {
-                            self.close_index(index, CloseCause::Protocol(error), observe);
+                            self.close_slot(slot, CloseCause::Protocol(error), observe);
                             return Poll::Ready(Ok(Progress::Activity));
                         }
                     }
-                } else if self.shutdown.is_none()
-                    && !self.peers[index].as_ref().ok_or(Fault::Stale)?.auto_done
-                {
-                    match self.peers[index]
-                        .as_mut()
-                        .ok_or(Fault::Stale)?
-                        .io
-                        .poll_read(cx)
-                    {
+                } else if self.shutdown.is_none() && p.accepts_input() {
+                    match p.io.poll_read(cx) {
                         Poll::Pending => {}
                         Poll::Ready(Err(e)) => {
-                            self.close_index(index, CloseCause::Io(e), observe);
+                            self.close_slot(slot, CloseCause::Io(e), observe);
                             return Poll::Ready(Ok(Progress::Activity));
                         }
                         Poll::Ready(Ok(ReadStep::Eof)) => {
-                            self.close_index(index, CloseCause::Eof, observe);
+                            self.close_slot(slot, CloseCause::Eof, observe);
                             return Poll::Ready(Ok(Progress::Activity));
                         }
                         Poll::Ready(Ok(ReadStep::Progress { .. })) => {
-                            let p = self.peers[index].as_mut().ok_or(Fault::Stale)?;
                             if p.input_until.is_none() {
                                 p.input_until = Some(
                                     Instant::now()
@@ -861,30 +829,54 @@ impl Server {
                     }
                 }
             } else {
-                let p = self.peers[index].as_mut().ok_or(Fault::Stale)?;
                 match p.io.poll_write(cx) {
                     Poll::Pending => {}
                     Poll::Ready(Err(e)) => {
-                        self.close_index(index, CloseCause::Io(e), observe);
+                        self.close_slot(slot, CloseCause::Io(e), observe);
                         return Poll::Ready(Ok(Progress::Activity));
                     }
                     Poll::Ready(Ok(progress)) => {
-                        if progress.origin.source != p.source
-                            || p.outputs.front() != Some(&progress.origin)
-                        {
+                        if progress.origin.source != p.source {
                             return Poll::Ready(Err(Fault::StaleGeneration.into()));
                         }
                         if progress.complete {
-                            p.outputs.pop_front();
                             self.report.written = self.report.written.saturating_add(1);
                             observe(Event::Written {
-                                source: p.source,
+                                source: progress.origin.source,
                                 write: progress.origin.write,
                             });
+                            if matches!(p.session, Session::Auto) && self.shutdown.is_none() {
+                                p.request_until = Some(
+                                    Instant::now()
+                                        .checked_add(self.limits.first_input)
+                                        .ok_or(Fault::Overflow)?,
+                                );
+                            }
                         }
                         p.read_first = true;
                         return Poll::Ready(Ok(Progress::Activity));
                     }
+                }
+            }
+        }
+        Poll::Pending
+    }
+    fn poll_peers(
+        &mut self,
+        cx: &mut Context<'_>,
+        observe: &mut impl FnMut(Event),
+    ) -> Poll<Result<Progress, Failure>> {
+        let limit = self.peers.limit();
+        for (start, end) in [(self.cursor, limit), (0, self.cursor)] {
+            let mut next = start;
+            while let Some(slot) = self.peers.first_slot_from(next)
+                && slot.offset() < end
+            {
+                let result = self.peer(cx, slot, observe);
+                next = slot.after();
+                if result.is_ready() {
+                    self.cursor = next % limit;
+                    return result;
                 }
             }
         }
@@ -897,99 +889,89 @@ impl Server {
         until: Option<Instant>,
         observe: &mut impl FnMut(Event),
     ) -> Poll<Result<Progress, Failure>> {
-        self.native(cx, until, observe)?;
+        let advanced = self.native(cx, until, observe)?;
         if self.shutdown == Some(ShutdownMode::Immediate) {
-            for i in 0..self.peers.len() {
-                self.close_index(i, CloseCause::Shutdown, observe);
-            }
+            self.close_all(observe);
         }
         if until.is_some_and(|t| Instant::now() >= t) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        let now = match self.clock(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(n)) => n,
-        };
-        self.manager.maintain(now)?;
-        for index in 0..self.peers.len() {
-            if self.peers[index].is_some() && self.stale_output(index, observe)? {
-                return Poll::Ready(Ok(Progress::Activity));
-            }
-        }
-        for i in 0..self.peers.len() {
-            if self.peers[i]
-                .as_ref()
-                .is_some_and(|p| p.session.is_some_and(|b| now >= b.expires()))
-            {
-                self.close_index(i, CloseCause::Deadline, observe);
-                return Poll::Ready(Ok(Progress::Activity));
-            }
-        }
-        if let Some(source) = self.manager.take_retirement() {
-            if let Some(index) = self
-                .peers
-                .iter()
-                .position(|p| p.as_ref().is_some_and(|p| p.source == source))
-            {
-                self.close_index(index, CloseCause::InterfaceGone, observe);
-            }
+        if advanced {
             return Poll::Ready(Ok(Progress::Activity));
         }
-        if self.shutdown.is_some()
-            && self.peers.iter().all(Option::is_none)
-            && !self.manager_stopped
-        {
-            self.manager.shutdown(&mut |e| {
-                if matches!(
-                    &e,
-                    crate::manager::Event::Failed { .. }
-                        | crate::manager::Event::MappingUnknown { .. }
-                ) {
-                    self.report.failures = self.report.failures.saturating_add(1);
+        if let Application::Managed(managed) = &mut self.application {
+            let now = std::task::ready!(managed.clock(cx))?;
+            managed.manager.maintain(now)?;
+            match managed.protocol {
+                Protocol::Nat(_) => {
+                    let mut next = 0;
+                    while let Some(slot) = self.peers.first_slot_from(next) {
+                        if self.stale_output(slot, observe)? {
+                            return Poll::Ready(Ok(Progress::Activity));
+                        }
+                        next = slot.after();
+                    }
                 }
-                observe(Event::Discovery(e))
-            })?;
-            self.manager_stopped = true;
+                Protocol::Test => {
+                    let expired = self.peers.ordered_from(0).find_map(|(slot, peer)| {
+                        peer.session
+                            .test_bounds()
+                            .is_some_and(|bounds| now >= bounds.expires())
+                            .then_some(slot)
+                    });
+                    if let Some(slot) = expired {
+                        self.close_slot(slot, CloseCause::Deadline, observe);
+                        return Poll::Ready(Ok(Progress::Activity));
+                    }
+                }
+            }
         }
-        if self.manager_stopped && self.manager.pending() == 0 {
+        if let Application::Managed(managed) = &mut self.application {
+            if let Some(source) = managed.manager.take_retirement() {
+                if let Some(slot) = Self::peer_slot(&self.peers, source) {
+                    self.close_slot(slot, CloseCause::InterfaceGone, observe);
+                }
+                return Poll::Ready(Ok(Progress::Activity));
+            }
+            if self.shutdown.is_some() && self.peers.is_empty() && !managed.stopped {
+                managed.manager.shutdown(&mut |event| {
+                    self.report.discovery(event, observe);
+                })?;
+                managed.stopped = true;
+            }
+            if managed.stopped && managed.manager.pending() == 0 {
+                return Poll::Ready(Ok(Progress::Stopped));
+            }
+            if let Protocol::Nat(profile) = managed.protocol
+                && self.shutdown.is_none()
+                && Self::notification(
+                    managed,
+                    profile,
+                    &mut self.peers,
+                    self.limits.output_lifetime,
+                    observe,
+                )?
+            {
+                return Poll::Ready(Ok(Progress::Activity));
+            }
+        } else if self.shutdown.is_some() && self.peers.is_empty() {
             return Poll::Ready(Ok(Progress::Stopped));
         }
-        if self.mode == Mode::Nat && self.shutdown.is_none() && self.notification(observe)? {
-            return Poll::Ready(Ok(Progress::Activity));
+        let manager_first =
+            matches!(&self.application, Application::Managed(managed) if managed.first);
+        if manager_first && let Poll::Ready(result) = self.poll_manager(cx, observe) {
+            return Poll::Ready(result);
         }
-        for n in 0..2 {
-            let managing = (n == 0) == self.manager_first;
-            if managing {
-                if let Poll::Ready(result) = self.manager.poll(cx, &mut |e| {
-                    if matches!(
-                        e,
-                        crate::manager::Event::Failed { .. }
-                            | crate::manager::Event::MappingUnknown { .. }
-                    ) {
-                        self.report.failures = self.report.failures.saturating_add(1);
-                    }
-                    observe(Event::Discovery(e))
-                }) {
-                    self.manager_first = false;
-                    return Poll::Ready(result.map(|()| Progress::Activity));
-                }
-            } else {
-                for n in 0..self.peers.len() {
-                    let i = (self.cursor + n) % self.peers.len();
-                    if self.peers[i].is_some() {
-                        let result = self.peer(cx, i, observe);
-                        if result.is_ready() {
-                            self.cursor = (i + 1) % self.peers.len();
-                            self.manager_first = true;
-                            return result;
-                        }
-                    }
-                }
+        if let Poll::Ready(result) = self.poll_peers(cx, observe) {
+            if let Application::Managed(managed) = &mut self.application {
+                managed.first = true;
             }
+            return Poll::Ready(result);
         }
-        if self.shutdown.is_none() && self.accept.ready() && self.peers.iter().any(Option::is_none)
-        {
+        if !manager_first && let Poll::Ready(result) = self.poll_manager(cx, observe) {
+            return Poll::Ready(result);
+        }
+        if self.shutdown.is_none() && self.accept.ready() && !self.peers.is_full() {
             for n in 0..listeners.len() {
                 let i = (self.listener_cursor + n) % listeners.len();
                 match listeners[i].poll_canonical_connection(cx) {
@@ -1008,6 +990,21 @@ impl Server {
             }
         }
         Poll::Pending
+    }
+
+    fn poll_manager(
+        &mut self,
+        cx: &mut Context<'_>,
+        observe: &mut impl FnMut(Event),
+    ) -> Poll<Result<Progress, Failure>> {
+        let Application::Managed(managed) = &mut self.application else {
+            return Poll::Pending;
+        };
+        let result = std::task::ready!(managed.manager.poll(cx, &mut |event| {
+            self.report.discovery(event, observe);
+        }));
+        managed.first = false;
+        Poll::Ready(result.map(|()| Progress::Activity))
     }
     /// Cancellation-safe bounded actual native/service turn. Errors close every
     /// original socket before returning the actual process-port failure.

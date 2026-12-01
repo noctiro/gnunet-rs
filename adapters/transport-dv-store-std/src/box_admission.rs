@@ -9,10 +9,11 @@ use gnunet_service_runtime::clock::{ClockSubscription, RuntimeClock};
 use gnunet_snapshot_host::worker::Job;
 use gnunet_transport::PeerId;
 use gnunet_transport_dv_crypto::{
-    Opened, Token,
+    Opened, ReleasedBuffer, Token,
     replay::{Admitted, Reason as ReplayReason, Replay},
 };
 use gnunet_types::Error as Protocol;
+use gnunet_wire::official::FrameInput;
 use std::{
     cell::Cell,
     fmt,
@@ -361,11 +362,10 @@ impl<'source, 'id, 'out> Refused<'source, 'id, 'out> {
         }
     }
 }
-/// Consumed authentication/grant authority and the original fully erased caller
-/// loan. Original optional disk debt remains explicit and must still drain.
-#[must_use = "retain/repool original zeroized buffer and account for original worker debt"]
+/// Released receive storage and any original worker debt still to be drained.
+#[must_use = "account for released storage and original worker debt"]
 pub struct Recycled<'id, 'out> {
-    buffer: &'out mut [u8],
+    buffer: ReleasedBuffer<'out>,
     binding: Binding<'id>,
     reason: Option<Reason>,
     debt: Option<Debt<'id>>,
@@ -374,20 +374,18 @@ impl fmt::Debug for Recycled<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RecycledDvBoxLoan")
             .field("binding", &self.binding)
-            .field("bytes", &self.buffer.len())
+            .field("buffer", &self.buffer)
             .field("reason", &self.reason)
             .field("debt", &self.debt)
-            .field("contents", &"[ERASED]")
             .finish()
     }
 }
 impl<'id, 'out> Recycled<'id, 'out> {
-    /// Return only the zeroized reusable loan and historical original metadata.
-    /// This is not an Opened, durable/replay/Engine/FC success constructor.
+    /// Return released storage and the original packet and worker metadata.
     pub fn into_parts(
         self,
     ) -> (
-        &'out mut [u8],
+        ReleasedBuffer<'out>,
         Binding<'id>,
         Option<Reason>,
         Option<Debt<'id>>,
@@ -695,7 +693,7 @@ impl<'source, 'id, 'out> Waiting<'source, 'id, 'out> {
 }
 /// Private-constructor actual durable fact + original live replay admission.
 /// This cannot be built from a bare pure replay Admitted or an arbitrary stamp.
-/// Original time bounds and zeroizing plaintext remain owned until Drop.
+/// Original time bounds apply until the zeroizing plaintext is delivered or dropped.
 #[must_use = "consume actual original bounded message or drop its zeroizing lease"]
 pub struct Granted<'source, 'id, 'out> {
     admitted: Admitted<'source, 'id, 'out>,
@@ -717,8 +715,8 @@ impl fmt::Debug for Granted<'_, '_, '_> {
     }
 }
 impl<'source, 'id, 'out> Granted<'source, 'id, 'out> {
-    /// Consume the real grant/crypto authority, erase/release the whole original
-    /// output loan, and leave nonce history intact. This never completes original
+    /// Consume the real grant/crypto authority, release the original output
+    /// loan's charge, and leave nonce history intact. This never completes original
     /// Engine/native flow-control or filesystem debt by itself.
     pub fn recycle(self) -> Recycled<'id, 'out> {
         Recycled {
@@ -758,6 +756,17 @@ impl<'source, 'id, 'out> Granted<'source, 'id, 'out> {
         let now = self.bounds.now()?;
         self.admitted
             .message(now)
+            .map_err(|e| self.bounds.fail(Boundary::Source(e)))
+    }
+    /// Recheck the original bounds and offer the admitted frame to a synchronous
+    /// receiver. Its allocation may move only if that receiver accepts it.
+    pub fn try_deliver<T, E>(
+        &mut self,
+        deliver: impl FnOnce(FrameInput<'_>) -> Result<T, E>,
+    ) -> Result<Result<T, E>, Reason> {
+        let now = self.bounds.now()?;
+        self.admitted
+            .try_deliver(now, deliver)
             .map_err(|e| self.bounds.fail(Boundary::Source(e)))
     }
 }

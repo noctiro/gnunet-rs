@@ -1,8 +1,12 @@
 //! Bounded original communicator address ownership and local publication leases.
 //! A publication's full write is not a PILS application acknowledgement.
-use crate::ClientId;
+use crate::{ClientId, slots};
 use alloc::{sync::Arc, vec::Vec};
+use gnunet_hello::{AddressSet, Limits};
 use gnunet_types::Error;
+
+mod aggregate;
+use aggregate::{Aggregate, Location, NativeUri};
 /// One admitted physical ADD, including a duplicate of the same wire id/bytes.
 /// This private engine brand is never serialized or recovered from a cache.
 #[derive(Clone, Debug)]
@@ -32,8 +36,7 @@ struct Entry {
     lease: AddressLease,
     owner: ClientId,
     id: u32,
-    native: Vec<u8>,
-    uri: Vec<u8>,
+    address: usize,
     network: u32,
     validity: u64,
 }
@@ -41,6 +44,7 @@ struct Entry {
 #[non_exhaustive]
 pub struct LocalAddress<'a> {
     original: &'a Entry,
+    aggregate: &'a Aggregate,
     /// Original admitted ADD, distinct even when all its wire fields repeat.
     pub lease: &'a AddressLease,
     /// Original physical communicator.
@@ -58,11 +62,14 @@ pub struct LocalAddress<'a> {
 }
 impl LocalAddress<'_> {
     pub(crate) fn is_original(&self) -> bool {
+        let Some((native, uri)) = self.aggregate.views(self.original.address) else {
+            return false;
+        };
         self.original.lease == *self.lease
             && self.original.owner == *self.owner
             && self.original.id == self.id
-            && self.original.native.as_slice() == self.address
-            && self.original.uri.as_slice() == self.uri
+            && native == self.address
+            && uri == self.uri
             && self.original.network == self.network
             && self.original.validity == self.validity
     }
@@ -71,6 +78,7 @@ impl LocalAddress<'_> {
 pub struct Publication<'a> {
     id: PublicationId,
     entries: &'a [Entry],
+    aggregate: &'a Aggregate,
 }
 impl Publication<'_> {
     /// Original revision, distinct from a future replacement.
@@ -80,15 +88,27 @@ impl Publication<'_> {
     /// All currently owned original records. Duplicate wire IDs are legal on their
     /// original MQ; the normal reference library currently transmits aid0 on add.
     pub fn records(&self) -> impl Iterator<Item = LocalAddress<'_>> {
-        records(self.entries)
+        records(self.entries, self.aggregate)
     }
-    /// Unique current URIs; withdrawing one owner cannot erase another's address.
+    /// Number of admitted ADDs, including duplicates of the same URI.
+    pub const fn record_count(&self) -> usize {
+        self.entries.len()
+    }
+    /// Whether the exact original ADD is part of this snapshot.
+    pub fn owns(&self, lease: &AddressLease) -> bool {
+        contains(self.entries, &self.id.scope, lease)
+    }
+    /// Unique current URIs in canonical order. Each URI remains until its last ADD ends.
     pub fn uris(&self) -> impl Iterator<Item = &[u8]> {
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(i, e)| !self.entries[..*i].iter().any(|p| p.uri == e.uri))
-            .map(|(_, e)| e.uri.as_slice())
+        self.aggregate.uris()
+    }
+
+    /// Check output limits and borrow the canonical set for HELLO or PILS encoding.
+    ///
+    /// # Errors
+    /// Rejects a set beyond the caller's address count or byte limit.
+    pub fn addresses(&self, limits: Limits) -> Result<AddressSet<'_>, Error> {
+        AddressSet::from_canonical(self.aggregate.packed(), limits)
     }
 }
 /// One original complete ADD consumed with a visible local resource refusal.
@@ -123,7 +143,9 @@ pub fn maximum_serialized_bytes(
 
 pub(crate) struct Book {
     scope: Arc<()>,
+    // In admission order, which also sorts by lease serial. Removals keep that order.
     entries: Vec<Entry>,
+    aggregate: Aggregate,
     maximum: usize,
     bytes: usize,
     maximum_bytes: usize,
@@ -135,13 +157,11 @@ pub(crate) struct Book {
 }
 impl Book {
     pub(crate) fn new(scope: Arc<()>, maximum: usize, maximum_bytes: usize) -> Result<Self, Error> {
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(maximum)
-            .map_err(|_| Error::Capacity)?;
+        slots::check_limit::<Entry>(maximum)?;
         Ok(Self {
             scope,
-            entries,
+            entries: Vec::new(),
+            aggregate: Aggregate::new(maximum, maximum_serialized_bytes(maximum, maximum_bytes)?)?,
             maximum,
             bytes: 0,
             maximum_bytes,
@@ -163,36 +183,21 @@ impl Book {
         if self.poisoned {
             return Err(Error::Capacity);
         }
-        if native.contains(&0) {
-            return Err(Error::Malformed);
-        }
-        let prefix = gnunet_hello::address_to_prefix(native).ok_or(Error::Malformed)?;
-        let body = &native[prefix.len() + 1..];
-        let uri_len = native.len().checked_add(2).ok_or(Error::Overflow)?;
-        let charge = native.len().checked_add(uri_len).ok_or(Error::Overflow)?;
+        let native = NativeUri::decode(native)?;
+        let charge = native.charge()?;
         let bytes = self.bytes.checked_add(charge).ok_or(Error::Capacity)?;
         if self.entries.len() == self.maximum || bytes > self.maximum_bytes {
             return Err(Error::Capacity);
         }
-        let mut uri = Vec::new();
-        uri.try_reserve_exact(uri_len)
-            .map_err(|_| Error::Capacity)?;
-        uri.extend_from_slice(prefix);
-        uri.extend_from_slice(b"://");
-        uri.extend_from_slice(body);
-        gnunet_hello::Address::from_uri(&uri)?;
-        let changed = !self.entries.iter().any(|e| e.uri == uri);
-        let revision = if changed {
+        let location = self.aggregate.locate(native)?;
+        let revision = if matches!(location, Location::Insert(_)) {
             self.revision.checked_add(1).ok_or(Error::Capacity)?
         } else {
             self.revision
         };
-        let mut original = Vec::new();
-        original
-            .try_reserve_exact(native.len())
-            .map_err(|_| Error::Capacity)?;
-        original.extend_from_slice(native);
         let serial = self.last_lease.checked_add(1).ok_or(Error::Capacity)?;
+        slots::reserve_vec(&mut self.entries, self.maximum)?;
+        let address = self.aggregate.acquire(native, location)?;
         self.entries.push(Entry {
             lease: AddressLease {
                 scope: self.scope.clone(),
@@ -200,8 +205,7 @@ impl Book {
             },
             owner: owner.clone(),
             id,
-            native: original,
-            uri,
+            address,
             network,
             validity,
         });
@@ -211,7 +215,7 @@ impl Book {
         Ok(())
     }
     pub(crate) fn records(&self) -> impl Iterator<Item = LocalAddress<'_>> {
-        records(&self.entries)
+        records(&self.entries, &self.aggregate)
     }
     pub(crate) const fn revision(&self) -> u64 {
         self.revision
@@ -226,10 +230,11 @@ impl Book {
                 revision: self.revision,
             },
             entries: &self.entries,
+            aggregate: &self.aggregate,
         })
     }
     pub(crate) fn contains(&self, lease: &AddressLease) -> bool {
-        self.entries.iter().any(|entry| entry.lease == *lease)
+        contains(&self.entries, &self.scope, lease)
     }
     pub(crate) fn remove(&mut self, owner: &ClientId, id: u32) {
         // The source server's head-first matching removes the newest duplicate ID.
@@ -240,35 +245,28 @@ impl Book {
         else {
             return;
         };
-        let changed = !self
-            .entries
-            .iter()
-            .enumerate()
-            .any(|(j, e)| j != i && e.uri == self.entries[i].uri);
         let e = self.entries.remove(i);
-        self.bytes -= e.native.len() + e.uri.len();
-        if changed {
-            self.changed();
-        }
+        let last = release(&mut self.aggregate, &mut self.bytes, e.address);
+        self.withdraw_unused(last);
     }
     pub(crate) fn close(&mut self, owner: &ClientId) {
-        let changed = self.entries.iter().filter(|e| e.owner == *owner).any(|e| {
-            !self
-                .entries
-                .iter()
-                .any(|p| p.owner != *owner && p.uri == e.uri)
-        });
+        let mut changed = false;
         self.entries.retain(|e| {
             if e.owner == *owner {
-                self.bytes -= e.native.len() + e.uri.len();
+                changed |= release(&mut self.aggregate, &mut self.bytes, e.address);
                 false
             } else {
                 true
             }
         });
+        self.withdraw_unused(changed);
+    }
+    fn withdraw_unused(&mut self, changed: bool) {
         if changed {
+            self.aggregate.sweep();
             self.changed();
         }
+        slots::release_empty(&mut self.entries);
     }
     fn changed(&mut self) {
         match self.revision.checked_add(1) {
@@ -277,13 +275,7 @@ impl Book {
         }
     }
     pub(crate) fn matches(&self, hello: gnunet_hello::Hello<'_>) -> bool {
-        hello
-            .addresses()
-            .all(|a| self.entries.iter().any(|e| e.uri == a.as_bytes()))
-            && self
-                .entries
-                .iter()
-                .all(|e| hello.addresses().any(|a| a.as_bytes() == e.uri))
+        self.aggregate.packed() == hello.address_bytes()
     }
     pub(crate) fn refresh(&mut self) -> Result<(), Error> {
         if self.poisoned {
@@ -303,6 +295,7 @@ impl Book {
                     revision: self.revision,
                 },
                 entries: &self.entries,
+                aggregate: &self.aggregate,
             }),
         )
     }
@@ -329,15 +322,38 @@ impl Book {
         Ok(())
     }
 }
-fn records(entries: &[Entry]) -> impl Iterator<Item = LocalAddress<'_>> {
-    entries.iter().map(|e| LocalAddress {
-        original: e,
-        lease: &e.lease,
-        owner: &e.owner,
-        id: e.id,
-        address: &e.native,
-        uri: &e.uri,
-        network: e.network,
-        validity: e.validity,
+
+fn contains(entries: &[Entry], scope: &Arc<()>, lease: &AddressLease) -> bool {
+    Arc::ptr_eq(scope, &lease.scope)
+        && entries
+            .binary_search_by_key(&lease.serial, |entry| entry.lease.serial)
+            .is_ok()
+}
+
+fn release(aggregate: &mut Aggregate, charged: &mut usize, slot: usize) -> bool {
+    let Some((charge, last)) = aggregate.release(slot) else {
+        return false;
+    };
+    *charged -= charge;
+    last
+}
+
+fn records<'a>(
+    entries: &'a [Entry],
+    aggregate: &'a Aggregate,
+) -> impl Iterator<Item = LocalAddress<'a>> {
+    entries.iter().filter_map(|e| {
+        let (address, uri) = aggregate.views(e.address)?;
+        Some(LocalAddress {
+            original: e,
+            aggregate,
+            lease: &e.lease,
+            owner: &e.owner,
+            id: e.id,
+            address,
+            uri,
+            network: e.network,
+            validity: e.validity,
+        })
     })
 }

@@ -1,10 +1,10 @@
 //! Actual accepted IPC; every client callback belongs to its original MQ.
-use crate::core::{self, Client, Destination, Effect, Engine, Work};
+use crate::core::{self, Client, Effect, Engine};
 use gnunet_service_runtime::{
     accepted::{AcceptState, AcceptedConnection, SocketEvent},
     clock::{ClockSubscription, RuntimeClock},
     credentials::UnixAccess,
-    framing::{Accounting, Budget, Class, Framed, Limits as Framing, OwnedFrame, ReadStep},
+    framing::{Accounting, Budget, Framed, Limits as Framing},
     service::{Listener, PeerAddress, ServiceOptions},
 };
 use gnunet_types::Error as Fault;
@@ -18,7 +18,15 @@ use std::{
     time::Duration,
 };
 use tokio::time::{Instant, Sleep};
-use zeroize::Zeroizing;
+
+mod callback_deadlines;
+mod client;
+mod clients;
+use callback_deadlines::CallbackDeadlines;
+use client::Queued;
+use clients::Clients;
+
+const PHASE_BUDGET: usize = 32;
 /// Actual native failure; known protocol/source faults retain their raw code.
 #[derive(Debug)]
 pub enum Error {
@@ -83,7 +91,7 @@ impl Default for Limits {
 }
 impl Limits {
     fn validate(self) -> Result<(), Error> {
-        if !(1..=64).contains(&self.clients)
+        if !(1..=core::MAX_CLIENTS).contains(&self.clients)
             || !(20..=65535).contains(&self.frame_bytes)
             || self.io_slice_bytes == 0
             || self.maintenance.is_zero()
@@ -177,20 +185,27 @@ pub struct Report {
     /// Actual local bytes written.
     pub bytes_written: u64,
 }
-struct App<'id> {
-    client: Client<'id>,
-    io: Framed<Effect<'id>>,
-    queued: Option<Effect<'id>>,
-    written: usize,
-    total: usize,
-    input_until: Option<Instant>,
-    callback_until: Option<Instant>,
-    turn: usize,
+#[derive(Clone, Copy)]
+enum Turn {
+    Accept,
+    Socket,
+    Callback,
+}
+
+impl Turn {
+    fn next(self) -> Self {
+        match self {
+            Self::Accept => Self::Socket,
+            Self::Socket => Self::Callback,
+            Self::Callback => Self::Accept,
+        }
+    }
 }
 /// Shared SERVICE owner with separate callback, packet and resolver ports.
 pub struct Server<'id> {
     core: Engine<'id>,
-    apps: Vec<Option<App<'id>>>,
+    apps: Clients<'id>,
+    callback_deadlines: CallbackDeadlines<'id>,
     limits: Limits,
     options: ServiceOptions,
     unix: UnixAccess,
@@ -198,17 +213,15 @@ pub struct Server<'id> {
     subscription: Box<dyn ClockSubscription>,
     revision: u64,
     accept: AcceptState,
-    app_cursor: usize,
+    callback_cursor: usize,
     listener_cursor: usize,
-    request_cursor: usize,
-    turn: bool,
-    scratch: Zeroizing<Vec<u8>>,
+    turn: Turn,
     stopped: bool,
     timer: Pin<Box<Sleep>>,
     report: Report,
 }
 impl<'id> Server<'id> {
-    /// Fixed metadata, lazy actual accepted RX and one bounded shared encode slab.
+    /// Create an idle server with lazy native client and callback storage.
     pub fn new(
         core: Engine<'id>,
         clock: Arc<dyn RuntimeClock>,
@@ -229,18 +242,12 @@ impl<'id> Server<'id> {
 
         let subscription = clock.subscribe()?;
         let revision = clock.sample()?.revision;
-        let mut apps = Vec::new();
-        apps.try_reserve_exact(limits.clients)
-            .map_err(|_| Fault::Capacity)?;
-        apps.resize_with(limits.clients, || None);
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve_exact(limits.frame_bytes)
-            .map_err(|_| Fault::Capacity)?;
-        scratch.resize(limits.frame_bytes, 0);
+        let apps = Clients::new(limits.clients)?;
+        let callback_deadlines = CallbackDeadlines::new(core.request_capacity());
         Ok(Self {
             core,
             apps,
+            callback_deadlines,
             limits,
             options,
             unix,
@@ -248,11 +255,9 @@ impl<'id> Server<'id> {
             subscription,
             revision,
             accept: AcceptState::default(),
-            app_cursor: 0,
+            callback_cursor: 0,
             listener_cursor: 0,
-            request_cursor: 0,
-            turn: false,
-            scratch: Zeroizing::new(scratch),
+            turn: Turn::Accept,
             stopped: false,
             timer: Box::pin(tokio::time::sleep_until(Instant::now())),
             report: Report::default(),
@@ -313,32 +318,58 @@ impl<'id> Server<'id> {
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
         let now = Instant::now();
-        for i in 0..self.apps.len() {
-            if self.apps[i].as_ref().is_some_and(|a| {
-                a.input_until.is_some_and(|d| now >= d)
-                    || a.callback_until.is_some_and(|d| now >= d)
-            }) {
-                let client = self.apps[i].as_ref().ok_or(Fault::Conflict)?.client;
-                self.close_client(client, Fault::Deadline.into(), observe)?;
-                return Poll::Ready(Ok(Progress::Activity));
-            }
+        let earliest = self.next_native_deadline();
+        if self.close_due_client(earliest, now, observe)? {
+            return Poll::Ready(Ok(Progress::Activity));
         }
         let wake = now
             .checked_add(self.limits.maintenance)
             .ok_or(Fault::Overflow)?;
-        let wake = self
-            .apps
-            .iter()
-            .flatten()
-            .flat_map(|a| a.input_until.into_iter().chain(a.callback_until))
+        let wake = earliest
+            .map(|(at, _)| at)
+            .into_iter()
             .chain(until)
             .fold(wake, Instant::min);
-        self.timer.as_mut().reset(wake);
+        if self.timer.deadline() != wake {
+            self.timer.as_mut().reset(wake);
+        }
         if self.timer.as_mut().poll(cx).is_ready() {
             cx.waker().wake_by_ref();
         }
         Poll::Pending
     }
+
+    fn next_native_deadline(&self) -> Option<(Instant, Client<'id>)> {
+        self.apps
+            .next_deadline()
+            .into_iter()
+            .chain(self.callback_deadlines.first())
+            .min_by_key(|&(at, _)| at)
+    }
+
+    pub(crate) fn close_due_clients(
+        &mut self,
+        now: Instant,
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Result<bool, Error> {
+        self.close_due_client(self.next_native_deadline(), now, observe)
+    }
+
+    fn close_due_client(
+        &mut self,
+        earliest: Option<(Instant, Client<'id>)>,
+        now: Instant,
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Result<bool, Error> {
+        if let Some((at, client)) = earliest
+            && now >= at
+        {
+            self.close_client(client, Fault::Deadline.into(), observe)?;
+            return Ok(true);
+        }
+        self.close_expired_callback(observe)
+    }
+
     /// Actual accepted source/ACL precedes pure attachment; no arbitrary raw stream.
     pub fn admit(
         &mut self,
@@ -359,33 +390,11 @@ impl<'id> Server<'id> {
             drop(connection);
             return Ok(None);
         }
-        let index = self
-            .apps
-            .iter()
-            .position(Option::is_none)
-            .ok_or(Fault::Capacity)?;
-        let mut framed = Framed::new(connection, self.framing())?;
-        let client = match self.core.attach_client() {
-            Ok(c) => c,
-            Err(e) => {
-                framed.retire();
-                return Err(e.into());
-            }
-        };
-        self.apps[index] = Some(App {
-            client,
-            io: framed,
-            queued: None,
-            written: 0,
-            total: 0,
-            input_until: Some(
-                Instant::now()
-                    .checked_add(self.limits.input_lifetime)
-                    .ok_or(Fault::Overflow)?,
-            ),
-            callback_until: None,
-            turn: 0,
-        });
+        let until = Instant::now()
+            .checked_add(self.limits.input_lifetime)
+            .ok_or(Fault::Overflow)?;
+        let framed = Framed::new(connection, self.framing())?;
+        let client = self.apps.attach(&mut self.core, framed, until)?;
         self.report.accepted = self.report.accepted.saturating_add(1);
         observe(Event::Accepted(client));
         Ok(Some(client))
@@ -398,17 +407,27 @@ impl<'id> Server<'id> {
         reason: Error,
         observe: &mut impl FnMut(Event<'id>),
     ) -> Result<(), Error> {
-        let index = self
-            .apps
-            .iter()
-            .position(|a| a.as_ref().is_some_and(|a| a.client == client))
-            .ok_or(Fault::StaleGeneration)?;
-        let mut app = self.apps[index].take().ok_or(Fault::StaleGeneration)?;
-        app.io.retire();
+        let mut app = self.apps.remove(client).ok_or(Fault::StaleGeneration)?;
+        let queued = app.retire();
+        let result = self.settle_closed_client(client, reason, queued, observe);
+        if self.apps.is_empty() {
+            self.callback_deadlines.clear();
+        }
+        result
+    }
+
+    fn settle_closed_client(
+        &mut self,
+        client: Client<'id>,
+        reason: Error,
+        queued: Option<Queued<'id>>,
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Result<(), Error> {
         self.accept.client_closed();
         self.report.closed = self.report.closed.saturating_add(1);
         if let Ok(outputs) = self.core.client_outputs(client) {
             for (effect, state) in outputs {
+                self.callback_deadlines.remove(effect);
                 observe(Event::CallbackLost { effect, state });
             }
         }
@@ -416,7 +435,7 @@ impl<'id> Server<'id> {
         observe(Event::Closed {
             client,
             reason,
-            queued: app.queued.map(|effect| (effect, app.written, app.total)),
+            queued,
         });
         if let Err(e) = result {
             observe(Event::Cleanup(e));
@@ -424,267 +443,112 @@ impl<'id> Server<'id> {
         }
         Ok(())
     }
-    fn input(&mut self, i: usize, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Error> {
-        let app = self.apps[i].as_ref().ok_or(Fault::StaleGeneration)?;
-        let Some(bytes) = app.io.frame() else {
+
+    pub(crate) fn close_expired_callback(
+        &mut self,
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Result<bool, Error> {
+        let Some(client) = self.core.expired_client() else {
             return Ok(false);
         };
-        let client = app.client;
-        let header = gnunet_wire::official::Frame::decode(bytes)?.header();
-        if self.options.tolerant
-            && header.message_type() != gnunet_wire::official::message_type::DNS_CLIENT_INIT
-            && header.message_type() != gnunet_wire::official::message_type::DNS_CLIENT_RESPONSE
-        {
-            let app = self.apps[i].as_mut().ok_or(Fault::StaleGeneration)?;
-            if !app.io.release_frame() {
-                return Err(Fault::Conflict.into());
-            }
-            app.input_until = None;
-            return Ok(true);
-        }
-        let result = match core::wire::Request::decode(bytes) {
-            Ok(core::wire::Request::Init { flags }) => self.core.init(client, flags),
-            Ok(core::wire::Request::Reply { id, decision }) => {
-                self.core.reply(client, id, decision).map(|matched| {
-                    if !matched {
-                        self.report.client_responses_discarded =
-                            self.report.client_responses_discarded.saturating_add(1);
-                    }
-                })
-            }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
-            self.close_client(client, e.into(), observe)?;
-            return Ok(true);
-        }
-        let pending = self.core.pending_client(client)?;
-        let app = self.apps[i].as_mut().ok_or(Fault::StaleGeneration)?;
-        if !app.io.release_frame() {
-            return Err(Fault::Conflict.into());
-        }
-        app.input_until = None;
-        if !pending {
-            app.callback_until = None;
-        }
-        self.report.inputs = self.report.inputs.saturating_add(1);
-        observe(Event::Input(client));
+        self.close_client(client, Fault::Deadline.into(), observe)?;
         Ok(true)
     }
-    fn queue(&mut self, i: usize, observe: &mut impl FnMut(Event<'id>)) -> Result<bool, Error> {
-        let app = self.apps[i].as_ref().ok_or(Fault::StaleGeneration)?;
-        if app.queued.is_some() {
-            return Ok(false);
+
+    pub(crate) fn advance_phases(&mut self, cx: &mut Context<'_>) -> Result<(), Error> {
+        if self.core.advance_phases(PHASE_BUDGET)? {
+            cx.waker().wake_by_ref();
         }
-        let client = app.client;
-        let count = self.core.request_capacity();
-        for n in 0..count {
-            let index = (self.request_cursor + n) % count;
-            let Some(request) = self.core.request_at(index) else {
-                continue;
-            };
-            match self.core.next_work(request) {
-                Ok(Work::Close(Destination::Client(c))) if c == client => {
-                    self.close_client(client, Fault::Deadline.into(), observe)?;
-                    return Ok(true);
-                }
-                Ok(Work::Client { request, client: c }) if c == client => {
-                    // One original callback (including its actual application
-                    // decision) per MQ. This bounds retained replies and gives
-                    // callback_until one exact immutable original deadline.
-                    if self.core.pending_client(client)? {
-                        continue;
-                    }
-                    let (effect, len) =
-                        self.core
-                            .prepare_client(request, client, &mut self.scratch)?;
-                    let frame = match OwnedFrame::copy_from(&self.scratch[..len]) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            self.core.reject_prepared(effect)?;
-                            return Err(e.into());
-                        }
-                    };
-                    match self.apps[i]
-                        .as_mut()
-                        .ok_or(Fault::StaleGeneration)?
-                        .io
-                        .enqueue_owned(frame, effect, Class::Ordinary)
-                    {
-                        Ok(()) => {
-                            self.core.queued(effect)?;
-                            let app = self.apps[i].as_mut().ok_or(Fault::StaleGeneration)?;
-                            app.queued = Some(effect);
-                            app.written = 0;
-                            app.total = len;
-                            app.callback_until.get_or_insert(
-                                Instant::now()
-                                    .checked_add(self.limits.callback_lifetime)
-                                    .ok_or(Fault::Overflow)?,
-                            );
-                            self.request_cursor = (index + 1) % count;
-                            observe(Event::Queued(effect));
-                            return Ok(true);
-                        }
-                        Err(rejected) => {
-                            self.core.reject_prepared(effect)?;
-                            return if matches!(rejected.reason, Fault::Capacity | Fault::WouldBlock)
-                            {
-                                Ok(false)
-                            } else {
-                                Err(rejected.reason.into())
-                            };
-                        }
-                    }
-                }
-                Ok(Work::Retire(_)) => {}
-                Err(Fault::WouldBlock) => {}
-                Err(e) => return Err(e.into()),
-                _ => {}
+        Ok(())
+    }
+
+    /// Immediately close every physical MQ before settling any callback debt.
+    /// The gateway retires its packet and resolver owners independently.
+    pub fn close_all(&mut self, observe: &mut impl FnMut(Event<'id>)) -> Option<Error> {
+        self.stopped = true;
+        let mut apps = self.apps.take_all();
+        let mut queued = [None; core::MAX_CLIENTS];
+        for (app, saved) in apps.iter_mut().zip(&mut queued) {
+            *saved = app.retire();
+        }
+        let mut first = None;
+        for (app, queued) in apps.into_iter().zip(queued) {
+            if let Err(e) =
+                self.settle_closed_client(app.client, Fault::Closed.into(), queued, observe)
+                && first.is_none()
+            {
+                first = Some(e);
             }
         }
-        Ok(false)
+        self.callback_deadlines.clear();
+        first
     }
-    fn app(
+
+    fn poll_accept(
         &mut self,
         cx: &mut Context<'_>,
-        i: usize,
+        listeners: &[Listener<'_>],
         observe: &mut impl FnMut(Event<'id>),
     ) -> Poll<Result<Progress, Error>> {
-        for n in 0..3 {
-            let Some(app) = self.apps[i].as_ref() else {
-                return Poll::Pending;
-            };
-            let class = (app.turn + n) % 3;
-            let client = app.client;
-            let result = match class {
-                0 => {
-                    if self.apps[i].as_ref().is_none_or(|a| a.queued.is_none()) {
-                        Poll::Pending
-                    } else {
-                        match self.apps[i]
-                            .as_mut()
-                            .ok_or(Fault::StaleGeneration)?
-                            .io
-                            .poll_write(cx)
-                        {
-                            Poll::Pending => Poll::Pending,
-                            Poll::Ready(Err(e)) => {
-                                self.close_client(client, e.into(), observe)?;
-                                Poll::Ready(Ok(Progress::Activity))
-                            }
-                            Poll::Ready(Ok(p)) => {
-                                let effect = self.apps[i]
-                                    .as_ref()
-                                    .and_then(|a| a.queued)
-                                    .ok_or(Fault::Conflict)?;
-                                if p.origin != effect {
-                                    return Poll::Ready(Err(Fault::StaleGeneration.into()));
-                                }
-                                let app = self.apps[i].as_mut().ok_or(Fault::StaleGeneration)?;
-                                app.written = app
-                                    .written
-                                    .checked_add(p.bytes)
-                                    .filter(|n| *n <= app.total)
-                                    .ok_or(Fault::Conflict)?;
-                                if p.complete != (app.written == app.total) {
-                                    return Poll::Ready(Err(Fault::Conflict.into()));
-                                }
-                                if p.bytes > 0 {
-                                    self.core.exposed(effect)?;
-                                }
-                                if p.complete {
-                                    self.core.written(effect)?;
-                                    self.apps[i].as_mut().ok_or(Fault::StaleGeneration)?.queued =
-                                        None;
-                                    self.report.callbacks_written =
-                                        self.report.callbacks_written.saturating_add(1);
-                                }
-                                self.report.bytes_written =
-                                    self.report.bytes_written.saturating_add(p.bytes as u64);
-                                observe(Event::Written {
-                                    effect,
-                                    bytes: p.bytes,
-                                    complete: p.complete,
-                                });
-                                Poll::Ready(Ok(Progress::Activity))
-                            }
-                        }
-                    }
+        if !self.accept.ready() || self.apps.is_full() {
+            return Poll::Pending;
+        }
+        for n in 0..listeners.len() {
+            let index = (self.listener_cursor + n) % listeners.len();
+            match listeners[index].poll_canonical_connection(cx) {
+                Poll::Pending => continue,
+                Poll::Ready(Err(e)) => observe(Event::Socket(self.accept.failed(e))),
+                Poll::Ready(Ok(accepted)) => {
+                    self.admit(accepted, observe)?;
                 }
-                1 => {
-                    if self.queue(i, observe)? {
-                        Poll::Ready(Ok(Progress::Activity))
-                    } else {
-                        Poll::Pending
-                    }
-                }
-                _ => {
-                    if self.apps[i]
-                        .as_ref()
-                        .is_some_and(|a| a.io.frame().is_some())
-                    {
-                        if self.input(i, observe)? {
-                            Poll::Ready(Ok(Progress::Activity))
-                        } else {
-                            Poll::Pending
-                        }
-                    } else {
-                        match self.apps[i]
-                            .as_mut()
-                            .ok_or(Fault::StaleGeneration)?
-                            .io
-                            .poll_read(cx)
-                        {
-                            Poll::Pending => Poll::Pending,
-                            Poll::Ready(Ok(ReadStep::Eof)) => {
-                                self.close_client(client, Fault::Closed.into(), observe)?;
-                                Poll::Ready(Ok(Progress::Activity))
-                            }
-                            Poll::Ready(Err(e)) => {
-                                self.close_client(client, e.into(), observe)?;
-                                Poll::Ready(Ok(Progress::Activity))
-                            }
-                            Poll::Ready(Ok(ReadStep::Progress { .. })) => {
-                                let app = self.apps[i].as_mut().ok_or(Fault::StaleGeneration)?;
-                                app.input_until.get_or_insert(
-                                    Instant::now()
-                                        .checked_add(self.limits.input_lifetime)
-                                        .ok_or(Fault::Overflow)?,
-                                );
-                                Poll::Ready(Ok(Progress::Activity))
-                            }
-                        }
-                    }
-                }
-            };
-            if result.is_ready() {
-                if let Some(app) = self.apps[i].as_mut() {
-                    app.turn = (class + 1) % 3
-                }
-                return result;
             }
+            self.listener_cursor = (index + 1) % listeners.len();
+            return Poll::Ready(Ok(Progress::Activity));
         }
         Poll::Pending
     }
-    /// Immediate no-clock cleanup of every original actual local MQ. Does not stop
-    /// packet/resolver owners; Gateway closes those independently.
-    pub fn close_all(&mut self, observe: &mut impl FnMut(Event<'id>)) -> Option<Error> {
-        self.stopped = true;
-        for a in self.apps.iter_mut().flatten() {
-            a.io.retire()
+
+    fn poll_sockets(
+        &mut self,
+        cx: &mut Context<'_>,
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Poll<Result<Progress, Error>> {
+        if !self.apps.begin(cx.waker()) {
+            return Poll::Pending;
         }
-        let mut first = None;
-        for i in 0..self.apps.len() {
-            if let Some(client) = self.apps[i].as_ref().map(|a| a.client)
-                && let Err(e) = self.close_client(client, Fault::Closed.into(), observe)
-                && first.is_none()
-            {
-                first = Some(e)
+        while let Some(client) = self.apps.pop_ready() {
+            let progress = self.poll_client_io(client, observe);
+            if progress.is_ready() {
+                return progress;
             }
         }
-        first
+        if self.apps.is_pending() {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
     }
+
+    fn poll_callback(
+        &mut self,
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Poll<Result<Progress, Error>> {
+        // Core transitions can produce a callback while the socket has no I/O ready.
+        let Some(first) = self.core.ready_client(self.callback_cursor) else {
+            return Poll::Pending;
+        };
+        let mut client = first;
+        loop {
+            self.callback_cursor = client.slot_index() + 1;
+            if self.queue_callback(client, observe)? {
+                return Poll::Ready(Ok(Progress::Activity));
+            }
+            match self.core.ready_client(self.callback_cursor) {
+                Some(next) if next != first => client = next,
+                _ => return Poll::Pending,
+            }
+        }
+    }
+
     /// One fair bounded scheduling poll. Dropped waits retain original cursors.
     fn poll_inner(
         &mut self,
@@ -699,65 +563,53 @@ impl<'id> Server<'id> {
         if let Poll::Ready(progress) = self.poll_native_guard(cx, until, observe) {
             return Poll::Ready(progress);
         }
-        let now = match self.now(cx) {
-            Ok(n) => n,
-            Err(Error::Protocol(Fault::NotReady)) => return Poll::Pending,
-            Err(e) => {
-                let _cleanup = self.close_all(observe);
-                return Poll::Ready(Err(e));
+        let clock_ready = match self.now(cx) {
+            Ok(now) => {
+                self.core.expire(now);
+                true
             }
+            Err(Error::Protocol(Fault::NotReady)) => false,
+            Err(e) => return Poll::Ready(Err(e)),
         };
-        self.core.expire(now);
-        if until.is_some_and(|d| Instant::now() >= d) {
+        // The canonical sample can take long enough for an original MQ bound
+        // to elapse. Recheck before consuming another frame or yielding to the caller.
+        let now = Instant::now();
+        if self.close_due_clients(now, observe)? {
+            return Poll::Ready(Ok(Progress::Activity));
+        }
+        if until.is_some_and(|d| now >= d) {
             return Poll::Ready(Ok(Progress::WaitDeadline));
         }
-        for class in [self.turn, !self.turn] {
-            if class {
-                for n in 0..self.apps.len() {
-                    let i = (self.app_cursor + n) % self.apps.len();
-                    if self.apps[i].is_some() {
-                        let r = self.app(cx, i, observe);
-                        if r.is_ready() {
-                            self.app_cursor = (i + 1) % self.apps.len();
-                            self.turn = false;
-                            return r;
-                        }
-                    }
-                }
-            } else if self.accept.ready() && self.apps.iter().any(Option::is_none) {
-                for n in 0..listeners.len() {
-                    let i = (self.listener_cursor + n) % listeners.len();
-                    match listeners[i].poll_canonical_connection(cx) {
-                        Poll::Pending => {}
-                        Poll::Ready(Err(e)) => {
-                            observe(Event::Socket(self.accept.failed(e)));
-                            self.listener_cursor = (i + 1) % listeners.len();
-                            self.turn = true;
-                            return Poll::Ready(Ok(Progress::Activity));
-                        }
-                        Poll::Ready(Ok(a)) => {
-                            self.admit(a, observe)?;
-                            self.listener_cursor = (i + 1) % listeners.len();
-                            self.turn = true;
-                            return Poll::Ready(Ok(Progress::Activity));
-                        }
-                    }
-                }
-            }
+        if !clock_ready {
+            return Poll::Pending;
         }
-        let wake = Instant::now()
-            .checked_add(self.limits.maintenance)
-            .ok_or(Fault::Overflow)?;
-        let wake = self
-            .apps
-            .iter()
-            .flatten()
-            .flat_map(|a| a.input_until.into_iter().chain(a.callback_until))
-            .chain(until)
-            .fold(wake, Instant::min);
-        self.timer.as_mut().reset(wake);
-        if self.timer.as_mut().poll(cx).is_ready() {
-            cx.waker().wake_by_ref();
+        self.advance_phases(cx)?;
+        self.poll_io(cx, listeners, observe)
+    }
+
+    // Drive only MQ I/O after the caller has applied the clock and native bounds.
+    // The caller also owns fatal-error cleanup.
+    pub(crate) fn poll_io(
+        &mut self,
+        cx: &mut Context<'_>,
+        listeners: &[Listener<'_>],
+        observe: &mut impl FnMut(Event<'id>),
+    ) -> Poll<Result<Progress, Error>> {
+        if self.stopped {
+            return Poll::Ready(Ok(Progress::Stopped));
+        }
+        let mut turn = self.turn;
+        for _ in 0..3 {
+            let progress = match turn {
+                Turn::Accept => self.poll_accept(cx, listeners, observe),
+                Turn::Socket => self.poll_sockets(cx, observe),
+                Turn::Callback => self.poll_callback(observe),
+            };
+            turn = turn.next();
+            if progress.is_ready() {
+                self.turn = turn;
+                return progress;
+            }
         }
         Poll::Pending
     }
@@ -780,8 +632,8 @@ impl<'id> Server<'id> {
 }
 impl Drop for Server<'_> {
     fn drop(&mut self) {
-        for app in self.apps.iter_mut().flatten() {
-            app.io.retire();
+        for mut app in self.apps.take_all() {
+            let _queued = app.retire();
             let _lost = self.core.client_lost(app.client);
         }
     }

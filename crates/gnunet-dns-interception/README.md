@@ -20,17 +20,27 @@ visiting the most recently connected client first. Monitoring cannot replace
 bodies. A pre-resolution answer skips remaining providers; a rewritten query
 continues through the resolver.
 
-`prepare_client` encodes the official IPC callback. `prepare_source` returns a
+`next_callback` selects work for one original client directly. It prioritizes
+retirement of expired callback debt. A client can owe decisions for multiple
+requests, while at most one callback frame is in preparation or being written.
+`advance_phases` advances a bounded number of
+requests that have no remaining client in the current phase. Callers with a
+POST transformer advance those requests through `next_work_with_post`.
+
+`client_frame_len` and `prepare_client` let the host encode the official IPC
+callback into its final owned frame. `prepare_source` returns a
 `PreparedReply` borrowing the retained DNS response bytes and its immutable
 `Effect`. Native encoding can read `dns()` without an intermediate payload copy;
 the borrow ends before the engine admits, rejects or retires the effect.
 IP/UDP checksums, helper envelopes and native socket send limits belong to the
 [native host](../../adapters/dns-service-std/README.md).
 
-Unknown old request identifiers are ignored; a wrong client or current output is
-refused. Official INIT has no acknowledgement, and REPLY has no added credit or
-cancellation extension. DNSSTUB responses must match transaction ID, opcode and
-questions; these checks do not establish DNSSEC authentication.
+Decisions can arrive in any order. `reply` returns the exact written effect it
+settled. Unknown old request identifiers are ignored; a decision from the wrong
+client or before its callback is written is refused. Official INIT has no
+acknowledgement, and REPLY has no added credit or cancellation extension.
+DNSSTUB responses must match transaction ID, opcode and questions; these checks
+do not establish DNSSEC authentication.
 
 ## Ownership and errors
 
@@ -49,7 +59,9 @@ does not discharge an application callback or resolver debt.
 ## Resource bounds
 
 Client/request directories have explicit limits. Phase membership uses a bitmap
-for at most 64 clients and a serial high-water mark. `FixedEngine::with_storage`
+for at most 64 clients and a serial high-water mark. Callback queues, provider
+work and deadlines are indexed in the original request slots in both profiles.
+`FixedEngine::with_storage`
 reserves one equal-sized lane per request in the supplied arena. A resize never
 moves another request. The allocating engine instead shares a capacity budget
 between active requests. Smaller updates reuse the allocation; growth must fit

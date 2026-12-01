@@ -2,6 +2,7 @@
 use super::{
     graph_state,
     model::{Attempt, Counts, Event, Manifest, ModelError, NoEffect, Phase},
+    parked::RetainedManifestRecord,
     plan::{self, Artifact, Payload, Plan, Position, Put},
     registration,
 };
@@ -25,6 +26,71 @@ const PHASE: u16 = 8;
 const MAGIC: &[u8; 8] = b"GFSPU005";
 const GRAPH_RECORDED: u16 = 0x200;
 
+pub(super) struct CheckedManifest(Manifest);
+impl CheckedManifest {
+    pub(super) fn new(manifest: Manifest) -> Result<Self, ModelError> {
+        manifest.validate()?;
+        Ok(Self(manifest))
+    }
+
+    pub(super) const fn get(&self) -> &Manifest {
+        &self.0
+    }
+
+    pub(super) fn into_inner(self) -> Manifest {
+        self.0
+    }
+}
+
+pub(super) fn encode_manifest(manifest: &CheckedManifest) -> Result<(u16, Vec<u8>), ModelError> {
+    let manifest = manifest.get();
+    let mut w = Writer(Vec::new());
+    w.u16(VERSION)?;
+    w.raw(MAGIC)?;
+    put_limits(&mut w, manifest.limits)?;
+    put_blocks(&mut w, manifest.blocks)?;
+    graph_state::put_target(&mut w, manifest.graph)?;
+    w.nested(manifest.limits.max_plan_bytes, |w| {
+        put_plan(w, &manifest.plan, manifest.limits)
+    })?;
+    Ok((MANIFEST, w.0))
+}
+
+fn read_manifest(kind: u16, bytes: &[u8]) -> Result<Manifest, ModelError> {
+    if kind != MANIFEST {
+        return Err(ModelError::Format);
+    }
+    let mut r = event_body(bytes)?;
+    if r.raw(MAGIC.len())? != MAGIC {
+        return Err(ModelError::Format);
+    }
+    let limits = get_limits(&mut r)?;
+    let blocks = get_blocks(&mut r)?;
+    let graph = graph_state::get_target(&mut r)?;
+    let mut plan_reader = Reader(r.blob(limits.max_plan_bytes)?);
+    let plan = get_plan(&mut plan_reader, limits)?;
+    if !plan_reader.0.is_empty() || !r.0.is_empty() {
+        return Err(ModelError::Format);
+    }
+    Ok(Manifest {
+        plan,
+        blocks,
+        limits,
+        graph,
+    })
+}
+
+pub(super) fn decode_manifest(kind: u16, bytes: &[u8]) -> Result<CheckedManifest, ModelError> {
+    CheckedManifest::new(read_manifest(kind, bytes)?)
+}
+
+pub(super) fn reload_manifest(
+    record: RetainedManifestRecord<'_>,
+) -> Result<CheckedManifest, ModelError> {
+    let record = record.into_record();
+    read_manifest(record.kind, record.bytes).map(CheckedManifest)
+}
+
 /// Encode a fully checked private event with no runtime deadline/native tokens.
 pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
     if let Event::Index(event) = event {
@@ -34,17 +100,6 @@ pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
     w.u16(VERSION)?;
     let kind = match event {
         Event::Index(_) => return Err(ModelError::Format),
-        Event::Manifest(manifest) => {
-            manifest.validate()?;
-            w.raw(MAGIC)?;
-            put_limits(&mut w, manifest.limits)?;
-            put_blocks(&mut w, manifest.blocks)?;
-            graph_state::put_target(&mut w, manifest.graph)?;
-            w.nested(manifest.limits.max_plan_bytes, |w| {
-                put_plan(w, &manifest.plan, manifest.limits)
-            })?;
-            MANIFEST
-        }
         Event::GraphRecorded(fact) => {
             graph_state::put_recorded(&mut w, *fact)?;
             GRAPH_RECORDED
@@ -112,12 +167,7 @@ pub fn encode_event(event: &Event<'_>) -> Result<(u16, Vec<u8>), ModelError> {
     };
     Ok((kind, w.0))
 }
-/// Decode a complete bounded original event. Payload authenticity and native
-/// receipt correlation are not manufactured by this structural projection.
-pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
-    if registration::is_kind(kind) {
-        return registration::decode_event(kind, bytes).map(Event::Index);
-    }
+fn event_body(bytes: &[u8]) -> Result<Reader<'_>, ModelError> {
     if bytes.len() > MAX_EVENT_BYTES {
         return Err(ModelError::Limit);
     }
@@ -125,28 +175,18 @@ pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
     if r.u16()? != VERSION {
         return Err(ModelError::Version);
     }
+    Ok(r)
+}
+
+/// Decode a complete bounded original event. Payload authenticity and native
+/// receipt correlation are not manufactured by this structural projection.
+pub fn decode_event(kind: u16, bytes: &[u8]) -> Result<Event<'_>, ModelError> {
+    if registration::is_kind(kind) {
+        return registration::decode_event(kind, bytes).map(Event::Index);
+    }
+    let mut r = event_body(bytes)?;
     let event = match kind {
-        MANIFEST => {
-            if r.raw(MAGIC.len())? != MAGIC {
-                return Err(ModelError::Format);
-            }
-            let limits = get_limits(&mut r)?;
-            let blocks = get_blocks(&mut r)?;
-            let graph = graph_state::get_target(&mut r)?;
-            let mut plan_reader = Reader(r.blob(limits.max_plan_bytes)?);
-            let plan = get_plan(&mut plan_reader, limits)?;
-            if !plan_reader.0.is_empty() {
-                return Err(ModelError::Format);
-            }
-            let manifest = Manifest {
-                plan,
-                blocks,
-                limits,
-                graph,
-            };
-            manifest.validate()?;
-            Event::Manifest(Box::new(manifest))
-        }
+        MANIFEST => return Err(ModelError::Transition),
         GRAPH_RECORDED => Event::GraphRecorded(graph_state::get_recorded(&mut r)?),
         INTENT => Event::Intent {
             index: r.usize()?,

@@ -10,6 +10,7 @@ use gnunet_transport::{
     p2p::{Challenge, Flow, Validation},
 };
 use gnunet_types::Error;
+use gnunet_wire::official::FrameStorage;
 
 #[path = "support/monotime.rs"]
 mod monotime;
@@ -151,7 +152,7 @@ impl Harness {
     fn network(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.receive(false, &incoming(self.remote.identity(), bytes, self.now))
     }
-    fn drain(&mut self) -> Result<Vec<Vec<u8>>, Error> {
+    fn drain(&mut self) -> Result<Vec<FrameStorage>, Error> {
         let mut events = Vec::new();
         for _ in 0..8192 {
             let Some(output) = self.engine.output() else {
@@ -377,15 +378,18 @@ fn conflicting_fragment_cannot_poison_valid_coverage_and_nested_control_never_be
 -> Result<(), Error> {
     let mut h = Harness::new(256)?;
     let original = frame(64, 512);
-    h.network(&fragment_packet(&original, 0, 128, 9, 1))?;
+    h.network(&fragment_packet(&original, 187, 389, 9, 1))?;
     h.drain()?;
-    let mut conflict = fragment_packet(&original, 64, 160, 9, 2);
-    conflict[32] ^= 1;
+    let mut conflict = fragment_packet(&original, 51, 413, 9, 2);
+    conflict[32] ^= 1; // Must not fill the first gap.
+    conflict[32 + (388 - 51)] ^= 1;
     h.network(&conflict)?;
     let events = h.drain()?;
     assert!(!events.iter().any(|b| kind(b) == 365));
     assert_eq!(h.engine.snapshot().remote_dropped, 1);
-    h.network(&fragment_packet(&original, 128, 512, 9, 3))?;
+    h.network(&fragment_packet(&original, 0, 198, 9, 3))?;
+    assert!(!h.drain()?.iter().any(|b| kind(b) == 365));
+    h.network(&fragment_packet(&original, 373, 512, 9, 4))?;
     let events = h.drain()?;
     let received: Vec<_> = events
         .iter()
@@ -458,15 +462,30 @@ fn expired_incomplete_original_does_not_supply_coverage_to_a_later_tail() -> Res
     let mut h = Harness::new(256)?;
     let original = frame(64, 512);
     h.network(&fragment_packet(&original, 0, 256, 11, 1))?;
+    let first_expiry = h.now + 4 * 60 * 1_000_000;
     h.drain()?;
-    h.now += 4 * 60 * 1_000_000;
+    // The lower message key is the younger original.
+    h.now += 100_000;
+    h.network(&fragment_packet(&original, 0, 256, 2, 2))?;
+    h.drain()?;
+    h.now = first_expiry - 1;
     h.engine.tick(h.now, &mut h.random)?;
+    assert_eq!(h.engine.snapshot().reassemblies, 2);
+
+    h.now = first_expiry;
+    h.engine.tick(h.now, &mut h.random)?;
+    assert_eq!(h.engine.snapshot().reassemblies, 1);
+    assert_eq!(h.engine.snapshot().reassembly_bytes, 576);
     h.drain()?;
-    h.network(&fragment_packet(&original, 256, 512, 11, 2))?;
+
+    h.network(&fragment_packet(&original, 256, 512, 11, 3))?;
     assert!(!h.drain()?.iter().any(|b| kind(b) == 365));
-    h.network(&fragment_packet(&original, 0, 256, 11, 3))?;
+    h.network(&fragment_packet(&original, 256, 512, 2, 4))?;
+    assert_eq!(h.drain()?.iter().filter(|b| kind(b) == 365).count(), 1);
+    h.network(&fragment_packet(&original, 0, 256, 11, 5))?;
     let events = h.drain()?;
     assert_eq!(events.iter().filter(|b| kind(b) == 365).count(), 1);
+    assert_eq!(h.engine.snapshot().reassembly_bytes, 0);
     Ok(())
 }
 #[test]

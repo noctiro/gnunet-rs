@@ -43,7 +43,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
     ) -> Result<Option<(crypto::AeadKey, Hash)>, Error> {
         let row = self.rooms.get(r)?;
         let epoch = row.epochs.get(e)?;
-        if !epoch.complete {
+        if !epoch.is_complete() {
             return Ok(None);
         }
         let is_group = identifier_order(order, id).0;
@@ -58,14 +58,14 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
             let Some(node) = row.find_node(&epoch.hash) else {
                 return Ok(None);
             };
-            let node = row.nodes.get(node)?;
+            let node = row.history.get(node)?;
             if node.auth.is_none() {
                 return Ok(None);
             }
             let Some(previous) = row.find_node(&node.parents[0]) else {
                 return Ok(None);
             };
-            let previous = row.nodes.get(previous)?;
+            let previous = row.history.get(previous)?;
             if previous.auth.is_none() || previous.epoch != epoch.parents[0] {
                 return Ok(None);
             }
@@ -93,7 +93,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let group = old.groups.get(slot)?;
         // Selection is only a candidate. C ranks before testing authority; a
         // revoked selected parent cannot be replaced by a different old key.
-        if !old.complete
+        if !old.is_complete()
             || group.identifier_order != order
             || !group.valid
             || group.phase != KeyPhase::Present
@@ -126,7 +126,7 @@ impl<'id, const ROOMS: usize> Core<'id, ROOMS> {
         let target = {
             let row = self.rooms.get_mut(r)?;
             let cursor = &mut row.derivation;
-            if cursor.epoch == row.epochs.limit() {
+            if cursor.epoch >= row.epochs.backed_slots() {
                 None
             } else if let Some(epoch) = row.epochs.slot_at(cursor.epoch) {
                 let groups = &row.epochs.get(epoch)?.groups;

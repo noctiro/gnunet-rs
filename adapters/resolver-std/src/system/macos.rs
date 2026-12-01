@@ -30,7 +30,7 @@ enum Kind {
     Aaaa = 28,
 }
 
-pub(super) struct Request {
+pub(crate) struct Request {
     operation: Option<Arc<Operation>>,
     receiver: oneshot::Receiver<io::Result<Vec<Answer>>>,
 }

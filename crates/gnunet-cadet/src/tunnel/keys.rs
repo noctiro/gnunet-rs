@@ -1,10 +1,7 @@
 //! Exact pinned CADET 3-DH and symmetric key schedule; internal erased owners.
 use super::{Identity, Role};
-use gnunet_crypto::hkdf_gnunet;
-use gnunet_session_crypto::{
-    exchange::{EcdhePublic, EcdheSecret},
-    transcript::hmac512,
-};
+use gnunet_crypto::{HmacSha512, hkdf_gnunet};
+use gnunet_session_crypto::exchange::{EcdhePublic, EcdheSecret};
 use gnunet_types::Error;
 use zeroize::Zeroizing;
 
@@ -102,21 +99,25 @@ pub(super) fn initial_with_identity_hash(
     })
 }
 
-fn hmac_hash(key: &Secret, message: &[u8]) -> Result<Zeroizing<[u8; 64]>, Error> {
+fn prepare_hmac_hash(key: &Secret) -> Result<HmacSha512, Error> {
     let mut auth = Zeroizing::new([0; 64]);
     hkdf_gnunet(b"axolotl HMAC-HASH\0", key.as_ref(), &[], auth.as_mut())?;
-    Ok(Zeroizing::new(hmac512(auth.as_ref(), &[message])))
+    Ok(HmacSha512::new(auth.as_ref()))
 }
 
-fn derive(key: &Secret, message: &[u8]) -> Result<Secret, Error> {
-    let hash = hmac_hash(key, message)?;
+fn derive_chain_key(auth: &HmacSha512, message: &[u8]) -> Result<Secret, Error> {
+    let hash = auth.tag(&[message]);
     let mut output = Zeroizing::new([0; 32]);
     hkdf_gnunet(b"axolotl derive key\0", hash.as_ref(), &[], output.as_mut())?;
     Ok(output)
 }
 
 pub(super) fn chain(key: &Secret) -> Result<(Secret, Secret), Error> {
-    Ok((derive(key, b"0")?, derive(key, b"1")?))
+    let auth = prepare_hmac_hash(key)?;
+    Ok((
+        derive_chain_key(&auth, b"0")?,
+        derive_chain_key(&auth, b"1")?,
+    ))
 }
 
 pub(super) fn ratchet(
@@ -125,7 +126,7 @@ pub(super) fn ratchet(
     remote: EcdhePublic,
 ) -> Result<(Secret, Secret, Secret), Error> {
     let dh = local.exchange_hashed(remote)?.into_secret_bytes();
-    let hash = hmac_hash(root, dh.as_ref())?;
+    let hash = prepare_hmac_hash(root)?.tag(&[dh.as_ref()]);
     let mut output = Zeroizing::new([0; 96]);
     hkdf_gnunet(b"axolotl ratchet\0", hash.as_ref(), &[], output.as_mut())?;
     Ok((

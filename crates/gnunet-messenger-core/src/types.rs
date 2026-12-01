@@ -1,4 +1,4 @@
-use core::fmt;
+use core::{fmt, num::NonZeroU64};
 use gnunet_types::Error as Fault;
 /// Caller-owned live identity domain. This nonzero-sized, non-cloneable value
 /// must outlive its Core and every issued handle. Construction borrows it
@@ -59,15 +59,12 @@ impl<'id> Brand<'id> {
         }
     }
 
-    pub(crate) const fn contact_id(self, slot: Slot) -> Contact<'id> {
-        Contact {
-            core: self,
-            room: Slot {
-                index: usize::MAX,
-                generation: 0,
-            },
-            slot,
-        }
+    pub(crate) const fn contact(self, key: ContactKey) -> Contact<'id> {
+        Contact(self.contact_id(key))
+    }
+
+    pub(crate) const fn contact_id(self, key: ContactKey) -> ContactId<'id> {
+        ContactId { core: self, key }
     }
 }
 impl PartialEq for Brand<'_> {
@@ -161,6 +158,57 @@ impl HistorySlotCell {
     }
 }
 pub(crate) use HistorySlotCell as Slot;
+
+/// The identity assigned to one admitted contact lineage. The index is a
+/// lookup hint; the generation is issued once per service history.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ContactKey {
+    pub(crate) generation: NonZeroU64,
+    pub(crate) index: usize,
+}
+
+impl ContactKey {
+    pub(crate) const fn slot(self) -> Slot {
+        Slot {
+            index: self.index,
+            generation: self.generation.get(),
+        }
+    }
+
+    pub(crate) fn from_slot(slot: Slot) -> Result<Self, Error> {
+        Ok(Self {
+            index: slot.index,
+            generation: NonZeroU64::new(slot.generation).ok_or(Fault::Malformed)?,
+        })
+    }
+}
+
+/// An authenticated contact identity within a Core, even after its live row
+/// is retired. It carries no authority to act or to read live metadata.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ContactId<'id> {
+    pub(crate) core: Brand<'id>,
+    pub(crate) key: ContactKey,
+}
+
+impl fmt::Debug for ContactId<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContactId").finish_non_exhaustive()
+    }
+}
+
+impl ContactId<'_> {
+    /// Diagnostic coordinates of the original identity, independent of custody.
+    pub const fn observation(self) -> HandleObservation {
+        HandleObservation {
+            kind: HandleKind::Contact,
+            room_index: usize::MAX,
+            room_generation: 0,
+            index: self.key.index,
+            generation: self.key.generation.get(),
+        }
+    }
+}
 macro_rules! handle {
     ($name:ident, $doc:literal) => {
         #[doc = $doc]
@@ -206,13 +254,26 @@ handle!(
     "An original room member session; completion invalidates this handle."
 );
 handle!(
-    Contact,
-    "One actual contact generation; ordinary key rotation preserves its lineage."
-);
-handle!(
     Operation,
     "One original caller-port operation, bound to its room/source/job generation."
 );
+
+/// A reference to a working contact row. Ordinary key rotation preserves the
+/// identity; retiring the last working session invalidates metadata lookup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Contact<'id>(ContactId<'id>);
+
+impl<'id> Contact<'id> {
+    /// Copy the identity without requiring the contact to remain resident.
+    pub const fn identity(self) -> ContactId<'id> {
+        self.0
+    }
+
+    /// Original local coordinates, without a live capability.
+    pub const fn observation(self) -> HandleObservation {
+        self.0.observation()
+    }
+}
 /// Original room lifecycle, driven by actual native events, not queued effects.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoomPhase {
