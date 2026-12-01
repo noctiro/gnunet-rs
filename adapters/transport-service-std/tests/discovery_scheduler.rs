@@ -97,9 +97,14 @@ async fn serve(mut socket: UnixStream, first_expiry: Option<u64>) -> Result<(), 
                 assert_eq!(start.filter.key, Some(URL_KEY));
                 assert_eq!(start.filter.subsystem, Some(URL_SUBSYSTEM));
                 let peer = PeerId(start.filter.peer.ok_or("missing exact peer selector")?);
-                pending.insert(start.rid, peer);
-                send(
-                    &mut socket,
+                let response = if peer == REPLACEMENT {
+                    // SECOND still owns the cache slot; this query has no records.
+                    Response::IterateEnd {
+                        rid: start.rid,
+                        result: 1,
+                    }
+                } else {
+                    pending.insert(start.rid, peer);
                     Response::Record(Envelope {
                         rid: start.rid,
                         options: 0,
@@ -111,9 +116,9 @@ async fn serve(mut socket: UnixStream, first_expiry: Option<u64>) -> Result<(), 
                             key: Some(URL_KEY),
                             value: b"tcp-local\0",
                         },
-                    }),
-                )
-                .await?;
+                    })
+                };
+                send(&mut socket, response).await?;
             }
             Request::IterateNext { rid, limit } => {
                 assert_eq!(limit, 1);
@@ -145,7 +150,11 @@ async fn serve(mut socket: UnixStream, first_expiry: Option<u64>) -> Result<(), 
         };
         frame = next;
     }
-    assert!(first_stopped);
+    assert!(first_stopped, "the first query did not receive STOP");
+    assert!(
+        pending.is_empty(),
+        "query connection closed with pending work"
+    );
     Ok(())
 }
 
@@ -279,10 +288,7 @@ async fn exercise(release: Release) -> Result<(), Failure> {
     assert!(provider.candidate(SECOND, ADDRESS).is_some());
 
     assert!(!visit(&mut provider, REPLACEMENT)?.finished);
-    until(&mut provider, &mut evidence, |_, e| {
-        e.sync(REPLACEMENT).is_some()
-    })
-    .await?;
+    until(&mut provider, &mut evidence, |p, _| p.complete(REPLACEMENT)).await?;
     let (epoch, operation) = evidence
         .sync(REPLACEMENT)
         .ok_or("replacement SYNC missing")?;
