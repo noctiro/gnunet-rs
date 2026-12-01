@@ -211,14 +211,48 @@ impl Stage {
         _namespace: Namespace,
         attempted: &mut bool,
     ) -> Result<bool, Failure> {
-        *attempted = true;
-        publication_result(
-            parent.publish_directory(OsStr::new(&self.name), &self.directory, target),
-            attempted,
-        )
+        let from = OsStr::new(&self.name);
+        #[cfg(target_os = "android")]
+        {
+            use gnunet_native::filesystem::{PrivatePublication, RenameFailure};
+            let publication = PrivatePublication::new(parent)
+                .map_err(|error| os("publication-parent-policy", error))?;
+            match publication.publish_directory(from, &self.directory, target) {
+                Ok(()) => {
+                    *attempted = true;
+                    Ok(true)
+                }
+                Err(RenameFailure::Refused(error))
+                    if error.kind() == io::ErrorKind::AlreadyExists =>
+                {
+                    Ok(false)
+                }
+                Err(RenameFailure::Refused(error)) if error.kind() == io::ErrorKind::WouldBlock => {
+                    Err(failure(
+                        "parent-publication-lock",
+                        Error::Conflict,
+                        Some(error),
+                    ))
+                }
+                Err(RenameFailure::Refused(error)) => Err(os("publish-store-directory", error)),
+                Err(RenameFailure::Attempted(error)) => {
+                    *attempted = true;
+                    Err(os("publish-store-directory", error))
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            *attempted = true;
+            publication_result(
+                parent.publish_directory(from, &self.directory, target),
+                attempted,
+            )
+        }
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn publication_result(result: io::Result<()>, attempted: &mut bool) -> Result<bool, Failure> {
     match result {
         Ok(()) => Ok(true),

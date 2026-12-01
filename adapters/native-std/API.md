@@ -310,13 +310,24 @@ uncertainty and synchronize data/names separately.
 
 `publish_directory` installs a prepared original sibling at an absent name;
 `remove_directory` retires only an empty directory matching its held original.
-Linux, macOS, and FreeBSD with `renameat2` use kernel no-replacement rename.
+Linux and Android use `renameat2`; macOS and iOS use `renameatx_np`.
 Windows captures and renames the original directory handle without replacement.
 On FreeBSD, an independent original parent descriptor serializes publication and
 removal. Kernels without `renameat2` check for absence while holding that lock.
 Callers still exclude administrative namespace races. `AlreadyExists` means
 unpublished; other errors can follow publication.
 Neither operation performs recursive cleanup or a synchronization barrier.
+
+On Android, `PrivatePublication` is for cooperating publishers in an owner-only
+directory. First publication of a peer key or a prepared store uses no hard link
+or placeholder. An independent original parent descriptor serializes first
+publication; a competing lock holder yields `WouldBlock`. If the kernel or
+filesystem lacks no-replacement rename, the held
+lock covers the no-follow absence check and descriptor-relative rename. Other
+mutations of those names and changes to the parent remain caller-excluded. A
+refusal permits original-stage cleanup; after an attempt the caller preserves
+uncertainty. The read lease and naming barrier for files follow the ordinary
+publication contract; store callers synchronize the parent separately.
 
 `entries` owns an independent cursor over the original directory: Unix uses a
 separate open description; Windows uses original-handle enumeration with a

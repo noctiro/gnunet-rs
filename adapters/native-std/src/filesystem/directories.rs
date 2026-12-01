@@ -54,8 +54,8 @@ impl Directory {
     /// serializes administrative namespace changes. FreeBSD additionally locks
     /// an independent original parent descriptor from the source identity
     /// check through the published identity check. Cooperating publishers
-    /// and removers use the same lock. Linux, macOS and FreeBSD with
-    /// `renameat2` request kernel no-replacement. Windows renames a captured
+    /// and removers use the same lock. Linux, Android, macOS, iOS and FreeBSD
+    /// with `renameat2` request kernel no-replacement. Windows renames a captured
     /// handle and requires all handles to descendants to be closed.
     /// No file or directory synchronization is performed here.
     ///
@@ -123,38 +123,13 @@ impl Directory {
 #[cfg(unix)]
 mod unix {
     use super::*;
-    #[cfg(target_os = "freebsd")]
-    use std::fs::File;
 
-    #[cfg(target_os = "linux")]
-    #[expect(
-        unsafe_code,
-        reason = "renameat2 receives two live original-parent fds and validated bounded NUL-terminated leaf names; no ownership is transferred"
-    )]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
     pub(super) fn publish(parent: &Directory, from: &OsStr, to: &OsStr) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
-        let from = component(from)?;
-        let to = component(to)?;
-        // SAFETY: stable CString storage and original parent live throughout the
-        // synchronous system call; RENAME_NOREPLACE has no overwriting fallback.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                parent.as_file().as_raw_fd(),
-                from.as_ptr(),
-                parent.as_file().as_raw_fd(),
-                to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        super::super::linux_rename::exclusive(parent, from, to)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub(super) fn publish(parent: &Directory, from: &OsStr, to: &OsStr) -> io::Result<()> {
         use std::os::fd::AsFd;
         crate::directory::publish_noreplace(
@@ -165,21 +140,10 @@ mod unix {
     }
 
     #[cfg(target_os = "freebsd")]
-    pub(super) fn lock_namespace(parent: &Directory) -> io::Result<File> {
-        use nix::{
-            fcntl::{OFlag, openat},
-            sys::stat::Mode,
-        };
-        // A duplicate shares flock ownership. Open "." through the original
-        // parent instead, so concurrent callers using one Directory serialize.
-        let lease = File::from(openat(
-            parent.as_file(),
-            ".",
-            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?);
-        lease.lock()?;
-        Ok(lease)
+    pub(super) fn lock_namespace(parent: &Directory) -> io::Result<std::fs::File> {
+        let lock = parent.open_namespace_lock()?;
+        lock.lock()?;
+        Ok(lock)
     }
 
     #[cfg(target_os = "freebsd")]
@@ -196,7 +160,13 @@ mod unix {
         Ok(())
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd"
+    )))]
     pub(super) fn publish(_: &Directory, _: &OsStr, _: &OsStr) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -204,21 +174,11 @@ mod unix {
         ))
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     fn component(name: &OsStr) -> io::Result<std::ffi::CString> {
         use std::os::unix::ffi::OsStrExt;
-        let bytes = name.as_bytes();
-        if bytes.is_empty()
-            || bytes.len() > 255
-            || bytes.contains(&b'/')
-            || matches!(bytes, b"." | b"..")
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "ordinary sibling component required",
-            ));
-        }
-        std::ffi::CString::new(bytes)
+        super::super::unix::leaf(name)?;
+        std::ffi::CString::new(name.as_bytes())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
     }
 }

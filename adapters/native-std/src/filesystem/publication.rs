@@ -25,7 +25,7 @@ pub struct Failure {
     pub stage: &'static str,
     /// Original refusal or native error.
     pub cause: io::Error,
-    /// A link or rename was attempted; absence of a receipt does not prove no publication.
+    /// The destination may have changed. A definitive no-replacement collision is false.
     pub may_have_published: bool,
     /// Independent close error from the original writer, when another error won.
     pub writer_close: Option<io::Error>,
@@ -346,6 +346,48 @@ pub fn publish(
     destination: Destination,
     before_publish: impl FnOnce() -> io::Result<()>,
 ) -> Result<Published, Failure> {
+    publish_with(directory, target, contents, before_publish, |staged| {
+        staged.publish_to(target, destination)
+    })
+}
+
+#[cfg(target_os = "android")]
+impl filesystem::PrivatePublication<'_> {
+    /// Publish synchronized bytes without hard links. Readers see either no
+    /// destination or the complete file. The original writer fence stays with
+    /// the caller and is checked before entering native publication.
+    pub fn publish_file(
+        &self,
+        target: &OsStr,
+        contents: &[u8],
+        before_publish: impl FnOnce() -> io::Result<()>,
+    ) -> Result<Published, Failure> {
+        use filesystem::RenameFailure;
+        publish_with(
+            self.directory(),
+            target,
+            contents,
+            before_publish,
+            |staged| {
+                self.rename(staged.name, target, || staged.verify())
+                    .map_err(|failure| match failure {
+                        RenameFailure::Refused(cause) => staged.failed("publish-create", cause),
+                        RenameFailure::Attempted(cause) => {
+                            staged.attempt_failed("publish-create", cause)
+                        }
+                    })
+            },
+        )
+    }
+}
+
+fn publish_with(
+    directory: &Directory,
+    target: &OsStr,
+    contents: &[u8],
+    before_publish: impl FnOnce() -> io::Result<()>,
+    publish: impl FnOnce(&Sealed<'_>) -> Result<(), Failure>,
+) -> Result<Published, Failure> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     directory
         .validate_namespace()
@@ -399,51 +441,8 @@ pub fn publish(
         error
     })?;
     before_publish().map_err(|cause| staged.failed("before-publication", cause))?;
-    staged
-        .verify()
-        .map_err(|cause| staged.failed("before-publication-fence", cause))?;
+    publish(&staged)?;
     let lease = &staged.file;
-    let rename_failure = |stage, cause| Failure {
-        may_have_published: true,
-        ..staged.failed(stage, cause)
-    };
-    match destination {
-        Destination::Replace => directory
-            .replace_file(&name, lease, target)
-            .map_err(|cause| rename_failure("rename", cause))?,
-        Destination::Create => {
-            #[cfg(windows)]
-            directory
-                .rename_new_file(&name, lease, target)
-                .map_err(|cause| rename_failure("publish-create", cause))?;
-            #[cfg(unix)]
-            {
-                #[cfg(target_os = "freebsd")]
-                let renamed = filesystem::freebsd::rename_noreplace(directory, &name, target)
-                    .map_err(|cause| rename_failure("publish-create", cause))?;
-                #[cfg(not(target_os = "freebsd"))]
-                let renamed = false;
-                if !renamed {
-                    directory
-                        .link_file_from(directory, &name, lease, target)
-                        .map_err(|cause| rename_failure("publish-create", cause))?;
-                    if let Err(error) = directory.remove_file(&name, lease) {
-                        // The actual unlink was attempted once. Its result is independent
-                        // of the already published destination.
-                        return Err(Failure {
-                            stage: "temporary-retirement",
-                            cause: io::Error::other(
-                                "published file retains an unresolved temporary link",
-                            ),
-                            may_have_published: true,
-                            writer_close: None,
-                            cleanup: Cleanup::Failed(error),
-                        });
-                    }
-                }
-            }
-        }
-    }
     let directory_sync = synchronize_published(directory, target, lease)?;
     if !directory
         .same_file(target, lease)
@@ -458,6 +457,73 @@ pub fn publish(
         file: staged.file,
         directory_sync,
     })
+}
+
+impl Sealed<'_> {
+    fn attempt_failed(&self, stage: &'static str, cause: io::Error) -> Failure {
+        Failure {
+            may_have_published: true,
+            ..self.failed(stage, cause)
+        }
+    }
+
+    fn create_failed(&self, cause: io::Error) -> Failure {
+        if cause.kind() == io::ErrorKind::AlreadyExists {
+            self.failed("publish-create", cause)
+        } else {
+            self.attempt_failed("publish-create", cause)
+        }
+    }
+
+    fn publish_to(&self, target: &OsStr, destination: Destination) -> Result<(), Failure> {
+        self.verify()
+            .map_err(|cause| self.failed("before-publication-fence", cause))?;
+        match destination {
+            Destination::Replace => self
+                .directory
+                .replace_file(self.name, &self.file, target)
+                .map_err(|cause| self.attempt_failed("rename", cause)),
+            Destination::Create => self.publish_new(target),
+        }
+    }
+
+    #[cfg(windows)]
+    fn publish_new(&self, target: &OsStr) -> Result<(), Failure> {
+        self.directory
+            .rename_new_file(self.name, &self.file, target)
+            .map_err(|cause| self.create_failed(cause))
+    }
+
+    #[cfg(target_os = "android")]
+    fn publish_new(&self, target: &OsStr) -> Result<(), Failure> {
+        filesystem::linux_rename::exclusive(self.directory, self.name, target)
+            .map_err(|cause| self.create_failed(cause))
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn publish_new(&self, target: &OsStr) -> Result<(), Failure> {
+        let directory = self.directory;
+        #[cfg(target_os = "freebsd")]
+        if filesystem::freebsd::rename_noreplace(directory, self.name, target)
+            .map_err(|cause| self.create_failed(cause))?
+        {
+            return Ok(());
+        }
+        directory
+            .link_file_from(directory, self.name, &self.file, target)
+            .map_err(|cause| self.create_failed(cause))?;
+        // The actual unlink is attempted once; its result is independent of
+        // the already published destination.
+        directory
+            .remove_file(self.name, &self.file)
+            .map_err(|error| Failure {
+                stage: "temporary-retirement",
+                cause: io::Error::other("published file retains an unresolved temporary link"),
+                may_have_published: true,
+                writer_close: None,
+                cleanup: Cleanup::Failed(error),
+            })
+    }
 }
 
 #[cfg(test)]

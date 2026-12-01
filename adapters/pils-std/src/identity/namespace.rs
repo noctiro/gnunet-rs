@@ -83,14 +83,21 @@ impl Namespace<WriterNamespace> {
         self.authority.directory().sync()
     }
     pub(super) fn publish(&self, seed: &[u8; 32]) -> io::Result<(File, DirectorySync)> {
+        let directory = self.authority.directory();
+        let fence = || self.authority.verify();
+        #[cfg(target_os = "android")]
+        let published = gnunet_native::filesystem::PrivatePublication::new(directory)?
+            .publish_file(&self.key, seed, fence);
+        #[cfg(not(target_os = "android"))]
         let published = publication::publish(
-            self.authority.directory(),
+            directory,
             &self.key,
             seed,
             publication::Destination::Create,
-            || self.authority.verify(),
-        )
-        .map_err(|failure| io::Error::new(failure.cause.kind(), failure))?;
+            fence,
+        );
+        let published =
+            published.map_err(|failure| io::Error::new(failure.cause.kind(), failure))?;
         Ok(published.into_parts())
     }
 }

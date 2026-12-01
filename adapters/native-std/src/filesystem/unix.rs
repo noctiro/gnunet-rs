@@ -102,6 +102,12 @@ impl Directory {
     pub fn as_file(&self) -> &File {
         &self.0
     }
+    #[cfg(any(target_os = "android", target_os = "freebsd", test))]
+    pub(super) fn open_namespace_lock(&self) -> io::Result<File> {
+        // A cloned descriptor shares lock ownership. Open the same directory
+        // again, so competing operations serialize even on one Directory.
+        Ok(File::from(openat(&self.0, ".", FLAGS, Mode::empty())?))
+    }
     /// Transfer the original directory handle without a pathname lookup.
     pub fn into_file(self) -> File {
         self.0

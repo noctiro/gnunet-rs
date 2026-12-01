@@ -184,7 +184,7 @@ pub mod nat_helper;
 pub mod nat_helper;
 
 /// No-replacement publication of an already prepared private directory.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod directory;
 
 #[cfg(any(unix, windows))]

@@ -108,7 +108,7 @@ fn key_publication_collision_preserves_the_original_and_native_failure() -> Resu
         .ok_or("original native publication failure was discarded")?;
     assert_eq!(failure.stage, "publish-create");
     assert_eq!(failure.cause.kind(), io::ErrorKind::AlreadyExists);
-    assert!(failure.may_have_published);
+    assert!(!failure.may_have_published);
     assert!(failure.writer_close.is_none());
     assert!(matches!(failure.cleanup, publication::Cleanup::Retired));
     let snapshot = PrivateFileSnapshot::new(before, &seed);

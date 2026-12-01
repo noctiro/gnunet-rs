@@ -3,6 +3,10 @@ mod bound;
 mod close;
 #[cfg(target_os = "freebsd")]
 mod freebsd;
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod private_publication;
+#[cfg(target_os = "android")]
+pub use private_publication::{PrivatePublication, RenameFailure};
 mod identity;
 pub use close::close;
 mod info;
@@ -40,6 +44,8 @@ mod entries;
 pub use entries::Entries;
 mod directories;
 pub use directories::CreateDirectoryError;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+mod linux_rename;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

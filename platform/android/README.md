@@ -62,8 +62,10 @@ withContext(Dispatchers.IO) { node.close() }
 
 `start(Context, configFile)` takes an optional GNUnet configuration file and
 creates private state and IPC directories under `noBackupFilesDir`, so Android
-backups omit the peer key. It owns one default
-network callback until `requestStop()` or `close()`. A handoff or loss clears
+backups omit the peer key. First startup publishes the complete peer key and
+store directories with the [private publication contract](../../adapters/native-std/API.md#anchored-filesystem-operations),
+including on kernels without exclusive rename. It owns one default network
+callback until `requestStop()` or `close()`. A handoff or loss clears
 the old upstreams before the new network's `LinkProperties` supplies its DNS
 addresses. Callback data is matched to its original `Network`; late callbacks
 and reads cannot restore a retired network's DNS. API 24–25 use one background
