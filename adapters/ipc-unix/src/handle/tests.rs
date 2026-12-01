@@ -27,7 +27,7 @@ fn max_wire_selector_fits_on_a_small_host_stack() -> Result<(), IpcError> {
                 name: &name,
             })?;
             let envelope = &owner.scheduler.envelopes[owner.scheduler.head];
-            let size = envelope.frame.ok_or(Error::NotReady)?.len;
+            let size = envelope.sending.as_ref().ok_or(Error::NotReady)?.frame.len;
             let frame = Frame::decode(&envelope.bytes[..size])?;
             if size != MAX
                 || frame.header().message_type() != message_type::STATISTICS_GET

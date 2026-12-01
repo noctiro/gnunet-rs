@@ -1,8 +1,5 @@
 use super::{Control, SharedFacts};
-use crate::{
-    Failure,
-    text::{Expiration, bytes},
-};
+use crate::{Failure, text::Expiration};
 use gnunet_gnsrecord::{RecordData, RecordFlags, RecordType};
 use gnunet_namestore_client_host as ns;
 use std::task::{Context, Poll, Waker};

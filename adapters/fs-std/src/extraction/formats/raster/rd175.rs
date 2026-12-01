@@ -87,15 +87,19 @@ mod tests {
     }
 
     #[test]
-    fn extracts_metadata_with_one_sparse_read() -> Result<(), &'static str> {
+    fn extracts_metadata_with_one_sparse_read() -> Result<(), String> {
         let mut buffer = [0; BUDGET];
         let mut reads = Vec::new();
         let probe = Image::new().probe(&mut buffer, &mut reads)?;
         let Detection::Structured(format @ Format::HeaderlessRaster(_)) = probe.detection else {
-            return Err("unrecognized interleaved raster");
+            return Err("unrecognized interleaved raster".into());
         };
-        assert_eq!(reads, [(0, 8), (FOOTER_OFFSET, 3840)]);
-        assert_eq!(probe.scratch.len(), BUDGET - 8 - 3840);
+        if reads != [(0, 8), (FOOTER_OFFSET, 3840)] || probe.scratch.len() != BUDGET - 8 - 3840 {
+            return Err(format!(
+                "unexpected Minolta reads: {reads:?}, {} scratch bytes left",
+                probe.scratch.len()
+            ));
+        }
 
         let input = Input::new(probe.prefix, EXTENT, probe.scratch, |_, _| {
             Err("unexpected metadata read")
@@ -105,34 +109,41 @@ mod tests {
             fields.push((kind, bytes.to_vec()));
             Ok(())
         })?;
-        assert_eq!(
-            fields,
-            [
+        if fields
+            != [
                 (1, b"image/x-dcraw".to_vec()),
                 (112, b"1534x986".to_vec()),
                 (95, b"Minolta".to_vec()),
                 (96, b"RD-175".to_vec()),
-            ],
-        );
+            ]
+        {
+            return Err(format!("unexpected Minolta metadata: {fields:?}"));
+        }
         Ok(())
     }
 
     #[test]
-    fn rejects_other_file_extents_without_reading_the_footer() -> Result<(), &'static str> {
+    fn rejects_other_file_extents_without_reading_the_footer() -> Result<(), String> {
         let mut image = Image::new();
         let mut buffer = [0; BUDGET];
         for extent in [EXTENT - 1, EXTENT + 1] {
             image.extent = extent;
             let mut reads = Vec::new();
             let probe = image.probe(&mut buffer, &mut reads)?;
-            assert!(matches!(probe.detection, Detection::Unknown));
-            assert_eq!(reads, [(0, 8), (8, BUDGET - 8)]);
+            if !matches!(probe.detection, Detection::Unknown) {
+                return Err(format!("unexpected Minolta detection at extent {extent}"));
+            }
+            if reads != [(0, 8), (8, BUDGET - 8)] {
+                return Err(format!(
+                    "unexpected reads at Minolta extent {extent}: {reads:?}"
+                ));
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn rejects_wrong_footer_and_charges_the_read_before_fallback() -> Result<(), &'static str> {
+    fn rejects_wrong_footer_and_charges_the_read_before_fallback() -> Result<(), String> {
         let mut buffer = [0; BUDGET];
         for blank in [false, true] {
             let mut image = Image::new();
@@ -143,26 +154,43 @@ mod tests {
             }
             let mut reads = Vec::new();
             let probe = image.probe(&mut buffer, &mut reads)?;
-            assert!(matches!(probe.detection, Detection::Unknown));
-            assert_eq!(reads, [(0, 8), (FOOTER_OFFSET, 3840), (8, 248)]);
-            assert_eq!(probe.prefix.len(), 256);
-            assert!(probe.scratch.is_empty());
+            if !matches!(probe.detection, Detection::Unknown) {
+                return Err(format!(
+                    "unexpected Minolta detection with blank footer: {blank}"
+                ));
+            }
+            if reads != [(0, 8), (FOOTER_OFFSET, 3840), (8, 248)]
+                || probe.prefix.len() != 256
+                || !probe.scratch.is_empty()
+            {
+                return Err(format!(
+                    "unexpected fallback with blank footer {blank}: {reads:?}, {} prefix bytes and {} scratch bytes left",
+                    probe.prefix.len(),
+                    probe.scratch.len()
+                ));
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn does_not_start_a_footer_read_that_exceeds_the_budget() -> Result<(), &'static str> {
+    fn does_not_start_a_footer_read_that_exceeds_the_budget() -> Result<(), String> {
         let mut buffer = [0; 3847];
         let mut reads = Vec::new();
         let probe = Image::new().probe(&mut buffer, &mut reads)?;
-        assert!(matches!(probe.detection, Detection::Unknown));
-        assert_eq!(reads, [(0, 8), (8, 3839)]);
+        if !matches!(probe.detection, Detection::Unknown) {
+            return Err("unexpected Minolta detection with insufficient budget".into());
+        }
+        if reads != [(0, 8), (8, 3839)] {
+            return Err(format!(
+                "unexpected Minolta reads with insufficient budget: {reads:?}"
+            ));
+        }
         Ok(())
     }
 
     #[test]
-    fn known_signatures_take_priority_over_a_matching_footer() -> Result<(), &'static str> {
+    fn known_signatures_take_priority_over_a_matching_footer() -> Result<(), String> {
         let mut image = Image::new();
         let mut buffer = [0; BUDGET];
         let examples: &[(&[u8], &[u8], u64)] = &[
@@ -181,15 +209,21 @@ mod tests {
             let mime = match probe.detection {
                 Detection::Structured(format) => format.mime(),
                 Detection::Binary(mime) => mime,
-                Detection::Unknown => return Err("missed known signature"),
+                Detection::Unknown => return Err(format!("missed known signature {header:?}")),
             };
-            assert_eq!(mime, expected_mime);
-            assert_eq!(probe.prefix.len() as u64, prefix_bytes);
-            assert!(
-                reads
+            if mime != expected_mime {
+                return Err(format!("unexpected MIME {mime:?} for signature {header:?}"));
+            }
+            if probe.prefix.len() as u64 != prefix_bytes
+                || reads
                     .iter()
-                    .all(|&(at, len)| at + len as u64 <= prefix_bytes)
-            );
+                    .any(|&(at, len)| at + len as u64 > prefix_bytes)
+            {
+                return Err(format!(
+                    "unexpected reads for signature {header:?}: {reads:?}, {} prefix bytes",
+                    probe.prefix.len()
+                ));
+            }
         }
         Ok(())
     }

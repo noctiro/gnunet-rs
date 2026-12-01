@@ -59,7 +59,10 @@ pub(crate) fn message<'id>(
     }
     let mut out = writer.frame()?;
     if let Some(sender) = message.sender() {
-        if let Some(name) = api.state().contact_name(sender)? {
+        let state = api.state();
+        if let Some(contact) = state.resolve_contact(sender)?
+            && let Some(name) = state.contact_name(contact)?
+        {
             out.write_all(name)?;
         } else {
             out.write_all(b"anonymous")?;

@@ -224,34 +224,35 @@ fn encrypted_balance_omits_gains_without_unambiguous_local_keys() {
 }
 
 #[test]
-fn different_presets_at_the_same_distance_do_not_select_arbitrarily() {
-    let reference = || {
-        let ratio = Rational::new(1 << 9, 1 << 9).unwrap();
-        PresetReference::from_ratios([ratio; 2]).unwrap()
-    };
+fn different_presets_at_the_same_distance_do_not_select_arbitrarily() -> Result<(), &'static str> {
+    let ratio = Rational::new(1 << 9, 1 << 9).ok_or("invalid fixture ratio")?;
+    let reference = || PresetReference::from_ratios([ratio; 2]).ok_or("invalid fixture reference");
     let first = [2047, 2048, 2048, 2048];
     let second = [2049, 2048, 2048, 2048];
     let exact = [2048; 4];
     let encode = |presets: [[u16; 4]; 3]| -> [u8; PRESET_BYTES] {
-        presets
+        let mut bytes = [0; PRESET_BYTES];
+        for (word, encoded) in presets
             .into_iter()
             .flatten()
-            .map(u16::to_le_bytes)
-            .collect::<Vec<_>>()
-            .into_flattened()
-            .try_into()
-            .unwrap()
+            .zip(bytes.as_chunks_mut::<2>().0)
+        {
+            *encoded = word.to_le_bytes();
+        }
+        bytes
     };
     let tied = encode([first, second, [0; 4]]);
-    assert!(reference().select(&tied, ByteOrder::Little).is_none());
+    if reference()?.select(&tied, ByteOrder::Little).is_some() {
+        return Err("equal-distance presets should be ambiguous");
+    }
     let unique = encode([first, second, exact]);
-    assert_eq!(
-        reference()
-            .select(&unique, ByteOrder::Little)
-            .unwrap()
-            .to_string(),
-        "As-shot RGB gains 2048:2048:2048"
-    );
+    let gains = reference()?
+        .select(&unique, ByteOrder::Little)
+        .ok_or("missing uniquely nearest preset")?;
+    if gains.to_string() != "As-shot RGB gains 2048:2048:2048" {
+        return Err("wrong uniquely nearest preset gains");
+    }
+    Ok(())
 }
 
 fn project(tag: u16, order: ByteOrder, payload: &[u8], declared: usize) -> Vec<String> {

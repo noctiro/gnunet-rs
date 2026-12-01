@@ -114,7 +114,7 @@ mod tests {
     }
 
     #[test]
-    fn identifies_both_extents_from_six_row_ends() -> Result<(), &'static str> {
+    fn identifies_both_extents_from_six_row_ends() -> Result<(), String> {
         for (extent, rows_per_block) in [(COMPLETE_BYTES, 64), (PADDED_BYTES, 96)] {
             let mut buffer = [0; BUDGET];
             let mut reads = Vec::new();
@@ -124,21 +124,23 @@ mod tests {
             })?;
             let Detection::Structured(format @ Format::HeaderlessRaster(_)) = probe.detection
             else {
-                return Err("unrecognized Kodak raster");
+                return Err(format!("unrecognized Kodak raster at extent {extent}"));
             };
-            assert_eq!(
-                reads,
-                [
-                    (0, 8),
-                    (2400, 64),
-                    (4864, 64),
-                    (7 * rows_per_block * 2464 + 2400, 64),
-                    (7 * rows_per_block * 2464 + 4864, 64),
-                    (14 * rows_per_block * 2464 + 2400, 64),
-                    (14 * rows_per_block * 2464 + 4864, 64),
-                ]
-            );
-            assert_eq!(probe.scratch.len(), BUDGET - 8 - 384);
+            let expected_reads = [
+                (0, 8),
+                (2400, 64),
+                (4864, 64),
+                (7 * rows_per_block * 2464 + 2400, 64),
+                (7 * rows_per_block * 2464 + 4864, 64),
+                (14 * rows_per_block * 2464 + 2400, 64),
+                (14 * rows_per_block * 2464 + 4864, 64),
+            ];
+            if reads != expected_reads || probe.scratch.len() != BUDGET - 8 - 384 {
+                return Err(format!(
+                    "unexpected Kodak reads at extent {extent}: {reads:?}, {} scratch bytes left",
+                    probe.scratch.len()
+                ));
+            }
             let input = Input::new(probe.prefix, extent, probe.scratch, |_, _| {
                 Err("Kodak metadata unexpectedly attempted another read")
             });
@@ -147,22 +149,22 @@ mod tests {
                 fields.push((kind, bytes.to_vec()));
                 Ok(())
             })?;
-            assert_eq!(
-                fields,
-                [
+            if fields
+                != [
                     (1, b"image/x-dcraw".to_vec()),
                     (112, b"1216x912".to_vec()),
                     (95, b"Kodak".to_vec()),
                     (96, b"C330".to_vec()),
                 ]
-            );
+            {
+                return Err(format!("unexpected Kodak metadata: {fields:?}"));
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn declines_other_extents_and_reads_nothing_when_the_probe_cannot_fit()
-    -> Result<(), &'static str> {
+    fn declines_other_extents_and_reads_nothing_when_the_probe_cannot_fit() -> Result<(), String> {
         let mut buffer = [0; BUDGET];
         for (extent, limit) in [(COMPLETE_BYTES - 1, BUDGET), (PADDED_BYTES, 8 + 383)] {
             let mut reads = Vec::new();
@@ -170,17 +172,22 @@ mod tests {
                 reads.push((offset, output.len()));
                 read_row_tail(offset, output, 64, |_, _| {})
             })?;
-            assert!(matches!(probe.detection, Detection::Unknown));
-            assert_eq!(reads.len(), 2);
-            assert_eq!(reads[0], (0, 8));
-            assert_eq!(reads[1].0, 8);
-            assert!(reads[1].1 <= limit - 8);
+            if !matches!(probe.detection, Detection::Unknown) {
+                return Err(format!(
+                    "unexpected detection at Kodak extent {extent}, budget {limit}"
+                ));
+            }
+            if !matches!(reads.as_slice(), [(0, 8), (8, requested)] if *requested <= limit - 8) {
+                return Err(format!(
+                    "unexpected fallback reads with budget {limit}: {reads:?}"
+                ));
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn declines_uniform_rows_and_trailers_that_stop_repeating() -> Result<(), &'static str> {
+    fn declines_uniform_rows_and_trailers_that_stop_repeating() -> Result<(), String> {
         let mut buffer = [0; BUDGET];
         for case in 0..3 {
             let probe = Probe::read(&mut buffer, COMPLETE_BYTES, |offset, output| {
@@ -191,7 +198,9 @@ mod tests {
                     _ => {}
                 })
             })?;
-            assert!(matches!(probe.detection, Detection::Unknown), "case {case}");
+            if !matches!(probe.detection, Detection::Unknown) {
+                return Err(format!("unexpected Kodak detection in case {case}"));
+            }
         }
         Ok(())
     }
