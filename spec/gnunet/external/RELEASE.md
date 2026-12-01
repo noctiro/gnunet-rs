@@ -218,8 +218,10 @@ DNS provider.
   profile. For image deployments, verify init integration under the product's
   SELinux policy.
 - Build the [iOS app and network extensions](../../../tools/ci/ios-sdk-consumer/README.md)
-  from the distributed Swift package archive. Provision them with their own
-  bundle identities. Verify Packet Tunnel outbound detours and DNS behavior
+  from the distributed Swift package archive. Run the app lifecycle probe and
+  retain its readiness, shutdown and identity persistence receipts. Provision
+  the app and extensions on target devices with their own bundle identities.
+  Verify Packet Tunnel outbound detours and DNS behavior
   across network changes. For DNS Proxy, qualify managed-profile activation,
   UDP GNUnet DNS client phases, TCP DNS forwarding, upstream recursion exclusion
   and original native flow retirement.

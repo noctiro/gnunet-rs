@@ -22,6 +22,18 @@ device and simulator architecture. The unsigned build checks packaging and
 linkage without developer credentials. Signing and provisioning use the same
 consumer project with a deployment team's own identities and profiles.
 
+## Run the simulator app
+
+On an Apple silicon host with the iOS 18.5 simulator runtime, add
+`--run-simulator` to the verifier command. It creates a fresh iPhone 16
+simulator and installs a separate copy of the built app with the extensions
+removed. The app starts the packaged node, waits for readiness, updates the
+DNS list and stops the worker. A second app launch reuses the state directory
+and must report the same peer identity. The verifier records both lifecycle
+receipts and the simulator log in the consumer directory under `target/ios/`.
+The extensions are still checked for linkage; their native lifecycle requires
+signed deployment on a device.
+
 ## Packet Tunnel deployment
 
 Use a team with the Packet Tunnel capability and provisioning profiles for both

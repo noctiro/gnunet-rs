@@ -1,16 +1,30 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# -lt 1 || $# -gt 2 || ( $# -eq 2 && $2 != --intel-simulator ) ]]; then
-    printf 'Usage: %s ARCHIVE [--intel-simulator]\n' "$0" >&2
+usage() {
+    printf 'Usage: %s ARCHIVE [--intel-simulator] [--run-simulator]\n' "$0" >&2
     exit 2
-fi
+}
 
+[[ $# -gt 0 ]] || usage
 archive=$1
 shift
+intel=false
+run_simulator=false
+for option in "$@"; do
+    case "$option" in
+        --intel-simulator) [[ $intel == false ]] || usage; intel=true ;;
+        --run-simulator) [[ $run_simulator == false ]] || usage; run_simulator=true ;;
+        *) usage ;;
+    esac
+done
 fixture=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo=$(CDPATH='' cd -- "$fixture/../../.." && pwd)
-configurations=$(sh "$repo/platform/ios/build-sdk.sh" "$@" --link-profiles)
+if "$intel"; then
+    configurations=$(sh "$repo/platform/ios/build-sdk.sh" --intel-simulator --link-profiles)
+else
+    configurations=$(sh "$repo/platform/ios/build-sdk.sh" --link-profiles)
+fi
 output="$repo/target/ios"
 mkdir -p "$output"
 consumer=$(mktemp -d "$output/consumer.XXXXXXXX")
@@ -49,6 +63,7 @@ verify_extension() {
         "$bundle/Info.plist") == "$target.$principal" ]]
 }
 
+simulator_app=
 while read -r sdk arch; do
     case "$sdk" in
         iphonesimulator) destination='generic/platform=iOS Simulator' ;;
@@ -63,4 +78,15 @@ while read -r sdk arch; do
     verify_executable "$app/Consumer" "$arch"
     verify_extension "$app" TunnelProvider packet-tunnel PacketTunnelProvider "$arch"
     verify_extension "$app" DnsProxyProvider dns-proxy DnsProxyProvider "$arch"
+    if [[ $sdk == iphonesimulator && $arch == arm64 ]]; then
+        simulator_app=$app
+    fi
 done <<< "$configurations"
+
+if "$run_simulator"; then
+    if [[ -z $simulator_app ]]; then
+        printf 'No arm64 simulator app was built\n' >&2
+        exit 1
+    fi
+    python3 -B "$fixture/run-simulator.py" "$simulator_app" "$consumer"
+fi

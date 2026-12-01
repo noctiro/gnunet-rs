@@ -58,7 +58,7 @@ jobs:
           retention-days: 7
 
   consumer:
-    name: Link an app and extensions from the distributed iOS SDK
+    name: Verify the distributed iOS SDK in an app and extensions
     needs: package
     runs-on: macos-15
     timeout-minutes: 30
@@ -71,13 +71,26 @@ jobs:
           artifact-ids: ${{ needs.package.outputs.archive }}
           path: ${{ runner.temp }}/gnunet-ios
           skip-decompress: true
-      - name: Build the independent iOS consumer
+      - name: Link the consumer and run its app on the arm64 simulator
         shell: bash
-        run: bash tools/ci/ios-sdk-consumer/verify.sh "$RUNNER_TEMP/gnunet-ios/GNUnetNode.zip" --intel-simulator
+        run: |
+          bash tools/ci/ios-sdk-consumer/verify.sh "$RUNNER_TEMP/gnunet-ios/GNUnetNode.zip" \
+            --intel-simulator --run-simulator
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: node-sdk-ios-simulator-lifecycle
+          path: |
+            target/ios/consumer.*/simulator.log
+            target/ios/consumer.*/simulator-receipt-*.json
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: node-sdk-ios-consumer-logs
-          path: target/ios/consumer.*/link-*.log
+          path: |
+            target/ios/consumer.*/link-*.log
+            target/ios/consumer.*/simulator*.log
+            target/ios/consumer.*/simulator*.json
           if-no-files-found: ignore
           retention-days: 7

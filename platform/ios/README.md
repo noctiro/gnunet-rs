@@ -26,6 +26,8 @@ Pass `--archive` to produce `GNUnetNode.zip`. Extract it before adding the
 enclosed `GNUnetNode` directory as a local Swift package. The
 [Xcode SDK consumer](../../tools/ci/ios-sdk-consumer/README.md) builds an unsigned
 app, a Packet Tunnel extension and a DNS Proxy extension from that archive.
+Its [simulator probe](../../tools/ci/ios-sdk-consumer/README.md#run-the-simulator-app)
+checks startup, DNS updates, shutdown and identity persistence across app launches.
 
 ## Configure and own the peer
 
