@@ -2,11 +2,11 @@
 #[path = "more_tests.rs"]
 mod more_tests;
 mod peer_admission;
-mod submission_budget;
 #[path = "review_generation_credit.rs"]
 mod review_generation_credit;
 #[path = "review_late_credit.rs"]
 mod review_late_credit;
+mod submission_budget;
 use super::*;
 use crate::application::{Dispatch, PeerState, SendAccess};
 use gnunet_service_runtime::framing::{Class, FrameStorage};

@@ -11,7 +11,8 @@ import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[1]
+RUNNER = Path(__file__).resolve()
+ROOT = RUNNER.parent.parent
 ROOTS = (".github", "tools", "apps", "adapters", "crates", "platform", "tests")
 EXCLUDED = {"target", ".git", "__pycache__"}
 SELF_TESTS = (
@@ -103,10 +104,10 @@ def stop(process):
 
 
 def run_unittest_file(path):
-    """Run one discovered module in a fresh interpreter with its sibling helpers."""
+    """Run one module with sibling helpers and the runner's shared tool imports."""
     import unittest
 
-    sys.path[0] = str(path.resolve().parent)
+    sys.path[:0] = [str(path.resolve().parent), str(RUNNER.parent)]
     module = importlib.import_module(path.stem)
     tests = unittest.defaultTestLoader.loadTestsFromModule(module)
     if not tests.countTestCases():
@@ -125,7 +126,7 @@ def run(root, sources, suites, timeout, output, group):
         log_path = output / f"{index:02d}-{Path(suite[0]).stem}.log"
         argv = [sys.executable, "-B"]
         if len(suite) == 1 and suite[0] not in SCRIPT_SUITES:
-            argv.extend((str(Path(__file__).resolve()), "--unittest-file"))
+            argv.extend((str(RUNNER), "--unittest-file"))
         argv.extend(suite)
         # Separate interpreters keep packages' identically named helper modules
         # isolated. Logs use files so verbose suites cannot fill the runner's RAM.

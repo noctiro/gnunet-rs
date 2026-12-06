@@ -5,6 +5,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from reference_test_support import configure_reference_imports
+
+configure_reference_imports()
+
 import dht_evidence as common
 import dht_peer_evidence as dht
 from dht_sqlite_evidence_tests import ref, reference_libraries

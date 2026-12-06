@@ -57,9 +57,18 @@ mod tests {
     fn publication_requires_a_concrete_portable_endpoint() -> Result<(), std::net::AddrParseError> {
         for address in ["192.0.2.1:42", "[2001:db8::1]:42"] {
             let address = address.parse()?;
-            assert_eq!(PortableEndpoint::new(address).map(PortableEndpoint::address), Ok(address));
+            assert_eq!(
+                PortableEndpoint::new(address).map(PortableEndpoint::address),
+                Ok(address)
+            );
         }
-        for address in ["0.0.0.0:42", "[::]:42", "192.0.2.1:0", "[2001:db8::1]:0", "[fe80::1%7]:42"] {
+        for address in [
+            "0.0.0.0:42",
+            "[::]:42",
+            "192.0.2.1:0",
+            "[2001:db8::1]:0",
+            "[fe80::1%7]:42",
+        ] {
             assert!(PortableEndpoint::new(address.parse()?).is_err());
         }
         Ok(())

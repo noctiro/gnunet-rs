@@ -1,7 +1,6 @@
 //! Actual NAMECACHE SERVICE and the shared original-MQ statistics producer.
 use crate::{Failure, control::Signals, lifecycle::Cleanup, settings::Settings};
 use gnunet_config::Configuration;
-use gnunet_statistics_host::producer::{self, Metric, Producer, Snapshot};
 use gnunet_namecache::Stats;
 use gnunet_namecache_host::server::{self, Event, Progress, Server};
 use gnunet_program_host::{reporting::Reporter, shared_clock::SharedClock};
@@ -12,6 +11,7 @@ use gnunet_service_runtime::{
     service::{Listener, ShutdownMode},
 };
 use gnunet_service_startup::ControlReceiver;
+use gnunet_statistics_host::producer::{self, Metric, Producer, Snapshot};
 use std::{
     future::{Future, poll_fn},
     io::{self, Write},

@@ -2,10 +2,10 @@
 use crate::Failure;
 use gnunet_client::statistics_handle::{DestroyOutcome, DestroyReport, GetFlow};
 use gnunet_client_host::resolution::SharedResolution;
-use gnunet_statistics_host::{IpcError, handle};
 use gnunet_messenger_service_host::server::Statistics;
 use gnunet_program_host::reporting::Reporter;
 use gnunet_resolver_broker::{Driver as ResolverDriver, LiveConfiguration};
+use gnunet_statistics_host::{IpcError, handle};
 use std::{
     future::{Future, poll_fn},
     io,

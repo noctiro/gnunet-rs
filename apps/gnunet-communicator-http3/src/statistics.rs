@@ -1,10 +1,10 @@
 //! Real app-owned native gauge publisher; no statistics dependency in protocol/runtime.
+use gnunet_quic_communicator_host::statistics::{
+    Configuration, HTTP3_NAME, Metrics, Profile, RAW_NAME, Statistics, StatisticsFactory,
+};
 use gnunet_statistics_host::{
     handle,
     producer::{self, Metric, Producer, Snapshot},
-};
-use gnunet_quic_communicator_host::statistics::{
-    Configuration, HTTP3_NAME, Metrics, Profile, RAW_NAME, Statistics, StatisticsFactory,
 };
 use std::{
     task::{Context, Poll},

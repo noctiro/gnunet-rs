@@ -1,4 +1,3 @@
-
 use super::*;
 
 const OWNER: &[u8] = b"\x04_dns\x07example\0";

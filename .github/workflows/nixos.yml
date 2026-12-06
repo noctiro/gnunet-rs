@@ -62,5 +62,5 @@ jobs:
         env:
           RECEIPT_SHA256: ${{ steps.receipt.outputs.sha256 }}
         run: |
-          printf 'NixOS %s qualification receipt SHA-256: `%s`\n' \
+          printf "NixOS %s qualification receipt SHA-256: \`%s\`\n" \
             "$NIXOS_SYSTEM" "$RECEIPT_SHA256" >> "$GITHUB_STEP_SUMMARY"

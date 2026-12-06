@@ -2,10 +2,10 @@
 use crate::{Failure, control::Signals, early::Inherited, statistics};
 use gnunet_client_host::{EndpointSource, LiveConfiguration, resolution::SharedResolution};
 use gnunet_config::Configuration;
-use gnunet_statistics_host::producer;
 use gnunet_program_host::{program::Prepared, shared_clock::SharedClock};
 use gnunet_resolver_broker::Driver;
 use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_statistics_host::producer;
 use gnunet_unix_communicator_host::{
     Close, Event, Progress, Runtime, Statistics, embedded::Configured,
 };

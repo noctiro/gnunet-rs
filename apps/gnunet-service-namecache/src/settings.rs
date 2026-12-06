@@ -1,13 +1,13 @@
 //! Official service keys and native cache resource policy.
 use crate::Failure;
 use gnunet_config::{Configuration, ProcessEnvironment};
-use gnunet_statistics_host::producer;
 use gnunet_namecache_host::server;
 use gnunet_service_runtime::{
     credentials::UnixAccess,
     service::{ServiceOptions, ShutdownMode},
     service_options,
 };
+use gnunet_statistics_host::producer;
 use std::{path::PathBuf, time::Duration};
 
 const LOCAL: &[u8] = b"namecache-rust";

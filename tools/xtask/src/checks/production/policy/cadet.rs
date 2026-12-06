@@ -7,6 +7,7 @@ const HOST: &str = "gnunet-cadet-host";
 const DHT: &str = "gnunet-dht";
 
 const SERVICE: &[&str] = &["service"];
+const OWNED_SERVICE: &[&str] = &["alloc", "service"];
 const ENGINE: &[&str] = &["service", "peer-engine"];
 const SHARED_ENGINE: &[&str] = &["service", "peer-engine", "alloc", "shared-frame"];
 const STARTUP: &[&str] = &["service", "peer-engine", "startup"];
@@ -72,7 +73,7 @@ const RULES: &[ProductionBoundary] = &[
     ProductionBoundary::new(HOST, &["gnunet-resources"], WITHOUT_PEERS)
         .with_features("service")
         .on(TargetScope::All)
-        .expect_features(CORE, SERVICE),
+        .expect_features(CORE, OWNED_SERVICE),
     HOST_ENGINE.with_features("peer-engine"),
     ProductionBoundary::new(
         HOST,
@@ -109,7 +110,7 @@ const RULES: &[ProductionBoundary] = &[
         .with_features("official-cadet-server")
         .on(TargetScope::All)
         .expect_features(HOST, SERVICE),
-    ProductionBoundary::features_of("gnunet", CORE, &["alloc", "service"])
+    ProductionBoundary::features_of("gnunet", CORE, OWNED_SERVICE)
         .with_features("official-cadet-server"),
     ProductionBoundary::new("gnunet", PEER_PORTS, &["gnunet-dht-client-host"])
         .with_features("official-cadet-peer-engine")

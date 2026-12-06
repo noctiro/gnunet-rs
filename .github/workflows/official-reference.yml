@@ -148,11 +148,12 @@ jobs:
           verification: 'true'
       - name: Set private reference paths
         run: |
-          printf 'GNUNET_REFERENCE_SOURCE=%s/gnunet-daemon-reference\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          printf 'GNUNET_PUBLISHED_INPUTS=%s/gnunet-published-inputs\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          printf 'GNUNET_REFERENCE_DEPENDENCIES=%s/gnunet-reference-dependencies\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          printf 'GNUNET_RESOLVER_RUST_BUILD=%s/gnunet-resolver-rust\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-          printf 'GNUNET_WATCH_RUST_BUILD=%s/gnunet-watch-rust\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          printf '%s\n' \
+            "GNUNET_REFERENCE_SOURCE=$RUNNER_TEMP/gnunet-daemon-reference" \
+            "GNUNET_PUBLISHED_INPUTS=$RUNNER_TEMP/gnunet-published-inputs" \
+            "GNUNET_REFERENCE_DEPENDENCIES=$RUNNER_TEMP/gnunet-reference-dependencies" \
+            "GNUNET_RESOLVER_RUST_BUILD=$RUNNER_TEMP/gnunet-resolver-rust" \
+            "GNUNET_WATCH_RUST_BUILD=$RUNNER_TEMP/gnunet-watch-rust" >> "$GITHUB_ENV"
       - name: Install compiler and normal reference development dependencies
         run: |
           sudo apt-get update

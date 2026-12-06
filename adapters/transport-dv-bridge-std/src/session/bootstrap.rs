@@ -56,7 +56,9 @@ impl std::error::Error for SourceLoss {
 
 /// Whether a fresh bootstrap may retry after an original connection or deadline.
 pub fn is_source_loss(error: &(dyn std::error::Error + 'static)) -> bool {
-    error.downcast_ref::<SourceLoss>().is_some_and(|error| retryable_loss(&error.0))
+    error
+        .downcast_ref::<SourceLoss>()
+        .is_some_and(|error| retryable_loss(&error.0))
         || matches!(
             error.downcast_ref::<Error>(),
             Some(Error::Deadline | Error::Stale)
@@ -66,7 +68,10 @@ pub fn is_source_loss(error: &(dyn std::error::Error + 'static)) -> bool {
 /// A physical loss permits reconnecting with a new original PILS source.
 pub fn retryable_loss(cause: &gnunet_pils_host::client::LossCause) -> bool {
     use gnunet_pils_host::client::LossCause;
-    matches!(cause, LossCause::Eof | LossCause::Io(_) | LossCause::Requested)
+    matches!(
+        cause,
+        LossCause::Eof | LossCause::Io(_) | LossCause::Requested
+    )
 }
 
 /// One actual ready native source, its matching original Engine scope and

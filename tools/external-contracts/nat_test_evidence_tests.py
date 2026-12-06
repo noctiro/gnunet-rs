@@ -7,6 +7,10 @@ import shutil
 import tempfile
 import unittest
 
+from reference_test_support import configure_reference_imports
+
+configure_reference_imports()
+
 import nat_test_evidence as nat
 from arm_lifecycle_receipt import build_provenance
 from reference.build_targets import OPTIONAL_ACTORS, STATISTICS_LIBRARIES, STATISTICS_TARGETS, build_commands

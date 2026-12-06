@@ -4,11 +4,11 @@ use crate::{
     reporting::{Cleanup, Reports},
 };
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
+use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_statistics_host::{
     handle,
     producer::{self, Metric, Producer, Snapshot},
 };
-use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_topology_host::Statistics;
 use std::{
     sync::Arc,

@@ -5,7 +5,10 @@ use crate::{
 use gnunet_service_runtime::{
     Activation,
     activation::ActivatedSocket,
-    network::{BindAttemptError, SocketPolicy, listener_socket, listener_socket::{BindAddress, BindError}},
+    network::{
+        BindAttemptError, SocketPolicy, listener_socket,
+        listener_socket::{BindAddress, BindError},
+    },
     service::Listener,
 };
 use std::{

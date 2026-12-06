@@ -1,6 +1,5 @@
 //! Connection generation and request retirement for both storage backings.
 
-
 use gnunet_types::{AbsoluteTime, Error};
 use gnunet_vpn::{
     Address, ClientSlot, Engine, FlowSlot, IndexedStorage, Instance, LeaseSlot, Limits, Outcome,

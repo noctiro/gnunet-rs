@@ -10,7 +10,9 @@ const REVOCATION: &[&str] = &["pow", "zone-keys"];
 const ENCRYPTION: &[&str] = &["symmetric", "zone-keys"];
 const PAYLOAD: &[&str] = &["payload"];
 const SHARED: &[&str] = &["shared-frame"];
-const CIPHERS: &[&str] = &["aes", "ctr", "salsa20", "poly1305"];
+pub(super) const SYMMETRIC_PRIMITIVES: &[&str] = &["aes", "ctr", "salsa20", "poly1305"];
+pub(super) const RECORD_PAYLOAD_FEATURES: &[&str] =
+    &["gnunet-gnscrypto/payload", "gnunet-crypto/symmetric"];
 
 const fn crypto(root: &'static str, features: &'static [&'static str]) -> ProductionBoundary {
     ProductionBoundary::features_of(root, CRYPTO, features)
@@ -36,8 +38,9 @@ pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
             "poly1305",
         ],
     ),
-    ProductionBoundary::new(CRYPTO, &["crypto-bigint"], CIPHERS).with_features("zone-keys"),
-    ProductionBoundary::new(CRYPTO, CIPHERS, &["argon2", "crypto-bigint"])
+    ProductionBoundary::new(CRYPTO, &["crypto-bigint"], SYMMETRIC_PRIMITIVES)
+        .with_features("zone-keys"),
+    ProductionBoundary::new(CRYPTO, SYMMETRIC_PRIMITIVES, &["argon2", "crypto-bigint"])
         .with_features("symmetric"),
     ProductionBoundary::new(
         CRYPTO,
@@ -95,11 +98,9 @@ pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
     record("gnunet-namecache-client-host", SHARED).on(TargetScope::Desktop),
     record("gnunet-namecache-host", SHARED).on(TargetScope::Desktop),
     record("gnunet-service-namecache", SHARED).on(TargetScope::Desktop),
-    excludes(
-        "gnunet-service-namecache",
-        &["gnunet-gnscrypto/payload", "gnunet-crypto/symmetric"],
-    ),
-    ProductionBoundary::new("gnunet-service-namecache", &[], CIPHERS).with_features(""),
+    excludes("gnunet-service-namecache", RECORD_PAYLOAD_FEATURES),
+    ProductionBoundary::new("gnunet-service-namecache", &[], SYMMETRIC_PRIMITIVES)
+        .with_features(""),
     record("gnunet", SHARED)
         .with_features("official-namecache-client")
         .on(TargetScope::Desktop),

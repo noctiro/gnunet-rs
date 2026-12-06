@@ -1,4 +1,3 @@
-
 use super::{Delivery, LookupId, MonoInstant, Queries};
 use crate::storage::{Geometry, Store};
 use gnunet_client::resolver::{Family, Request, WireId};

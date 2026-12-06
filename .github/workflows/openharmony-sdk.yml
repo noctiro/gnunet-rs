@@ -107,7 +107,7 @@ jobs:
           test -f "$hap"
           directory=${hap%/*}
           receipt=$(sha256sum < "$directory/consumer.json")
-          printf 'OpenHarmony consumer receipt SHA-256: `%s`\n' "${receipt%% *}" >> "$GITHUB_STEP_SUMMARY"
+          printf "OpenHarmony consumer receipt SHA-256: \`%s\`\n" "${receipt%% *}" >> "$GITHUB_STEP_SUMMARY"
           printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

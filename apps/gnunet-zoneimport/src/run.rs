@@ -7,11 +7,11 @@ use crate::{
     statistics,
 };
 use gnunet_client_host::{EndpointSource, LiveConfiguration};
-use gnunet_statistics_host::{handle, producer};
 use gnunet_program_host::reporting::Reporter;
 use gnunet_resolver_broker::{BrokerError, Context as Broker, Driver};
 use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_service_startup::ParentControl;
+use gnunet_statistics_host::{handle, producer};
 use gnunet_zoneimport_host::{self as host, Progress, Runtime, core};
 use std::{
     cell::Cell,

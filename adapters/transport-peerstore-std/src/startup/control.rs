@@ -1,10 +1,7 @@
 //! Foreground stop, address publication and Resolver polling.
 
 use super::{Diagnostic, Observers, drain_timeout};
-use crate::{
-    Error, Progress, Runtime,
-    runtime::TransportTurn,
-};
+use crate::{Error, Progress, Runtime, runtime::TransportTurn};
 use gnunet_pils_host::client;
 use gnunet_resolver_broker::Driver;
 use gnunet_service_runtime::{accepted::SocketEvent, service::Listener};
@@ -21,10 +18,7 @@ use std::{
 use tokio::time::{Instant, Sleep, sleep_until};
 
 pub(super) type Failure = Box<dyn std::error::Error>;
-pub(super) type NativePoll<'observer, 'id> = dyn FnMut(
-        &mut Context<'_>,
-        TransportTurn<'_, '_, 'id>,
-    ) -> Poll<Result<TurnProgress, Error>>
+pub(super) type NativePoll<'observer, 'id> = dyn FnMut(&mut Context<'_>, TransportTurn<'_, '_, 'id>) -> Poll<Result<TurnProgress, Error>>
     + 'observer;
 
 pub(super) enum Signal {
@@ -47,7 +41,9 @@ pub(super) fn plain(
     cx: &mut Context<'_>,
     turn: TransportTurn<'_, '_, '_>,
 ) -> Poll<Result<TurnProgress, Error>> {
-    turn.poll(cx).map_ok(TurnProgress::Settled).map_err(Error::from)
+    turn.poll(cx)
+        .map_ok(TurnProgress::Settled)
+        .map_err(Error::from)
 }
 
 pub(super) struct Control<'a, 'listener, Stop, Start, Socket, Pils, Diagnostics> {
@@ -129,11 +125,20 @@ where
                 Poll::Pending => false,
             }
         };
-        if !complete && self.alarm.as_ref().is_some_and(|alarm| Instant::now() >= alarm.deadline()) {
+        if !complete
+            && self
+                .alarm
+                .as_ref()
+                .is_some_and(|alarm| Instant::now() >= alarm.deadline())
+        {
             return Poll::Ready(Err(drain_timeout().into()));
         }
         let signal = match runtime.poll_with_native(
-            cx, self.transport, self.peerstore, &mut self.observers.socket, native,
+            cx,
+            self.transport,
+            self.peerstore,
+            &mut self.observers.socket,
+            native,
         ) {
             Poll::Ready(step) => match step? {
                 Progress::Activated(peer) => Signal::Activated(peer),

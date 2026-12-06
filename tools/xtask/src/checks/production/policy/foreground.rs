@@ -101,9 +101,13 @@ pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
     clocked_helper("gnunet-uri"),
     ProductionBoundary::new(
         COLOCATED_TRANSPORT,
-        &["gnunet-transport-dv-bridge-host", "gnunet-transport-ipc-host"],
+        &[
+            "gnunet-transport-dv-bridge-host",
+            "gnunet-transport-ipc-host",
+        ],
         &[TRANSPORT, "gnunet-statistics-host", "gnunet-program-host"],
-    ).on(TargetScope::All),
+    )
+    .on(TargetScope::All),
     ProductionBoundary::new(
         "gnunet-uri-host",
         &["gnunet-program-host", PROCESS, STARTUP],

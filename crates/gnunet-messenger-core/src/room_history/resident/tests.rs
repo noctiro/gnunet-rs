@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::{Brand, Instance, MessagePhase, model::node, wire::envelope::Kind};
 

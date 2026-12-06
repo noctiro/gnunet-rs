@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::{CONTROL_FRAME_BYTES, CryptoEvent, Identity, Random, WordOrder};
 use gnunet_core::wire::{ACK, is_initiator};

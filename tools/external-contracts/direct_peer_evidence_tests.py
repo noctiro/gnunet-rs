@@ -7,6 +7,10 @@ import subprocess
 import sys
 import unittest
 
+from reference_test_support import configure_reference_imports
+
+configure_reference_imports()
+
 import direct_peer_evidence as peer
 import release as gate
 
@@ -38,7 +42,7 @@ class DirectPeerEvidenceTests(unittest.TestCase):
                 self.assertIn(b"--receipt", result.stdout)
 
     def test_family_and_direction_have_distinct_reviewed_slots(self):
-        for transport in peer.Transport:
+        for transport in peer.REQUIREMENTS:
             report = original_result(transport)
             for family in (4, 6):
                 for direction, dialer in peer.DIALERS.items():
@@ -46,9 +50,11 @@ class DirectPeerEvidenceTests(unittest.TestCase):
                         selection = peer.Selection(transport, family, direction)
                         identity = {**selection.identity, "schema": 1, "reference_revision": peer.REVISION}
                         self.assertEqual(selection, peer.Selection.from_receipt(identity, transport))
-                        other, = set(peer.Transport) - {transport}
-                        with self.assertRaisesRegex(ValueError, "wrong reviewed direct peer slot"):
-                            peer.Selection.from_receipt(identity, other)
+                        for other in peer.REQUIREMENTS:
+                            if other == transport:
+                                continue
+                            with self.assertRaisesRegex(ValueError, "wrong reviewed direct peer slot"):
+                                peer.Selection.from_receipt(identity, other)
                         self.assertIs(peer.run_records(report, selection), report["cases"][selection.name])
                         changed = deepcopy(report)
                         changed["cases"][selection.name]["dialer"] = "rust" if dialer == "c" else "c"
@@ -56,7 +62,7 @@ class DirectPeerEvidenceTests(unittest.TestCase):
                             peer.run_records(changed, selection)
 
     def test_reference_process_and_namespace_cannot_be_substituted(self):
-        for transport in peer.Transport:
+        for transport in peer.REQUIREMENTS:
             selection = peer.Selection(transport, 6, "Rust-to-C")
             for change in (
                 lambda r: r["participants"].update(c_communicator=r["participants"]["c_transport"]),

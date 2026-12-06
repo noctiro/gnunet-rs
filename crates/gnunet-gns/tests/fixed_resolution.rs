@@ -1,6 +1,5 @@
 //! Official signed block integration through the allocation-free owner.
 
-
 use gnunet_crypto::gns::{EdkeySecret, PkeySecret};
 use gnunet_gns::fixed::{Effect, EffectKind, Instance, Resolver};
 use gnunet_gns::{BoxRegistry, Error, Lookup, Origin, Policy, RecordData, RecordFlags, RecordType};

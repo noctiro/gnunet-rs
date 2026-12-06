@@ -1,0 +1,10 @@
+# Base32 output for a deterministic DHT lookup fixture.
+629dd12571be46016497d40b9f6461ddd23a99f8:adapters/dht-command-std/src/output/tests.rs:generic-api-key:57
+
+# Synthetic DNS probe labels for matching and mismatched resolver responses.
+629dd12571be46016497d40b9f6461ddd23a99f8:tests/native-fixtures/apple-dns/test_site_local_tcp.py:generic-api-key:83
+629dd12571be46016497d40b9f6461ddd23a99f8:tests/native-fixtures/apple-dns/test_site_local_tcp.py:generic-api-key:145
+
+# Public GNS zone identifiers in delegation fixtures.
+629dd12571be46016497d40b9f6461ddd23a99f8:tools/ci/reference/test_gns_delegation_result.py:generic-api-key:17
+629dd12571be46016497d40b9f6461ddd23a99f8:tools/reference/test_gns_daemons.py:generic-api-key:345

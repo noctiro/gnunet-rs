@@ -1,6 +1,5 @@
 //! Exercise the original CADET bytes and host scheduling with a local MQ.
 
-
 use super::*;
 use gnunet_wire::official::{
     RelativeTime,

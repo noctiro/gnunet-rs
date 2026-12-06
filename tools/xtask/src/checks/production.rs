@@ -220,22 +220,40 @@ pub(super) fn check(root: Option<&str>) -> CheckResult<()> {
         )
         .into());
     }
+    let mut failures = Vec::new();
     for ((selection, target), boundaries) in jobs {
-        let context = format!("{} on {target} ({})", selection.package, selection.features);
-        // An inactive target may not request even a procedural macro. Other
-        // contracts describe the target program and exclude compiler plugins.
-        let edges = if boundaries.iter().any(|b| matches!(b.role, Role::Inactive)) {
-            NormalEdges::All
-        } else {
-            NormalEdges::Runtime
-        };
-        let tree =
-            cargo_tree(selection, target, edges).map_err(|error| format!("{context}: {error}"))?;
-        let selected = Closure::parse(&tree, selection.package)
-            .map_err(|error| format!("{context}: {error}"))?;
-        for boundary in boundaries {
-            selected.validate(&boundary, &context)?;
+        if let Err(error) = check_selection(selection, target, &boundaries) {
+            failures.push(error.to_string());
         }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("\n").into())
+    }
+}
+
+fn check_selection(
+    selection: PackageSelection<'_>,
+    target: &str,
+    boundaries: &[ProductionBoundary],
+) -> CheckResult<()> {
+    let context = format!("{} on {target} ({})", selection.package, selection.features);
+    // Only inactive targets must also exclude compiler plugins.
+    let edges = if boundaries
+        .iter()
+        .any(|rule| matches!(rule.role, Role::Inactive))
+    {
+        NormalEdges::All
+    } else {
+        NormalEdges::Runtime
+    };
+    let tree =
+        cargo_tree(selection, target, edges).map_err(|error| format!("{context}: {error}"))?;
+    let selected =
+        Closure::parse(&tree, selection.package).map_err(|error| format!("{context}: {error}"))?;
+    for boundary in boundaries {
+        selected.validate(boundary, &context)?;
     }
     Ok(())
 }

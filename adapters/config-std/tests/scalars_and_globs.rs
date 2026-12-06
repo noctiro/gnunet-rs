@@ -32,7 +32,10 @@ fn optional_scalars_default_only_on_absence() -> Result<(), Error> {
     config.set_value(section, b"number", None)?;
     assert_eq!(config.get_optional_number(section, b"number")?, None);
     assert_eq!(config.get_optional_time(section, b"absent")?, None);
-    assert!(matches!(config.get_number(section, b"number"), Err(Error::Missing)));
+    assert!(matches!(
+        config.get_number(section, b"number"),
+        Err(Error::Missing)
+    ));
     Ok(())
 }
 

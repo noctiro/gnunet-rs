@@ -81,7 +81,9 @@ fn canceling_original_connection_driver_preserves_endpoint_and_rejects_old_ticke
             let bound = endpoint.listener.address();
             let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
             if !matches!(
-                dial(&mut endpoint, peer.local_addr()?, |_| Err(Protocol::Capacity)),
+                dial(&mut endpoint, peer.local_addr()?, |_| Err(
+                    Protocol::Capacity
+                )),
                 Err(Failure::Protocol(Protocol::Capacity))
             ) || endpoint.drivers.retained() != 1
             {

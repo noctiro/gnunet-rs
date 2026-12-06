@@ -8,9 +8,11 @@ import sys
 import tempfile
 import unittest
 
-import release as gate
+from reference_test_support import configure_reference_imports
 
-sys.path.insert(0, str(gate.ROOT / "tools/ci/reference"))
+configure_reference_imports()
+
+import release as gate
 import fs_directory_scanner_evidence as adapter
 from statistics_watch_initial import GIT_BUILD, GIT_TAG
 from test_daemon_suite import fs_scanner_fixture

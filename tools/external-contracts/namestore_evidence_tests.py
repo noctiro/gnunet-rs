@@ -7,6 +7,10 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+from reference_test_support import configure_reference_imports
+
+configure_reference_imports()
+
 import namestore_evidence as evidence
 from namestore_build import check_cargo
 from reference.daemon_compare.namestore_contract import EXPIRATION_US, RECORDS, RUST_CLI_FEATURES, SQLITE_PLUGIN, ZONE

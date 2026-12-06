@@ -6,6 +6,10 @@ from pathlib import Path, PurePosixPath
 import tempfile
 import unittest
 
+from reference_test_support import configure_reference_imports
+
+configure_reference_imports()
+
 import nat_registration_evidence as nat
 from test_nat_result import nat_fixture, retain
 

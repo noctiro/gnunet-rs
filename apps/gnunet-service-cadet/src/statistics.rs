@@ -2,11 +2,11 @@
 use gnunet_cadet_host::startup::program::{
     COUNT, GAUGES, NAMES, Publisher, PublisherContext, Snapshot,
 };
+use gnunet_program_host::reporting::Reporter;
 use gnunet_statistics_host::{
     handle::Instance,
     producer::{self, Metric, Producer, Progress},
 };
-use gnunet_program_host::reporting::Reporter;
 use std::{
     error::Error,
     fmt,

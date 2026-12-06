@@ -1,4 +1,3 @@
-
 use super::{Reply, Server};
 use crate::{
     EndpointSource, cadet,

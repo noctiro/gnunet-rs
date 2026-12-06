@@ -81,7 +81,9 @@ pub(crate) struct EndpointId(u8);
 
 impl EndpointId {
     fn at(index: usize) -> Result<Self, Protocol> {
-        u8::try_from(index).map(Self).map_err(|_| Protocol::Capacity)
+        u8::try_from(index)
+            .map(Self)
+            .map_err(|_| Protocol::Capacity)
     }
 
     fn index(self) -> usize {

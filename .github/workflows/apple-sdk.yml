@@ -167,4 +167,4 @@ jobs:
         shell: bash
         run: |
           receipt=$(shasum -a 256 < target/apple/consumer-ci/consumer.json)
-          printf 'Apple SDK consumer receipt SHA-256: `%s`\n' "${receipt%% *}" >> "$GITHUB_STEP_SUMMARY"
+          printf "Apple SDK consumer receipt SHA-256: \`%s\`\n" "${receipt%% *}" >> "$GITHUB_STEP_SUMMARY"

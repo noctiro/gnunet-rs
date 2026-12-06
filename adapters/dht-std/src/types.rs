@@ -110,7 +110,10 @@ impl<Gnunet> Underlays<Gnunet> {
         match self {
             Self::Gnunet(gnunet) => Underlays::Gnunet(make(gnunet)),
             Self::Ip(ip) => Underlays::Ip(ip),
-            Self::Both { gnunet, ip } => Underlays::Both { gnunet: make(gnunet), ip },
+            Self::Both { gnunet, ip } => Underlays::Both {
+                gnunet: make(gnunet),
+                ip,
+            },
         }
     }
 

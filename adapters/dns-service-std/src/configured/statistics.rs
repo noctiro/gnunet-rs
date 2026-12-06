@@ -1,10 +1,10 @@
 //! Exact DNS counters delegated to the shared original-source producer.
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
+use gnunet_service_runtime::clock::RuntimeClock;
 use gnunet_statistics_host::{
     handle,
     producer::{self, Configuration, Metric, Producer, Snapshot},
 };
-use gnunet_service_runtime::clock::RuntimeClock;
 pub(super) use producer::{Failure, Limits};
 use std::sync::Arc;
 pub(super) type Publisher<'id> = Producer<'id, 6>;

@@ -83,9 +83,10 @@ class Trace(unittest.TestCase):
 
     def test_interrupted_initial_wait_kills_and_reaps_owned_child(self):
         api = Mock()
+        # Python 3.11 on macOS exposes the wait flags without os.waitid.
         with (patch("linux_exec_trace.os.fork", return_value=42),
               patch("linux_exec_trace.os.waitpid", side_effect=[KeyboardInterrupt, (42, signal.SIGKILL)]) as wait,
-              patch("linux_exec_trace.os.waitid", return_value=SimpleNamespace(si_code=os.CLD_TRAPPED)),
+              patch("linux_exec_trace.os.waitid", create=True, return_value=SimpleNamespace(si_code=os.CLD_TRAPPED)),
               patch("linux_exec_trace.os.kill") as kill):
             with self.assertRaises(KeyboardInterrupt):
                 launch(api, Mock(), ["/caller"], Path("/helper"))
@@ -99,7 +100,7 @@ class Trace(unittest.TestCase):
         with (patch("linux_exec_trace.os.fork", return_value=42),
               patch("linux_exec_trace.os.waitpid", side_effect=[(42, stop(signal.SIGSTOP)),
                     (42, stop(signal.SIGTRAP, EXIT)), (42, signal.SIGKILL)]),
-              patch("linux_exec_trace.os.waitid", return_value=None),
+              patch("linux_exec_trace.os.waitid", create=True, return_value=None),
               patch("linux_exec_trace.os.kill") as kill):
             with self.assertRaisesRegex(PermissionError, "trace setup rejected"):
                 launch(api, Mock(), ["/caller"], Path("/helper"))
@@ -109,7 +110,7 @@ class Trace(unittest.TestCase):
     def test_reaped_caller_is_not_signalled(self):
         with (patch("linux_exec_trace.os.fork", return_value=42),
               patch("linux_exec_trace.os.waitpid", return_value=(42, 126 << 8)) as wait,
-              patch("linux_exec_trace.os.waitid", side_effect=ChildProcessError),
+              patch("linux_exec_trace.os.waitid", create=True, side_effect=ChildProcessError),
               patch("linux_exec_trace.os.kill") as kill):
             with self.assertRaisesRegex(ValueError, "initial trace stop"):
                 launch(Mock(), Mock(), ["/caller"], Path("/helper"))

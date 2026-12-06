@@ -7,8 +7,9 @@ import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-TOOLS = Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(TOOLS), str(TOOLS / "ci" / "reference")]
+from reference_test_support import configure_reference_imports
+
+configure_reference_imports()
 
 import gns_peer_evidence as gns
 import release as gate

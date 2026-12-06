@@ -1,14 +1,14 @@
 //! Concrete native STATISTICS publisher injected by the standard executable.
 //! All source/epoch/Unknown/write/retirement logic stays in the shared Producer.
-use gnunet_statistics_host::{
-    handle,
-    producer::{self, Metric, Producer, Snapshot},
-};
 use gnunet_nse_host::{
     METRIC_NAMES, Metrics,
     statistics::{
         LiveConfiguration, RuntimeClock, SharedResolution, Statistics, StatisticsFactory,
     },
+};
+use gnunet_statistics_host::{
+    handle,
+    producer::{self, Metric, Producer, Snapshot},
 };
 use std::{
     sync::Arc,

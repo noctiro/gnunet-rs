@@ -569,8 +569,7 @@ impl Run<'_> {
                             directory: self.staging,
                         },
                         DownloadRequest::new(
-                            self
-                                .source
+                            self.source
                                 .duplicate()
                                 .map_err(crate::network::Error::from)
                                 .map_err(Error::from)?,

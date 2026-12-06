@@ -79,18 +79,33 @@ class RunnerTests(unittest.TestCase):
             (root / "tools/empty/test_sample.py").write_text("")
             (root / "tools/failing/helper.py").write_text("MESSAGE = 'sibling helper loaded'")
             (root / "tools/failing/test_sample.py").write_text(
-                "import unittest\nfrom helper import MESSAGE\n"
-                "class Example(unittest.TestCase):\n"
-                "    def test_failure(self):\n        self.fail(MESSAGE)\n")
+                """\
+import unittest
+
+import check_tools
+from helper import MESSAGE
+
+class Example(unittest.TestCase):
+    def test_failure(self):
+        self.fail(f"{MESSAGE}; shared tool: {check_tools.__name__}")
+"""
+            )
             sources, suites = check_tools.discover(root)
             output = root / "results"
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with (
+                patch.dict(os.environ, PYTHONSAFEPATH="1"),
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
                 self.assertEqual(check_tools.run(root, sources, suites, 5, output, "all"), 1)
             empty, failing = json.loads((output / "result.json").read_text())["suites"]
             self.assertNotEqual(empty["exit_code"], 0)
             self.assertNotEqual(failing["exit_code"], 0)
             self.assertIn("No unittest cases discovered", (output / empty["log"]).read_text())
-            self.assertIn("AssertionError: sibling helper loaded", (output / failing["log"]).read_text())
+            self.assertIn(
+                "AssertionError: sibling helper loaded; shared tool: check_tools",
+                (output / failing["log"]).read_text(),
+            )
 
     def test_discovery_is_sorted_excludes_outputs_and_does_not_follow_links(self):
         with tempfile.TemporaryDirectory() as temp:

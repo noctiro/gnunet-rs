@@ -1,18 +1,15 @@
 //! BLOCK capabilities consumed by set reconciliation, DHT and DNS exit discovery.
 
-use super::{ProductionBoundary, TargetScope};
+use super::{
+    ProductionBoundary, TargetScope,
+    crypto::{RECORD_PAYLOAD_FEATURES, SYMMETRIC_PRIMITIVES},
+    dht_cache::{DAEMON as DHT_DAEMON, HOST as DHT_HOST},
+};
 
 const BLOCK: &str = "gnunet-block";
 const DNS: &[&str] = &["dns"];
 const PLUGINS: &[&str] = &["dns", "plugins", "revocation"];
 const OWNED_PLUGINS: &[&str] = &["alloc", "dns", "plugins", "revocation"];
-const VERIFY_ONLY: &[&str] = &[
-    "gnunet-crypto/symmetric",
-    "aes",
-    "ctr",
-    "salsa20",
-    "poly1305",
-];
 const NO_REGISTRY: &[&str] = &["gnunet-crypto", "argon2", "gnunet-hello"];
 const FRAMES: &[&str] = &[BLOCK, "gnunet-hash", "gnunet-eddsa", "gnunet-crypto"];
 const DISCOVERY_ONLY: &[&str] = &["argon2", "gnunet-crypto", "gnunet-dht-service-host"];
@@ -54,9 +51,10 @@ pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
             "gnunet-block/revocation",
             "gnunet-hello",
         ],
-        VERIFY_ONLY,
+        SYMMETRIC_PRIMITIVES,
     )
     .with_features("plugins"),
+    portable(BLOCK, &[], RECORD_PAYLOAD_FEATURES).with_features("plugins"),
     consumes("gnunet", &[]).with_features("block"),
     consumes("gnunet", PLUGINS).with_features("block-plugins"),
     consumes("gnunet-fs", &[]),
@@ -75,13 +73,8 @@ pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
     consumes(DHT, &["alloc"]).with_features("alloc"),
     consumes(DHT, &["alloc"]).with_features("shared-frame"),
     consumes(DHT, OWNED_PLUGINS).with_features("builtin-blocks"),
-    consumes("gnunet-dht-service-host", OWNED_PLUGINS),
-    consumes("gnunet-service-dht", OWNED_PLUGINS).on(TargetScope::Desktop),
-    ProductionBoundary::new(
-        "gnunet-service-dht",
-        &["gnunet-dht/builtin-blocks", "argon2"],
-        VERIFY_ONLY,
-    ),
+    consumes(DHT_HOST, OWNED_PLUGINS),
+    consumes(DHT_DAEMON, OWNED_PLUGINS).on(TargetScope::Desktop),
     portable(PT, &["gnunet-dns", "gnunet-wire"], FRAMES),
     portable("gnunet", &[PT], FRAMES).with_features("pt"),
     consumes(PT, DNS).with_features("discovery"),

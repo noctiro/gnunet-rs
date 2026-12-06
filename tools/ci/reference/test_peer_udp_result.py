@@ -2,8 +2,12 @@
 
 from hashlib import sha256
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from reference.daemon_compare.peer_topology import CASES, Transport
 from peer_udp_result import replay_peer_udp_case, require_peer_udp_case

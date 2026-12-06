@@ -1,13 +1,26 @@
 //! Database drivers are selected by the standalone DHT daemon.
 
-use super::{ProductionBoundary, TargetScope, postgres, sqlite};
+use super::{
+    ProductionBoundary, TargetScope,
+    crypto::{RECORD_PAYLOAD_FEATURES, SYMMETRIC_PRIMITIVES},
+    postgres, sqlite,
+};
 
 const CORE: &str = "gnunet-dht";
 pub(super) const HOST: &str = "gnunet-dht-service-host";
-const DAEMON: &str = "gnunet-service-dht";
+pub(super) const DAEMON: &str = "gnunet-service-dht";
 const SQLITE_CACHE: &[&str] = &[sqlite::BUNDLED, sqlite::SYS];
 const HOST_STARTUP: &str = "gnunet-dht-service-host/startup";
 const HOST_PROGRAM: &str = "gnunet-dht-service-host/program";
+// DHT verifies blocks and stores opaque records with every cache backend.
+const VERIFY_BLOCKS: ProductionBoundary = ProductionBoundary::new(
+    DAEMON,
+    &["gnunet-dht/builtin-blocks", "argon2"],
+    RECORD_PAYLOAD_FEATURES,
+);
+// PostgreSQL may also bring in these primitives through its TLS provider.
+const WITHOUT_SYMMETRIC_PRIMITIVES: ProductionBoundary =
+    ProductionBoundary::new(DAEMON, &[], SYMMETRIC_PRIMITIVES);
 
 pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
     ProductionBoundary::new(CORE, &[], sqlite::WITHOUT_SQL).on(TargetScope::All),
@@ -53,6 +66,7 @@ pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
         &[sqlite::HOST],
     )
     .expect_features(HOST, &["postgres", "program", "sqlite", "startup"]),
+    VERIFY_BLOCKS,
     ProductionBoundary::new(
         DAEMON,
         &[postgres::CONNECTION, postgres::DRIVER],
@@ -60,6 +74,7 @@ pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
     )
     .with_features("postgres")
     .expect_features(HOST, &["postgres", "program", "startup"]),
+    VERIFY_BLOCKS.with_features("postgres"),
     ProductionBoundary::new(
         DAEMON,
         SQLITE_CACHE,
@@ -67,7 +82,11 @@ pub(super) const BOUNDARIES: &[ProductionBoundary] = &[
     )
     .with_features("sqlite")
     .expect_features(HOST, &["program", "sqlite", "startup"]),
+    VERIFY_BLOCKS.with_features("sqlite"),
+    WITHOUT_SYMMETRIC_PRIMITIVES.with_features("sqlite"),
     ProductionBoundary::new(DAEMON, &[], sqlite::WITHOUT_SQL)
         .with_features("")
         .expect_features(HOST, &["program", "startup"]),
+    VERIFY_BLOCKS.with_features(""),
+    WITHOUT_SYMMETRIC_PRIMITIVES.with_features(""),
 ];

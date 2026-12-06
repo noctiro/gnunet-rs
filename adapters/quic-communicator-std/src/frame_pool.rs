@@ -1,5 +1,8 @@
 //! Receive storage for the configured foreground runtimes.
-use crate::{Buffers, Fault, Instance, Limits, Profile, Runtime, Sources, bindings::BindPlan, credentials::Tls};
+use crate::{
+    Buffers, Fault, Instance, Limits, Profile, Runtime, Sources, bindings::BindPlan,
+    credentials::Tls,
+};
 use gnunet_transport_quic::frame;
 #[cfg(feature = "h3-profile")]
 use gnunet_transport_quic::h3::{Slot, SlotLoan, SlotReservation};

@@ -126,4 +126,4 @@ jobs:
         shell: bash
         run: |
           digest=$(sha256sum < "$DESKTOP_CANDIDATE_MANIFEST")
-          printf 'Desktop candidate manifest SHA-256: `%s`\n' "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"
+          printf "Desktop candidate manifest SHA-256: \`%s\`\n" "${digest%% *}" >> "$GITHUB_STEP_SUMMARY"

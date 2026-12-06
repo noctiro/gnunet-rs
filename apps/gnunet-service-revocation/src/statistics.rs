@@ -1,6 +1,6 @@
 //! Map REVOCATION observations to the official STATISTICS keys.
-use gnunet_statistics_host::producer::{self, Metric, Producer, Snapshot};
 use gnunet_revocation_host::server::{Metric as Observation, Metrics};
+use gnunet_statistics_host::producer::{self, Metric, Producer, Snapshot};
 
 pub(super) use producer::{Failure, Limits, Progress, Value};
 

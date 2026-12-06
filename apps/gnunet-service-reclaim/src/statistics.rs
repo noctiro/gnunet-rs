@@ -1,10 +1,10 @@
 //! Publish the server's observed RECLAIM counters through the existing producer.
+use gnunet_reclaim_host::server::{METRIC_NAMES, Metrics};
 use gnunet_statistics_host::producer::{self, Configuration, Metric, Producer, Snapshot};
 pub(super) use gnunet_statistics_host::{
     handle::Instance,
     producer::{Failure, Limits},
 };
-use gnunet_reclaim_host::server::{METRIC_NAMES, Metrics};
 
 const COUNT: usize = METRIC_NAMES.len();
 static METRICS: [Metric; COUNT] = [

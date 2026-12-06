@@ -8,11 +8,11 @@ use gnunet_client::statistics::Statistic;
 use gnunet_client::statistics_handle::{
     DestroyOutcome, DestroyReport, GetFlow, GetId, SetterAdmission,
 };
+use gnunet_service_startup::StopSignals;
 use gnunet_statistics_host::{
     IpcError,
     handle::{self, Event, Progress},
 };
-use gnunet_service_startup::StopSignals;
 use gnunet_types::Error;
 use std::{
     future::{Future, poll_fn},

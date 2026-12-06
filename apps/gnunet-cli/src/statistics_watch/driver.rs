@@ -8,13 +8,13 @@ use gnunet_client::{
     statistics_handle::{ConnectionEpoch, DestroyReport, GetFlow, WatchId},
 };
 use gnunet_client_host::{LiveConfiguration, resolution::SharedResolution};
+use gnunet_program_host::reporting::Reporter;
+use gnunet_service_runtime::clock::RuntimeClock;
+use gnunet_service_startup::{ParentControl, StopSignals};
 use gnunet_statistics_host::{
     IpcError,
     handle::{self, Event, Progress},
 };
-use gnunet_program_host::reporting::Reporter;
-use gnunet_service_runtime::clock::RuntimeClock;
-use gnunet_service_startup::{ParentControl, StopSignals};
 use gnunet_types::Error;
 use std::{
     cell::{Cell, RefCell},

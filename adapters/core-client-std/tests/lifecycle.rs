@@ -288,24 +288,67 @@ fn started_cancel_drains_exact_original_then_returns_source_before_rx() -> Resul
 fn loss_returns_original_and_all_notices_before_new_epoch_without_replay() -> Result<(), Failure> {
     let runtime = runtime()?;
     let _entered = runtime.enter();
-    runtime.block_on(tokio::time::timeout(Duration::from_secs(4),async {
-        let (socket,listener)=Socket::new()?;
-        let server=tokio::spawn(async move {
-            let (mut first,_)=listener.accept().await?;init(&mut first).await?;
-            response(&mut first,Response::Connected { peer:A,class:PeerClass::ROUTER }).await?;
-            let old=frame(&mut first).await?;assert!(matches!(Request::decode(&old)?,Request::SendRequest {peer,..} if peer==A));
+    runtime.block_on(tokio::time::timeout(Duration::from_secs(4), async {
+        let (socket, listener) = Socket::new()?;
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await?;
+            init(&mut first).await?;
+            response(
+                &mut first,
+                Response::Connected {
+                    peer: A,
+                    class: PeerClass::ROUTER,
+                },
+            )
+            .await?;
+            let old = frame(&mut first).await?;
+            assert!(matches!(
+                Request::decode(&old)?,
+                Request::SendRequest { peer, .. } if peer == A
+            ));
             drop(first);
-            let (mut second,_)=listener.accept().await?;init(&mut second).await?;
-            let mut extra=[0;1];assert!(tokio::time::timeout(Duration::from_millis(40),second.read(&mut extra)).await.is_err());
-            Ok::<_,Failure>(())
+            let (mut second, _) = listener.accept().await?;
+            init(&mut second).await?;
+            let mut extra = [0; 1];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(40), second.read(&mut extra))
+                    .await
+                    .is_err()
+            );
+            Ok::<_, Failure>(())
         });
-        let mut instance=Instance::new();
-        let mut client=Client::<4,4>::new(&mut instance,socket.source(),ClassOrder::Little,0,&[0],Limits { sends:4,..Limits::default() })?;
-        let local=ready(&mut client).await?;let first_epoch=client.epoch().ok_or("epoch")?;
-        let peer=loop { if let Progress::Inbound {event:Inbound::Connected(peer),..}=client.drive(None).await? {break peer;} };
-        let message=Message::copy_from(&MSG)?;let pointer=message.as_ref().as_ptr();
-        let send=client.send(peer,0,0,message).map_err(|r|r.reason)?;
-        loop { if let Progress::Lost {epoch,..}=client.drive(None).await? {assert_eq!(epoch,first_epoch);break;} }
+        let mut instance = Instance::new();
+        let mut client = Client::<4, 4>::new(
+            &mut instance,
+            socket.source(),
+            ClassOrder::Little,
+            0,
+            &[0],
+            Limits {
+                sends: 4,
+                ..Limits::default()
+            },
+        )?;
+        let local = ready(&mut client).await?;
+        let first_epoch = client.epoch().ok_or("epoch")?;
+        let peer = loop {
+            if let Progress::Inbound {
+                event: Inbound::Connected(peer),
+                ..
+            } = client.drive(None).await?
+            {
+                break peer;
+            }
+        };
+        let message = Message::copy_from(&MSG)?;
+        let pointer = message.as_ref().as_ptr();
+        let send = client.send(peer, 0, 0, message).map_err(|r| r.reason)?;
+        loop {
+            if let Progress::Lost { epoch, .. } = client.drive(None).await? {
+                assert_eq!(epoch, first_epoch);
+                break;
+            }
+        }
         let Progress::Finished(finished) = client.drive(None).await? else {
             return Err("missing original send receipt".into());
         };
@@ -317,11 +360,24 @@ fn loss_returns_original_and_all_notices_before_new_epoch_without_replay() -> Re
         assert_eq!(payload.send(), send);
         assert_eq!(payload.written(), 0);
         assert!(!payload.exposed() && !payload.complete());
-        let mut lost=Vec::new();
-        for _ in 0..2 {match client.drive(None).await? { Progress::PeerLost {epoch,peer} => {assert_eq!(epoch,first_epoch);lost.push(peer);},_=>return Err("new epoch overwrote loss notices".into())}}
-        assert!(lost.contains(&local)&&lost.contains(&peer));
-        let fresh=ready(&mut client).await?;assert_ne!(fresh,local);assert_ne!(client.epoch(),Some(first_epoch));
-        assert_eq!(client.pending(),0);server.await??;assert!(client.close()?.is_some());Ok::<_,Failure>(())
+        let mut lost = Vec::new();
+        for _ in 0..2 {
+            match client.drive(None).await? {
+                Progress::PeerLost { epoch, peer } => {
+                    assert_eq!(epoch, first_epoch);
+                    lost.push(peer);
+                }
+                _ => return Err("new epoch overwrote loss notices".into()),
+            }
+        }
+        assert!(lost.contains(&local) && lost.contains(&peer));
+        let fresh = ready(&mut client).await?;
+        assert_ne!(fresh, local);
+        assert_ne!(client.epoch(), Some(first_epoch));
+        assert_eq!(client.pending(), 0);
+        server.await??;
+        assert!(client.close()?.is_some());
+        Ok::<_, Failure>(())
     }))??;
     Ok(())
 }

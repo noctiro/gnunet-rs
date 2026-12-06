@@ -5,9 +5,13 @@ from hashlib import sha256
 from ipaddress import ip_address
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from urllib.parse import quote
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from reference.daemon_compare.base32 import GNUNET_BASE32, RFC4648_BASE32
 from reference.daemon_compare.identity import write_peer_config

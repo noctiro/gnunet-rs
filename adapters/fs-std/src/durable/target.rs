@@ -4,7 +4,10 @@ use super::{
     model::{EntryBinding, Event, TempFact},
     task::{Session, lock},
 };
-use crate::network::{DownloadRequest, tree_download::{TreeDownloadProgress, driver, namespace, paths::Job}};
+use crate::network::{
+    DownloadRequest,
+    tree_download::{TreeDownloadProgress, driver, namespace, paths::Job},
+};
 use crate::output::{
     FileInput, FileTarget, LocalFile, OutputBinding, OutputObservation, RevalidationWork,
     TempRecord, TemporaryNames,
